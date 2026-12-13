@@ -22,6 +22,8 @@ module TamaTsuzura.Server.Api
     , DocumentByIdApi
     , DocumentRevisionsApi
     , DocumentRevisionByNumberApi
+    , TagsApi
+    , FoldersApi
     , tamaTsuzuraApiProxy
       -- * リクエストパラメータ検証
     , RawDocumentListQuery(..)
@@ -83,20 +85,27 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest
+    , DeleteFolderRequest
+    , DocumentBatchRequest
+    , DocumentBatchResponse
     , DocumentListQuery(..)
     , DocumentListResponse
     , DocumentSortOrder
     , DocumentStatusFilter
     , FolderFilter(..)
     , FolderListResponse
+    , FolderMutationResponse
     , HealthStatus
     , ListLimit
     , ListOffset
+    , RenameFolderRequest
+    , RenameTagRequest
     , SearchQuery
     , SystemVersionInfo
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse
+    , TagMutationResponse
     , UpdateDocumentPinRequest
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
@@ -220,13 +229,9 @@ type TamaTsuzuraApi
            :<|> "documents"
                   :> DocumentsApi
            :<|> "tags"
-                  :> SessionAuth
-                  :> QueryParam "status" Text
-                  :> Get '[JSON] TagListResponse
+                  :> TagsApi
            :<|> "folders"
-                  :> SessionAuth
-                  :> QueryParam "status" Text
-                  :> Get '[JSON] FolderListResponse
+                  :> FoldersApi
            )
 
 -- | 認証・セッション管理 (@/api/auth/...@) の Servant 型定義。
@@ -307,6 +312,10 @@ type DocumentsApi
         :> Header "Idempotency-Key" Text
         :> ReqBody '[JSON] CreateDocumentRequest
         :> PostCreated '[JSON] Document
+      :<|> "batch"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] DocumentBatchRequest
+        :> Post '[JSON] DocumentBatchResponse
       :<|> Capture "id" Text
         :> DocumentByIdApi
 
@@ -355,6 +364,36 @@ type DocumentRevisionByNumberApi
         :> SessionCsrfAuth
         :> ReqBody '[JSON] RestoreRevisionRequest
         :> Post '[JSON] Document
+
+-- | タグ管理 (@/api/tags...@) の Servant 型定義 (M66)。
+type TagsApi
+    =      SessionAuth
+        :> QueryParam "status" Text
+        :> Get '[JSON] TagListResponse
+      :<|> "rename"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RenameTagRequest
+        :> Post '[JSON] TagMutationResponse
+      :<|> SessionCsrfAuth
+        :> QueryParam "tag" Text
+        :> Delete '[JSON] TagMutationResponse
+      :<|> Capture "tag" Text
+        :> SessionCsrfAuth
+        :> Delete '[JSON] TagMutationResponse
+
+-- | フォルダ管理 (@/api/folders...@) の Servant 型定義 (M66)。
+type FoldersApi
+    =      SessionAuth
+        :> QueryParam "status" Text
+        :> Get '[JSON] FolderListResponse
+      :<|> "rename"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RenameFolderRequest
+        :> Post '[JSON] FolderMutationResponse
+      :<|> "delete"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] DeleteFolderRequest
+        :> Post '[JSON] FolderMutationResponse
 
 -- | Servant のルーティング解決に用いる API プロキシ。
 tamaTsuzuraApiProxy :: Proxy TamaTsuzuraApi

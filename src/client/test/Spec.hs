@@ -47,6 +47,9 @@ import           TamaTsuzura.Client.Api
     , buildGetUserPreferencesRequest
     , buildHealthRequest
     , buildListDocumentsRequest
+    , buildBatchMutateDocumentsRequest
+    , buildDeleteFolderRequest
+    , buildDeleteTagRequest
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
@@ -57,6 +60,8 @@ import           TamaTsuzura.Client.Api
     , buildLogoutRequest
     , buildPermanentDeleteDocumentRequest
     , buildRegisterRequest
+    , buildRenameFolderRequest
+    , buildRenameTagRequest
     , buildRestoreDocumentRequest
     , buildRestoreRevisionRequest
     , buildRevisionListQueryString
@@ -110,6 +115,9 @@ import           TamaTsuzura.Client.App
     , AuthState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
+    , BulkPanelMode(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
@@ -437,6 +445,7 @@ import           TamaTsuzura.Client.OfflineSync
     , clampCursorOffsetToBody
     , clampCursorPositionToBody
     , clampSplitRatioPercent
+    , collectCachedTagCountsByStatus
     , computeSyncStatus
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
@@ -684,29 +693,41 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
+    , DeleteFolderRequest(DeleteFolderRequest)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , DocumentBatchResponse(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderCountEntry(..)
+    , FolderDeleteMode(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
     , HealthStatus(..)
+    , RenameFolderRequest(..)
+    , RenameTagRequest(..)
     , SystemVersionInfo(..)
+    , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , emptyFolderListResponse
     , emptySystemVersionInfo
+    , emptyTagListResponse
     , healthOk
     , mkDocumentListResponse
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
     , mkSimpleFolderListResponse
+    , mkSimpleTagListResponse
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -770,7 +791,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Search            (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
-import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
+import           TamaTsuzura.Common.Validation        (ValidationError(..), maxBatchDocumentIds, maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
@@ -1114,7 +1135,7 @@ spec = do
                     }
 
                 sampleTags :: TagListResponse
-                sampleTags = TagListResponse { tags = [sampleTag] }
+                sampleTags = mkSimpleTagListResponse [sampleTag]
 
                 sampleFolders :: FolderListResponse
                 sampleFolders = mkSimpleFolderListResponse [sampleFolder]
@@ -1484,7 +1505,7 @@ spec = do
 
                 s1 :: ClientState
                 s1 = applyFoldersResult (Right (mkSimpleFolderListResponse [folderA]))
-                    (applyTagsResult (Right (TagListResponse [tagA])) s0)
+                    (applyTagsResult (Right (mkSimpleTagListResponse [tagA])) s0)
 
                 s2 :: ClientState
                 s2 = applyFoldersResult (Left (ClientNetworkError "offline"))
@@ -1609,7 +1630,7 @@ spec = do
                     else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
                         then pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc] 1))))
                         else if req.url == "/api/tags"
-                            then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                             else if req.url == "/api/folders"
                                 then pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                                 else pure (Right (mkHttpResponse 200 (encodeStrict doc)))
@@ -2933,6 +2954,8 @@ spec = do
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
+                        (MethodPost, u) | Txt.isSuffixOf "/api/documents/batch" u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentBatchResponse 1 [trashedDoc1.id] [])))))
                         (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
@@ -3697,7 +3720,7 @@ spec = do
                         if req.method == MethodPost && req.url == "/api/documents"
                             then pure (Right (mkHttpResponse 201 (encodeStrict importedDoc)))
                             else if req.url == "/api/tags"
-                                then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                                then pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                                 else if req.url == "/api/folders"
                                     then pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                                     else pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
@@ -3842,7 +3865,7 @@ spec = do
                         (MethodGet, "/api/documents") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary aliceDoc] 1))))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         (MethodGet, "/api/folders") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         (MethodPost, "/api/documents") ->
@@ -4464,7 +4487,7 @@ spec = do
                     | req.method == MethodPut && req.url == "/api/documents/doc-mvu-rev" =
                         pure (Right (mkHttpResponse 200 (encodeStrict docV3)))
                     | req.method == MethodGet && req.url == "/api/tags" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     | req.method == MethodGet && req.url == "/api/folders" =
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     | otherwise =
@@ -5299,7 +5322,7 @@ spec = do
                         | isOn && "/api/documents" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc] 1))))
                         | isOn && url == "/api/tags" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | isOn && url == "/api/folders" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "offline")
@@ -5368,7 +5391,7 @@ spec = do
                         | "/api/documents" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
                         | url == "/api/tags" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | url == "/api/folders" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "unexpected")
@@ -5580,7 +5603,7 @@ spec = do
             (envOnlineSave, reqRefSave, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
                     (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict serverDoc)))
-                    (MethodGet, "/api/tags")       -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/tags")       -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     _                              -> pure (Left "unexpected")
             let onlineWithLocal :: ClientState
@@ -5685,7 +5708,7 @@ spec = do
                         | "/api/documents" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc2Rev2] 1))))
                         | url == "/api/tags" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | url == "/api/folders" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "unexpected")
@@ -6391,7 +6414,7 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
-                        | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise                             -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
@@ -7688,7 +7711,7 @@ spec = do
                         (MethodGet, u) | "/api/documents" `Txt.isInfixOf` u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyTagListResponse))))
                         (MethodGet, "/api/folders") ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyFolderListResponse))))
                         _ ->
@@ -8968,7 +8991,7 @@ spec = do
                     , draft               = draftFromDocument doc
                     , cachedDocuments     = Map.singleton doc.id (CachedDocument uidTrash doc sampleUtcTime)
                     }
-            (sAfterStep1, _) <- runUpdateStep env0 (BulkTrashStepCompleted authState0.authSessionSeq 3 True 2 [docId2] [] 0 (Right doc.id)) sTrashBusy
+            (sAfterStep1, _) <- runUpdateStep env0 (BulkTrashStepCompleted authState0.authSessionSeq 3 True 2 1 [docId2] [] 0 (Right (DocumentBatchResponse 1 [doc.id] []))) sTrashBusy
             sAfterStep1.selectedDocument `shouldBe` Nothing
             Map.member doc.id sAfterStep1.cachedDocuments `shouldBe` False
             (sTrashCancelled, _) <- runActionQueue env0 [CancelBulkTrash] sAfterStep1
@@ -9855,7 +9878,7 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
-                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
@@ -9918,7 +9941,7 @@ spec = do
                             writeIORef loggedInRef (Just bobSession)
                             pure (Right (mkHttpResponse 201 (encodeStrict bobSession)))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         (MethodGet, "/api/folders") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
@@ -10079,7 +10102,7 @@ spec = do
                     (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docC)))
                     (MethodDelete, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict (withDocDeletedAt (Just sampleLaterUtcTime) docA))))
                     (MethodPost, "/api/auth/logout")    -> pure (Right (mkHttpResponse 204 ""))
-                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
@@ -10194,7 +10217,7 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
-                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
@@ -10343,7 +10366,7 @@ spec = do
                     cur <- readIORef serverDocRef
                     pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary cur] 1))))
                 (MethodGet, "/api/tags") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                 (MethodGet, "/api/folders") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
@@ -10551,7 +10574,7 @@ spec = do
                 (MethodGet, "/api/documents") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                 (MethodGet, "/api/tags") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                 (MethodGet, "/api/folders") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
@@ -11103,7 +11126,7 @@ spec = do
             (sAfterPurgeA, _) <- runActionQueue env [DocumentPermanentlyDeleted 1 docA.id (Right ())] sWithMany
             Map.member docA.id sAfterPurgeA.cursorPositions `shouldBe` False
             (sAfterBulkB, _) <- runActionQueue env
-                [ BulkTrashStepCompleted 1 3 True 1 [] [] 0 (Right docB.id) ]
+                [ BulkTrashStepCompleted 1 3 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docB.id] [])) ]
                 sAfterPurgeA
             Map.member docB.id sAfterBulkB.cursorPositions `shouldBe` False
             dels <- readIORef deletesRef
@@ -12792,7 +12815,7 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
-                    (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary subDoc] 1))))
@@ -17334,7 +17357,7 @@ spec = do
                     (MethodGet, "/api/documents/doc-m51-b") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docBUpdated)))
                     (MethodGet, "/api/tags") ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url)
                         | "/api/folders" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2))))
@@ -17629,7 +17652,7 @@ spec = do
                         writeIORef postCountRef (cnt + 1)
                         pure (Right (mkHttpResponse 201 (encodeStrict (if cnt == 0 then promotedServerDoc else dupServerDoc))))
                     (MethodGet, "/api/tags") ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url)
                         | "/api/folders" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
@@ -18074,7 +18097,7 @@ spec = do
                                     | otherwise                   = [toDocumentSummary doc1, toDocumentSummary doc2]
                             in  pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse docsList (length docsList)))))
                         | Txt.isInfixOf "/api/tags" url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | Txt.isInfixOf "/api/folders" url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise ->
@@ -18355,7 +18378,7 @@ spec = do
                                     }
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1Pinned] 1))))
                         | Txt.isInfixOf "/api/tags" url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | Txt.isInfixOf "/api/folders" url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise ->
@@ -22076,7 +22099,7 @@ spec = do
                     , cachedDocSummaries  = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
                     }
             (stAfterBulk, _) <- runActionQueue env
-                [ BulkTrashStepCompleted 1 5 True 1 [] [] 0 (Right docA.id) ]
+                [ BulkTrashStepCompleted 1 5 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docA.id] [])) ]
                 stCleanupBase
             Map.lookup docA.id stAfterBulk.docViewModes `shouldBe` Nothing
 
@@ -22306,7 +22329,7 @@ spec = do
             (envOnline, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict okDoc)))
                 (MethodGet, url)
-                    | "/api/tags" `Txt.isPrefixOf` url    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    | "/api/tags" `Txt.isPrefixOf` url    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     | "/api/folders" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ -> pure (Left "unexpected")
             (sPartial, _) <- runActionQueue envOnline [ImportFilePicked decodedMany] authBase
@@ -22348,9 +22371,9 @@ spec = do
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumTrNew, sumTrOld] 2))))
                     | url == "/api/tags?status=trashed" ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagTrash]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleTagListResponse [tagTrash]))))
                     | url == "/api/tags" ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagActive]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleTagListResponse [tagActive]))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ -> pure (Left "unexpected")
@@ -22362,7 +22385,7 @@ spec = do
 
             -- Stale TagsLoaded for StatusActive must be ignored while on StatusTrashed
             (sAfterStaleTag, _) <- runUpdateStep envTrash
-                (TagsLoaded sTrash.authSessionSeq StatusActive (Right (TagListResponse [tagActive])))
+                (TagsLoaded sTrash.authSessionSeq StatusActive (Right (mkSimpleTagListResponse [tagActive])))
                 sTrash
             sAfterStaleTag.availableTags `shouldBe` [tagTrash]
 
@@ -22431,7 +22454,7 @@ spec = do
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ -> pure (Left "unexpected")
@@ -22482,7 +22505,7 @@ spec = do
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ -> pure (Left "unexpected")
@@ -22558,7 +22581,7 @@ spec = do
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2, toDocumentSummary docTwoRev2] 2))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ -> pure (Left "unexpected")
@@ -23895,6 +23918,430 @@ spec = do
             stMobAfter.quickSwitcherDocs `shouldBe` []
             stMobAfter.quickSwitcherReqSeq `shouldSatisfy` (> 3)
             stMobAfter.quickSwitcherDebSeq `shouldSatisfy` (> 4)
+
+    describe "M66 Phase 1: Batch operations, folder management, tag counts & management" $ do
+        it "builds REST requests for batch mutate, folder rename/delete, and slash-safe tag rename/delete" $ do
+            csrf <- mkSampleCsrfToken
+            docId1 <- expectRight (mkDocumentId "doc-m66-req-1")
+            fpFrom <- expectRight (mkFolderPath "novel/ch1")
+            fpTo   <- expectRight (mkFolderPath "novel/part1")
+            tagNormal <- expectRight (mkTag "設定")
+            tagSlash  <- expectRight (mkTag "C/C++")
+            tagMerged <- expectRight (mkTag "プログラミング")
+
+            batchReq <- expectRight $ buildBatchMutateDocumentsRequest defaultApiBaseUrl csrf
+                (DocumentBatchRequest [docId1] (BatchSetFolder (Just fpTo)))
+            batchReq.method `shouldBe` MethodPost
+            batchReq.url `shouldBe` "/api/documents/batch"
+            lookup csrfHeaderName batchReq.headers `shouldBe` Just (toText csrf)
+
+            renameFolderReq <- expectRight $ buildRenameFolderRequest defaultApiBaseUrl csrf (RenameFolderRequest fpFrom fpTo)
+            renameFolderReq.method `shouldBe` MethodPost
+            renameFolderReq.url `shouldBe` "/api/folders/rename"
+
+            let deleteFolderReq :: HttpRequest
+                deleteFolderReq = buildDeleteFolderRequest defaultApiBaseUrl csrf (DeleteFolderRequest fpFrom FolderDeleteMoveToRoot)
+            deleteFolderReq.method `shouldBe` MethodPost
+            deleteFolderReq.url `shouldBe` "/api/folders/delete"
+
+            renameTagReq <- expectRight $ buildRenameTagRequest defaultApiBaseUrl csrf (RenameTagRequest tagSlash tagMerged)
+            renameTagReq.method `shouldBe` MethodPost
+            renameTagReq.url `shouldBe` "/api/tags/rename"
+
+            let deleteNormalReq :: HttpRequest
+                deleteNormalReq = buildDeleteTagRequest defaultApiBaseUrl csrf tagNormal
+            deleteNormalReq.method `shouldBe` MethodDelete
+            deleteNormalReq.url `shouldSatisfy` Txt.isPrefixOf "/api/tags/"
+            deleteNormalReq.url `shouldNotSatisfy` Txt.isInfixOf "?tag="
+
+            let deleteSlashReq :: HttpRequest
+                deleteSlashReq = buildDeleteTagRequest defaultApiBaseUrl csrf tagSlash
+            deleteSlashReq.method `shouldBe` MethodDelete
+            deleteSlashReq.url `shouldBe` "/api/tags?tag=C%2FC%2B%2B"
+
+            tagDot <- expectRight (mkTag ".")
+            tagDotDot <- expectRight (mkTag "..")
+            tagBackslash <- expectRight (mkTag "a\\b")
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDot).url `shouldBe` "/api/tags?tag=."
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDotDot).url `shouldBe` "/api/tags?tag=.."
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagBackslash).url `shouldBe` "/api/tags?tag=a%5Cb"
+
+        it "handles multi-select UI, 200-doc cap, batch mutations, trash batch chunking, and offline guard" $ do
+            baseSt <- mkAuthenticatedState
+            uidAlice <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-m66-b1" "一括対象1"
+            doc2 <- mkSampleDocument "doc-m66-b2" "一括対象2"
+            fpDest <- expectRight (mkFolderPath "archive/2026")
+            tagNew <- expectRight (mkTag "重要")
+
+            let sum1 :: DocumentSummary
+                sum1 = toDocumentSummary doc1
+
+                sum2 :: DocumentSummary
+                sum2 = toDocumentSummary doc2
+
+                trashSum1 :: DocumentSummary
+                trashSum1 = toDocumentSummary (withDocDeletedAt (Just sampleUtcTime) doc1)
+
+            (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents/batch") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentBatchResponse 2 [doc1.id, doc2.id] []))))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1, sum2] 2))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew] [TagCountEntry tagNew 2]))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpDest]))))
+                _ -> pure (Left "unexpected")
+
+            let stInit :: ClientState
+                stInit = baseSt
+                    { documentSummaries = [sum1, sum2]
+                    , totalDocuments    = 2
+                    , selectedDocument  = Just doc1
+                    , draft             = draftFromDocument doc1
+                    , cachedDocuments   = Map.singleton doc1.id (CachedDocument uidAlice doc1 sampleUtcTime)
+                    , recentDocIds      = [doc1.id, doc2.id]
+                    }
+
+            -- 1. Toggle bulk select mode & select all visible
+            (stBulk, _) <- runActionQueue env
+                [ BulkOrganizeAct BulkActToggleSelectMode
+                , BulkOrganizeAct BulkActSelectAllVisible
+                ]
+                stInit
+            stBulk.bulkOrganize.bulkSelectMode `shouldBe` True
+            stBulk.bulkOrganize.selectedDocIds `shouldBe` Set.fromList [doc1.id, doc2.id]
+
+            let bulkHtml :: Text
+                bulkHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBulk (viewClient jaMessages stBulk)))
+            bulkHtml `shouldSatisfy` Txt.isInfixOf "tt-bulk-action-bar"
+            bulkHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-select-checkbox"
+            bulkHtml `shouldSatisfy` Txt.isInfixOf ("2" <> jaMessages.organizeUi.bulkSelectedCountSuffix)
+
+            -- 2. 200-doc cap enforced on BulkActToggleDoc
+            extraIds <- mapM (\ i -> expectRight (mkDocumentId ("doc-m66-cap-" <> Txt.pack (show i)))) [1 .. maxBatchDocumentIds]
+            overflowId <- expectRight (mkDocumentId "doc-m66-cap-overflow")
+            let cappedSet :: Set.Set DocumentId
+                cappedSet = Set.fromList extraIds
+
+                stAtCap :: ClientState
+                stAtCap = stBulk { bulkOrganize = stBulk.bulkOrganize { selectedDocIds = cappedSet } }
+            (stOver, _) <- runActionQueue env [BulkOrganizeAct (BulkActToggleDoc overflowId)] stAtCap
+            Set.size stOver.bulkOrganize.selectedDocIds `shouldBe` maxBatchDocumentIds
+            statusNoticeMessage stOver `shouldBe` Just jaMessages.organizeUi.bulkSelectLimitNotice
+
+            -- 3. Batch add tags rejects empty input cleanly
+            (stEmptyTagErr, _) <- runActionQueue env
+                [ BulkOrganizeAct (BulkActSetPanel BulkPanelAddTags)
+                , BulkOrganizeAct (BulkActUpdateTagsInput "  ")
+                , BulkOrganizeAct BulkActSubmitAddTags
+                ]
+                stBulk
+            stEmptyTagErr.lastError `shouldBe` Just (formatValidationError jaMessages EmptyBatchTags)
+
+            -- 4. Batch soft delete hits POST /api/documents/batch, clears selected doc/cache/MRU & selection
+            writeIORef reqRef []
+            (stAfterSoft, _) <- runActionQueue env [BulkOrganizeAct BulkActSubmitSoftDelete] stBulk
+            reqsSoft <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && r.url == "/api/documents/batch") reqsSoft `shouldBe` True
+            stAfterSoft.selectedDocument `shouldBe` Nothing
+            Map.member doc1.id stAfterSoft.cachedDocuments `shouldBe` False
+            stAfterSoft.recentDocIds `shouldBe` []
+            Set.null stAfterSoft.bulkOrganize.selectedDocIds `shouldBe` True
+
+            -- 5. Offline guard blocks batch mutation with clear error
+            let stOffline :: ClientState
+                stOffline = stBulk { networkStatus = NetworkOffline }
+            (stOffErr, _) <- runActionQueue env [BulkOrganizeAct BulkActSubmitSoftDelete] stOffline
+            stOffErr.lastError `shouldBe` Just jaMessages.organizeUi.errBulkRequiresOnline
+
+            -- 6. Trash two-step permanent delete modal & confirmation
+            let stTrashBulk :: ClientState
+                stTrashBulk = baseSt
+                    { filterState       = withFilterStatus StatusTrashed baseSt.filterState
+                    , documentSummaries = [trashSum1]
+                    , totalDocuments    = 1
+                    , bulkOrganize      = baseSt.bulkOrganize
+                        { bulkSelectMode = True
+                        , selectedDocIds = Set.singleton doc1.id
+                        }
+                    }
+            (stConfirmOpen, _) <- runActionQueue env [BulkOrganizeAct BulkActRequestPermanentDelete] stTrashBulk
+            stConfirmOpen.bulkOrganize.confirmBulkPermanentDelete `shouldBe` True
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfirmOpen (viewClient jaMessages stConfirmOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.confirmBulkPermanentDelTitle
+
+            -- 7. Trash bulk operation (BulkTrashTargetsLoaded) dispatches POST /api/documents/batch
+            writeIORef reqRef []
+            let stTrashOp :: ClientState
+                stTrashOp = stTrashBulk
+                    { isBulkTrashMutating = True
+                    , bulkTrashSeq        = 7
+                    }
+            (stTrashDone, _) <- runActionQueue env
+                [ BulkTrashTargetsLoaded stTrashOp.authSessionSeq 7 True (Right [doc1.id, doc2.id]) ]
+                stTrashOp
+            reqsTrash <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && r.url == "/api/documents/batch") reqsTrash `shouldBe` True
+            stTrashDone.isBulkTrashMutating `shouldBe` False
+
+        it "supports creating documents in a folder, folder rename/delete with filter remap, and tag counts/management" $ do
+            baseSt <- mkAuthenticatedState
+            uidAlice <- mkSampleUserId "user-alice"
+            fpOld <- expectRight (mkFolderPath "novel/ch1")
+            fpSub <- expectRight (mkFolderPath "novel/ch1/scene1")
+            fpNew <- expectRight (mkFolderPath "story/part1")
+            fpSubExpected <- expectRight (mkFolderPath "story/part1/scene1")
+            tagOld <- expectRight (mkTag "C/C++")
+            tagNew <- expectRight (mkTag "Rust")
+            tagOther <- expectRight (mkTag "メモ")
+            tagSetOld <- expectRight (mkTagSet [tagOld])
+
+            docBase <- mkSampleDocument "doc-m66-ft-1" "章メモ"
+            let docInFolder :: Document
+                docInFolder = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = docBase.body
+                    , format    = docBase.format
+                    , folder    = Just fpSub
+                    , tags      = tagSetOld
+                    , isPinned  = docBase.isPinned
+                    , revision  = docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = docBase.updatedAt
+                    , deletedAt = docBase.deletedAt
+                    }
+                sumInFolder :: DocumentSummary
+                sumInFolder = toDocumentSummary docInFolder
+
+            -- Offline tag counts helper
+            let offlineCounts :: Map.Map Tag Int
+                offlineCounts = collectCachedTagCountsByStatus uidAlice StatusActive
+                    (Map.singleton docInFolder.id (CachedDocumentSummary uidAlice sumInFolder sampleUtcTime))
+            Map.lookup tagOld offlineCounts `shouldBe` Just 1
+
+            (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") ->
+                    pure (Right (mkHttpResponse 201 (encodeStrict docInFolder)))
+                (MethodPost, "/api/folders/rename") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse 1))))
+                (MethodPost, "/api/folders/delete") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse 1))))
+                (MethodPost, "/api/tags/rename") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse 1))))
+                (MethodDelete, url)
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse 1))))
+                (MethodGet, url)
+                    | "/api/documents/" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docInFolder)))
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumInFolder] 1))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew, tagOther] [TagCountEntry tagNew 3, TagCountEntry tagOther 1]))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpNew]))))
+                _ -> pure (Left ("unexpected: " <> req.url))
+
+            -- 1. Create document in folder (dirty guard sets NavCreateInFolder; clean creates with folder)
+            let stDirty :: ClientState
+                stDirty = baseSt
+                    { selectedDocument = Just docInFolder
+                    , draft            = withDraftTitle "未保存タイトル" (draftFromDocument docInFolder)
+                    , draftMetaDirty   = True
+                    }
+            (stGuard, _) <- runActionQueue env [RequestCreateDocumentInFolder fpOld] stDirty
+            stGuard.pendingNavigation `shouldBe` Just (NavCreateInFolder fpOld)
+
+            writeIORef reqRef []
+            (stCreated, _) <- runActionQueue env [RequestCreateDocumentInFolder fpOld] baseSt
+            reqsCreate <- readIORef reqRef
+            let createBodies :: [Text]
+                createBodies = [ maybe "" TxtEnc.decodeUtf8Lenient r.body | r <- reqsCreate, r.method == MethodPost && r.url == "/api/documents" ]
+            any (Txt.isInfixOf "novel/ch1") createBodies `shouldBe` True
+            stCreated.isCreatingDocument `shouldBe` False
+
+            -- 2. Folder rename remaps descendant folderSelection & collapsedFolders
+            let stFolderBase :: ClientState
+                stFolderBase = baseSt
+                    { filterState                 = baseSt.filterState { folderSelection = FolderSelectPath fpSub }
+                    , collapsedFolders            = Set.singleton fpOld
+                    , availableFolders            = [fpOld, fpSub]
+                    , folderCountsResponse        = mkSimpleFolderListResponse [fpOld, fpSub]
+                    , listFiltersExpandedOverride = Just True
+                    }
+            (stRenamedFolder, _) <- runActionQueue env
+                [ BulkOrganizeAct (BulkActOpenFolderManage fpOld)
+                , BulkOrganizeAct (BulkActUpdateFolderRenameInput (toText fpNew))
+                , BulkOrganizeAct BulkActSubmitRenameFolder
+                ]
+                stFolderBase
+            stRenamedFolder.filterState.folderSelection `shouldBe` FolderSelectPath fpSubExpected
+            Set.member fpNew stRenamedFolder.collapsedFolders `shouldBe` True
+            stRenamedFolder.bulkOrganize.managingFolder `shouldBe` Nothing
+
+            -- 3. Folder delete (trash_documents) resets folderSelection to FolderSelectAll & clears selected doc inside folder
+            let stDelFolderBase :: ClientState
+                stDelFolderBase = stFolderBase
+                    { selectedDocument = Just docInFolder
+                    , draft            = draftFromDocument docInFolder
+                    }
+            (stDeletedFolder, _) <- runActionQueue env
+                [ BulkOrganizeAct (BulkActOpenFolderManage fpOld)
+                , BulkOrganizeAct BulkActRequestDeleteFolderTrash
+                , BulkOrganizeAct BulkActConfirmDeleteFolderTrash
+                ]
+                stDelFolderBase
+            stDeletedFolder.filterState.folderSelection `shouldBe` FolderSelectAll
+            stDeletedFolder.selectedDocument `shouldBe` Nothing
+
+            -- 4. Tag counts display & tag rename/merge remaps selectedTags deduplicated + slash-tag delete URL
+            let stTagBase :: ClientState
+                stTagBase = applyTagsResult
+                    (Right (TagListResponse [tagOld, tagNew] [TagCountEntry tagOld 2, TagCountEntry tagNew 3]))
+                    baseSt
+                        { filterState                 = baseSt.filterState { selectedTags = [tagOld, tagNew] }
+                        , listFiltersExpandedOverride = Just True
+                        }
+            Map.lookup tagOld stTagBase.availableTagCounts `shouldBe` Just 2
+            let tagViewHtml :: Text
+                tagViewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTagBase (viewClient jaMessages stTagBase)))
+            tagViewHtml `shouldSatisfy` Txt.isInfixOf "#C/C++ (2)"
+            tagViewHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-manager-toggle-btn"
+
+            (stRenamedTag, _) <- runActionQueue env
+                [ BulkOrganizeAct BulkActToggleTagManager
+                , BulkOrganizeAct (BulkActSelectManageTag tagOld)
+                , BulkOrganizeAct (BulkActUpdateTagRenameInput (toText tagNew))
+                , BulkOrganizeAct BulkActSubmitRenameTag
+                ]
+                stTagBase
+            stRenamedTag.filterState.selectedTags `shouldBe` [tagNew]
+
+            writeIORef reqRef []
+            (stDeletedTag, _) <- runActionQueue env
+                [ BulkOrganizeAct BulkActToggleTagManager
+                , BulkOrganizeAct (BulkActSelectManageTag tagOld)
+                , BulkOrganizeAct BulkActRequestDeleteTag
+                , BulkOrganizeAct BulkActConfirmDeleteTag
+                ]
+                stTagBase
+            stDeletedTag.filterState.selectedTags `shouldBe` [tagNew]
+            reqsTagDel <- readIORef reqRef
+            any (\ r -> r.method == MethodDelete && r.url == "/api/tags?tag=C%2FC%2B%2B") reqsTagDel `shouldBe` True
+
+            -- 5. Review regressions: unload guard, trashed cache invalidation on folder/tag rename, and bulk selection pruning on TabDocDeleted/Trash cleanup
+            shouldGuardUnload (baseSt { bulkOrganize = baseSt.bulkOrganize { isMutating = True } }) `shouldBe` True
+
+            trashedOtherBase <- mkSampleDocument "doc-m66-ft-trashed-other" "別ゴミ箱文書"
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) docInFolder
+
+                trashedOtherDoc :: Document
+                trashedOtherDoc = withDocDeletedAt (Just sampleUtcTime) Document
+                    { id        = trashedOtherBase.id
+                    , title     = trashedOtherBase.title
+                    , body      = trashedOtherBase.body
+                    , format    = trashedOtherBase.format
+                    , folder    = Just fpSub
+                    , tags      = tagSetOld
+                    , isPinned  = False
+                    , revision  = trashedOtherBase.revision
+                    , createdAt = trashedOtherBase.createdAt
+                    , updatedAt = trashedOtherBase.updatedAt
+                    , deletedAt = Nothing
+                    }
+
+                stTrashedCached :: ClientState
+                stTrashedCached = baseSt
+                    { selectedDocument   = Just trashedDoc
+                    , draft              = draftFromDocument trashedDoc
+                    , cachedDocuments    = Map.fromList
+                        [ (trashedDoc.id, CachedDocument uidAlice trashedDoc sampleUtcTime)
+                        , (trashedOtherDoc.id, CachedDocument uidAlice trashedOtherDoc sampleUtcTime)
+                        ]
+                    , cachedDocSummaries = Map.fromList
+                        [ (trashedDoc.id, CachedDocumentSummary uidAlice (toDocumentSummary trashedDoc) sampleUtcTime)
+                        , (trashedOtherDoc.id, CachedDocumentSummary uidAlice (toDocumentSummary trashedOtherDoc) sampleUtcTime)
+                        ]
+                    }
+            writeIORef reqRef []
+            (stAfterTrashFolderRen, _) <- runActionQueue env
+                [ FolderMutationFinished baseSt.authSessionSeq (Just (fpOld, fpNew)) Nothing False (Right (FolderMutationResponse 1)) ]
+                stTrashedCached
+            Map.member trashedOtherDoc.id stAfterTrashFolderRen.cachedDocSummaries `shouldBe` False
+            reqsTrashRen <- readIORef reqRef
+            length [ r | r <- reqsTrashRen, r.method == MethodGet, r.url == "/api/documents/" <> toText trashedDoc.id ] `shouldBe` 1
+
+            writeIORef reqRef []
+            (stAfterTrashTagRen, _) <- runActionQueue env
+                [ TagMutationFinished baseSt.authSessionSeq tagOld (Just tagNew) (Right (TagMutationResponse 1)) ]
+                stTrashedCached
+            Map.member trashedOtherDoc.id stAfterTrashTagRen.cachedDocSummaries `shouldBe` False
+            reqsTrashTag <- readIORef reqRef
+            length [ r | r <- reqsTrashTag, r.method == MethodGet, r.url == "/api/documents/" <> toText trashedDoc.id ] `shouldBe` 1
+
+            -- TabDocDeleted prunes bulkOrganize.selectedDocIds and closes confirmBulkPermanentDelete when selection becomes empty
+            let stSelectedForPurge :: ClientState
+                stSelectedForPurge = baseSt
+                    { bulkOrganize = baseSt.bulkOrganize
+                        { bulkSelectMode             = True
+                        , selectedDocIds             = Set.singleton docInFolder.id
+                        , confirmBulkPermanentDelete = True
+                        }
+                    , failedOfflineWriteDocIds = Set.singleton docInFolder.id
+                    , syncSkippedDocIds        = Set.singleton docInFolder.id
+                    }
+            (stAfterTabPrune, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted uidAlice docInFolder.id TabPermanentDelete) ]
+                stSelectedForPurge
+            Set.null stAfterTabPrune.bulkOrganize.selectedDocIds `shouldBe` True
+            stAfterTabPrune.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
+
+            -- Offline hides open folder manage panel cleanly
+            let stOfflineFolderPanel :: ClientState
+                stOfflineFolderPanel = stFolderBase
+                    { networkStatus = NetworkOffline
+                    , bulkOrganize  = stFolderBase.bulkOrganize { managingFolder = Just fpOld }
+                    }
+                offlineFolderHtml :: Text
+                offlineFolderHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineFolderPanel (viewClient jaMessages stOfflineFolderPanel)))
+            offlineFolderHtml `shouldNotSatisfy` Txt.isInfixOf "tt-folder-manage-panel"
+
+            -- Status tab switch & single-doc mutations are blocked while bulkOrganize.isMutating == True
+            let stBulkBusy :: ClientState
+                stBulkBusy = baseSt
+                    { bulkOrganize = baseSt.bulkOrganize { isMutating = True }
+                    }
+            (stAfterBlockedSwitch, _) <- runActionQueue env [RequestStatusFilter StatusTrashed] stBulkBusy
+            stAfterBlockedSwitch.filterState.status `shouldBe` StatusActive
+            stAfterBlockedSwitch.bulkOrganize.isMutating `shouldBe` True
+
+            -- Single-doc delete/restore and uncached folder-trash delete prune bulkOrganize.selectedDocIds
+            let stSinglePrune :: ClientState
+                stSinglePrune = baseSt
+                    { documentSummaries = [sumInFolder]
+                    , bulkOrganize      = baseSt.bulkOrganize
+                        { bulkSelectMode             = True
+                        , selectedDocIds             = Set.singleton docInFolder.id
+                        , confirmBulkPermanentDelete = True
+                        }
+                    }
+            (stAfterSingleSoft, _) <- runActionQueue env
+                [ DocumentSoftDeleted baseSt.authSessionSeq docInFolder.id (Right (withDocDeletedAt (Just sampleUtcTime) docInFolder)) ]
+                stSinglePrune
+            Set.null stAfterSingleSoft.bulkOrganize.selectedDocIds `shouldBe` True
+            stAfterSingleSoft.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
+
+            (stAfterUncachedFolderTrash, _) <- runActionQueue env
+                [ FolderMutationFinished baseSt.authSessionSeq Nothing (Just fpOld) True (Right (FolderMutationResponse 1)) ]
+                stSinglePrune
+            Set.null stAfterUncachedFolderTrash.bulkOrganize.selectedDocIds `shouldBe` True
+            stAfterUncachedFolderTrash.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -43,11 +43,15 @@ import           TamaTsuzura.Common.Api
     , FolderCountEntry(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
+    , DocumentBatchResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , defaultDocumentListQuery
     , emptySystemVersionInfo
     , healthOk
@@ -913,6 +917,119 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     WaiTest.assertStatus 200 resDelSortAsc
                     delSortAsc <- liftDecode resDelSortAsc :: WaiTest.Session DocumentListResponse
                     liftEq (map (.id) delSortAsc.documents) (reverse (map (.id) delSortDesc.documents))
+                )
+                app
+
+    it "M66 Phase 1: supports batch document API, folder rename/delete, tag counts/rename/delete (including slash-safe query fallback), and CSRF/validation guards" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "alice_m66") app
+            let aliceRead :: Http.RequestHeaders
+                aliceRead = [(Http.hCookie, alice.cookie)]
+
+                aliceWrite :: Http.RequestHeaders
+                aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+            WaiTest.runSession
+                ( do
+                    resD1 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title"  Aeson..= ("M66 Doc 1" :: Text)
+                        , "body"   Aeson..= ("body 1" :: Text)
+                        , "folder" Aeson..= ("work/old" :: Text)
+                        , "tags"   Aeson..= (["企画", "C/C++"] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resD1
+                    d1 <- liftDecode resD1 :: WaiTest.Session Document
+
+                    resD2 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title"  Aeson..= ("M66 Doc 2" :: Text)
+                        , "body"   Aeson..= ("body 2" :: Text)
+                        , "folder" Aeson..= ("work/old/sub" :: Text)
+                        , "tags"   Aeson..= (["企画"] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resD2
+                    d2 <- liftDecode resD2 :: WaiTest.Session Document
+
+                    -- CSRF guard (403 without CSRF token)
+                    resNoCsrf <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceRead $ Just $ Aeson.encode $ Aeson.object
+                        [ "document_ids" Aeson..= [toText d1.id]
+                        , "action"       Aeson..= ("soft_delete" :: Text)
+                        ]
+                    WaiTest.assertStatus 403 resNoCsrf
+
+                    -- Validation guard (400 on empty document_ids)
+                    resEmptyBatch <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "document_ids" Aeson..= ([] :: [Text])
+                        , "action"       Aeson..= ("soft_delete" :: Text)
+                        ]
+                    WaiTest.assertStatus 400 resEmptyBatch
+
+                    -- Batch set_pinned + add_tags
+                    resBatchPin <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "document_ids" Aeson..= [toText d1.id, toText d2.id]
+                        , "action"       Aeson..= ("set_pinned" :: Text)
+                        , "is_pinned"    Aeson..= True
+                        ]
+                    WaiTest.assertStatus 200 resBatchPin
+                    batchPin <- liftDecode resBatchPin :: WaiTest.Session DocumentBatchResponse
+                    liftEq batchPin.affectedCount 2
+
+                    -- GET /api/tags returns tag_counts
+                    resTagCounts <- sendJsonRequest Http.methodGet "/api/tags" aliceRead Nothing
+                    WaiTest.assertStatus 200 resTagCounts
+                    tl <- liftDecode resTagCounts :: WaiTest.Session TagListResponse
+                    liftEq (map (\ e -> (toText e.tag, e.count)) tl.tagCounts) [("C/C++", 1), ("企画", 2)]
+
+                    -- POST /api/tags/rename (Japanese tag -> merged tag)
+                    resTagRen <- sendJsonRequest Http.methodPost "/api/tags/rename" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "from_tag" Aeson..= ("企画" :: Text)
+                        , "to_tag"   Aeson..= ("確定" :: Text)
+                        ]
+                    WaiTest.assertStatus 200 resTagRen
+                    tagRen <- liftDecode resTagRen :: WaiTest.Session TagMutationResponse
+                    liftEq tagRen.affectedCount 2
+
+                    -- DELETE /api/tags/{tag} with percent-encoded Japanese tag
+                    resTagDelPath <- sendJsonRequest Http.methodDelete "/api/tags/%E7%A2%BA%E5%AE%9A" aliceWrite Nothing
+                    WaiTest.assertStatus 200 resTagDelPath
+                    tagDelPath <- liftDecode resTagDelPath :: WaiTest.Session TagMutationResponse
+                    liftEq tagDelPath.affectedCount 2
+
+                    -- DELETE /api/tags?tag=... slash-safe fallback for "C/C++"
+                    resTagDelQuery <- sendJsonRequest Http.methodDelete "/api/tags?tag=C%2FC%2B%2B" aliceWrite Nothing
+                    WaiTest.assertStatus 200 resTagDelQuery
+                    tagDelQuery <- liftDecode resTagDelQuery :: WaiTest.Session TagMutationResponse
+                    liftEq tagDelQuery.affectedCount 1
+
+                    -- POST /api/folders/rename (descendants included) + 400 on descendant target
+                    resFolderBad <- sendJsonRequest Http.methodPost "/api/folders/rename" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "from_folder" Aeson..= ("work/old" :: Text)
+                        , "to_folder"   Aeson..= ("work/old/nested" :: Text)
+                        ]
+                    WaiTest.assertStatus 400 resFolderBad
+
+                    resFolderRen <- sendJsonRequest Http.methodPost "/api/folders/rename" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "from_folder" Aeson..= ("work/old" :: Text)
+                        , "to_folder"   Aeson..= ("work/new" :: Text)
+                        ]
+                    WaiTest.assertStatus 200 resFolderRen
+                    folderRen <- liftDecode resFolderRen :: WaiTest.Session FolderMutationResponse
+                    liftEq folderRen.affectedCount 2
+
+                    -- POST /api/folders/delete (trash_documents) -> batch permanent_delete
+                    resFolderDel <- sendJsonRequest Http.methodPost "/api/folders/delete" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "folder" Aeson..= ("work/new" :: Text)
+                        , "mode"   Aeson..= ("trash_documents" :: Text)
+                        ]
+                    WaiTest.assertStatus 200 resFolderDel
+                    folderDel <- liftDecode resFolderDel :: WaiTest.Session FolderMutationResponse
+                    liftEq folderDel.affectedCount 2
+
+                    resBatchPerm <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "document_ids" Aeson..= [toText d1.id, toText d2.id]
+                        , "action"       Aeson..= ("permanent_delete" :: Text)
+                        ]
+                    WaiTest.assertStatus 200 resBatchPerm
+                    batchPerm <- liftDecode resBatchPerm :: WaiTest.Session DocumentBatchResponse
+                    liftEq batchPerm.affectedCount 2
                 )
                 app
 

@@ -117,14 +117,18 @@ import           TamaTsuzura.Client.Shortcuts
     , ShortcutPlatform(..)
     )
 import           TamaTsuzura.Common.Api
-    ( DocumentListResponse(..)
+    ( DocumentBatchAction(..)
+    , DocumentBatchResponse(..)
+    , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -180,6 +184,8 @@ import           TamaTsuzura.Client.State
     , ShortcutEditorOp(..)
     , MacroUiState(..)
     , BackupZipModalState(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -410,6 +416,16 @@ data ClientAction
       -- ^ 同一文書再オープン・手動更新時の選択中文書再取得結果受信 (認証セッション世代番号, リフレッシュ世代番号, 文書 ID, 結果)
     | RequestCreateDocument
       -- ^ 新規文書作成要求 (未保存変更があれば確認ダイアログ)
+    | RequestCreateDocumentInFolder !FolderPath
+      -- ^ 指定フォルダ配下への新規文書作成要求 (未保存変更があれば確認ダイアログ)
+    | BulkOrganizeAct !BulkOrganizeAction
+      -- ^ 複数選択一括操作・フォルダ管理・タグ管理の UI 操作 (M66)
+    | BulkActionFinished !Int !DocumentBatchAction !(Either ApiClientError DocumentBatchResponse)
+      -- ^ @POST /api/documents/batch@ の完了結果 (認証セッション世代番号, 実行アクション, 結果)
+    | FolderMutationFinished !Int !(Maybe (FolderPath, FolderPath)) !(Maybe FolderPath) !Bool !(Either ApiClientError FolderMutationResponse)
+      -- ^ フォルダリネーム／削除 API の完了結果 (認証世代, リネーム (from, to), 削除対象パス, ゴミ箱移動フラグ, 結果)
+    | TagMutationFinished !Int !Tag !(Maybe Tag) !(Either ApiClientError TagMutationResponse)
+      -- ^ タグリネーム／削除 API の完了結果 (認証世代, 元タグ, 変更先タグ (Nothing=削除), 結果)
     | DocumentCreated !Int !(Either ApiClientError Document)
       -- ^ @POST /api/documents@ の結果受信 (認証セッション世代番号, 結果)
     | LocalDocumentCreated !Int !Document !PendingSyncSave
@@ -616,8 +632,8 @@ data ClientAction
       -- ^ 実行中のゴミ箱一括操作を中断する
     | BulkTrashTargetsLoaded !Int !Int !Bool !(Either ApiClientError [DocumentId])
       -- ^ ゴミ箱一括操作の対象 ID 一覧取得結果 (認証世代, 操作世代, isEmptyTrash, 結果)
-    | BulkTrashStepCompleted !Int !Int !Bool !Int ![DocumentId] ![DocumentId] !Int !(Either ApiClientError DocumentId)
-      -- ^ ゴミ箱一括操作の 1 件完了応答 (認証世代, 操作世代, isEmptyTrash, 総件数, 残 ID, 成功 ID, 失敗数, 結果)
+    | BulkTrashStepCompleted !Int !Int !Bool !Int !Int ![DocumentId] ![DocumentId] !Int !(Either ApiClientError DocumentBatchResponse)
+      -- ^ ゴミ箱一括操作の 1 チャンク完了応答 (認証世代, 操作世代, isEmptyTrash, 総件数, 今回チャンク件数, 残 ID, 成功 ID, 失敗数, 結果)
     | BulkRestoreAllTrashFinished !Int !(Either ApiClientError ([DocumentId], Int))
       -- ^ ゴミ箱一括復元の完了結果 (セッション世代番号, 認証エラー / (復元済み ID 一覧, 失敗件数))
     | RequestEmptyTrash
@@ -995,11 +1011,14 @@ isAppCommandDisabled state appCmdId =
             isJust state.savingDocument
                 || isJust state.mutatingDocumentId
                 || isJust state.restoringRevisionDoc
+                || state.bulkOrganize.isMutating
         isCreatingOrImporting :: Bool
         isCreatingOrImporting =
             state.isCreatingDocument
                 || state.isImportingDocument
                 || isJust state.duplicatingDocId
+                || state.bulkOrganize.isMutating
+                || state.isBulkTrashMutating
         isOffline :: Bool
         isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
         isLocalDoc :: Bool
@@ -1347,6 +1366,7 @@ requiresPendingBodyFlush action = case action of
     RequestOpenDocument{}                -> True
     RequestOpenSearchResult{}            -> True
     RequestCreateDocument                -> True
+    RequestCreateDocumentInFolder{}      -> True
     DuplicateDocument{}                  -> True
     RequestStatusFilter{}                -> True
     ReturnToList                         -> True
@@ -1585,6 +1605,7 @@ mayAffectPreview action = case action of
     CloseDiffBeforeSaveModal              -> False
     SetDiffBeforeSaveContext{}            -> False
     ExpandDiffBeforeSave{}                -> False
+    BulkOrganizeAct{}                     -> False
     _                                     -> True
 
 -- | 執筆統計キャッシュの再計算が必要なアクションかを判定する。
@@ -1710,6 +1731,7 @@ mayAffectWritingStats action = case action of
     AppCacheRebuildCompleted{}                     -> False
     FlushSplitPreview{}                            -> False
     FlushWritingStats{}                            -> False
+    BulkOrganizeAct{}                              -> False
     _                                              -> True
 
 -- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
@@ -1755,6 +1777,8 @@ shouldCloseOverflowMenus action = case action of
     RequestImportDocument  -> True
     RequestLogout          -> True
     RequestCreateDocument  -> True
+    RequestCreateDocumentInFolder{} -> True
+    BulkOrganizeAct{}      -> True
     RequestOpenDocument{}  -> True
     RequestOpenSearchResult{} -> True
     ReturnToList           -> True
@@ -2018,5 +2042,6 @@ mayChangeSelectedDocument action = case action of
     CancelRebuildAppCache                     -> False
     ConfirmRebuildAppCache                    -> False
     AppCacheRebuildCompleted{}                -> False
+    BulkOrganizeAct{}                         -> False
     _                                         -> True
 

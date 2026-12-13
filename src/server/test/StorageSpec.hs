@@ -29,21 +29,32 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
+    , DeleteFolderRequest(..)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , DocumentBatchResponse(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderCountEntry(..)
+    , FolderDeleteMode(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
+    , RenameFolderRequest(..)
+    , RenameTagRequest(..)
     , SearchQuery
+    , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , emptyFolderListResponse
+    , emptyTagListResponse
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -93,7 +104,7 @@ import           TamaTsuzura.Common.Preferences
 import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
 import           TamaTsuzura.Common.Search         (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes, maxTagsPerDocument)
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
     , hashPasswordWithSalt
@@ -109,6 +120,7 @@ import           TamaTsuzura.Server.Storage
     , UserStorageQuotas(..)
     , UserStorageUsage(..)
     , busyTimeoutMsValue
+    , batchMutateDocumentsAt
     , checkStorageHealth
     , createDocument
     , createDocumentWith
@@ -117,6 +129,8 @@ import           TamaTsuzura.Server.Storage
     , defaultJournalMode
     , defaultStorageConfig
     , defaultUserStorageQuotas
+    , deleteFolderAt
+    , deleteTag
     , getDocument
     , getUserPreferences
     , getUserStorageUsage
@@ -139,6 +153,8 @@ import           TamaTsuzura.Server.Storage
     , setDocumentPinned
     , softDeleteDocument
     , softDeleteDocumentAt
+    , renameFolder
+    , renameTag
     , storageErrorToApiError
     , totalStorageBytes
     , updateDocument
@@ -178,6 +194,7 @@ storageSpec = do
     ownerIsolationSpec
     m64StorageCountersSpec
     m65SearchAndFiltersSpec
+    m66BatchAndFolderTagSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -1044,7 +1061,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             emptyList <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
             emptyList `shouldBe` DocumentListResponse { documents = [], total = 0, searchMatches = Map.empty }
             emptyTags <- mustRight =<< listTags storage ownerId
-            emptyTags `shouldBe` TagListResponse { tags = [] }
+            emptyTags `shouldBe` emptyTagListResponse
             emptyFolders <- mustRight =<< listFolders storage ownerId StatusActive
             emptyFolders `shouldBe` emptyFolderListResponse
 
@@ -1532,6 +1549,191 @@ ownerIsolationSpec = describe "Multi-user document and metadata owner isolation"
                 revCount `shouldBe` [Only 1]
             bobStillIntact <- mustRight =<< withStorage cfg (\ h -> getDocument h bobId bobDoc.id)
             bobStillIntact `shouldBe` bobDoc
+
+m66BatchAndFolderTagSpec :: Spec
+m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, folder rename/delete, and tag counts/rename/delete" $ do
+    it "executes all 7 batch actions atomically with owner isolation, status guards, maxTagsPerDocument rollback, and zero storage counter drift" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "user-alice" "alice"
+            bob   <- seedUser storage "user-bob"   "bob"
+            d1 <- seedDoc storage alice "doc-b-1" (utcAt 2026 12 1 10 0 0 0) "Doc 1" "body one" (Just "a/old") ["keep", "oldtag"]
+            d2 <- seedDoc storage alice "doc-b-2" (utcAt 2026 12 1 10 1 0 0) "Doc 2" "body two" Nothing ["oldtag"]
+            dTrashed <- seedDoc storage alice "doc-b-trash" (utcAt 2026 12 1 10 2 0 0) "Doc Trashed" "trashed body" (Just "a/old") ["oldtag"]
+            _ <- mustRight =<< softDeleteDocumentAt storage alice dTrashed.id (utcAt 2026 12 1 10 3 0 0)
+            bobDoc <- seedDoc storage bob "doc-b-bob" (utcAt 2026 12 1 10 4 0 0) "Bob Doc" "secret" (Just "bob") ["bobtag"]
+            missingId <- mustRight (mkDocumentId "doc-b-missing")
+
+            -- 1. BatchSetFolder moves active owned docs, skips trashed/foreign/missing, updates FTS5
+            destFolder <- mustRight (mkFolderPath "projects/m66")
+            rMove <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 5 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id, d1.id, dTrashed.id, bobDoc.id, missingId]
+                , action      = BatchSetFolder (Just destFolder)
+                }
+            rMove.affectedCount `shouldBe` 2
+            rMove.affectedIds `shouldBe` [d1.id, d2.id]
+            rMove.skippedIds `shouldBe` [dTrashed.id, bobDoc.id, missingId]
+            (mustRight =<< getDocument storage alice d1.id) >>= \ doc -> doc.folder `shouldBe` Just destFolder
+            (mustRight =<< getDocument storage alice d2.id) >>= \ doc -> doc.folder `shouldBe` Just destFolder
+            (mustRight =<< getDocument storage bob bobDoc.id) >>= \ doc -> fmap toText doc.folder `shouldBe` Just "bob"
+            qFts <- mustSearchQuery "projects/m66"
+            ftsRes <- mustRight =<< listDocuments storage alice (defaultDocumentListQuery { search = Just qFts })
+            map (.id) ftsRes.documents `shouldBe` [d2.id, d1.id]
+
+            -- 2. BatchAddTags / BatchRemoveTags + atomic rollback on maxTagsPerDocument overflow
+            addSet <- mustRight (mkTagSetFromTexts ["batch-new", "keep"])
+            rAdd <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 6 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id]
+                , action      = BatchAddTags addSet
+                }
+            rAdd.affectedCount `shouldBe` 2
+            (mustRight =<< getDocument storage alice d2.id) >>= \ doc ->
+                map toText (tagSetToList doc.tags) `shouldBe` ["batch-new", "keep", "oldtag"]
+
+            -- Fill d1 to 49 tags then try adding 2 new tags across [d2, d1] -> entire tx must roll back (d2 unchanged!)
+            fillTags <- mustRight (mkTagSetFromTexts ["fill-" <> Txt.pack (show i) | i <- [1 .. 46 :: Int]])
+            _ <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 7 0 0) DocumentBatchRequest
+                { documentIds = [d1.id]
+                , action      = BatchAddTags fillTags
+                }
+            overflowTags <- mustRight (mkTagSetFromTexts ["overflow-1", "overflow-2"])
+            eOverflow <- batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 8 0 0) DocumentBatchRequest
+                { documentIds = [d2.id, d1.id]
+                , action      = BatchAddTags overflowTags
+                }
+            eOverflow `shouldBe` Left (StorageValidationError (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument))
+            (mustRight =<< getDocument storage alice d2.id) >>= \ doc ->
+                map toText (tagSetToList doc.tags) `shouldBe` ["batch-new", "keep", "oldtag"]
+
+            remSet <- mustRight (mkTagSetFromTexts ["oldtag"])
+            rRem <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 9 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id]
+                , action      = BatchRemoveTags remSet
+                }
+            rRem.affectedCount `shouldBe` 2
+            (mustRight =<< getDocument storage alice d2.id) >>= \ doc ->
+                map toText (tagSetToList doc.tags) `shouldBe` ["batch-new", "keep"]
+
+            -- 3. BatchSetPinned (preserves revision & updated_at)
+            rPin <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 10 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id, dTrashed.id]
+                , action      = BatchSetPinned True
+                }
+            rPin.affectedIds `shouldBe` [d1.id, d2.id]
+            rPin.skippedIds `shouldBe` [dTrashed.id]
+            (mustRight =<< getDocument storage alice d1.id) >>= \ doc -> do
+                doc.isPinned `shouldBe` True
+                doc.updatedAt `shouldBe` d1.updatedAt
+
+            -- 4. BatchSoftDelete -> BatchRestore -> BatchPermanentDelete (skips active docs!) + 0 storage drift
+            rSoft <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 11 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id, dTrashed.id]
+                , action      = BatchSoftDelete
+                }
+            rSoft.affectedIds `shouldBe` [d1.id, d2.id]
+            rSoft.skippedIds `shouldBe` [dTrashed.id]
+            (mustRight =<< getDocument storage alice d1.id) >>= \ doc -> do
+                isJust doc.deletedAt `shouldBe` True
+                doc.isPinned `shouldBe` False
+
+            rRest <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 12 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, d2.id]
+                , action      = BatchRestore
+                }
+            rRest.affectedIds `shouldBe` [d1.id, d2.id]
+
+            rPerm <- mustRight =<< batchMutateDocumentsAt storage alice (utcAt 2026 12 1 10 13 0 0) DocumentBatchRequest
+                { documentIds = [d1.id, dTrashed.id, bobDoc.id]
+                , action      = BatchPermanentDelete
+                }
+            -- Active d1 and foreign bobDoc skipped; trashed dTrashed permanently deleted
+            rPerm.affectedIds `shouldBe` [dTrashed.id]
+            rPerm.skippedIds `shouldBe` [d1.id, bobDoc.id]
+            getDocument storage alice dTrashed.id `shouldReturnEq` Left (DocumentNotFound dTrashed.id)
+
+            recalc <- mustRight =<< recalculateStorageUsage storage
+            recalc.driftedUserCount `shouldBe` 0
+            recalc.driftedDocumentCount `shouldBe` 0
+
+    it "renames folders atomically (including moving up into parent without double-rename), validates depth/length limits, and deletes folders in both modes" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "user-alice" "alice"
+            bob   <- seedUser storage "user-bob"   "bob"
+            dParent <- seedDoc storage alice "doc-f-1" (utcAt 2026 12 1 11 0 0 0) "Parent" "p" (Just "a/sub") []
+            dNested <- seedDoc storage alice "doc-f-2" (utcAt 2026 12 1 11 1 0 0) "Nested" "n" (Just "a/sub/sub") []
+            dSibling <- seedDoc storage alice "doc-f-3" (utcAt 2026 12 1 11 2 0 0) "Sibling" "s" (Just "a/sub-2") []
+            dBob <- seedDoc storage bob "doc-f-bob" (utcAt 2026 12 1 11 3 0 0) "Bob" "b" (Just "a/sub") []
+
+            -- Rename a/sub -> a (moving UP into parent): a/sub -> a, a/sub/sub -> a/sub (NO double rename!), a/sub-2 untouched!
+            fpFrom <- mustRight (mkFolderPath "a/sub")
+            fpTo   <- mustRight (mkFolderPath "a")
+            rRen <- mustRight =<< renameFolder storage alice RenameFolderRequest { fromFolder = fpFrom, toFolder = fpTo }
+            rRen.affectedCount `shouldBe` 2
+            (mustRight =<< getDocument storage alice dParent.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a"
+            (mustRight =<< getDocument storage alice dNested.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a/sub"
+            (mustRight =<< getDocument storage alice dSibling.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a/sub-2"
+            (mustRight =<< getDocument storage bob dBob.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a/sub"
+
+            -- Reject renaming into descendant & depth overflow (>10 segments) atomically
+            fpDesc <- mustRight (mkFolderPath "a/child")
+            renameFolder storage alice RenameFolderRequest { fromFolder = fpTo, toFolder = fpDesc }
+                `shouldReturnEq` Left (StorageValidationError (FolderRenameIntoDescendant "a" "a/child"))
+            fpDeepTarget <- mustRight (mkFolderPath "x1/x2/x3/x4/x5/x6/x7/x8/x9/x10")
+            eDepth <- renameFolder storage alice RenameFolderRequest { fromFolder = fpTo, toFolder = fpDeepTarget }
+            eDepth `shouldSatisfy` isLeft
+            (mustRight =<< getDocument storage alice dParent.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a"
+
+            -- Delete folder: move_to_root clears folder to Nothing on exact + descendants
+            dTrashTarget <- seedDoc storage alice "doc-f-4" (utcAt 2026 12 1 11 4 0 0) "TrashMe" "t" (Just "delme/child") []
+            fpA <- mustRight (mkFolderPath "a")
+            rRoot <- mustRight =<< deleteFolderAt storage alice (utcAt 2026 12 1 11 5 0 0) DeleteFolderRequest
+                { folder = fpA
+                , mode   = FolderDeleteMoveToRoot
+                }
+            rRoot.affectedCount `shouldBe` 3
+            (mustRight =<< getDocument storage alice dParent.id) >>= \ d -> d.folder `shouldBe` Nothing
+            (mustRight =<< getDocument storage alice dNested.id) >>= \ d -> d.folder `shouldBe` Nothing
+            (mustRight =<< getDocument storage alice dSibling.id) >>= \ d -> d.folder `shouldBe` Nothing
+
+            -- Delete folder: trash_documents moves active docs under folder to trash & updates O(1) storage counters
+            fpDel <- mustRight (mkFolderPath "delme")
+            rTrash <- mustRight =<< deleteFolderAt storage alice (utcAt 2026 12 1 11 6 0 0) DeleteFolderRequest
+                { folder = fpDel
+                , mode   = FolderDeleteTrashDocuments
+                }
+            rTrash.affectedCount `shouldBe` 1
+            (mustRight =<< getDocument storage alice dTrashTarget.id) >>= \ d -> isJust d.deletedAt `shouldBe` True
+            recalc <- mustRight =<< recalculateStorageUsage storage
+            recalc.driftedUserCount `shouldBe` 0
+            recalc.driftedDocumentCount `shouldBe` 0
+
+    it "returns tag_counts, merges tags cleanly on renameTag, and deletes tags with owner isolation" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "user-alice" "alice"
+            bob   <- seedUser storage "user-bob"   "bob"
+            d1 <- seedDoc storage alice "doc-t-1" (utcAt 2026 12 1 12 0 0 0) "T1" "b1" Nothing ["alpha", "beta"]
+            d2 <- seedDoc storage alice "doc-t-2" (utcAt 2026 12 1 12 1 0 0) "T2" "b2" Nothing ["alpha"]
+            dBob <- seedDoc storage bob "doc-t-bob" (utcAt 2026 12 1 12 2 0 0) "TB" "bb" Nothing ["alpha"]
+
+            tagList1 <- mustRight =<< listTags storage alice
+            map (\ e -> (toText e.tag, e.count)) tagList1.tagCounts `shouldBe` [("alpha", 2), ("beta", 1)]
+
+            -- Rename alpha -> beta merges cleanly on d1 (which already has beta) without duplicate errors!
+            tAlpha <- mustRight (mkTag "alpha")
+            tBeta  <- mustRight (mkTag "beta")
+            rRen <- mustRight =<< renameTag storage alice RenameTagRequest { fromTag = tAlpha, toTag = tBeta }
+            rRen.affectedCount `shouldBe` 2
+            (mustRight =<< getDocument storage alice d1.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["beta"]
+            (mustRight =<< getDocument storage alice d2.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["beta"]
+            (mustRight =<< getDocument storage bob dBob.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["alpha"]
+
+            tagList2 <- mustRight =<< listTags storage alice
+            map (\ e -> (toText e.tag, e.count)) tagList2.tagCounts `shouldBe` [("beta", 2)]
+
+            -- Delete beta removes it from alice's docs only
+            rDel <- mustRight =<< deleteTag storage alice tBeta
+            rDel.affectedCount `shouldBe` 2
+            (mustRight =<< listTags storage alice) `shouldReturnEq` emptyTagListResponse
+            (mustRight =<< getDocument storage bob dBob.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["alpha"]
 
 corruptedDataSpec :: Spec
 corruptedDataSpec = describe "Corrupted stored data detection" $ do

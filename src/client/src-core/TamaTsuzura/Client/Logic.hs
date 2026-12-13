@@ -86,6 +86,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineDocumentFilter(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
+    , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
     , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
@@ -108,6 +109,7 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
+    , TagCountEntry(..)
     , TagListResponse(..)
     )
 import           TamaTsuzura.Common.Auth
@@ -603,6 +605,9 @@ applyDocumentsResult msgs reqSeq result state
                     cachedMatches :: Map DocumentId SearchMatchInfo
                     cachedMatches = computeOfflineSearchMatchesForState uid state
 
+                    cachedTagCounts :: Map Tag Int
+                    cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status state.cachedDocSummaries
+
                     cachedTags :: [Tag]
                     cachedTags = collectCachedTagsByStatus uid state.filterState.status state.cachedDocSummaries
                     cachedFolderRes :: FolderListResponse
@@ -620,6 +625,7 @@ applyDocumentsResult msgs reqSeq result state
                         , totalDocuments         = length cachedSummaries
                         , serverListOffset       = 0
                         , availableTags          = cachedTags
+                        , availableTagCounts     = cachedTagCounts
                         , availableFolders       = if null state.availableFolders then cachedFolderRes.folders else state.availableFolders
                         , folderCountsResponse   = if state.folderCountsResponse.totalCount == 0 && cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
                         , isLoadingDocuments     = False
@@ -681,10 +687,14 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state
                 , lastError              = Just (formatApiClientError msgs err)
                 }
 
--- | タグ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存タグを維持する。
+-- | タグ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存タグ・件数を維持する。
 applyTagsResult :: Either ApiClientError TagListResponse -> ClientState -> ClientState
-applyTagsResult (Right res) state = state { availableTags = res.tags }
-applyTagsResult (Left _)    state = state
+applyTagsResult (Right res) state =
+    state
+        { availableTags      = res.tags
+        , availableTagCounts = Map.fromList [ (entry.tag, entry.count) | entry <- res.tagCounts ]
+        }
+applyTagsResult (Left _) state = state
 
 -- | フォルダ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存フォルダおよび件数を維持する。
 applyFoldersResult :: Either ApiClientError FolderListResponse -> ClientState -> ClientState
@@ -797,6 +807,9 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
+            cachedTagCounts :: Map Tag Int
+            cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status nextSummaries
+
             cachedTags :: [Tag]
             cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
             cachedFolderRes :: FolderListResponse
@@ -805,6 +818,7 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                 { cachedDocuments      = Map.union state.cachedDocuments loadedCached
                 , cachedDocSummaries   = nextSummaries
                 , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
+                , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
                 , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
                 , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
                 , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
@@ -846,6 +860,9 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
+            cachedTagCounts :: Map Tag Int
+            cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status nextSummaries
+
             cachedTags :: [Tag]
             cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
             cachedFolderRes :: FolderListResponse
@@ -853,6 +870,7 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
         in  state
                 { cachedDocSummaries   = nextSummaries
                 , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
+                , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
                 , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
                 , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
                 , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending

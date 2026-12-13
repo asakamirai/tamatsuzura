@@ -114,6 +114,8 @@ import           TamaTsuzura.Client.State
     , resetRevisionHistory
     , PrefsSyncStatus(..)
     , closeDiffBeforeSaveState
+    , BulkOrganizeState(..)
+    , emptyBulkOrganizeState
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -135,7 +137,7 @@ import           TamaTsuzura.Client.State.Helpers
 import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
     , currentAppRoute
-    , createLocalOfflineDocument
+    , createLocalOfflineDocumentWithFolder
     , executeDuplicateDocument
     , resetEditorForDocumentLeave
     , reloadTagsAndFolders
@@ -416,11 +418,17 @@ discardLocalUnsyncedDocument env docId = do
                         res = collectFolderListFromSummaries uid s.filterState.status nextCachedSummaries
                     in  (res.folders, res)
                 _ -> (s.availableFolders, s.folderCountsResponse)
+            nextBulkSelected :: Set.Set DocumentId
+            nextBulkSelected = Set.delete docId s.bulkOrganize.selectedDocIds
         in  (if wasSelected then clearDirtyFlags else id) s
                 { documentSummaries    = remaining
                 , totalDocuments       = max 0 (s.totalDocuments - removedCount)
                 , availableFolders     = fst nextFoldersAndCounts
                 , folderCountsResponse = snd nextFoldersAndCounts
+                , bulkOrganize         = s.bulkOrganize
+                    { selectedDocIds             = nextBulkSelected
+                    , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                    }
                 , cachedDocuments      = Map.delete docId s.cachedDocuments
                 , cachedDocSummaries   = nextCachedSummaries
                 , pendingSaves             = Map.delete docId s.pendingSaves
@@ -513,33 +521,18 @@ executeNavigation env nav = case nav of
     NavOpenDocument docId -> do
         modify (\ s -> s { pendingDeepLinkDocId = Nothing })
         openDocumentWithMode env (Just HistoryPush) False docId
-    NavCreateDocument -> do
-        st <- get
-        case st.authState of
-            AuthAuthenticated session
-                | st.networkStatus == NetworkOnline -> do
-                    let fromTrash :: Bool
-                        fromTrash = st.filterState.status == StatusTrashed
-
-                        initialReq :: CreateDocumentRequest
-                        initialReq = buildCreateRequestFromFilter st.filterState
-                    modify $ \ s -> s
-                        { isCreatingDocument           = True
-                        , pendingListReloadAfterCreate = fromTrash
-                        , pendingSearchJump            = Nothing
-                        , lastError                    = Nothing
-                        , statusNotice                 = Nothing
-                        }
-                    withAuthedApi env (\ api -> DocumentCreated st.authSessionSeq <$> createDocument api session.csrfToken initialReq)
-                | otherwise ->
-                    createLocalOfflineDocument env
-            AuthOfflineCached{} ->
-                createLocalOfflineDocument env
-            _ -> pure ()
+    NavCreateDocument ->
+        executeCreateDocument env Nothing
+    NavCreateInFolder targetFolder ->
+        executeCreateDocument env (Just targetFolder)
     NavSwitchStatus nextStatus -> do
         flushSelectedCursorPosition env
         modify $ \ s -> clearDirtyFlags s
             { filterState          = setFilterStatus nextStatus s.filterState
+            , bulkOrganize         =
+                if s.bulkOrganize.isMutating
+                    then emptyBulkOrganizeState { isMutating = True }
+                    else emptyBulkOrganizeState
             , openingDocumentId    = Nothing
             , autoOpeningDraftId   = Nothing
             , openingHistoryMode   = Nothing
@@ -674,3 +667,41 @@ executeNavigation env nav = case nav of
                 syncBrowserUrl env HistoryReplace RouteHome
             RouteDocument docId ->
                 openDocumentWithMode env (Just HistoryReplace) True docId
+  where
+    executeCreateDocument :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
+    executeCreateDocument clientEnv mTargetFolder = do
+        st <- get
+        case st.authState of
+            AuthAuthenticated session
+                | st.networkStatus == NetworkOnline -> do
+                    let fromTrash :: Bool
+                        fromTrash = st.filterState.status == StatusTrashed
+
+                        baseReq :: CreateDocumentRequest
+                        baseReq = buildCreateRequestFromFilter st.filterState
+
+                        initialReq :: CreateDocumentRequest
+                        initialReq = case mTargetFolder of
+                            Just fp -> CreateDocumentRequest
+                                { title    = baseReq.title
+                                , body     = baseReq.body
+                                , format   = baseReq.format
+                                , folder   = Just fp
+                                , tags     = baseReq.tags
+                                , isPinned = baseReq.isPinned
+                                }
+                            Nothing -> baseReq
+                    modify $ \ s -> s
+                        { isCreatingDocument           = True
+                        , pendingListReloadAfterCreate = fromTrash
+                        , pendingSearchJump            = Nothing
+                        , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = mTargetFolder }
+                        , lastError                    = Nothing
+                        , statusNotice                 = Nothing
+                        }
+                    withAuthedApi clientEnv (\ api -> DocumentCreated st.authSessionSeq <$> createDocument api session.csrfToken initialReq)
+                | otherwise ->
+                    createLocalOfflineDocumentWithFolder clientEnv mTargetFolder
+            AuthOfflineCached{} ->
+                createLocalOfflineDocumentWithFolder clientEnv mTargetFolder
+            _ -> pure ()

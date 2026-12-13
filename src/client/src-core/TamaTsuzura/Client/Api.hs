@@ -59,10 +59,15 @@ module TamaTsuzura.Client.Api
     , buildSoftDeleteDocumentRequest
     , buildRestoreDocumentRequest
     , buildPermanentDeleteDocumentRequest
+    , buildBatchMutateDocumentsRequest
     , buildListTagsRequest
     , buildListTagsRequestWithStatus
+    , buildRenameTagRequest
+    , buildDeleteTagRequest
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
+    , buildRenameFolderRequest
+    , buildDeleteFolderRequest
     , buildRevisionListQueryString
     , buildListRevisionsRequest
     , buildGetRevisionRequest
@@ -95,10 +100,15 @@ module TamaTsuzura.Client.Api
     , softDeleteDocument
     , restoreDocument
     , permanentDeleteDocument
+    , batchMutateDocuments
     , listTags
     , listTagsWithStatus
+    , renameTag
+    , deleteTag
     , listFolders
     , listFoldersWithStatus
+    , renameFolder
+    , deleteFolder
       -- * リビジョン履歴 REST API クライアント操作
     , listDocumentRevisions
     , getDocumentRevision
@@ -125,17 +135,24 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest
+    , DeleteFolderRequest
+    , DocumentBatchRequest
+    , DocumentBatchResponse
     , DocumentListQuery(..)
     , DocumentListResponse
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , FolderListResponse
+    , FolderMutationResponse
     , HealthStatus
     , ListLimit
     , ListOffset
+    , RenameFolderRequest
+    , RenameTagRequest
     , SystemVersionInfo
     , TagFilter(..)
     , TagListResponse
+    , TagMutationResponse
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
@@ -143,6 +160,9 @@ import           TamaTsuzura.Common.Api
     , defaultListOffsetValue
     , defaultTagFilterMode
     , validateCreateDocumentRequest
+    , validateDocumentBatchRequest
+    , validateRenameFolderRequest
+    , validateRenameTagRequest
     , validateUpdateDocumentRequest
     )
 import           TamaTsuzura.Common.Auth
@@ -158,7 +178,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, mkDocumentId, tagSetToList)
+import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkDocumentId, tagSetToList)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
     , BatchUpsertCursorsResponse
@@ -755,6 +775,21 @@ buildPermanentDeleteDocumentRequest base csrf docId = HttpRequest
     , body    = Nothing
     }
 
+-- | @POST /api/documents/batch@ (文書一括操作) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
+buildBatchMutateDocumentsRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> DocumentBatchRequest
+    -> Either ValidationError HttpRequest
+buildBatchMutateDocumentsRequest base csrf rawReq = do
+    validated <- validateDocumentBatchRequest rawReq
+    Right HttpRequest
+        { method  = MethodPost
+        , url     = endpointUrl base "/api/documents/batch"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
 -- | @GET /api/tags@ (稼働中文書対象) のリクエストを構築する。
 buildListTagsRequest :: ApiBaseUrl -> HttpRequest
 buildListTagsRequest base = buildListTagsRequestWithStatus base StatusActive
@@ -771,6 +806,50 @@ buildListTagsRequestWithStatus base statusFilter =
             { method  = MethodGet
             , url     = endpointUrl base ("/api/tags" <> suffix)
             , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
+
+-- | @POST /api/tags/rename@ (タグ一括リネーム／統合) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
+buildRenameTagRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> RenameTagRequest
+    -> Either ValidationError HttpRequest
+buildRenameTagRequest base csrf rawReq = do
+    validated <- validateRenameTagRequest rawReq
+    Right HttpRequest
+        { method  = MethodPost
+        , url     = endpointUrl base "/api/tags/rename"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
+-- | @DELETE /api/tags/{tag}@ (タグ一括削除) のリクエストを CSRF ヘッダ付きで構築する (M66)。
+-- Apache CGI 環境でパス中の @%2F@ / @%5C@ が遮断されることや、ブラウザ @fetch@ の WHATWG URL
+-- 正規化で @"."@ / @".."@ セグメントが潰れるのを防ぐため、該当タグ名はクエリ形式
+-- (@DELETE /api/tags?tag=...@) を自動選択する。
+buildDeleteTagRequest :: ApiBaseUrl -> CsrfToken -> Tag -> HttpRequest
+buildDeleteTagRequest base csrf targetTag =
+    let rawTagTxt :: Text
+        rawTagTxt = toText targetTag
+
+        encoded :: Text
+        encoded = percentEncodeQueryComponent rawTagTxt
+
+        needsQueryFallback :: Bool
+        needsQueryFallback =
+            rawTagTxt == "."
+                || rawTagTxt == ".."
+                || Txt.any (\ c -> c == '/' || c == '\\') rawTagTxt
+
+        pathSuffix :: Text
+        pathSuffix
+            | needsQueryFallback = "/api/tags?tag=" <> encoded
+            | otherwise          = "/api/tags/" <> encoded
+    in  HttpRequest
+            { method  = MethodDelete
+            , url     = endpointUrl base pathSuffix
+            , headers = withCsrfHeader csrf acceptJsonHeaders
             , body    = Nothing
             }
 
@@ -792,6 +871,30 @@ buildListFoldersRequestWithStatus base statusFilter =
             , headers = acceptJsonHeaders
             , body    = Nothing
             }
+
+-- | @POST /api/folders/rename@ (フォルダ一括リネーム) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
+buildRenameFolderRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> RenameFolderRequest
+    -> Either ValidationError HttpRequest
+buildRenameFolderRequest base csrf rawReq = do
+    validated <- validateRenameFolderRequest rawReq
+    Right HttpRequest
+        { method  = MethodPost
+        , url     = endpointUrl base "/api/folders/rename"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
+-- | @POST /api/folders/delete@ (フォルダ削除) のリクエストを CSRF ヘッダ付きで構築する (M66)。
+buildDeleteFolderRequest :: ApiBaseUrl -> CsrfToken -> DeleteFolderRequest -> HttpRequest
+buildDeleteFolderRequest base csrf req = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/folders/delete"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
 
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
@@ -1040,6 +1143,17 @@ permanentDeleteDocument :: ApiClient -> CsrfToken -> DocumentId -> IO (Either Ap
 permanentDeleteDocument client csrf docId =
     executeRequest client (buildPermanentDeleteDocumentRequest client.baseUrl csrf docId) parseNoContentResponse
 
+-- | 複数文書を一括更新・削除 (@POST /api/documents/batch@) する (M66)。
+batchMutateDocuments ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentBatchRequest
+    -> IO (Either ApiClientError DocumentBatchResponse)
+batchMutateDocuments client csrf req =
+    case buildBatchMutateDocumentsRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
+
 -- | 稼働中文書のタグ一覧 (@GET /api/tags@) を取得する。
 listTags :: ApiClient -> IO (Either ApiClientError TagListResponse)
 listTags client = listTagsWithStatus client StatusActive
@@ -1055,6 +1169,29 @@ listTagsWithStatus client statusFilter =
         (buildListTagsRequestWithStatus client.baseUrl statusFilter)
         (parseJsonResponse 200)
 
+-- | タグを一括リネーム・統合 (@POST /api/tags/rename@) する (M66)。
+renameTag ::
+       ApiClient
+    -> CsrfToken
+    -> RenameTagRequest
+    -> IO (Either ApiClientError TagMutationResponse)
+renameTag client csrf req =
+    case buildRenameTagRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
+
+-- | タグを全文書から一括削除 (@DELETE /api/tags/{tag}@ または @DELETE /api/tags?tag=...@) する (M66)。
+deleteTag ::
+       ApiClient
+    -> CsrfToken
+    -> Tag
+    -> IO (Either ApiClientError TagMutationResponse)
+deleteTag client csrf targetTag =
+    executeRequest
+        client
+        (buildDeleteTagRequest client.baseUrl csrf targetTag)
+        (parseJsonResponse 200)
+
 -- | 稼働中文書のフォルダ一覧および件数 (@GET /api/folders@) を取得する。
 listFolders :: ApiClient -> IO (Either ApiClientError FolderListResponse)
 listFolders client = listFoldersWithStatus client StatusActive
@@ -1068,6 +1205,29 @@ listFoldersWithStatus client statusFilter =
     executeRequest
         client
         (buildListFoldersRequestWithStatus client.baseUrl statusFilter)
+        (parseJsonResponse 200)
+
+-- | フォルダおよび子孫パスを一括リネーム (@POST /api/folders/rename@) する (M66)。
+renameFolder ::
+       ApiClient
+    -> CsrfToken
+    -> RenameFolderRequest
+    -> IO (Either ApiClientError FolderMutationResponse)
+renameFolder client csrf req =
+    case buildRenameFolderRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
+
+-- | フォルダを削除 (ルート退避または配下文書ゴミ箱移動、@POST /api/folders/delete@) する (M66)。
+deleteFolder ::
+       ApiClient
+    -> CsrfToken
+    -> DeleteFolderRequest
+    -> IO (Either ApiClientError FolderMutationResponse)
+deleteFolder client csrf req =
+    executeRequest
+        client
+        (buildDeleteFolderRequest client.baseUrl csrf req)
         (parseJsonResponse 200)
 
 -- | 文書のリビジョン履歴サマリ一覧 (@GET /api/documents/{id}/revisions@) を取得する。

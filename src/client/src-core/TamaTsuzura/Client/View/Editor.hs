@@ -24,7 +24,8 @@ import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import           Miso.String                     (fromMisoString, ms)
 import           TamaTsuzura.Client.App
-    ( ClientAction(..)
+    ( BulkOrganizeState(..)
+    , ClientAction(..)
     , ClientState(..)
     , DiffBeforeSaveState(..)
     , EditorDraft(..)
@@ -719,7 +720,7 @@ viewEditorToolbar msgs state doc
     isSaving = isJust state.savingDocument || state.syncingDocId == Just doc.id
 
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || isSaving
+    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || state.bulkOrganize.isMutating || isSaving
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline

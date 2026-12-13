@@ -21,18 +21,28 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
+    , DeleteFolderRequest(..)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , DocumentBatchResponse(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderCountEntry(..)
+    , FolderDeleteMode(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
     , HealthStatus(..)
+    , RenameFolderRequest(..)
+    , RenameTagRequest(..)
     , SystemVersionInfo(..)
+    , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -40,7 +50,9 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentSortOrder
     , emptyFolderListResponse
     , emptySystemVersionInfo
+    , emptyTagListResponse
     , healthOk
+    , isDescendantFolderPath
     , listLimitValue
     , listOffsetValue
     , matchesDocumentStatus
@@ -49,11 +61,16 @@ import           TamaTsuzura.Common.Api
     , mkListOffset
     , mkSearchQuery
     , mkSimpleFolderListResponse
+    , mkSimpleTagListResponse
     , parseApiErrorCode
     , parseDocumentSortOrder
     , parseDocumentStatusFilter
+    , parseFolderDeleteMode
     , parseTagFilterMode
     , validateCreateDocumentRequest
+    , validateDocumentBatchRequest
+    , validateRenameFolderRequest
+    , validateRenameTagRequest
     , validateUpdateDocumentRequest
     , validationErrorToApiError
     )
@@ -268,6 +285,7 @@ import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , contentHashHexLength
     , defaultListLimit
+    , maxBatchDocumentIds
     , maxCsrfTokenLength
     , maxDisplayNameLength
     , maxDocumentBodyBytes
@@ -1001,7 +1019,10 @@ spec = do
             case (mkTag "work", mkFolderPath "projects/tamatsuzura") of
                 (Right tag, Right fp) -> do
                     let tagRes :: TagListResponse
-                        tagRes = TagListResponse { tags = [tag] }
+                        tagRes = TagListResponse
+                            { tags      = [tag]
+                            , tagCounts = [TagCountEntry { tag = tag, count = 4 }]
+                            }
                         folderRes :: FolderListResponse
                         folderRes = FolderListResponse
                             { folders      = [fp]
@@ -1010,6 +1031,12 @@ spec = do
                             , totalCount   = 5
                             }
                     Aeson.decode (Aeson.encode tagRes) `shouldBe` Just tagRes
+                    Aeson.decode (Aeson.encode emptyTagListResponse) `shouldBe` Just emptyTagListResponse
+                    -- Backward compatibility: legacy JSON containing only "tags"
+                    (Aeson.decode "{\"tags\":[\"work\"]}" :: Maybe TagListResponse)
+                        `shouldBe` Just (mkSimpleTagListResponse [tag])
+                    (Aeson.decode "{\"tags\":[],\"tag_counts\":[{\"tag\":\"work\",\"count\":-1}]}" :: Maybe TagListResponse)
+                        `shouldBe` Nothing
                     Aeson.decode (Aeson.encode folderRes) `shouldBe` Just folderRes
                     Aeson.decode (Aeson.encode emptyFolderListResponse) `shouldBe` Just emptyFolderListResponse
                     -- Backward compatibility: legacy JSON containing only "folders"
@@ -1022,6 +1049,74 @@ spec = do
                     (Aeson.decode "{\"folders\":[],\"folder_counts\":[],\"root_count\":0,\"total_count\":-1}" :: Maybe FolderListResponse)
                         `shouldBe` Nothing
                 _ -> expectationFailure "Expected sample tag and folder path to construct successfully"
+
+        it "validates and roundtrips M66 Phase 1 batch document, folder rename/delete, and tag rename/delete DTOs" $ do
+            Right doc1 <- pure (mkDocumentId "doc-batch-1")
+            Right doc2 <- pure (mkDocumentId "doc-batch-2")
+            Right fpA <- pure (mkFolderPath "novel/vol1")
+            Right fpB <- pure (mkFolderPath "novel/vol2")
+            Right fpDesc <- pure (mkFolderPath "novel/vol1/ch1")
+            Right t1 <- pure (mkTag "draft")
+            Right t2 <- pure (mkTag "final")
+            Right ts <- pure (mkTagSet [t1])
+
+            let allBatchReqs :: [DocumentBatchRequest]
+                allBatchReqs =
+                    [ DocumentBatchRequest [doc1, doc2] (BatchSetFolder (Just fpA))
+                    , DocumentBatchRequest [doc1]       (BatchSetFolder Nothing)
+                    , DocumentBatchRequest [doc1]       (BatchAddTags ts)
+                    , DocumentBatchRequest [doc1]       (BatchRemoveTags ts)
+                    , DocumentBatchRequest [doc1]       (BatchSetPinned True)
+                    , DocumentBatchRequest [doc1]       BatchSoftDelete
+                    , DocumentBatchRequest [doc1]       BatchRestore
+                    , DocumentBatchRequest [doc1]       BatchPermanentDelete
+                    ]
+            map (Aeson.decode . Aeson.encode) allBatchReqs `shouldBe` map Just allBatchReqs
+
+            -- Batch validation: dedup, empty, >maxBatchDocumentIds, empty tags
+            validateDocumentBatchRequest (DocumentBatchRequest [doc1, doc2, doc1] BatchSoftDelete)
+                `shouldBe` Right (DocumentBatchRequest [doc1, doc2] BatchSoftDelete)
+            validateDocumentBatchRequest (DocumentBatchRequest [] BatchSoftDelete)
+                `shouldBe` Left EmptyBatchDocuments
+            validateDocumentBatchRequest (DocumentBatchRequest (replicate (maxBatchDocumentIds + 1) doc1) BatchSoftDelete)
+                `shouldBe` Left (TooManyBatchDocuments (maxBatchDocumentIds + 1) maxBatchDocumentIds)
+            validateDocumentBatchRequest (DocumentBatchRequest [doc1] (BatchAddTags emptyTagSet))
+                `shouldBe` Left EmptyBatchTags
+            validateDocumentBatchRequest (DocumentBatchRequest [doc1] (BatchRemoveTags emptyTagSet))
+                `shouldBe` Left EmptyBatchTags
+
+            let batchRes :: DocumentBatchResponse
+                batchRes = DocumentBatchResponse 1 [doc1] [doc2]
+            Aeson.decode (Aeson.encode batchRes) `shouldBe` Just batchRes
+            (Aeson.decode "{\"affected_count\":-1,\"affected_ids\":[],\"skipped_ids\":[]}" :: Maybe DocumentBatchResponse)
+                `shouldBe` Nothing
+
+            -- Folder rename/delete & tag rename/delete roundtrip + validation
+            let renF :: RenameFolderRequest
+                renF = RenameFolderRequest fpA fpB
+            Aeson.decode (Aeson.encode renF) `shouldBe` Just renF
+            validateRenameFolderRequest renF `shouldBe` Right renF
+            validateRenameFolderRequest (RenameFolderRequest fpA fpA) `shouldBe` Left (FolderRenameSamePath "novel/vol1")
+            validateRenameFolderRequest (RenameFolderRequest fpA fpDesc)
+                `shouldBe` Left (FolderRenameIntoDescendant "novel/vol1" "novel/vol1/ch1")
+            isDescendantFolderPath fpA fpDesc `shouldBe` True
+            isDescendantFolderPath fpA fpB `shouldBe` False
+
+            let delF1 :: DeleteFolderRequest
+                delF1 = DeleteFolderRequest fpA FolderDeleteMoveToRoot
+                delF2 :: DeleteFolderRequest
+                delF2 = DeleteFolderRequest fpA FolderDeleteTrashDocuments
+            Aeson.decode (Aeson.encode delF1) `shouldBe` Just delF1
+            Aeson.decode (Aeson.encode delF2) `shouldBe` Just delF2
+            parseFolderDeleteMode "invalid" `shouldSatisfy` isLeft
+            Aeson.decode (Aeson.encode (FolderMutationResponse 3)) `shouldBe` Just (FolderMutationResponse 3)
+
+            let renT :: RenameTagRequest
+                renT = RenameTagRequest t1 t2
+            Aeson.decode (Aeson.encode renT) `shouldBe` Just renT
+            validateRenameTagRequest renT `shouldBe` Right renT
+            validateRenameTagRequest (RenameTagRequest t1 t1) `shouldBe` Left (TagRenameSameName "draft")
+            Aeson.decode (Aeson.encode (TagMutationResponse 2)) `shouldBe` Just (TagMutationResponse 2)
 
         it "encodes ApiError JSON keys accurately, omits field when Nothing, and maps ValidationError variants" $ do
             let allCodes :: [ApiErrorCode]

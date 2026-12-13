@@ -32,6 +32,14 @@ module TamaTsuzura.Server.Storage
     , permanentDeleteDocument
     , purgeTrashedDocuments
     , purgeTrashedDocumentsAt
+      -- * 文書一括操作・フォルダ／タグ管理 (M66, 所有者分離)
+    , batchMutateDocuments
+    , batchMutateDocumentsAt
+    , renameFolder
+    , deleteFolder
+    , deleteFolderAt
+    , renameTag
+    , deleteTag
       -- * 整理メタデータ一覧 (所有者分離)
     , listTags
     , listTagsWithStatus
@@ -82,12 +90,14 @@ module TamaTsuzura.Server.Storage
     ) where
 
 import           Control.Exception                   (bracket, finally, mask, onException)
-import           Control.Monad                       (forM_, unless)
+import           Control.Monad                       (foldM, forM_, unless, when)
 import           Data.Int                            (Int64)
 import           Data.IORef                          (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Map.Strict                     (Map)
 import qualified Data.Map.Strict                     as Map
-import           Data.Maybe                          (fromMaybe, isNothing)
+import           Data.Maybe                          (fromMaybe, isJust, isNothing)
+import           Data.Set                            (Set)
+import qualified Data.Set                            as Set
 import           Data.Text                           (Text)
 import qualified Data.Text                           as Txt
 import qualified Data.Text.Foreign                   as TxtForeign
@@ -100,21 +110,34 @@ import qualified System.Directory.OsPath             as DirOS
 import qualified System.OsPath                       as OS
 import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
+    , DeleteFolderRequest(..)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , DocumentBatchResponse(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderCountEntry(..)
+    , FolderDeleteMode(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
+    , RenameFolderRequest(..)
+    , RenameTagRequest(..)
     , SearchQuery
+    , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , UpdateDocumentRequest(..)
     , listLimitValue
     , listOffsetValue
     , validateCreateDocumentRequest
+    , validateDocumentBatchRequest
+    , validateRenameFolderRequest
+    , validateRenameTagRequest
     , validateUpdateDocumentRequest
     )
 import           TamaTsuzura.Common.Auth             (UserId)
@@ -151,6 +174,7 @@ import           TamaTsuzura.Common.Search
     , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Text             (ToText(..))
+import           TamaTsuzura.Common.Validation       (ValidationError(..), maxTagsPerDocument)
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Preferences
     ( getUserPreferences
@@ -1226,11 +1250,366 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                         -- 並行メタデータ更新による古い folder/tags 返却を防ぐため確定行を再取得する
                         fetchDocumentInTx handle.connection ownerId docId
 
--- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧を返す。
+-- | 現在の UTC 時刻を用いて指定ユーザー所有の複数文書を一括更新・削除する (M66)。
+batchMutateDocuments ::
+       StorageHandle
+    -> UserId
+    -> DocumentBatchRequest
+    -> IO (Either StorageError DocumentBatchResponse)
+batchMutateDocuments handle ownerId req = do
+    now <- getCurrentTime
+    batchMutateDocumentsAt handle ownerId now req
+
+-- | 明示的な UTC 時刻を用いて指定ユーザー所有の複数文書を単一 @BEGIN IMMEDIATE@ トランザクションで一括操作する (M66)。
+-- 未存在・他ユーザー所有・対象外ステータス (稼働中限定操作に対するゴミ箱文書、ゴミ箱限定操作に対する稼働中文書) は
+-- 'skippedIds' として返し、他ユーザーの文書存在有無を漏洩させない。
+-- 'BatchAddTags' でいずれかの文書が 'maxTagsPerDocument' を超過する場合はトランザクション全体を原子的ロールバックする。
+batchMutateDocumentsAt ::
+       StorageHandle
+    -> UserId
+    -> UTCTime
+    -> DocumentBatchRequest
+    -> IO (Either StorageError DocumentBatchResponse)
+batchMutateDocumentsAt handle ownerId now rawReq =
+    case validateDocumentBatchRequest rawReq of
+        Left err -> pure (Left (StorageValidationError err))
+        Right req -> runImmediateTx handle $ do
+            let requestedIds :: [DocumentId]
+                requestedIds = req.documentIds
+
+                placeholders :: Text
+                placeholders = Txt.intercalate ", " (replicate (length requestedIds) "?")
+
+                fetchSql :: SQLite.Query
+                fetchSql = SQLite.Query
+                    ( "SELECT id, deleted_at, storage_bytes\
+                      \ FROM documents\
+                      \ WHERE owner_id = ? AND id IN (" <> placeholders <> ")"
+                    )
+
+                fetchParams :: [SQLite.SQLData]
+                fetchParams =
+                    SQLite.SQLText (toText ownerId)
+                        : map (SQLite.SQLText . toText) requestedIds
+            ownedRows <- SQLite.query handle.connection fetchSql fetchParams
+                :: IO [(Text, Maybe Text, Int64)]
+            let eOwnedMap :: Either StorageError (Map DocumentId (Maybe Text, Int64))
+                eOwnedMap = foldM insertOwnedRow Map.empty ownedRows
+            case eOwnedMap of
+                Left err -> pure (Left err)
+                Right ownedMap -> do
+                    let wantsTrashed :: Bool
+                        wantsTrashed = case req.action of
+                            BatchRestore         -> True
+                            BatchPermanentDelete -> True
+                            _                    -> False
+
+                        partitionTarget ::
+                               ([DocumentId], [DocumentId], Int64)
+                            -> DocumentId
+                            -> ([DocumentId], [DocumentId], Int64)
+                        partitionTarget (affRev, skpRev, !bytesAcc) did =
+                            case Map.lookup did ownedMap of
+                                Just (mDel, docBytes)
+                                    | isJust mDel == wantsTrashed ->
+                                        (did : affRev, skpRev, bytesAcc + docBytes)
+                                _ ->
+                                    (affRev, did : skpRev, bytesAcc)
+
+                        (affRevIds, skpRevIds, totalBytes) =
+                            foldl' partitionTarget ([], [], 0) requestedIds
+
+                        eligibleIds :: [DocumentId]
+                        eligibleIds = reverse affRevIds
+
+                        skipped :: [DocumentId]
+                        skipped = reverse skpRevIds
+                    if null eligibleIds
+                        then pure $ Right DocumentBatchResponse
+                            { affectedCount = 0
+                            , affectedIds   = []
+                            , skippedIds    = skipped
+                            }
+                        else do
+                            eExec <- executeBatchAction eligibleIds totalBytes req.action
+                            pure $ case eExec of
+                                Left err -> Left err
+                                Right () -> Right DocumentBatchResponse
+                                    { affectedCount = length eligibleIds
+                                    , affectedIds   = eligibleIds
+                                    , skippedIds    = skipped
+                                    }
+  where
+    insertOwnedRow ::
+           Map DocumentId (Maybe Text, Int64)
+        -> (Text, Maybe Text, Int64)
+        -> Either StorageError (Map DocumentId (Maybe Text, Int64))
+    insertOwnedRow acc (rawId, mDel, bytes) = do
+        did <- mapValidationToCorrupted "id" (mkDocumentId rawId)
+        Right (Map.insert did (mDel, bytes) acc)
+
+    executeBatchAction :: [DocumentId] -> Int64 -> DocumentBatchAction -> IO (Either StorageError ())
+    executeBatchAction eligibleIds totalBytes batchAct = case batchAct of
+        BatchSetFolder mFolder -> do
+            let folderParam :: Maybe Text
+                folderParam = fmap toText mFolder
+            forM_ eligibleIds $ \ did ->
+                SQLite.execute
+                    handle.connection
+                    "UPDATE documents SET folder = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
+                    (folderParam, toText did, toText ownerId)
+            pure (Right ())
+        BatchAddTags addTagSet -> do
+            let addTagTexts :: [Text]
+                addTagTexts = map toText (tagSetToList addTagSet)
+
+                addTagTextSet :: Set Text
+                addTagTextSet = Set.fromList addTagTexts
+
+                checkTagCapacity :: [DocumentId] -> IO (Either StorageError ())
+                checkTagCapacity [] = pure (Right ())
+                checkTagCapacity (did : rest) = do
+                    existingRows <- SQLite.query
+                        handle.connection
+                        "SELECT tag FROM document_tags WHERE document_id = ?"
+                        (Only (toText did))
+                        :: IO [Only Text]
+                    let mergedSize :: Int
+                        mergedSize = Set.size (Set.union addTagTextSet (Set.fromList [t | Only t <- existingRows]))
+                    if mergedSize > maxTagsPerDocument
+                        then pure (Left (StorageValidationError (TooManyTags mergedSize maxTagsPerDocument)))
+                        else checkTagCapacity rest
+            eCap <- checkTagCapacity eligibleIds
+            case eCap of
+                Left err -> pure (Left err)
+                Right () -> do
+                    forM_ eligibleIds $ \ did ->
+                        forM_ addTagTexts $ \ tgTxt ->
+                            SQLite.execute
+                                handle.connection
+                                "INSERT OR IGNORE INTO document_tags (document_id, tag) VALUES (?, ?)"
+                                (toText did, tgTxt)
+                    pure (Right ())
+        BatchRemoveTags remTagSet -> do
+            let remTagTexts :: [Text]
+                remTagTexts = map toText (tagSetToList remTagSet)
+            forM_ eligibleIds $ \ did ->
+                forM_ remTagTexts $ \ tgTxt ->
+                    SQLite.execute
+                        handle.connection
+                        "DELETE FROM document_tags WHERE document_id = ? AND tag = ?"
+                        (toText did, tgTxt)
+            pure (Right ())
+        BatchSetPinned pinned -> do
+            let pinnedInt :: Int
+                pinnedInt = if pinned then 1 else 0
+            forM_ eligibleIds $ \ did ->
+                SQLite.execute
+                    handle.connection
+                    "UPDATE documents SET is_pinned = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
+                    (pinnedInt, toText did, toText ownerId)
+            pure (Right ())
+        BatchSoftDelete -> do
+            let deletedAtTxt :: Text
+                deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
+            forM_ eligibleIds $ \ did ->
+                SQLite.execute
+                    handle.connection
+                    "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
+                    (deletedAtTxt, toText did, toText ownerId)
+            adjustUserStorageUsageInTx handle.connection ownerId (negate totalBytes) totalBytes 0
+            pure (Right ())
+        BatchRestore -> do
+            forM_ eligibleIds $ \ did ->
+                SQLite.execute
+                    handle.connection
+                    "UPDATE documents SET deleted_at = NULL WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL"
+                    (toText did, toText ownerId)
+            adjustUserStorageUsageInTx handle.connection ownerId totalBytes (negate totalBytes) 0
+            pure (Right ())
+        BatchPermanentDelete -> do
+            forM_ eligibleIds $ \ did ->
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL"
+                    (toText did, toText ownerId)
+            adjustUserStorageUsageInTx handle.connection ownerId 0 (negate totalBytes) 0
+            pure (Right ())
+
+-- | 指定ユーザー所有のフォルダおよびその配下の子孫フォルダを単一 @BEGIN IMMEDIATE@ トランザクションで一括リネームする (M66)。
+-- 変更後の子孫パスが 1 件でも 'mkFolderPath' の長さ・深さ制約を超える場合は更新前にロールバックしてエラーを返す。
+renameFolder ::
+       StorageHandle
+    -> UserId
+    -> RenameFolderRequest
+    -> IO (Either StorageError FolderMutationResponse)
+renameFolder handle ownerId rawReq =
+    case validateRenameFolderRequest rawReq of
+        Left err -> pure (Left (StorageValidationError err))
+        Right req -> runImmediateTx handle $ do
+            let fromTxt :: Text
+                fromTxt = toText req.fromFolder
+
+                toTxt :: Text
+                toTxt = toText req.toFolder
+
+                lowerBound :: Text
+                lowerBound = fromTxt <> "/"
+
+                upperBound :: Text
+                upperBound = fromTxt <> "0"
+            distinctRows <- SQLite.query
+                handle.connection
+                "SELECT DISTINCT folder\
+                \ FROM documents\
+                \ WHERE owner_id = ?\
+                \   AND (folder = ? OR (folder >= ? AND folder < ?))"
+                (toText ownerId, fromTxt, lowerBound, upperBound)
+                :: IO [Only Text]
+            let validateTargetPath :: Only Text -> Either StorageError ()
+                validateTargetPath (Only oldPath) =
+                    let nextPath :: Text
+                        nextPath
+                            | oldPath == fromTxt = toTxt
+                            | otherwise          = toTxt <> Txt.drop (Txt.length fromTxt) oldPath
+                    in  case mkFolderPath nextPath of
+                            Left vErr -> Left (StorageValidationError vErr)
+                            Right _   -> Right ()
+            case traverse validateTargetPath distinctRows of
+                Left err -> pure (Left err)
+                Right _ -> do
+                    -- SQLite の substr は 1 始まりの Unicode 文字インデックスであるため length + 1 で先頭一致後続 ("/...") を切り出す。
+                    -- 単一 UPDATE で全対象行を 1 回だけ書き換えることで親パス方向への移動時における二重変換を構造的に防ぐ。
+                    let suffixStart :: Int
+                        suffixStart = Txt.length fromTxt + 1
+                    SQLite.execute
+                        handle.connection
+                        "UPDATE documents\
+                        \ SET folder = CASE WHEN folder = ? THEN ? ELSE ? || substr(folder, ?) END\
+                        \ WHERE owner_id = ?\
+                        \   AND (folder = ? OR (folder >= ? AND folder < ?))"
+                        (fromTxt, toTxt, toTxt, suffixStart, toText ownerId, fromTxt, lowerBound, upperBound)
+                    changed <- SQLite.changes handle.connection
+                    pure (Right FolderMutationResponse { affectedCount = changed })
+
+-- | 現在の UTC 時刻を用いて指定ユーザー所有のフォルダを削除 (ルート退避または配下文書ゴミ箱移動) する (M66)。
+deleteFolder ::
+       StorageHandle
+    -> UserId
+    -> DeleteFolderRequest
+    -> IO (Either StorageError FolderMutationResponse)
+deleteFolder handle ownerId req = do
+    now <- getCurrentTime
+    deleteFolderAt handle ownerId now req
+
+-- | 明示的な UTC 時刻を用いて指定ユーザー所有のフォルダを単一 @BEGIN IMMEDIATE@ トランザクションで削除する (M66)。
+deleteFolderAt ::
+       StorageHandle
+    -> UserId
+    -> UTCTime
+    -> DeleteFolderRequest
+    -> IO (Either StorageError FolderMutationResponse)
+deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
+    let folderTxt :: Text
+        folderTxt = toText req.folder
+
+        lowerBound :: Text
+        lowerBound = folderTxt <> "/"
+
+        upperBound :: Text
+        upperBound = folderTxt <> "0"
+    case req.mode of
+        FolderDeleteMoveToRoot -> do
+            SQLite.execute
+                handle.connection
+                "UPDATE documents\
+                \ SET folder = NULL\
+                \ WHERE owner_id = ?\
+                \   AND (folder = ? OR (folder >= ? AND folder < ?))"
+                (toText ownerId, folderTxt, lowerBound, upperBound)
+            changed <- SQLite.changes handle.connection
+            pure (Right FolderMutationResponse { affectedCount = changed })
+        FolderDeleteTrashDocuments -> do
+            sumRows <- SQLite.query
+                handle.connection
+                "SELECT COUNT(*), COALESCE(SUM(storage_bytes), 0)\
+                \ FROM documents\
+                \ WHERE owner_id = ?\
+                \   AND deleted_at IS NULL\
+                \   AND (folder = ? OR (folder >= ? AND folder < ?))"
+                (toText ownerId, folderTxt, lowerBound, upperBound)
+                :: IO [(Int, Int64)]
+            let (targetCnt, movedBytes) = case sumRows of
+                    [(c, b)] -> (c, b)
+                    _        -> (0, 0)
+            when (targetCnt > 0) $ do
+                let deletedAtTxt :: Text
+                    deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
+                SQLite.execute
+                    handle.connection
+                    "UPDATE documents\
+                    \ SET deleted_at = ?, is_pinned = 0\
+                    \ WHERE owner_id = ?\
+                    \   AND deleted_at IS NULL\
+                    \   AND (folder = ? OR (folder >= ? AND folder < ?))"
+                    (deletedAtTxt, toText ownerId, folderTxt, lowerBound, upperBound)
+                adjustUserStorageUsageInTx handle.connection ownerId (negate movedBytes) movedBytes 0
+            pure (Right FolderMutationResponse { affectedCount = targetCnt })
+
+-- | 指定ユーザー所有の全対象文書において、指定タグを別タグへ一括リネーム・統合する (M66)。
+-- 既に移行先タグを保有する文書では重複せず安全に統合され、タグ数上限を超過することはない。
+renameTag ::
+       StorageHandle
+    -> UserId
+    -> RenameTagRequest
+    -> IO (Either StorageError TagMutationResponse)
+renameTag handle ownerId rawReq =
+    case validateRenameTagRequest rawReq of
+        Left err -> pure (Left (StorageValidationError err))
+        Right req -> runImmediateTx handle $ do
+            let fromTxt :: Text
+                fromTxt = toText req.fromTag
+
+                toTxt :: Text
+                toTxt = toText req.toTag
+            SQLite.execute
+                handle.connection
+                "INSERT OR IGNORE INTO document_tags (document_id, tag)\
+                \ SELECT dt.document_id, ?\
+                \ FROM document_tags dt\
+                \ INNER JOIN documents d ON d.id = dt.document_id\
+                \ WHERE d.owner_id = ? AND dt.tag = ?"
+                (toTxt, toText ownerId, fromTxt)
+            SQLite.execute
+                handle.connection
+                "DELETE FROM document_tags\
+                \ WHERE tag = ?\
+                \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
+                (fromTxt, toText ownerId)
+            changed <- SQLite.changes handle.connection
+            pure (Right TagMutationResponse { affectedCount = changed })
+
+-- | 指定ユーザー所有の全文書から指定タグを一括削除する (M66)。
+deleteTag ::
+       StorageHandle
+    -> UserId
+    -> Tag
+    -> IO (Either StorageError TagMutationResponse)
+deleteTag handle ownerId targetTag = runImmediateTx handle $ do
+    SQLite.execute
+        handle.connection
+        "DELETE FROM document_tags\
+        \ WHERE tag = ?\
+        \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
+        (toText targetTag, toText ownerId)
+    changed <- SQLite.changes handle.connection
+    pure (Right TagMutationResponse { affectedCount = changed })
+
+-- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧と件数を返す。
 listTags :: StorageHandle -> UserId -> IO (Either StorageError TagListResponse)
 listTags handle ownerId = listTagsWithStatus handle ownerId StatusActive
 
--- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのタグ一覧を返す。
+-- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのタグ一覧および各文書件数を単一クエリで返す。
 listTagsWithStatus ::
        StorageHandle
     -> UserId
@@ -1245,24 +1624,31 @@ listTagsWithStatus handle ownerId statusFilter = catchSqliteErrors $ do
     rows <- SQLite.query
         handle.connection
         (SQLite.Query
-            ( "SELECT DISTINCT dt.tag"
+            ( "SELECT dt.tag, COUNT(*)"
                 <> " FROM document_tags dt"
                 <> " INNER JOIN documents d ON d.id = dt.document_id"
                 <> " WHERE d.owner_id = ?"
                 <> statusSql
+                <> " GROUP BY dt.tag"
                 <> " ORDER BY dt.tag ASC"
             )
         )
         (Only (toText ownerId))
-        :: IO [Only Text]
+        :: IO [(Text, Int)]
     pure $ do
-        tags <- traverse decodeTag rows
+        entries <- traverse decodeTagEntry rows
         Right TagListResponse
-            { tags = tags
+            { tags      = map (.tag) entries
+            , tagCounts = entries
             }
   where
-    decodeTag :: Only Text -> Either StorageError Tag
-    decodeTag (Only rawTag) = mapValidationToCorrupted "tag" (mkTag rawTag)
+    decodeTagEntry :: (Text, Int) -> Either StorageError TagCountEntry
+    decodeTagEntry (rawTag, cnt) = do
+        tg <- mapValidationToCorrupted "tag" (mkTag rawTag)
+        Right TagCountEntry
+            { tag   = tg
+            , count = cnt
+            }
 
 -- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのフォルダパス一覧と、
 -- 各フォルダ直下の文書件数・ルート直下（未分類 @folder IS NULL@）件数・総件数を単一クエリで返す。

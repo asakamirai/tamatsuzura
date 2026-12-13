@@ -13,6 +13,7 @@ module TamaTsuzura.Common.Validation
     , minListLimit
     , maxListLimit
     , defaultListLimit
+    , maxBatchDocumentIds
     , maxUserIdLength
     , minUsernameLength
     , maxUsernameLength
@@ -79,6 +80,11 @@ maxListLimit = 200
 -- | 一覧取得件数上限 (@limit@) の既定値。
 defaultListLimit :: Int
 defaultListLimit = 50
+
+-- | 文書一括操作 API (@POST /api/documents/batch@) で 1 リクエストに指定できる文書 ID の最大件数。
+-- 共有ホスティング CGI のタイムアウト・SQLite バインド上限・32-bit Wasm メモリ制約を保護する。
+maxBatchDocumentIds :: Int
+maxBatchDocumentIds = 200
 
 -- | ユーザー ID の最大文字数 (UUIDv4 36 文字や将来のプレフィックス付き ID を収容する上限)。
 maxUserIdLength :: Int
@@ -218,6 +224,18 @@ data ValidationError
       -- ^ リビジョン番号が 1 未満である (実際値)
     | InvalidContentHash !Text
       -- ^ コンテンツハッシュが 64 文字の小文字 16 進文字列 (SHA-256) ではない
+    | EmptyBatchDocuments
+      -- ^ 文書一括操作の対象文書 ID リストが空である
+    | TooManyBatchDocuments !Int !Int
+      -- ^ 文書一括操作の対象文書 ID 件数が上限を超えている (実際値, 上限)
+    | EmptyBatchTags
+      -- ^ 文書一括タグ操作の対象タグ集合が空である
+    | FolderRenameSamePath !Text
+      -- ^ フォルダリネームの変更前と変更後が同一パスである
+    | FolderRenameIntoDescendant !Text !Text
+      -- ^ フォルダを自身の配下 (子孫パス) へリネームしようとした (変更前, 変更後)
+    | TagRenameSameName !Text
+      -- ^ タグリネームの変更前と変更後が同一タグ名である
     deriving (Eq)
 
 instance ToText ValidationError where
@@ -303,6 +321,18 @@ instance ToText ValidationError where
         "Revision number must be at least " <> showInt minRevisionNumber <> ", got " <> showInt actual
     toText (InvalidContentHash raw) =
         "Content hash must be a " <> showInt contentHashHexLength <> "-character lowercase hexadecimal SHA-256 digest: " <> raw
+    toText EmptyBatchDocuments =
+        "Batch document_ids must not be empty"
+    toText (TooManyBatchDocuments actual limit) =
+        "Batch document_ids count " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText EmptyBatchTags =
+        "Batch tags must not be empty"
+    toText (FolderRenameSamePath path) =
+        "Folder rename source and destination are identical: " <> path
+    toText (FolderRenameIntoDescendant src dst) =
+        "Cannot rename folder \"" <> src <> "\" into its own descendant \"" <> dst <> "\""
+    toText (TagRenameSameName name) =
+        "Tag rename source and destination are identical: " <> name
 
 instance Show ValidationError where
     show = Txt.unpack . toText
@@ -353,6 +383,12 @@ validationErrorField RevisionIdTooLong{}            = "revision_id"
 validationErrorField InvalidRevisionIdChar{}        = "revision_id"
 validationErrorField InvalidRevisionNumber{}        = "revision"
 validationErrorField InvalidContentHash{}           = "content_hash"
+validationErrorField EmptyBatchDocuments            = "document_ids"
+validationErrorField TooManyBatchDocuments{}        = "document_ids"
+validationErrorField EmptyBatchTags                 = "tags"
+validationErrorField FolderRenameSamePath{}         = "to_folder"
+validationErrorField FolderRenameIntoDescendant{}   = "to_folder"
+validationErrorField TagRenameSameName{}            = "to_tag"
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

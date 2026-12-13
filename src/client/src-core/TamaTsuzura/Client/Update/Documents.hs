@@ -43,6 +43,11 @@ module TamaTsuzura.Client.Update.Documents
     , handleSelectedDocumentRefreshed
     , handleDocumentLoaded
     , handleRequestCreateDocument
+    , handleRequestCreateDocumentInFolder
+    , handleBulkOrganizeAction
+    , handleBulkActionFinished
+    , handleFolderMutationFinished
+    , handleTagMutationFinished
     , handleDocumentCreated
     , handleLocalDocumentCreated
     , handleReturnToList
@@ -100,9 +105,14 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
+    , batchMutateDocuments
     , createDocument
+    , deleteFolder
+    , deleteTag
     , listDocuments
     , permanentDeleteDocument
+    , renameFolder
+    , renameTag
     , restoreDocument
     , setDocumentPinned
     , softDeleteDocument
@@ -160,18 +170,30 @@ import           TamaTsuzura.Client.Routing
     , HistoryMode(..)
     )
 import           TamaTsuzura.Common.Api
-    ( DocumentListQuery(..)
+    ( DeleteFolderRequest(..)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , DocumentBatchResponse(..)
+    , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderDeleteMode(..)
     , FolderListResponse(..)
+    , FolderMutationResponse(..)
+    , RenameFolderRequest(..)
+    , RenameTagRequest(..)
     , TagFilterMode(..)
     , TagListResponse(..)
+    , TagMutationResponse(..)
     , UpdateDocumentRequest(..)
     , defaultListLimitValue
     , matchesDocumentStatus
     , mkListLimit
     , mkListOffset
+    , validateDocumentBatchRequest
+    , validateRenameFolderRequest
+    , validateRenameTagRequest
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -185,7 +207,11 @@ import           TamaTsuzura.Common.Document
     , FolderPath
     , Tag
     , initialRevisionNumber
+    , isFolderPrefixOf
     , isTrashed
+    , mkFolderPath
+    , mkTag
+    , tagSetToList
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.Preferences
@@ -200,7 +226,11 @@ import           TamaTsuzura.Common.Search
     , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
-import           TamaTsuzura.Common.Validation   (maxTagsPerDocument)
+import           TamaTsuzura.Common.Validation
+    ( ValidationError(..)
+    , maxBatchDocumentIds
+    , maxTagsPerDocument
+    )
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
@@ -242,6 +272,9 @@ import           TamaTsuzura.Client.State
     , SearchPanelState(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
+    , BulkPanelMode(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -250,6 +283,8 @@ import           TamaTsuzura.Client.State.Helpers
     , reconcileDocumentWithDraft
     , applyFolderSuggestion
     , applyTagSuggestion
+    , parseFolderInput
+    , parseTagsInput
     , validateEditorDraft
     , isDraftDirty
     , applyPendingSaveToDocument
@@ -284,7 +319,7 @@ import           TamaTsuzura.Client.State.Helpers
 import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
     , isShowingDocumentUrl
-    , createLocalOfflineDocument
+    , createLocalOfflineDocumentWithFolder
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
     , resetEditorForDocumentLeave
@@ -424,7 +459,10 @@ handleFoldersLoaded env seqNo fetchedStatus eFolders =
 handleRequestStatusFilter :: ClientEnv -> DocumentStatusFilter -> Effect () () ClientState ClientAction
 handleRequestStatusFilter env nextStatus = do
     st <- get
-    if isNothing (currentUserProfile st) || st.filterState.status == nextStatus
+    if isNothing (currentUserProfile st)
+        || st.filterState.status == nextStatus
+        || st.bulkOrganize.isMutating
+        || st.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just (NavSwitchStatus nextStatus) })
@@ -694,6 +732,7 @@ handleTogglePinDocument env docId = do
                 || st.restoringRevisionDoc == Just docId
                 || isJust st.mutatingDocumentId
                 || st.isBulkTrashMutating
+                || st.bulkOrganize.isMutating
                 || st.syncingDocId == Just docId -> pure ()
             | otherwise ->
                 case resolvePinTargetState docId st of
@@ -793,6 +832,7 @@ handleDuplicateDocument env docId = do
         || isJust st.restoringRevisionDoc
         || isJust st.mutatingDocumentId
         || st.isBulkTrashMutating
+        || st.bulkOrganize.isMutating
         then pure ()
         else case resolvePinTargetState docId st of
             Just (_, True) -> pure () -- ゴミ箱内文書は複製不可
@@ -1295,11 +1335,21 @@ handleDocumentLoaded env seqNo docId eDoc =
 handleRequestCreateDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestCreateDocument env = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId
+    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavCreateDocument })
             else executeNavigation env NavCreateDocument
+
+-- | 'RequestCreateDocumentInFolder' アクションを処理する: 指定フォルダ配下への新規文書作成要求 (M66)
+handleRequestCreateDocumentInFolder :: ClientEnv -> FolderPath -> Effect () () ClientState ClientAction
+handleRequestCreateDocumentInFolder env targetFolder = do
+    st <- get
+    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.isBulkTrashMutating
+        then pure ()
+        else if isCurrentDocumentDirty st
+            then modify (\ s -> s { pendingNavigation = Just (NavCreateInFolder targetFolder) })
+            else executeNavigation env (NavCreateInFolder targetFolder)
 
 -- | 'DocumentCreated' アクションを処理する: @POST /api/documents@ の結果受信 (認証セッション世代番号, 結果)
 handleDocumentCreated ::
@@ -1310,14 +1360,17 @@ handleDocumentCreated ::
 handleDocumentCreated env seqNo eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
+        let mPendingFolder :: Maybe FolderPath
+            mPendingFolder = stBefore.bulkOrganize.pendingCreateFolder
         case eDoc of
             Left err | isNetworkError err -> do
                 modify $ \ s -> s
                     { isCreatingDocument           = False
                     , pendingListReloadAfterCreate = False
+                    , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                     , networkStatus                = NetworkOffline
                     }
-                createLocalOfflineDocument env
+                createLocalOfflineDocumentWithFolder env mPendingFolder
                 scheduleReconnectProbeIfOnline env
             _ -> do
                 let shouldReloadList :: Bool
@@ -1326,6 +1379,7 @@ handleDocumentCreated env seqNo eDoc =
                     let base :: ClientState
                         base = (applyDocumentCreated env.messages eDoc s)
                             { pendingListReloadAfterCreate = False
+                            , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                             }
                     in  case eDoc of
                             Right _ | shouldReloadList -> base { filterState = defaultFilterState }
@@ -1366,6 +1420,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                     (applyDocumentCreated env.messages (Right localDoc) s)
                         { pendingListReloadAfterCreate = False
                         , pendingDeepLinkDocId         = Nothing
+                        , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                         , filterState                  = if fromTrash then defaultFilterState else s.filterState
                         , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                         , pendingOfflineWrites         = s.pendingOfflineWrites + 1
@@ -2013,7 +2068,17 @@ handleDocumentSoftDeleted env seqNo docId eDoc =
         case eDoc of
             Right doc -> do
                 cacheDocumentLocally env doc
-                modify (\ s -> s { pendingSaves = Map.delete docId s.pendingSaves, conflictWriteRollbacks = Map.delete docId s.conflictWriteRollbacks })
+                modify $ \ s ->
+                    let nextBulkSelected :: Set DocumentId
+                        nextBulkSelected = Set.delete docId s.bulkOrganize.selectedDocIds
+                    in  s
+                            { pendingSaves           = Map.delete docId s.pendingSaves
+                            , conflictWriteRollbacks = Map.delete docId s.conflictWriteRollbacks
+                            , bulkOrganize           = s.bulkOrganize
+                                { selectedDocIds             = nextBulkSelected
+                                , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                                }
+                            }
                 for_ (currentUserId stBefore) $ \ uid -> do
                     io_ (env.offlineStore.deletePendingSave uid docId)
                     io_ (env.draftStorage.deleteStoredDraft uid docId)
@@ -2032,6 +2097,7 @@ handleRestoreDocument env docId = do
         Just session
             | st.networkStatus == NetworkOnline
                 && not st.isBulkTrashMutating
+                && not st.bulkOrganize.isMutating
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc -> do
                 modify $ \ s -> s
@@ -2055,6 +2121,15 @@ handleDocumentRestored env seqNo docId eDoc =
         case eDoc of
             Right doc -> do
                 cacheDocumentLocally env doc
+                modify $ \ s ->
+                    let nextBulkSelected :: Set DocumentId
+                        nextBulkSelected = Set.delete docId s.bulkOrganize.selectedDocIds
+                    in  s
+                            { bulkOrganize = s.bulkOrganize
+                                { selectedDocIds             = nextBulkSelected
+                                , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                                }
+                            }
                 stAfter <- get
                 for_ (currentUserId stAfter) $ \ uid ->
                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
@@ -2086,6 +2161,7 @@ handleConfirmPermanentDelete env docId = do
             Just session
                 | st.networkStatus == NetworkOnline
                     && not st.isBulkTrashMutating
+                    && not st.bulkOrganize.isMutating
                     && isNothing st.mutatingDocumentId
                     && isNothing st.restoringRevisionDoc -> do
                     modify $ \ s -> s
@@ -2112,23 +2188,30 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
         modify (applyDocumentPermanentlyDeleted env.messages docId eUnit)
         case eUnit of
             Right () -> do
-                modify $ \ s -> s
-                    { cachedDocuments          = Map.delete docId s.cachedDocuments
-                    , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
-                    , pendingSaves             = Map.delete docId s.pendingSaves
-                    , syncConflicts            = Map.delete docId s.syncConflicts
-                    , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-                    , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
-                    , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
-                    , orphanedDrafts           = Map.delete docId s.orphanedDrafts
-                    , cursorPositions          = Map.delete docId s.cursorPositions
-                    , dirtyCursorDocIds        = Set.delete docId s.dirtyCursorDocIds
-                    , cursorTouchedInSession   = Set.delete docId s.cursorTouchedInSession
-                    , cursorNeedsStamp         = Set.delete docId s.cursorNeedsStamp
-                    , docViewModes             = Map.delete docId s.docViewModes
-                    , viewModeTouchedDocIds    = Set.delete docId s.viewModeTouchedDocIds
-                    , writingGoals             = Map.delete docId s.writingGoals
-                    }
+                modify $ \ s ->
+                    let nextBulkSelected :: Set DocumentId
+                        nextBulkSelected = Set.delete docId s.bulkOrganize.selectedDocIds
+                    in  s
+                            { cachedDocuments          = Map.delete docId s.cachedDocuments
+                            , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
+                            , pendingSaves             = Map.delete docId s.pendingSaves
+                            , syncConflicts            = Map.delete docId s.syncConflicts
+                            , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+                            , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
+                            , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
+                            , orphanedDrafts           = Map.delete docId s.orphanedDrafts
+                            , cursorPositions          = Map.delete docId s.cursorPositions
+                            , dirtyCursorDocIds        = Set.delete docId s.dirtyCursorDocIds
+                            , cursorTouchedInSession   = Set.delete docId s.cursorTouchedInSession
+                            , cursorNeedsStamp         = Set.delete docId s.cursorNeedsStamp
+                            , docViewModes             = Map.delete docId s.docViewModes
+                            , viewModeTouchedDocIds    = Set.delete docId s.viewModeTouchedDocIds
+                            , writingGoals             = Map.delete docId s.writingGoals
+                            , bulkOrganize             = s.bulkOrganize
+                                { selectedDocIds             = nextBulkSelected
+                                , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                                }
+                            }
                 when (Map.member docId stBefore.writingGoals) $ do
                     modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
                     persistCurrentUserPrefs env
@@ -2196,90 +2279,31 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                                 modify (\ s -> s { bulkTrashProgress = Just (0, totalCnt) })
                                 stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt ids [] 0
 
--- | 'BulkTrashStepCompleted' アクションを処理する: ゴミ箱一括操作の 1 件完了応答 (認証世代, 操作世代, isEmptyTrash, 総件数, 残 ID, 成功 ID, 失敗数, 結果)
+-- | 'BulkTrashStepCompleted' アクションを処理する: ゴミ箱一括操作の 1 チャンク完了応答 (最大 200 件バッチ単位)
 handleBulkTrashStepCompleted ::
        ClientEnv
     -> Int
     -> Int
     -> Bool
     -> Int
+    -> Int
     -> [DocumentId]
     -> [DocumentId]
     -> Int
-    -> Either ApiClientError DocumentId
+    -> Either ApiClientError DocumentBatchResponse
     -> Effect () () ClientState ClientAction
-handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt eOne =
-    guardAuthResponse env seqNo eOne $ do
+handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt chunkLen rest okAcc failCnt eBatch =
+    guardAuthResponse env seqNo eBatch $ do
         st <- get
         when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $ do
-            case eOne of
-                Right did -> do
-                    let clearSelected :: Bool
-                        clearSelected = fmap (.id) st.selectedDocument == Just did
+            (nextOkAcc, nextFailCnt) <- case eBatch of
+                Right batchResp -> do
                     if isEmptyTrash
-                        then do
-                            modify $ \ s ->
-                                let base :: ClientState
-                                    base = if clearSelected then clearSelectedDocumentState s else s
-
-                                    nextConfirmDel :: Maybe DocumentId
-                                    nextConfirmDel =
-                                        if base.confirmPermanentDelete == Just did
-                                            then Nothing
-                                            else base.confirmPermanentDelete
-
-                                    nextConfirmSoft :: Maybe DocumentId
-                                    nextConfirmSoft =
-                                        if base.confirmSoftDelete == Just did
-                                            then Nothing
-                                            else base.confirmSoftDelete
-                                in  base
-                                        { confirmPermanentDelete = nextConfirmDel
-                                        , confirmSoftDelete      = nextConfirmSoft
-                                        , cachedDocuments        = Map.delete did base.cachedDocuments
-                                        , cachedDocSummaries     = Map.delete did base.cachedDocSummaries
-                                        , storedDrafts           = Map.delete did base.storedDrafts
-                                        , orphanedDrafts         = Map.delete did base.orphanedDrafts
-                                        , pendingSaves           = Map.delete did base.pendingSaves
-                                        , syncConflicts          = Map.delete did base.syncConflicts
-                                        , conflictWriteRollbacks = Map.delete did base.conflictWriteRollbacks
-                                        , cursorPositions        = Map.delete did base.cursorPositions
-                                        , dirtyCursorDocIds      = Set.delete did base.dirtyCursorDocIds
-                                        , cursorTouchedInSession = Set.delete did base.cursorTouchedInSession
-                                        , cursorNeedsStamp       = Set.delete did base.cursorNeedsStamp
-                                        , docViewModes           = Map.delete did base.docViewModes
-                                        , viewModeTouchedDocIds  = Set.delete did base.viewModeTouchedDocIds
-                                        , writingGoals           = Map.delete did base.writingGoals
-                                        , recentDocIds           = removeMruItem did base.recentDocIds
-                                        }
-                            when (Map.member did st.writingGoals) $ do
-                                modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
-                                persistCurrentUserPrefs env
-                            for_ (currentUserId st) $ \ uid -> do
-                                io_ (env.offlineStore.deleteCachedDocument uid did)
-                                io_ (env.offlineStore.deletePendingSave uid did)
-                                io_ (env.offlineStore.deleteSyncConflict uid did)
-                                io_ (env.draftStorage.deleteStoredDraft uid did)
-                                io_ (env.offlineStore.deleteCursorPosition uid did)
-                                io_ (env.offlineStore.deleteDocViewMode uid did)
-                                io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
-                        else do
-                            modify $ \ s ->
-                                let base :: ClientState
-                                    base = if clearSelected then clearSelectedDocumentState s else s
-                                in  base
-                                        { cachedDocuments    = Map.delete did base.cachedDocuments
-                                        , cachedDocSummaries = Map.delete did base.cachedDocSummaries
-                                        }
-                            for_ (currentUserId st) $ \ uid ->
-                                io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))
-                    when clearSelected $ do
-                        resetEditorForDocumentLeave env
-                        syncBrowserUrl env HistoryReplace RouteHome
-                Left _ -> pure ()
-            let (nextOkAcc, nextFailCnt) = case eOne of
-                    Right did -> (did : okAcc, failCnt)
-                    Left _    -> (okAcc, failCnt + 1)
+                        then cleanupPermanentlyDeletedDocs env batchResp.affectedIds
+                        else cleanupRestoredDocs env batchResp.affectedIds
+                    pure (reverse batchResp.affectedIds <> okAcc, failCnt + length batchResp.skippedIds)
+                Left _ ->
+                    pure (okAcc, failCnt + chunkLen)
             stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt rest nextOkAcc nextFailCnt
 
 -- | 'BulkRestoreAllTrashFinished' アクションを処理する: ゴミ箱一括復元の完了結果 (セッション世代番号, 認証エラー / (復元済み ID 一覧, 失敗件数))
@@ -2517,6 +2541,8 @@ executeSoftDelete env docId = do
         else case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
+                    && not st.isBulkTrashMutating
+                    && not st.bulkOrganize.isMutating
                     && isNothing st.mutatingDocumentId
                     && isNothing st.savingDocument
                     && isNothing st.restoringRevisionDoc
@@ -2535,6 +2561,7 @@ startBulkTrashOperation env isEmptyTrash = do
         Just _
             | st.networkStatus == NetworkOnline
                 && not st.isBulkTrashMutating
+                && not st.bulkOrganize.isMutating
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
@@ -2570,28 +2597,826 @@ stepBulkTrashOperation ::
 stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt remaining okAcc failCnt = do
     st <- get
     when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $
-        case remaining of
-            [] -> do
+        case splitAt maxBatchDocumentIds remaining of
+            ([], _) -> do
                 modify (\ s -> s { bulkTrashProgress = Just (totalCnt, totalCnt) })
                 let finalRes = Right (reverse okAcc, failCnt)
                 if isEmptyTrash
                     then io (pure (BulkEmptyTrashFinished seqNo finalRes))
                     else io (pure (BulkRestoreAllTrashFinished seqNo finalRes))
-            (docId : rest) -> do
+            (chunk, rest) -> do
                 let doneCnt :: Int
                     doneCnt = length okAcc + failCnt
+
+                    batchAct :: DocumentBatchAction
+                    batchAct = if isEmptyTrash then BatchPermanentDelete else BatchRestore
+
+                    batchReq :: DocumentBatchRequest
+                    batchReq = DocumentBatchRequest
+                        { documentIds = chunk
+                        , action      = batchAct
+                        }
                 modify (\ s -> s { bulkTrashProgress = Just (doneCnt, totalCnt) })
                 case currentAuthSession st of
                     Nothing ->
                         modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
                     Just session ->
-                        if isEmptyTrash
-                            then withAuthedApi env $ \ api -> do
-                                eRes <- permanentDeleteDocument api session.csrfToken docId
-                                pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
-                            else withAuthedApi env $ \ api -> do
-                                eRes <- restoreDocument api session.csrfToken docId
-                                pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
+                        withAuthedApi env $ \ api -> do
+                            eRes <- batchMutateDocuments api session.csrfToken batchReq
+                            pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt (length chunk) rest okAcc failCnt eRes)
+
+-- | 'BulkOrganizeAct' アクションを処理する: 複数選択一括操作・フォルダ管理・タグ管理の UI 操作 (M66)
+handleBulkOrganizeAction :: ClientEnv -> BulkOrganizeAction -> Effect () () ClientState ClientAction
+handleBulkOrganizeAction env op = do
+    st <- get
+    let bo :: BulkOrganizeState
+        bo = st.bulkOrganize
+
+        org :: OrganizeUiMessages
+        org = env.messages.organizeUi
+    case op of
+        BulkActToggleSelectMode ->
+            when (isJust (currentUserProfile st) && not bo.isMutating && not st.isBulkTrashMutating) $
+                if bo.bulkSelectMode
+                    then modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize
+                            { bulkSelectMode             = False
+                            , selectedDocIds             = Set.empty
+                            , activePanel                = BulkPanelNone
+                            , bulkFolderInput            = ""
+                            , bulkTagsInput              = ""
+                            , confirmBulkPermanentDelete = False
+                            }
+                        }
+                    else modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize
+                            { bulkSelectMode             = True
+                            , selectedDocIds             = Set.empty
+                            , activePanel                = BulkPanelNone
+                            , confirmBulkPermanentDelete = False
+                            , managingFolder             = Nothing
+                            , confirmingFolderTrashDel   = False
+                            }
+                        }
+        BulkActToggleDoc docId ->
+            when (bo.bulkSelectMode && not bo.isMutating) $
+                if Set.member docId bo.selectedDocIds
+                    then modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize { selectedDocIds = Set.delete docId s.bulkOrganize.selectedDocIds }
+                        }
+                    else if Set.size bo.selectedDocIds >= maxBatchDocumentIds
+                        then modify (setAutoDismissNotice org.bulkSelectLimitNotice)
+                        else modify $ \ s -> s
+                            { bulkOrganize = s.bulkOrganize { selectedDocIds = Set.insert docId s.bulkOrganize.selectedDocIds }
+                            }
+        BulkActSelectAllVisible ->
+            when (bo.bulkSelectMode && not bo.isMutating) $ do
+                let visibleIds :: [DocumentId]
+                    visibleIds = map (.id) st.documentSummaries
+
+                    additional :: [DocumentId]
+                    additional = [ did | did <- visibleIds, not (Set.member did bo.selectedDocIds) ]
+
+                    room :: Int
+                    room = max 0 (maxBatchDocumentIds - Set.size bo.selectedDocIds)
+
+                    toAdd :: [DocumentId]
+                    toAdd = take room additional
+
+                    wasCapped :: Bool
+                    wasCapped = length additional > room
+
+                    nextSet :: Set DocumentId
+                    nextSet = foldr Set.insert bo.selectedDocIds toAdd
+                modify $ \ s ->
+                    let updated :: ClientState
+                        updated = s { bulkOrganize = s.bulkOrganize { selectedDocIds = nextSet } }
+                    in  if wasCapped
+                            then setAutoDismissNotice org.bulkSelectLimitNotice updated
+                            else updated
+        BulkActClearSelection ->
+            unless bo.isMutating $
+                modify $ \ s -> s
+                    { bulkOrganize = s.bulkOrganize
+                        { selectedDocIds             = Set.empty
+                        , activePanel                = BulkPanelNone
+                        , confirmBulkPermanentDelete = False
+                        }
+                    }
+        BulkActSetPanel nextPanel ->
+            when (bo.bulkSelectMode && not bo.isMutating) $
+                modify $ \ s -> s
+                    { bulkOrganize = s.bulkOrganize
+                        { activePanel = if s.bulkOrganize.activePanel == nextPanel then BulkPanelNone else nextPanel
+                        }
+                    , lastError    = Nothing
+                    }
+        BulkActUpdateFolderInput txt ->
+            modify (\ s -> s { bulkOrganize = s.bulkOrganize { bulkFolderInput = txt } })
+        BulkActUpdateTagsInput txt ->
+            modify (\ s -> s { bulkOrganize = s.bulkOrganize { bulkTagsInput = txt } })
+        BulkActSubmitMoveFolder ->
+            unless (isBulkMutationBlocked st) $
+                case parseFolderInput bo.bulkFolderInput of
+                    Left vErr ->
+                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                    Right mFolder ->
+                        submitBatchAction env (BatchSetFolder mFolder)
+        BulkActSubmitMoveToRoot ->
+            submitBatchAction env (BatchSetFolder Nothing)
+        BulkActSubmitAddTags ->
+            unless (isBulkMutationBlocked st) $
+                case parseTagsInput bo.bulkTagsInput of
+                    Left vErr ->
+                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                    Right tagSet
+                        | null (tagSetToList tagSet) ->
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages EmptyBatchTags) })
+                        | otherwise ->
+                            submitBatchAction env (BatchAddTags tagSet)
+        BulkActSubmitRemoveTags ->
+            unless (isBulkMutationBlocked st) $
+                case parseTagsInput bo.bulkTagsInput of
+                    Left vErr ->
+                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                    Right tagSet
+                        | null (tagSetToList tagSet) ->
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages EmptyBatchTags) })
+                        | otherwise ->
+                            submitBatchAction env (BatchRemoveTags tagSet)
+        BulkActSubmitSetPinned pinned ->
+            submitBatchAction env (BatchSetPinned pinned)
+        BulkActSubmitSoftDelete ->
+            submitBatchAction env BatchSoftDelete
+        BulkActSubmitRestore ->
+            submitBatchAction env BatchRestore
+        BulkActRequestPermanentDelete ->
+            when (bo.bulkSelectMode && not bo.isMutating && not (Set.null bo.selectedDocIds) && st.filterState.status == StatusTrashed) $
+                if st.networkStatus /= NetworkOnline || isNothing (currentAuthSession st)
+                    then modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+                    else modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmBulkPermanentDelete = True }, lastError = Nothing })
+        BulkActCancelPermanentDelete ->
+            modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmBulkPermanentDelete = False } })
+        BulkActConfirmPermanentDelete -> do
+            modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmBulkPermanentDelete = False } })
+            submitBatchAction env BatchPermanentDelete
+        BulkActOpenFolderManage fp ->
+            unless bo.isMutating $
+                if st.networkStatus /= NetworkOnline || isNothing (currentAuthSession st)
+                    then modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+                    else if bo.managingFolder == Just fp
+                        then modify $ \ s -> s
+                            { bulkOrganize = s.bulkOrganize
+                                { managingFolder           = Nothing
+                                , folderRenameInput        = ""
+                                , confirmingFolderTrashDel = False
+                                }
+                            }
+                        else modify $ \ s -> s
+                            { bulkOrganize = s.bulkOrganize
+                                { managingFolder           = Just fp
+                                , folderRenameInput        = toText fp
+                                , confirmingFolderTrashDel = False
+                                }
+                            , lastError    = Nothing
+                            }
+        BulkActCloseFolderManage ->
+            modify $ \ s -> s
+                { bulkOrganize = s.bulkOrganize
+                    { managingFolder           = Nothing
+                    , folderRenameInput        = ""
+                    , confirmingFolderTrashDel = False
+                    }
+                }
+        BulkActUpdateFolderRenameInput txt ->
+            modify $ \ s -> s
+                { bulkOrganize = s.bulkOrganize
+                    { folderRenameInput        = txt
+                    , confirmingFolderTrashDel = False
+                    }
+                }
+        BulkActSubmitRenameFolder ->
+            for_ bo.managingFolder $ \ fromFp ->
+                if isBulkMutationBlocked st
+                    then pure ()
+                    else case currentAuthSession st of
+                        Just session | st.networkStatus == NetworkOnline ->
+                            case mkFolderPath bo.folderRenameInput of
+                                Left vErr ->
+                                    modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                Right toFp ->
+                                    case validateRenameFolderRequest (RenameFolderRequest fromFp toFp) of
+                                        Left vErr ->
+                                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                        Right validReq -> do
+                                            modify $ \ s -> s
+                                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False }
+                                                , lastError    = Nothing
+                                                }
+                                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq (Just (fromFp, toFp)) Nothing False <$> renameFolder api session.csrfToken validReq)
+                        _ ->
+                            modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+        BulkActSubmitDeleteFolderRoot ->
+            for_ bo.managingFolder $ \ targetFp ->
+                if isBulkMutationBlocked st
+                    then pure ()
+                    else case currentAuthSession st of
+                        Just session | st.networkStatus == NetworkOnline -> do
+                            modify $ \ s -> s
+                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False }
+                                , lastError    = Nothing
+                                }
+                            let req :: DeleteFolderRequest
+                                req = DeleteFolderRequest
+                                    { folder = targetFp
+                                    , mode   = FolderDeleteMoveToRoot
+                                    }
+                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) False <$> deleteFolder api session.csrfToken req)
+                        _ ->
+                            modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+        BulkActRequestDeleteFolderTrash ->
+            when (isJust bo.managingFolder && not bo.isMutating) $
+                modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmingFolderTrashDel = True } })
+        BulkActConfirmDeleteFolderTrash ->
+            for_ bo.managingFolder $ \ targetFp ->
+                if isBulkMutationBlocked st
+                    then pure ()
+                    else case currentAuthSession st of
+                        Just session | st.networkStatus == NetworkOnline -> do
+                            modify $ \ s -> s
+                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False }
+                                , lastError    = Nothing
+                                }
+                            let req :: DeleteFolderRequest
+                                req = DeleteFolderRequest
+                                    { folder = targetFp
+                                    , mode   = FolderDeleteTrashDocuments
+                                    }
+                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) True <$> deleteFolder api session.csrfToken req)
+                        _ ->
+                            modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+        BulkActToggleTagManager ->
+            unless bo.isMutating $
+                if bo.tagManagerOpen
+                    then modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize
+                            { tagManagerOpen      = False
+                            , managingTag         = Nothing
+                            , tagRenameInput      = ""
+                            , confirmingTagDelete = False
+                            }
+                        }
+                    else if st.networkStatus /= NetworkOnline || isNothing (currentAuthSession st)
+                        then modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+                        else modify $ \ s -> s
+                            { bulkOrganize = s.bulkOrganize
+                                { tagManagerOpen      = True
+                                , managingTag         = Nothing
+                                , tagRenameInput      = ""
+                                , confirmingTagDelete = False
+                                }
+                            , lastError    = Nothing
+                            }
+        BulkActSelectManageTag tg ->
+            unless bo.isMutating $
+                if bo.managingTag == Just tg
+                    then modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize
+                            { managingTag         = Nothing
+                            , tagRenameInput      = ""
+                            , confirmingTagDelete = False
+                            }
+                        }
+                    else modify $ \ s -> s
+                        { bulkOrganize = s.bulkOrganize
+                            { managingTag         = Just tg
+                            , tagRenameInput      = toText tg
+                            , confirmingTagDelete = False
+                            }
+                        , lastError    = Nothing
+                        }
+        BulkActCloseManageTag ->
+            modify $ \ s -> s
+                { bulkOrganize = s.bulkOrganize
+                    { managingTag         = Nothing
+                    , tagRenameInput      = ""
+                    , confirmingTagDelete = False
+                    }
+                }
+        BulkActUpdateTagRenameInput txt ->
+            modify $ \ s -> s
+                { bulkOrganize = s.bulkOrganize
+                    { tagRenameInput      = txt
+                    , confirmingTagDelete = False
+                    }
+                }
+        BulkActSubmitRenameTag ->
+            for_ bo.managingTag $ \ fromTag ->
+                if isBulkMutationBlocked st
+                    then pure ()
+                    else case currentAuthSession st of
+                        Just session | st.networkStatus == NetworkOnline ->
+                            case mkTag bo.tagRenameInput of
+                                Left vErr ->
+                                    modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                Right toTag ->
+                                    case validateRenameTagRequest (RenameTagRequest fromTag toTag) of
+                                        Left vErr ->
+                                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                        Right validReq -> do
+                                            modify $ \ s -> s
+                                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingTagDelete = False }
+                                                , lastError    = Nothing
+                                                }
+                                            withAuthedApi env (\ api -> TagMutationFinished st.authSessionSeq fromTag (Just toTag) <$> renameTag api session.csrfToken validReq)
+                        _ ->
+                            modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+        BulkActRequestDeleteTag ->
+            when (isJust bo.managingTag && not bo.isMutating) $
+                modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmingTagDelete = True } })
+        BulkActConfirmDeleteTag ->
+            for_ bo.managingTag $ \ targetTag ->
+                if isBulkMutationBlocked st
+                    then pure ()
+                    else case currentAuthSession st of
+                        Just session | st.networkStatus == NetworkOnline -> do
+                            modify $ \ s -> s
+                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingTagDelete = False }
+                                , lastError    = Nothing
+                                }
+                            withAuthedApi env (\ api -> TagMutationFinished st.authSessionSeq targetTag Nothing <$> deleteTag api session.csrfToken targetTag)
+                        _ ->
+                            modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
+
+-- | 'BulkActionFinished' アクションを処理する: @POST /api/documents/batch@ の完了結果 (M66)
+handleBulkActionFinished ::
+       ClientEnv
+    -> Int
+    -> DocumentBatchAction
+    -> Either ApiClientError DocumentBatchResponse
+    -> Effect () () ClientState ClientAction
+handleBulkActionFinished env seqNo batchAct eResp =
+    guardAuthResponse env seqNo eResp $
+        case eResp of
+            Left apiErr ->
+                modify $ \ s -> s
+                    { bulkOrganize = s.bulkOrganize { isMutating = False, confirmBulkPermanentDelete = False }
+                    , lastError    = Just (formatApiClientError env.messages apiErr)
+                    }
+            Right resp -> do
+                case batchAct of
+                    BatchSoftDelete ->
+                        cleanupSoftDeletedDocs env resp.affectedIds
+                    BatchRestore ->
+                        cleanupRestoredDocs env resp.affectedIds
+                    BatchPermanentDelete ->
+                        cleanupPermanentlyDeletedDocs env resp.affectedIds
+                    _ ->
+                        invalidateMetadataCachesForDocs env (Set.fromList resp.affectedIds)
+                let org :: OrganizeUiMessages
+                    org = env.messages.organizeUi
+
+                    actionSuffix :: Text
+                    actionSuffix = case batchAct of
+                        BatchSetFolder{}     -> org.noticeBulkMovedSuffix
+                        BatchAddTags{}       -> org.noticeBulkTagsAddedSuffix
+                        BatchRemoveTags{}    -> org.noticeBulkTagsRemovedSuffix
+                        BatchSetPinned True  -> org.noticeBulkPinnedSuffix
+                        BatchSetPinned False -> org.noticeBulkUnpinnedSuffix
+                        BatchSoftDelete      -> org.noticeBulkSoftDeletedSuffix
+                        BatchRestore         -> org.noticeBulkRestoredSuffix
+                        BatchPermanentDelete -> org.noticeBulkPermanentDelSuffix
+
+                    noticeText :: Text
+                    noticeText
+                        | resp.affectedCount == 0 = org.noticeBulkNoEligible
+                        | otherwise               = Txt.pack (show resp.affectedCount) <> actionSuffix
+                modify $ \ s -> setAutoDismissNotice noticeText s
+                    { bulkOrganize = s.bulkOrganize
+                        { isMutating                 = False
+                        , selectedDocIds             = Set.empty
+                        , activePanel                = BulkPanelNone
+                        , bulkFolderInput            = ""
+                        , bulkTagsInput              = ""
+                        , confirmBulkPermanentDelete = False
+                        }
+                    , lastError    = Nothing
+                    }
+                reloadDocumentsForCurrentFilter env
+                reloadTagsAndFolders env
+
+-- | 'FolderMutationFinished' アクションを処理する: フォルダリネーム／削除 API の完了結果 (M66)
+handleFolderMutationFinished ::
+       ClientEnv
+    -> Int
+    -> Maybe (FolderPath, FolderPath)
+    -> Maybe FolderPath
+    -> Bool
+    -> Either ApiClientError FolderMutationResponse
+    -> Effect () () ClientState ClientAction
+handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
+    guardAuthResponse env seqNo eResp $
+        case eResp of
+            Left apiErr ->
+                modify $ \ s -> s
+                    { bulkOrganize = s.bulkOrganize { isMutating = False, confirmingFolderTrashDel = False }
+                    , lastError    = Just (formatApiClientError env.messages apiErr)
+                    }
+            Right resp -> do
+                stBefore <- get
+                let org :: OrganizeUiMessages
+                    org = env.messages.organizeUi
+
+                    matchesTargetFolder :: Maybe FolderPath -> Bool
+                    matchesTargetFolder mFp = case (mRename, mDelete, mFp) of
+                        (Just (fromFp, _), _, Just fp) -> isFolderPrefixOf fromFp fp
+                        (_, Just delFp, Just fp)       -> isFolderPrefixOf delFp fp
+                        _                              -> False
+
+                    affectedCachedIds :: [DocumentId]
+                    affectedCachedIds =
+                        [ did
+                        | (did, cs) <- Map.toList stBefore.cachedDocSummaries
+                        , not (Map.member did stBefore.pendingSaves)
+                        , not isTrashDelete || isNothing cs.summary.deletedAt
+                        , matchesTargetFolder cs.summary.folder
+                        ]
+
+                    affectedVisibleTrashIds :: [DocumentId]
+                    affectedVisibleTrashIds =
+                        [ sm.id
+                        | isTrashDelete
+                        , sm <- stBefore.documentSummaries
+                        , not (isLocalDocumentId sm.id)
+                        , isNothing sm.deletedAt
+                        , matchesTargetFolder sm.folder
+                        ]
+
+                    selectedMatched :: Bool
+                    selectedMatched = case stBefore.selectedDocument of
+                        Just doc -> not (isLocalDocumentId doc.id) && (not isTrashDelete || not (isTrashed doc)) && matchesTargetFolder doc.folder
+                        Nothing  -> False
+
+                    selectedMatchedSet :: Set DocumentId
+                    selectedMatchedSet = case stBefore.selectedDocument of
+                        Just doc | selectedMatched -> Set.singleton doc.id
+                        _                          -> Set.empty
+
+                    affectedAllSet :: Set DocumentId
+                    affectedAllSet = Set.unions
+                        [ Set.fromList affectedCachedIds
+                        , Set.fromList affectedVisibleTrashIds
+                        , selectedMatchedSet
+                        ]
+                if isTrashDelete
+                    then cleanupSoftDeletedDocs env (Set.toList affectedAllSet)
+                    else invalidateMetadataCachesForDocs env affectedAllSet
+                let noticeText :: Text
+                    noticeText = case (mRename, isTrashDelete) of
+                        (Just _, _) -> Txt.pack (show resp.affectedCount) <> org.noticeFolderRenamedSuffix
+                        (_, True)   -> Txt.pack (show resp.affectedCount) <> org.noticeFolderDeletedTrashSuffix
+                        (_, False)  -> Txt.pack (show resp.affectedCount) <> org.noticeFolderDeletedRootSuffix
+                modify $ \ s ->
+                    let nextFolderSel :: FolderSelection
+                        nextFolderSel = case (mRename, mDelete, s.filterState.folderSelection) of
+                            (Just (fromFp, toFp), _, FolderSelectPath curFp) ->
+                                FolderSelectPath (remapFolderPath fromFp toFp curFp)
+                            (_, Just delFp, FolderSelectPath curFp)
+                                | isFolderPrefixOf delFp curFp -> FolderSelectAll
+                            (_, _, curSel) -> curSel
+
+                        nextCollapsed :: Set FolderPath
+                        nextCollapsed = case (mRename, mDelete) of
+                            (Just (fromFp, toFp), _) -> Set.map (remapFolderPath fromFp toFp) s.collapsedFolders
+                            (_, Just delFp)          -> Set.filter (not . isFolderPrefixOf delFp) s.collapsedFolders
+                            _                        -> s.collapsedFolders
+                    in  setAutoDismissNotice noticeText s
+                            { filterState      = s.filterState { folderSelection = nextFolderSel }
+                            , collapsedFolders = nextCollapsed
+                            , bulkOrganize     = s.bulkOrganize
+                                { isMutating               = False
+                                , managingFolder           = Nothing
+                                , folderRenameInput        = ""
+                                , confirmingFolderTrashDel = False
+                                }
+                            , lastError        = Nothing
+                            }
+                reloadDocumentsForCurrentFilter env
+                reloadTagsAndFolders env
+
+-- | 'TagMutationFinished' アクションを処理する: タグリネーム／削除 API の完了結果 (M66)
+handleTagMutationFinished ::
+       ClientEnv
+    -> Int
+    -> Tag
+    -> Maybe Tag
+    -> Either ApiClientError TagMutationResponse
+    -> Effect () () ClientState ClientAction
+handleTagMutationFinished env seqNo fromTag mToTag eResp =
+    guardAuthResponse env seqNo eResp $
+        case eResp of
+            Left apiErr ->
+                modify $ \ s -> s
+                    { bulkOrganize = s.bulkOrganize { isMutating = False, confirmingTagDelete = False }
+                    , lastError    = Just (formatApiClientError env.messages apiErr)
+                    }
+            Right resp -> do
+                stBefore <- get
+                let org :: OrganizeUiMessages
+                    org = env.messages.organizeUi
+
+                    hasFromTag :: [Tag] -> Bool
+                    hasFromTag = elem fromTag
+
+                    affectedCachedIds :: [DocumentId]
+                    affectedCachedIds =
+                        [ did
+                        | (did, cs) <- Map.toList stBefore.cachedDocSummaries
+                        , not (Map.member did stBefore.pendingSaves)
+                        , hasFromTag (tagSetToList cs.summary.tags)
+                        ]
+
+                    selectedMatched :: Bool
+                    selectedMatched = case stBefore.selectedDocument of
+                        Just doc -> not (isLocalDocumentId doc.id) && hasFromTag (tagSetToList doc.tags)
+                        Nothing  -> False
+
+                    affectedAllSet :: Set DocumentId
+                    affectedAllSet = Set.union (Set.fromList affectedCachedIds) $ case stBefore.selectedDocument of
+                        Just doc | selectedMatched -> Set.singleton doc.id
+                        _                          -> Set.empty
+                invalidateMetadataCachesForDocs env affectedAllSet
+                let noticeText :: Text
+                    noticeText = case mToTag of
+                        Just _  -> Txt.pack (show resp.affectedCount) <> org.noticeTagRenamedSuffix
+                        Nothing -> Txt.pack (show resp.affectedCount) <> org.noticeTagDeletedSuffix
+                modify $ \ s ->
+                    let nextSelectedTags :: [Tag]
+                        nextSelectedTags = case mToTag of
+                            Just toTag -> dedupPreserveOrder (map (\ t -> if t == fromTag then toTag else t) s.filterState.selectedTags)
+                            Nothing    -> filter (/= fromTag) s.filterState.selectedTags
+                    in  setAutoDismissNotice noticeText s
+                            { filterState  = s.filterState { selectedTags = nextSelectedTags }
+                            , bulkOrganize = s.bulkOrganize
+                                { isMutating          = False
+                                , managingTag         = Nothing
+                                , tagRenameInput      = ""
+                                , confirmingTagDelete = False
+                                }
+                            , lastError    = Nothing
+                            }
+                reloadDocumentsForCurrentFilter env
+                reloadTagsAndFolders env
+
+isBulkMutationBlocked :: ClientState -> Bool
+isBulkMutationBlocked st =
+    st.bulkOrganize.isMutating
+        || st.isBulkTrashMutating
+        || isJust st.savingDocument
+        || isJust st.mutatingDocumentId
+        || isJust st.restoringRevisionDoc
+
+submitBatchAction :: ClientEnv -> DocumentBatchAction -> Effect () () ClientState ClientAction
+submitBatchAction env batchAct = do
+    st <- get
+    unless (isBulkMutationBlocked st) $
+        case currentAuthSession st of
+            Just session | st.networkStatus == NetworkOnline ->
+                let rawReq :: DocumentBatchRequest
+                    rawReq = DocumentBatchRequest
+                        { documentIds = Set.toList st.bulkOrganize.selectedDocIds
+                        , action      = batchAct
+                        }
+                in  case validateDocumentBatchRequest rawReq of
+                        Left vErr ->
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                        Right validReq -> do
+                            modify $ \ s -> s
+                                { bulkOrganize = s.bulkOrganize { isMutating = True, confirmBulkPermanentDelete = False }
+                                , lastError    = Nothing
+                                }
+                            withAuthedApi env (\ api -> BulkActionFinished st.authSessionSeq batchAct <$> batchMutateDocuments api session.csrfToken validReq)
+            _ ->
+                modify (\ s -> s { lastError = Just env.messages.organizeUi.errBulkRequiresOnline })
+
+cleanupPermanentlyDeletedDocs :: ClientEnv -> [DocumentId] -> Effect () () ClientState ClientAction
+cleanupPermanentlyDeletedDocs _   []          = pure ()
+cleanupPermanentlyDeletedDocs env affectedIds = do
+    st <- get
+    let idSet :: Set DocumentId
+        idSet = Set.fromList affectedIds
+
+        clearSelected :: Bool
+        clearSelected = maybe False (\ doc -> Set.member doc.id idSet) st.selectedDocument
+
+        touchedGoalsOrMru :: Bool
+        touchedGoalsOrMru =
+            any (`Map.member` st.writingGoals) affectedIds
+                || any (`Set.member` idSet) st.recentDocIds
+    modify $ \ s ->
+        let base :: ClientState
+            base = if clearSelected then clearSelectedDocumentState s else s
+
+            dropIds :: Map DocumentId a -> Map DocumentId a
+            dropIds m = foldr Map.delete m affectedIds
+
+            dropSetIds :: Set DocumentId -> Set DocumentId
+            dropSetIds xs = Set.difference xs idSet
+
+            nextConfirmDel :: Maybe DocumentId
+            nextConfirmDel = case base.confirmPermanentDelete of
+                Just did | Set.member did idSet -> Nothing
+                other                           -> other
+
+            nextConfirmSoft :: Maybe DocumentId
+            nextConfirmSoft = case base.confirmSoftDelete of
+                Just did | Set.member did idSet -> Nothing
+                other                           -> other
+
+            nextBulkSelected :: Set DocumentId
+            nextBulkSelected = dropSetIds base.bulkOrganize.selectedDocIds
+        in  base
+                { confirmPermanentDelete   = nextConfirmDel
+                , confirmSoftDelete        = nextConfirmSoft
+                , bulkOrganize             = base.bulkOrganize
+                    { selectedDocIds             = nextBulkSelected
+                    , confirmBulkPermanentDelete = base.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                    }
+                , cachedDocuments          = dropIds base.cachedDocuments
+                , cachedDocSummaries       = dropIds base.cachedDocSummaries
+                , storedDrafts             = dropIds base.storedDrafts
+                , orphanedDrafts           = dropIds base.orphanedDrafts
+                , pendingSaves             = dropIds base.pendingSaves
+                , syncSkippedDocIds        = dropSetIds base.syncSkippedDocIds
+                , failedOfflineWriteDocIds = dropSetIds base.failedOfflineWriteDocIds
+                , pendingSaveRollbacks     = dropIds base.pendingSaveRollbacks
+                , syncConflicts            = dropIds base.syncConflicts
+                , conflictWriteRollbacks   = dropIds base.conflictWriteRollbacks
+                , cursorPositions          = dropIds base.cursorPositions
+                , dirtyCursorDocIds        = dropSetIds base.dirtyCursorDocIds
+                , cursorTouchedInSession   = dropSetIds base.cursorTouchedInSession
+                , cursorNeedsStamp         = dropSetIds base.cursorNeedsStamp
+                , docViewModes             = dropIds base.docViewModes
+                , viewModeTouchedDocIds    = dropSetIds base.viewModeTouchedDocIds
+                , writingGoals             = dropIds base.writingGoals
+                , recentDocIds             = foldr removeMruItem base.recentDocIds affectedIds
+                , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickSwitcherDocs
+                }
+    when touchedGoalsOrMru $ do
+        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+        persistCurrentUserPrefs env
+    for_ (currentUserId st) $ \ uid ->
+        for_ affectedIds $ \ did -> do
+            io_ (env.offlineStore.deleteCachedDocument uid did)
+            io_ (env.offlineStore.deletePendingSave uid did)
+            io_ (env.offlineStore.deleteSyncConflict uid did)
+            io_ (env.draftStorage.deleteStoredDraft uid did)
+            io_ (env.offlineStore.deleteCursorPosition uid did)
+            io_ (env.offlineStore.deleteDocViewMode uid did)
+            io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
+    when clearSelected $ do
+        resetEditorForDocumentLeave env
+        syncBrowserUrl env HistoryReplace RouteHome
+
+cleanupSoftDeletedDocs :: ClientEnv -> [DocumentId] -> Effect () () ClientState ClientAction
+cleanupSoftDeletedDocs _   []          = pure ()
+cleanupSoftDeletedDocs env affectedIds = do
+    st <- get
+    let idSet :: Set DocumentId
+        idSet = Set.fromList affectedIds
+
+        clearSelected :: Bool
+        clearSelected = maybe False (\ doc -> Set.member doc.id idSet) st.selectedDocument
+
+        touchedMru :: Bool
+        touchedMru = any (`Set.member` idSet) st.recentDocIds
+    modify $ \ s ->
+        let base :: ClientState
+            base = if clearSelected then clearSelectedDocumentState s else s
+
+            dropIds :: Map DocumentId a -> Map DocumentId a
+            dropIds m = foldr Map.delete m affectedIds
+
+            dropSetIds :: Set DocumentId -> Set DocumentId
+            dropSetIds xs = Set.difference xs idSet
+
+            nextConfirmSoft :: Maybe DocumentId
+            nextConfirmSoft = case base.confirmSoftDelete of
+                Just did | Set.member did idSet -> Nothing
+                other                           -> other
+
+            nextBulkSelected :: Set DocumentId
+            nextBulkSelected = dropSetIds base.bulkOrganize.selectedDocIds
+        in  base
+                { confirmSoftDelete        = nextConfirmSoft
+                , bulkOrganize             = base.bulkOrganize
+                    { selectedDocIds             = nextBulkSelected
+                    , confirmBulkPermanentDelete = base.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                    }
+                , cachedDocuments          = dropIds base.cachedDocuments
+                , cachedDocSummaries       = dropIds base.cachedDocSummaries
+                , storedDrafts             = dropIds base.storedDrafts
+                , pendingSaves             = dropIds base.pendingSaves
+                , syncSkippedDocIds        = dropSetIds base.syncSkippedDocIds
+                , failedOfflineWriteDocIds = dropSetIds base.failedOfflineWriteDocIds
+                , pendingSaveRollbacks     = dropIds base.pendingSaveRollbacks
+                , syncConflicts            = dropIds base.syncConflicts
+                , conflictWriteRollbacks   = dropIds base.conflictWriteRollbacks
+                , recentDocIds             = foldr removeMruItem base.recentDocIds affectedIds
+                , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickSwitcherDocs
+                }
+    when touchedMru $ do
+        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+        persistCurrentUserPrefs env
+    for_ (currentUserId st) $ \ uid ->
+        for_ affectedIds $ \ did -> do
+            io_ (env.offlineStore.deleteCachedDocument uid did)
+            io_ (env.offlineStore.deletePendingSave uid did)
+            io_ (env.offlineStore.deleteSyncConflict uid did)
+            io_ (env.draftStorage.deleteStoredDraft uid did)
+            io_ $ do
+                now <- env.getCurrentUtcTime
+                env.offlineStore.broadcastTabEvent (TabDocDeleted uid did (TabSoftDelete (Just now)))
+    when clearSelected $ do
+        resetEditorForDocumentLeave env
+        syncBrowserUrl env HistoryReplace RouteHome
+
+cleanupRestoredDocs :: ClientEnv -> [DocumentId] -> Effect () () ClientState ClientAction
+cleanupRestoredDocs _   []          = pure ()
+cleanupRestoredDocs env affectedIds = do
+    st <- get
+    let idSet :: Set DocumentId
+        idSet = Set.fromList affectedIds
+
+        clearSelected :: Bool
+        clearSelected = maybe False (\ doc -> Set.member doc.id idSet) st.selectedDocument
+    modify $ \ s ->
+        let base :: ClientState
+            base = if clearSelected then clearSelectedDocumentState s else s
+
+            dropIds :: Map DocumentId a -> Map DocumentId a
+            dropIds m = foldr Map.delete m affectedIds
+
+            nextBulkSelected :: Set DocumentId
+            nextBulkSelected = Set.difference base.bulkOrganize.selectedDocIds idSet
+        in  base
+                { bulkOrganize       = base.bulkOrganize
+                    { selectedDocIds             = nextBulkSelected
+                    , confirmBulkPermanentDelete = base.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
+                    }
+                , cachedDocuments    = dropIds base.cachedDocuments
+                , cachedDocSummaries = dropIds base.cachedDocSummaries
+                }
+    for_ (currentUserId st) $ \ uid ->
+        for_ affectedIds $ \ did -> do
+            io_ (env.offlineStore.deleteCachedDocument uid did)
+            io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))
+    when clearSelected $ do
+        resetEditorForDocumentLeave env
+        syncBrowserUrl env HistoryReplace RouteHome
+
+invalidateMetadataCachesForDocs :: ClientEnv -> Set DocumentId -> Effect () () ClientState ClientAction
+invalidateMetadataCachesForDocs env affectedSet = do
+    st <- get
+    let evictIds :: [DocumentId]
+        evictIds = [ did | did <- Set.toList affectedSet, not (Map.member did st.pendingSaves) ]
+
+        selectedAffected :: Bool
+        selectedAffected = maybe False (\ doc -> Set.member doc.id affectedSet) st.selectedDocument
+    unless (null evictIds) $ do
+        modify $ \ s ->
+            let dropIds :: Map DocumentId a -> Map DocumentId a
+                dropIds m = foldr Map.delete m evictIds
+            in  s
+                    { cachedDocuments    = dropIds s.cachedDocuments
+                    , cachedDocSummaries = dropIds s.cachedDocSummaries
+                    }
+        for_ (currentUserId st) $ \ uid ->
+            for_ evictIds $ \ did -> do
+                io_ (env.offlineStore.deleteCachedDocument uid did)
+                io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))
+    when selectedAffected (refreshSelectedDocumentIfClean env)
+
+remapFolderPath :: FolderPath -> FolderPath -> FolderPath -> FolderPath
+remapFolderPath fromFp toFp fp
+    | fp == fromFp = toFp
+    | Txt.isPrefixOf prefix (toText fp) =
+        let suffix :: Text
+            suffix = Txt.drop (Txt.length (toText fromFp)) (toText fp)
+        in  fromRight fp (mkFolderPath (toText toFp <> suffix))
+    | otherwise = fp
+  where
+    prefix :: Text
+    prefix = toText fromFp <> "/"
+
+dedupPreserveOrder :: Ord a => [a] -> [a]
+dedupPreserveOrder = go Set.empty
+  where
+    go :: Ord a => Set a -> [a] -> [a]
+    go _    []       = []
+    go seen (x : xs)
+        | Set.member x seen = go seen xs
+        | otherwise         = x : go (Set.insert x seen) xs
 
 collectAllFilteredDocumentIds ::
        ApiClient

@@ -45,11 +45,29 @@ module TamaTsuzura.Common.Api
     , UpdateDocumentPinRequest(..)
     , DocumentListResponse(..)
     , mkDocumentListResponse
+    , TagCountEntry(..)
     , TagListResponse(..)
+    , emptyTagListResponse
+    , mkSimpleTagListResponse
     , FolderCountEntry(..)
     , FolderListResponse(..)
     , emptyFolderListResponse
     , mkSimpleFolderListResponse
+      -- * 文書一括操作・フォルダ／タグ管理 DTO (M66)
+    , DocumentBatchAction(..)
+    , DocumentBatchRequest(..)
+    , validateDocumentBatchRequest
+    , DocumentBatchResponse(..)
+    , RenameFolderRequest(..)
+    , validateRenameFolderRequest
+    , isDescendantFolderPath
+    , FolderDeleteMode(..)
+    , parseFolderDeleteMode
+    , DeleteFolderRequest(..)
+    , FolderMutationResponse(..)
+    , RenameTagRequest(..)
+    , validateRenameTagRequest
+    , TagMutationResponse(..)
       -- * 共通エラーレスポンス
     , ApiErrorCode(..)
     , parseApiErrorCode
@@ -67,6 +85,8 @@ import qualified Data.Char                     as Char
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (isJust, isNothing)
+import           Data.Set                      (Set)
+import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
@@ -95,6 +115,7 @@ import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , defaultListLimit
+    , maxBatchDocumentIds
     , maxListLimit
     , maxSearchQueryLength
     , minListLimit
@@ -686,11 +707,53 @@ instance FromJSON DocumentListResponse where
             Left err  -> fail ("Invalid document_id in search_matches: " <> Txt.unpack (toText err))
             Right did -> pure (did, info)
 
+-- | タグごとの所属文書件数エントリ (M66)。
+data TagCountEntry = TagCountEntry
+    { tag   :: !Tag
+      -- ^ 正規化済みタグ名
+    , count :: !Int
+      -- ^ 対象ステータスで当該タグが付与されている文書件数 (0 以上、サーバ応答では 1 以上)
+    } deriving (Eq, Show)
+
+instance ToJSON TagCountEntry where
+    toJSON entry = Aeson.object
+        [ "tag"   Aeson..= entry.tag
+        , "count" Aeson..= entry.count
+        ]
+
+instance FromJSON TagCountEntry where
+    parseJSON = Aeson.withObject "TagCountEntry" $ \ obj -> do
+        tg  <- obj Aeson..: "tag"
+        cnt <- obj Aeson..: "count"
+        if cnt < 0
+            then fail "tag count must be non-negative"
+            else pure TagCountEntry
+                { tag   = tg
+                , count = cnt
+                }
+
 -- | タグ一覧 API (@GET /api/tags@) のレスポンス DTO。
-newtype TagListResponse = TagListResponse
-    { tags :: [Tag]
-      -- ^ 稼働中文書で使用されている重複なし・昇順ソート済みタグ一覧
+-- 既存クライアント互換の @tags@ 配列を維持しつつ、タグ管理 UI 向けの文書件数配列 (@tag_counts@) を併載する。
+data TagListResponse = TagListResponse
+    { tags      :: ![Tag]
+      -- ^ 対象ステータスで使用されている重複なし・昇順ソート済みタグ一覧
+    , tagCounts :: ![TagCountEntry]
+      -- ^ 各タグの所属文書件数一覧 (昇順)
     } deriving (Eq)
+
+-- | タグおよび件数がすべて空の 'TagListResponse'。
+emptyTagListResponse :: TagListResponse
+emptyTagListResponse = TagListResponse
+    { tags      = []
+    , tagCounts = []
+    }
+
+-- | タグ一覧のみから件数未指定の 'TagListResponse' を構築する (主にテスト・互換用途)。
+mkSimpleTagListResponse :: [Tag] -> TagListResponse
+mkSimpleTagListResponse ts = TagListResponse
+    { tags      = ts
+    , tagCounts = []
+    }
 
 instance ToText TagListResponse where
     toText res = Txt.intercalate ", " (map toText res.tags)
@@ -700,12 +763,15 @@ instance Show TagListResponse where
 
 instance ToJSON TagListResponse where
     toJSON res = Aeson.object
-        [ "tags" Aeson..= res.tags
+        [ "tags"       Aeson..= res.tags
+        , "tag_counts" Aeson..= res.tagCounts
         ]
 
 instance FromJSON TagListResponse where
     parseJSON = Aeson.withObject "TagListResponse" $ \ obj ->
-        TagListResponse <$> obj Aeson..: "tags"
+        TagListResponse
+            <$> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "tag_counts" Aeson..!= []
 
 -- | フォルダごとの直接所属文書件数エントリ。
 -- 親フォルダ配下の合算件数はクライアント側のフォルダ階層ツリー構築時に集計する。
@@ -793,6 +859,291 @@ instance FromJSON FolderListResponse where
                 , rootCount    = rCnt
                 , totalCount   = tCnt
                 }
+
+-- | 文書一括操作 API (@POST /api/documents/batch@) で実行するアクション種別 (M66)。
+data DocumentBatchAction
+    = BatchSetFolder !(Maybe FolderPath)
+      -- ^ 稼働中文書を指定フォルダへ移動 (@Nothing@ でルート未分類へ移動)
+    | BatchAddTags !TagSet
+      -- ^ 稼働中文書へ指定タグ群を追加 (既存タグと和集合、上限 'maxTagsPerDocument' 超過時は原子的拒否)
+    | BatchRemoveTags !TagSet
+      -- ^ 稼働中文書から指定タグ群を削除
+    | BatchSetPinned !Bool
+      -- ^ 稼働中文書のピン留め状態を一括設定
+    | BatchSoftDelete
+      -- ^ 稼働中文書を一括でゴミ箱へ移動 (ピン留めも自動解除)
+    | BatchRestore
+      -- ^ ゴミ箱内文書を一括で稼働状態へ復元
+    | BatchPermanentDelete
+      -- ^ ゴミ箱内文書を一括で完全削除 (稼働中文書は誤削除防止のためスキップ)
+    deriving (Eq, Show)
+
+-- | 文書一括操作 API (@POST /api/documents/batch@) のリクエスト DTO (M66)。
+data DocumentBatchRequest = DocumentBatchRequest
+    { documentIds :: ![DocumentId]
+      -- ^ 操作対象の文書 ID 一覧 (1〜'maxBatchDocumentIds' 件、検証時に順序維持で重複除去)
+    , action      :: !DocumentBatchAction
+      -- ^ 実行する一括操作
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentBatchRequest where
+    toJSON req = Aeson.object $
+        ("document_ids" Aeson..= req.documentIds) : actionPairs
+      where
+        actionPairs :: [Pair]
+        actionPairs = case req.action of
+            BatchSetFolder mFolder ->
+                [ "action" Aeson..= ("set_folder" :: Text)
+                , "folder" Aeson..= mFolder
+                ]
+            BatchAddTags ts ->
+                [ "action" Aeson..= ("add_tags" :: Text)
+                , "tags"   Aeson..= ts
+                ]
+            BatchRemoveTags ts ->
+                [ "action" Aeson..= ("remove_tags" :: Text)
+                , "tags"   Aeson..= ts
+                ]
+            BatchSetPinned pinned ->
+                [ "action"    Aeson..= ("set_pinned" :: Text)
+                , "is_pinned" Aeson..= pinned
+                ]
+            BatchSoftDelete ->
+                [ "action" Aeson..= ("soft_delete" :: Text) ]
+            BatchRestore ->
+                [ "action" Aeson..= ("restore" :: Text) ]
+            BatchPermanentDelete ->
+                [ "action" Aeson..= ("permanent_delete" :: Text) ]
+
+instance FromJSON DocumentBatchRequest where
+    parseJSON = Aeson.withObject "DocumentBatchRequest" $ \ obj -> do
+        ids <- obj Aeson..: "document_ids"
+        actName <- obj Aeson..: "action" :: AesonTypes.Parser Text
+        act <- case actName of
+            "set_folder" -> do
+                mFolder <- obj Aeson..:? "folder" Aeson..!= Nothing
+                pure (BatchSetFolder mFolder)
+            "add_tags" ->
+                BatchAddTags <$> obj Aeson..: "tags"
+            "remove_tags" ->
+                BatchRemoveTags <$> obj Aeson..: "tags"
+            "set_pinned" ->
+                BatchSetPinned <$> obj Aeson..: "is_pinned"
+            "soft_delete" ->
+                pure BatchSoftDelete
+            "restore" ->
+                pure BatchRestore
+            "permanent_delete" ->
+                pure BatchPermanentDelete
+            other ->
+                fail ("Invalid batch action: " <> Txt.unpack other)
+        pure DocumentBatchRequest
+            { documentIds = ids
+            , action      = act
+            }
+
+-- | 'DocumentBatchRequest' の件数上限・重複除去・タグ非空制約を検証・正規化する。
+validateDocumentBatchRequest :: DocumentBatchRequest -> Either ValidationError DocumentBatchRequest
+validateDocumentBatchRequest req
+    | rawCount == 0 =
+        Left EmptyBatchDocuments
+    | rawCount > maxBatchDocumentIds =
+        Left (TooManyBatchDocuments rawCount maxBatchDocumentIds)
+    | otherwise = do
+        case req.action of
+            BatchAddTags ts    | tagSetSize ts == 0 -> Left EmptyBatchTags
+            BatchRemoveTags ts | tagSetSize ts == 0 -> Left EmptyBatchTags
+            _                                       -> Right ()
+        Right DocumentBatchRequest
+            { documentIds = dedupPreservingOrder Set.empty req.documentIds
+            , action      = req.action
+            }
+  where
+    rawCount :: Int
+    rawCount = length req.documentIds
+
+    dedupPreservingOrder :: Set DocumentId -> [DocumentId] -> [DocumentId]
+    dedupPreservingOrder _ [] = []
+    dedupPreservingOrder seen (d : rest)
+        | Set.member d seen = dedupPreservingOrder seen rest
+        | otherwise         = d : dedupPreservingOrder (Set.insert d seen) rest
+
+-- | 文書一括操作 API (@POST /api/documents/batch@) のレスポンス DTO (M66)。
+data DocumentBatchResponse = DocumentBatchResponse
+    { affectedCount :: !Int
+      -- ^ 実際に更新・削除された文書件数
+    , affectedIds   :: ![DocumentId]
+      -- ^ 実際に更新・削除された文書 ID 一覧
+    , skippedIds    :: ![DocumentId]
+      -- ^ 未存在・他ユーザー所有・対象外ステータスによりスキップされた文書 ID 一覧
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentBatchResponse where
+    toJSON res = Aeson.object
+        [ "affected_count" Aeson..= res.affectedCount
+        , "affected_ids"   Aeson..= res.affectedIds
+        , "skipped_ids"    Aeson..= res.skippedIds
+        ]
+
+instance FromJSON DocumentBatchResponse where
+    parseJSON = Aeson.withObject "DocumentBatchResponse" $ \ obj -> do
+        cnt <- obj Aeson..: "affected_count"
+        aff <- obj Aeson..: "affected_ids"
+        skp <- obj Aeson..: "skipped_ids"
+        if cnt < 0
+            then fail "affected_count must be non-negative"
+            else pure DocumentBatchResponse
+                { affectedCount = cnt
+                , affectedIds   = aff
+                , skippedIds    = skp
+                }
+
+-- | フォルダ一括リネーム API (@POST /api/folders/rename@) のリクエスト DTO (M66)。
+data RenameFolderRequest = RenameFolderRequest
+    { fromFolder :: !FolderPath
+      -- ^ リネーム元のフォルダパス (配下の子孫フォルダも一括で付け替える)
+    , toFolder   :: !FolderPath
+      -- ^ リネーム先のフォルダパス (既存フォルダ指定時は統合)
+    } deriving (Eq, Show)
+
+instance ToJSON RenameFolderRequest where
+    toJSON req = Aeson.object
+        [ "from_folder" Aeson..= req.fromFolder
+        , "to_folder"   Aeson..= req.toFolder
+        ]
+
+instance FromJSON RenameFolderRequest where
+    parseJSON = Aeson.withObject "RenameFolderRequest" $ \ obj ->
+        RenameFolderRequest
+            <$> obj Aeson..: "from_folder"
+            <*> obj Aeson..: "to_folder"
+
+-- | @child@ が @parent@ の真の子孫フォルダパス (@parent/...@) であるか判定する。
+isDescendantFolderPath :: FolderPath -> FolderPath -> Bool
+isDescendantFolderPath parent child =
+    (toText parent <> "/") `Txt.isPrefixOf` toText child
+
+-- | 'RenameFolderRequest' が同一パスや自身の配下への移動でないことを検証する。
+validateRenameFolderRequest :: RenameFolderRequest -> Either ValidationError RenameFolderRequest
+validateRenameFolderRequest req
+    | req.fromFolder == req.toFolder =
+        Left (FolderRenameSamePath (toText req.fromFolder))
+    | isDescendantFolderPath req.fromFolder req.toFolder =
+        Left (FolderRenameIntoDescendant (toText req.fromFolder) (toText req.toFolder))
+    | otherwise =
+        Right req
+
+-- | フォルダ削除 API (@POST /api/folders/delete@) の配下文書処理方式 (M66)。
+data FolderDeleteMode
+    = FolderDeleteMoveToRoot
+      -- ^ 配下文書のフォルダ設定を解除 (@folder = NULL@) してルート未分類へ退避
+    | FolderDeleteTrashDocuments
+      -- ^ 配下の稼働中文書をすべてゴミ箱へ移動 (ピン留めも自動解除)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText FolderDeleteMode where
+    toText FolderDeleteMoveToRoot     = "move_to_root"
+    toText FolderDeleteTrashDocuments = "trash_documents"
+
+instance Show FolderDeleteMode where
+    show = Txt.unpack . toText
+
+instance ToJSON FolderDeleteMode where
+    toJSON = toJSON . toText
+
+instance FromJSON FolderDeleteMode where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack) pure (parseFolderDeleteMode raw)
+
+-- | 文字列から 'FolderDeleteMode' を解釈する。
+parseFolderDeleteMode :: Text -> Either Text FolderDeleteMode
+parseFolderDeleteMode "move_to_root"    = Right FolderDeleteMoveToRoot
+parseFolderDeleteMode "trash_documents" = Right FolderDeleteTrashDocuments
+parseFolderDeleteMode raw               =
+    Left ("Invalid folder delete mode: " <> raw <> " (expected \"move_to_root\" or \"trash_documents\")")
+
+-- | フォルダ削除 API (@POST /api/folders/delete@) のリクエスト DTO (M66)。
+data DeleteFolderRequest = DeleteFolderRequest
+    { folder :: !FolderPath
+      -- ^ 削除対象のフォルダパス (配下の子孫フォルダを含む)
+    , mode   :: !FolderDeleteMode
+      -- ^ 配下文書の処理方式 (@move_to_root@ または @trash_documents@)
+    } deriving (Eq, Show)
+
+instance ToJSON DeleteFolderRequest where
+    toJSON req = Aeson.object
+        [ "folder" Aeson..= req.folder
+        , "mode"   Aeson..= req.mode
+        ]
+
+instance FromJSON DeleteFolderRequest where
+    parseJSON = Aeson.withObject "DeleteFolderRequest" $ \ obj ->
+        DeleteFolderRequest
+            <$> obj Aeson..: "folder"
+            <*> obj Aeson..: "mode"
+
+-- | フォルダ管理更新 API (@POST /api/folders/rename@, @POST /api/folders/delete@) のレスポンス DTO (M66)。
+newtype FolderMutationResponse = FolderMutationResponse
+    { affectedCount :: Int
+      -- ^ 変更された文書件数
+    } deriving (Eq, Show)
+
+instance ToJSON FolderMutationResponse where
+    toJSON res = Aeson.object
+        [ "affected_count" Aeson..= res.affectedCount
+        ]
+
+instance FromJSON FolderMutationResponse where
+    parseJSON = Aeson.withObject "FolderMutationResponse" $ \ obj -> do
+        cnt <- obj Aeson..: "affected_count"
+        if cnt < 0
+            then fail "affected_count must be non-negative"
+            else pure FolderMutationResponse { affectedCount = cnt }
+
+-- | タグ一括リネーム／統合 API (@POST /api/tags/rename@) のリクエスト DTO (M66)。
+data RenameTagRequest = RenameTagRequest
+    { fromTag :: !Tag
+      -- ^ リネーム元のタグ名
+    , toTag   :: !Tag
+      -- ^ リネーム先のタグ名 (既に付与済みの文書では重複せず統合される)
+    } deriving (Eq, Show)
+
+instance ToJSON RenameTagRequest where
+    toJSON req = Aeson.object
+        [ "from_tag" Aeson..= req.fromTag
+        , "to_tag"   Aeson..= req.toTag
+        ]
+
+instance FromJSON RenameTagRequest where
+    parseJSON = Aeson.withObject "RenameTagRequest" $ \ obj ->
+        RenameTagRequest
+            <$> obj Aeson..: "from_tag"
+            <*> obj Aeson..: "to_tag"
+
+-- | 'RenameTagRequest' が同一タグ名でないことを検証する。
+validateRenameTagRequest :: RenameTagRequest -> Either ValidationError RenameTagRequest
+validateRenameTagRequest req
+    | req.fromTag == req.toTag = Left (TagRenameSameName (toText req.fromTag))
+    | otherwise                = Right req
+
+-- | タグ管理更新 API (@POST /api/tags/rename@, @DELETE /api/tags/{tag}@) のレスポンス DTO (M66)。
+newtype TagMutationResponse = TagMutationResponse
+    { affectedCount :: Int
+      -- ^ 変更された文書件数
+    } deriving (Eq, Show)
+
+instance ToJSON TagMutationResponse where
+    toJSON res = Aeson.object
+        [ "affected_count" Aeson..= res.affectedCount
+        ]
+
+instance FromJSON TagMutationResponse where
+    parseJSON = Aeson.withObject "TagMutationResponse" $ \ obj -> do
+        cnt <- obj Aeson..: "affected_count"
+        if cnt < 0
+            then fail "affected_count must be non-negative"
+            else pure TagMutationResponse { affectedCount = cnt }
 
 -- | REST API 全体で統一使用する機械判読可能なエラーコード。
 data ApiErrorCode

@@ -644,6 +644,45 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
 
+  /api/documents/batch:
+    post:
+      tags:
+        - documents
+      summary: Atomically execute a batch operation on up to 200 owned documents
+      description: |
+        Executes `set_folder`, `add_tags`, `remove_tags`, `set_pinned`, `soft_delete`, `restore`,
+        or `permanent_delete` across up to 200 document IDs inside a single SQLite `BEGIN IMMEDIATE`
+        transaction. Non-existent, foreign-owned, or wrong-lifecycle documents are reported in
+        `skipped_ids` without leaking existence of other users' documents.
+      operationId: batchMutateDocuments
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentBatchRequest'
+      responses:
+        '200':
+          description: Batch operation completed atomically
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentBatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
   /api/documents/{id}:
     parameters:
       - $ref: '#/components/parameters/DocumentIdPath'
@@ -1063,10 +1102,11 @@ paths:
     get:
       tags:
         - metadata
-      summary: List distinct tags across the authenticated user's documents
+      summary: List distinct tags and per-tag document counts across the authenticated user's documents
       description: |
-        Returns sorted distinct tags used by the authenticated user's documents matching the requested `status`
-        (`active`, `trashed`, or `all`; defaults to `active`).
+        Returns sorted distinct tags (`tags`) alongside per-tag document counts (`tag_counts`) used by
+        the authenticated user's documents matching the requested `status` (`active`, `trashed`, or
+        `all`; defaults to `active`).
       operationId: listTags
       security:
         - SessionCookie: []
@@ -1091,6 +1131,113 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags:
+        - metadata
+      summary: Delete a tag from all owned documents via query parameter (slash-safe fallback)
+      description: |
+        Removes the specified tag from all documents owned by the authenticated user inside a single
+        SQLite transaction. Provided alongside `DELETE /api/tags/{tag}` so tags containing `/` can
+        be deleted safely behind Apache CGI proxies that reject `%2F` in path segments.
+      operationId: deleteTagByQuery
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      parameters:
+        - name: tag
+          in: query
+          description: Tag name to remove across all owned documents
+          required: true
+          schema:
+            $ref: '#/components/schemas/Tag'
+      responses:
+        '200':
+          description: Tag deleted across owned documents
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/tags/rename:
+    post:
+      tags:
+        - metadata
+      summary: Rename or merge a tag across all owned documents
+      description: |
+        Atomically replaces `from_tag` with `to_tag` across all documents owned by the authenticated
+        user. Documents that already have `to_tag` are merged cleanly without duplicates.
+      operationId: renameTag
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameTagRequest'
+      responses:
+        '200':
+          description: Tag renamed/merged atomically
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/tags/{tag}:
+    delete:
+      tags:
+        - metadata
+      summary: Delete a tag from all owned documents
+      description: |
+        Atomically removes the specified tag from all documents owned by the authenticated user.
+      operationId: deleteTag
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      parameters:
+        - name: tag
+          in: path
+          required: true
+          description: Percent-encoded tag name to delete across all owned documents
+          schema:
+            $ref: '#/components/schemas/Tag'
+      responses:
+        '200':
+          description: Tag deleted across owned documents
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /api/folders:
     get:
@@ -1125,6 +1272,82 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /api/folders/rename:
+    post:
+      tags:
+        - metadata
+      summary: Rename a folder and all descendant folder paths atomically
+      description: |
+        Atomically renames `from_folder` and all descendant paths (`from_folder/...`) to `to_folder`
+        (`to_folder/...`) across all documents owned by the authenticated user. Rejects identical paths,
+        renaming into a descendant, or descendant paths that would violate folder depth/length limits.
+      operationId: renameFolder
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameFolderRequest'
+      responses:
+        '200':
+          description: Folder and descendant paths renamed atomically
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/folders/delete:
+    post:
+      tags:
+        - metadata
+      summary: Delete a folder by moving documents to root or moving active documents to trash
+      description: |
+        Atomically processes `folder` and all descendant paths (`folder/...`) across documents owned by
+        the authenticated user: `move_to_root` clears `folder` to `null`, while `trash_documents` moves
+        active documents under the folder to trash (unpinning them and updating storage counters).
+      operationId: deleteFolder
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteFolderRequest'
+      responses:
+        '200':
+          description: Folder deletion mode executed atomically
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
 components:
   securitySchemes:
@@ -1864,16 +2087,150 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/SearchMatchInfo'
 
+    TagCountEntry:
+      type: object
+      required:
+        - tag
+        - count
+      properties:
+        tag:
+          $ref: '#/components/schemas/Tag'
+        count:
+          type: integer
+          minimum: 0
+          description: Number of owned documents matching the requested status with this tag
+          example: 4
+
     TagListResponse:
       type: object
       required:
         - tags
+        - tag_counts
       properties:
         tags:
           type: array
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Tag'
+        tag_counts:
+          type: array
+          description: Per-tag document counts in ascending tag order
+          items:
+            $ref: '#/components/schemas/TagCountEntry'
+
+    DocumentBatchRequest:
+      type: object
+      required:
+        - document_ids
+        - action
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/DocumentId'
+        action:
+          type: string
+          enum:
+            - set_folder
+            - add_tags
+            - remove_tags
+            - set_pinned
+            - soft_delete
+            - restore
+            - permanent_delete
+        folder:
+          allOf:
+            - $ref: '#/components/schemas/FolderPath'
+          nullable: true
+          description: Target folder path when `action` is `set_folder` (`null` moves to root)
+        tags:
+          type: array
+          minItems: 1
+          maxItems: 50
+          description: Non-empty tag list required when `action` is `add_tags` or `remove_tags`
+          items:
+            $ref: '#/components/schemas/Tag'
+        is_pinned:
+          type: boolean
+          description: Target pin flag required when `action` is `set_pinned`
+
+    DocumentBatchResponse:
+      type: object
+      required:
+        - affected_count
+        - affected_ids
+        - skipped_ids
+      properties:
+        affected_count:
+          type: integer
+          minimum: 0
+        affected_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentId'
+        skipped_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentId'
+
+    RenameFolderRequest:
+      type: object
+      required:
+        - from_folder
+        - to_folder
+      properties:
+        from_folder:
+          $ref: '#/components/schemas/FolderPath'
+        to_folder:
+          $ref: '#/components/schemas/FolderPath'
+
+    FolderDeleteMode:
+      type: string
+      enum:
+        - move_to_root
+        - trash_documents
+
+    DeleteFolderRequest:
+      type: object
+      required:
+        - folder
+        - mode
+      properties:
+        folder:
+          $ref: '#/components/schemas/FolderPath'
+        mode:
+          $ref: '#/components/schemas/FolderDeleteMode'
+
+    FolderMutationResponse:
+      type: object
+      required:
+        - affected_count
+      properties:
+        affected_count:
+          type: integer
+          minimum: 0
+
+    RenameTagRequest:
+      type: object
+      required:
+        - from_tag
+        - to_tag
+      properties:
+        from_tag:
+          $ref: '#/components/schemas/Tag'
+        to_tag:
+          $ref: '#/components/schemas/Tag'
+
+    TagMutationResponse:
+      type: object
+      required:
+        - affected_count
+      properties:
+        affected_count:
+          type: integer
+          minimum: 0
 
     FolderCountEntry:
       type: object

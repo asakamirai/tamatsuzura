@@ -10,6 +10,7 @@ module TamaTsuzura.Client.Update.Core
     , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
     , createLocalOfflineDocument
+    , createLocalOfflineDocumentWithFolder
     , executeDuplicateDocument
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
@@ -128,6 +129,7 @@ import           TamaTsuzura.Client.OfflineSync
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , clampCursorOffsetToBody
+    , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
     , enqueuePendingSave
     , isLocalDocumentId
@@ -164,6 +166,7 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , FolderPath
     , RevisionNumber
     , Tag
     , initialRevisionNumber
@@ -283,7 +286,11 @@ triggerRevalidateOfflineAuth env isManual = do
 
 -- | オフライン時にローカル一時 ID (@local-*@) を採番して新規文書を未同期キューとキャッシュへ作成する。
 createLocalOfflineDocument :: ClientEnv -> Effect () () ClientState ClientAction
-createLocalOfflineDocument env = do
+createLocalOfflineDocument env = createLocalOfflineDocumentWithFolder env Nothing
+
+-- | 指定フォルダ（または現在フィルタの選択フォルダ）を初期値として、オフライン時にローカル一時 ID の新規文書を作成する。
+createLocalOfflineDocumentWithFolder :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
+createLocalOfflineDocumentWithFolder env mTargetFolder = do
     st <- get
     case currentUserId st of
         Nothing -> pure ()
@@ -294,8 +301,20 @@ createLocalOfflineDocument env = do
                 nextLocalSeq :: Int
                 nextLocalSeq = st.localDocSeq + 1
 
+                baseReq :: CreateDocumentRequest
+                baseReq = buildCreateRequestFromFilter st.filterState
+
                 initialReq :: CreateDocumentRequest
-                initialReq = buildCreateRequestFromFilter st.filterState
+                initialReq = case mTargetFolder of
+                    Just fp -> CreateDocumentRequest
+                        { title    = baseReq.title
+                        , body     = baseReq.body
+                        , format   = baseReq.format
+                        , folder   = Just fp
+                        , tags     = baseReq.tags
+                        , isPinned = baseReq.isPinned
+                        }
+                    Nothing -> baseReq
             modify $ \ s -> s
                 { isCreatingDocument = True
                 , localDocSeq        = nextLocalSeq
@@ -628,6 +647,9 @@ reloadDocumentsForCurrentFilter env = do
             cachedMatches :: Map DocumentId SearchMatchInfo
             cachedMatches = computeOfflineSearchMatchesForState uid st
 
+            cachedTagCounts :: Map Tag Int
+            cachedTagCounts = collectCachedTagCountsByStatus uid st.filterState.status st.cachedDocSummaries
+
             cachedTags :: [Tag]
             cachedTags = collectCachedTagsByStatus uid st.filterState.status st.cachedDocSummaries
 
@@ -642,6 +664,7 @@ reloadDocumentsForCurrentFilter env = do
             , listSearchMatches      = cachedMatches
             , totalDocuments         = length cachedSummaries
             , availableTags          = cachedTags
+            , availableTagCounts     = cachedTagCounts
             , availableFolders       = cachedFolderRes.folders
             , folderCountsResponse   = cachedFolderRes
             , isLoadingDocuments     = False

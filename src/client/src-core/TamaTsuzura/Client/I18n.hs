@@ -2065,6 +2065,120 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ 保存済み検索の名前が空欄の場合の通知
     , previewSearchRegexDisabled     :: !Text
       -- ^ プレビュー専用モードで正規表現検索が無効である旨のツールチップ案内
+    , actionToggleBulkSelect         :: !Text
+      -- ^ サイドバー複数選択モード切替ボタンラベル (M66)
+    , actionExitBulkSelect           :: !Text
+      -- ^ 複数選択モード終了ボタンラベル
+    , bulkSelectedCountSuffix        :: !Text
+      -- ^ 選択中件数サマリ接尾辞 (例: "件選択")
+    , actionBulkSelectAll            :: !Text
+      -- ^ 表示中の文書を全選択するボタンラベル
+    , actionBulkClearSelection       :: !Text
+      -- ^ 選択解除ボタンラベル
+    , actionBulkMoveFolder           :: !Text
+      -- ^ 一括フォルダ移動パネル展開ボタン
+    , actionBulkMoveToRoot           :: !Text
+      -- ^ ルート (未分類) へ移動するボタン
+    , actionBulkAddTags              :: !Text
+      -- ^ 一括タグ追加パネル展開ボタン
+    , actionBulkRemoveTags           :: !Text
+      -- ^ 一括タグ削除パネル展開ボタン
+    , actionBulkPin                  :: !Text
+      -- ^ 一括ピン留めボタン
+    , actionBulkUnpin                :: !Text
+      -- ^ 一括ピン解除ボタン
+    , actionBulkSoftDelete           :: !Text
+      -- ^ 一括ゴミ箱移動ボタン
+    , actionBulkRestore              :: !Text
+      -- ^ 一括復元ボタン (ゴミ箱タブ)
+    , actionBulkPermanentDelete      :: !Text
+      -- ^ 一括完全削除ボタン (ゴミ箱タブ)
+    , bulkFolderInputPlaceholder     :: !Text
+      -- ^ 一括フォルダ移動先の入力欄プレースホルダ
+    , bulkTagsInputPlaceholder       :: !Text
+      -- ^ 一括タグ追加／削除の入力欄プレースホルダ
+    , actionBulkApply                :: !Text
+      -- ^ 一括移動／タグ操作の適用ボタン
+    , bulkSelectLimitNotice          :: !Text
+      -- ^ 一括選択上限 (200 件) 到達時の案内
+    , bulkDocCheckboxAriaPrefix      :: !Text
+      -- ^ 各文書チェックボックスの aria-label 接頭辞
+    , confirmBulkPermanentDelTitle   :: !Text
+      -- ^ 一括完全削除確認モーダルのタイトル
+    , confirmBulkPermanentDelPrefix  :: !Text
+      -- ^ 一括完全削除確認モーダル本文接頭辞
+    , confirmBulkPermanentDelSuffix  :: !Text
+      -- ^ 一括完全削除確認モーダル本文接尾辞
+    , noticeBulkMovedSuffix          :: !Text
+      -- ^ 一括移動完了トースト接尾辞
+    , noticeBulkTagsAddedSuffix      :: !Text
+      -- ^ 一括タグ追加完了トースト接尾辞
+    , noticeBulkTagsRemovedSuffix    :: !Text
+      -- ^ 一括タグ削除完了トースト接尾辞
+    , noticeBulkPinnedSuffix         :: !Text
+      -- ^ 一括ピン留め完了トースト接尾辞
+    , noticeBulkUnpinnedSuffix       :: !Text
+      -- ^ 一括ピン解除完了トースト接尾辞
+    , noticeBulkSoftDeletedSuffix    :: !Text
+      -- ^ 一括ゴミ箱移動完了トースト接尾辞
+    , noticeBulkRestoredSuffix       :: !Text
+      -- ^ 一括復元完了トースト接尾辞
+    , noticeBulkPermanentDelSuffix   :: !Text
+      -- ^ 一括完全削除完了トースト接尾辞
+    , noticeBulkNoEligible           :: !Text
+      -- ^ 一括操作の対象文書が 0 件だったときの通知
+    , errBulkRequiresOnline          :: !Text
+      -- ^ オフライン時に一括／フォルダ管理／タグ管理を試みた際の案内
+    , actionCreateDocInFolderAria    :: !Text
+      -- ^ フォルダツリー行「配下に新規作成」ボタンの aria-label 接頭辞
+    , actionManageFolderAria         :: !Text
+      -- ^ フォルダツリー行「フォルダ管理」ボタンの aria-label 接頭辞
+    , folderManageTitlePrefix        :: !Text
+      -- ^ フォルダ管理インラインパネルの見出し接頭辞
+    , folderRenamePlaceholder        :: !Text
+      -- ^ フォルダリネーム先入力欄のプレースホルダ
+    , actionFolderRename             :: !Text
+      -- ^ フォルダリネーム確定ボタン
+    , actionFolderDeleteMoveRoot     :: !Text
+      -- ^ フォルダ削除 (ルート退避) ボタン
+    , actionFolderDeleteTrash        :: !Text
+      -- ^ フォルダ削除 (配下ゴミ箱移動) 開始ボタン
+    , actionFolderDeleteTrashConfirm :: !Text
+      -- ^ フォルダ削除 (配下ゴミ箱移動) 最終確定ボタン
+    , noticeFolderRenamedSuffix      :: !Text
+      -- ^ フォルダリネーム完了トースト接尾辞
+    , noticeFolderDeletedRootSuffix  :: !Text
+      -- ^ フォルダ削除 (ルート退避) 完了トースト接尾辞
+    , noticeFolderDeletedTrashSuffix :: !Text
+      -- ^ フォルダ削除 (ゴミ箱移動) 完了トースト接尾辞
+    , actionToggleTagManager         :: !Text
+      -- ^ タグ一括管理パネル開閉ボタン
+    , tagManagerHeading              :: !Text
+      -- ^ タグ一括管理パネル見出し
+    , tagRenamePlaceholder           :: !Text
+      -- ^ タグリネーム／統合先入力欄のプレースホルダ
+    , actionTagRename                :: !Text
+      -- ^ タグリネーム／統合確定ボタン
+    , actionTagDelete                :: !Text
+      -- ^ タグ一括削除開始ボタン
+    , actionTagDeleteConfirm         :: !Text
+      -- ^ タグ一括削除最終確定ボタン
+    , noticeTagRenamedSuffix         :: !Text
+      -- ^ タグリネーム／統合完了トースト接尾辞
+    , noticeTagDeletedSuffix         :: !Text
+      -- ^ タグ一括削除完了トースト接尾辞
+    , valBatchDocumentsEmpty         :: !Text
+      -- ^ 一括操作の対象文書未選択エラー
+    , valBatchDocumentsTooMany       :: !Text
+      -- ^ 一括操作の対象文書上限超過エラー
+    , valBatchTagsEmpty              :: !Text
+      -- ^ 一括タグ操作のタグ未入力エラー
+    , valFolderRenameSame            :: !Text
+      -- ^ フォルダリネーム同一パスエラー
+    , valFolderRenameDescendant      :: !Text
+      -- ^ フォルダ自身の配下へのリネームエラー
+    , valTagRenameSame               :: !Text
+      -- ^ タグリネーム同一名エラー
     } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
@@ -3368,6 +3482,63 @@ jaMessages = UiMessages
         , noticeSavedSearchLimitReached  = "保存済み検索は最大 32 件まで保存できます。"
         , noticeSavedSearchNameEmpty     = "保存済み検索の名前を入力してください。"
         , previewSearchRegexDisabled     = "プレビュー表示中は正規表現検索は利用できません（通常一致・大文字小文字・単語単位に対応）"
+        , actionToggleBulkSelect         = "複数選択"
+        , actionExitBulkSelect           = "終了"
+        , bulkSelectedCountSuffix        = "件選択"
+        , actionBulkSelectAll            = "全選択"
+        , actionBulkClearSelection       = "解除"
+        , actionBulkMoveFolder           = "移動"
+        , actionBulkMoveToRoot           = "ルートへ"
+        , actionBulkAddTags              = "タグ追加"
+        , actionBulkRemoveTags           = "タグ削除"
+        , actionBulkPin                  = "ピン留め"
+        , actionBulkUnpin                = "ピン解除"
+        , actionBulkSoftDelete           = "ゴミ箱へ"
+        , actionBulkRestore              = "復元"
+        , actionBulkPermanentDelete      = "完全削除"
+        , bulkFolderInputPlaceholder     = "移動先フォルダ（空でルート）"
+        , bulkTagsInputPlaceholder       = "タグ（カンマ区切り）"
+        , actionBulkApply                = "適用"
+        , bulkSelectLimitNotice          = "一括操作の対象上限（200 件）に達しました。"
+        , bulkDocCheckboxAriaPrefix      = "一括操作の対象に含める: "
+        , confirmBulkPermanentDelTitle   = "選択した文書を完全に削除しますか？"
+        , confirmBulkPermanentDelPrefix  = "選択中の "
+        , confirmBulkPermanentDelSuffix  = " 件のゴミ箱内文書を完全に削除します。この操作は取り消せません。"
+        , noticeBulkMovedSuffix          = " 件の文書を移動しました。"
+        , noticeBulkTagsAddedSuffix      = " 件の文書へタグを追加しました。"
+        , noticeBulkTagsRemovedSuffix    = " 件の文書からタグを削除しました。"
+        , noticeBulkPinnedSuffix         = " 件の文書をピン留めしました。"
+        , noticeBulkUnpinnedSuffix       = " 件の文書のピンを解除しました。"
+        , noticeBulkSoftDeletedSuffix    = " 件の文書をゴミ箱へ移動しました。"
+        , noticeBulkRestoredSuffix       = " 件の文書を復元しました。"
+        , noticeBulkPermanentDelSuffix   = " 件の文書を完全に削除しました。"
+        , noticeBulkNoEligible           = "対象となる文書がありませんでした。"
+        , errBulkRequiresOnline          = "一括操作・フォルダ管理・タグ管理はオンライン時のみ利用できます。"
+        , actionCreateDocInFolderAria    = "このフォルダ配下に新規作成: "
+        , actionManageFolderAria         = "フォルダを管理: "
+        , folderManageTitlePrefix        = "フォルダ管理: "
+        , folderRenamePlaceholder        = "新しいフォルダパス"
+        , actionFolderRename             = "名前変更"
+        , actionFolderDeleteMoveRoot     = "ルートへ退避して削除"
+        , actionFolderDeleteTrash        = "配下をゴミ箱へ"
+        , actionFolderDeleteTrashConfirm = "配下をゴミ箱へ確定"
+        , noticeFolderRenamedSuffix      = " 件の文書のフォルダ名を変更しました。"
+        , noticeFolderDeletedRootSuffix  = " 件の文書をルートへ退避しました。"
+        , noticeFolderDeletedTrashSuffix = " 件の文書をゴミ箱へ移動しました。"
+        , actionToggleTagManager         = "タグ管理"
+        , tagManagerHeading              = "タグ一括管理"
+        , tagRenamePlaceholder           = "新しいタグ名（既存名で統合）"
+        , actionTagRename                = "変更・統合"
+        , actionTagDelete                = "削除"
+        , actionTagDeleteConfirm         = "削除を確定"
+        , noticeTagRenamedSuffix         = " 件の文書のタグを変更・統合しました。"
+        , noticeTagDeletedSuffix         = " 件の文書からタグを削除しました。"
+        , valBatchDocumentsEmpty         = "対象文書を 1 件以上選択してください"
+        , valBatchDocumentsTooMany       = "一度に操作できる文書数の上限を超えています"
+        , valBatchTagsEmpty              = "対象タグを 1 件以上入力してください"
+        , valFolderRenameSame            = "変更前と変更後のフォルダパスが同じです"
+        , valFolderRenameDescendant      = "フォルダを自身の配下へ移動することはできません"
+        , valTagRenameSame               = "変更前と変更後のタグ名が同じです"
         }
     , backupZipUi = BackupZipUiMessages
         { actionOpenBackupZipModal          = "復元・ZIP"
@@ -3702,6 +3873,18 @@ formatValidationError msgs err = case err of
         withLimit msgs.valPasswordTooLong actual maxBytes
     PasswordContainsNullChar ->
         withDetail msgs.valPasswordNullChar
+    EmptyBatchDocuments ->
+        withDetail msgs.organizeUi.valBatchDocumentsEmpty
+    TooManyBatchDocuments actual limit ->
+        withLimit msgs.organizeUi.valBatchDocumentsTooMany actual limit
+    EmptyBatchTags ->
+        withDetail msgs.organizeUi.valBatchTagsEmpty
+    FolderRenameSamePath{} ->
+        withDetail msgs.organizeUi.valFolderRenameSame
+    FolderRenameIntoDescendant{} ->
+        withDetail msgs.organizeUi.valFolderRenameDescendant
+    TagRenameSameName{} ->
+        withDetail msgs.organizeUi.valTagRenameSame
     _ ->
         withDetail (Txt.pack (show err))
   where

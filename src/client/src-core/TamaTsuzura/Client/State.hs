@@ -88,6 +88,10 @@ module TamaTsuzura.Client.State
     , isBackupRestoreQuotaError
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
+    , BulkPanelMode(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
+    , emptyBulkOrganizeState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -718,6 +722,8 @@ data PendingNavigation
       -- ^ 別の文書を開く
     | NavCreateDocument
       -- ^ 新規文書を作成する
+    | NavCreateInFolder !FolderPath
+      -- ^ 指定フォルダ配下に新規文書を作成する (M66)
     | NavDuplicateDocument !DocumentId
       -- ^ 指定文書を複製して新規作成する
     | NavSwitchStatus !DocumentStatusFilter
@@ -1563,10 +1569,14 @@ data ClientState = ClientState
       -- ^ 文書一覧のフィルタ・検索状態
     , availableTags                :: ![Tag]
       -- ^ サーバから取得した既存タグ一覧
+    , availableTagCounts           :: !(Map Tag Int)
+      -- ^ 各タグの所属文書件数マップ (M66)
     , availableFolders             :: ![FolderPath]
       -- ^ サーバから取得した既存フォルダ一覧
     , folderCountsResponse         :: !FolderListResponse
       -- ^ フォルダ階層ツリー表示用のフォルダ別件数・ルート未分類件数・合計件数
+    , bulkOrganize                 :: !BulkOrganizeState
+      -- ^ 複数選択一括操作・フォルダ管理・タグ管理の UI 状態 (M66)
     , collapsedFolders             :: !(Set FolderPath)
       -- ^ サイドバーのフォルダ階層ツリーで折りたたまれている親フォルダパス集合
     , pinningDocIds                :: !(Set DocumentId)
@@ -1949,8 +1959,10 @@ initialClientStateWithBase initBasePath exts =
             , editorViewMode               = ModeEdit
             , filterState                  = defaultFilterState
             , availableTags                = []
+            , availableTagCounts           = Map.empty
             , availableFolders             = []
             , folderCountsResponse         = emptyFolderListResponse
+            , bulkOrganize                 = emptyBulkOrganizeState
             , collapsedFolders             = Set.empty
             , pinningDocIds                = Set.empty
             , duplicatingDocId             = Nothing
@@ -2138,6 +2150,139 @@ initialClientStateWithBase initBasePath exts =
         , commands = map toExtensionCommandInfo ext.commands
         }
 
+-- | 複数選択一括操作バー内で展開するインライン入力パネル種別 (M66)。
+data BulkPanelMode
+    = BulkPanelNone
+      -- ^ インライン入力パネル未展開
+    | BulkPanelMoveFolder
+      -- ^ 一括フォルダ移動先入力パネル展開中
+    | BulkPanelAddTags
+      -- ^ 一括タグ追加入力パネル展開中
+    | BulkPanelRemoveTags
+      -- ^ 一括タグ削除入力パネル展開中
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 複数選択一括操作・フォルダ管理・タグ管理 UI アクションの集約型 (M66)。
+-- 'ClientAction' コンストラクタ肥大化を防ぎ Wasm バイナリサイズを抑える。
+data BulkOrganizeAction
+    = BulkActToggleSelectMode
+      -- ^ 複数選択モードの ON/OFF 切替
+    | BulkActToggleDoc !DocumentId
+      -- ^ 指定文書の選択状態トグル
+    | BulkActSelectAllVisible
+      -- ^ 現在表示中の一覧文書を上限 (200 件) まで全選択
+    | BulkActClearSelection
+      -- ^ 選択中文書をすべて解除
+    | BulkActSetPanel !BulkPanelMode
+      -- ^ 移動／タグ追加／タグ削除インラインパネルの切替
+    | BulkActUpdateFolderInput !Text
+      -- ^ 一括フォルダ移動先の入力値更新
+    | BulkActUpdateTagsInput !Text
+      -- ^ 一括タグ追加／削除の入力値更新
+    | BulkActSubmitMoveFolder
+      -- ^ 入力欄のフォルダへ選択文書を一括移動 (空欄時はルート)
+    | BulkActSubmitMoveToRoot
+      -- ^ 選択文書をルート (未分類) へ一括移動
+    | BulkActSubmitAddTags
+      -- ^ 入力欄のタグ群を選択文書へ一括追加
+    | BulkActSubmitRemoveTags
+      -- ^ 入力欄のタグ群を選択文書から一括削除
+    | BulkActSubmitSetPinned !Bool
+      -- ^ 選択文書のピン留め状態を一括設定
+    | BulkActSubmitSoftDelete
+      -- ^ 選択文書を一括ゴミ箱移動
+    | BulkActSubmitRestore
+      -- ^ 選択したゴミ箱文書を一括復元
+    | BulkActRequestPermanentDelete
+      -- ^ 選択したゴミ箱文書の一括完全削除確認モーダルを開く
+    | BulkActCancelPermanentDelete
+      -- ^ 一括完全削除確認モーダルを閉じる
+    | BulkActConfirmPermanentDelete
+      -- ^ 選択したゴミ箱文書の一括完全削除を確定実行
+    | BulkActOpenFolderManage !FolderPath
+      -- ^ 指定フォルダの管理インラインパネルを開く
+    | BulkActCloseFolderManage
+      -- ^ フォルダ管理インラインパネルを閉じる
+    | BulkActUpdateFolderRenameInput !Text
+      -- ^ フォルダリネーム先の入力値更新
+    | BulkActSubmitRenameFolder
+      -- ^ フォルダの一括リネームを実行
+    | BulkActSubmitDeleteFolderRoot
+      -- ^ フォルダ削除 (ルート退避) を実行
+    | BulkActRequestDeleteFolderTrash
+      -- ^ フォルダ削除 (配下ゴミ箱移動) の確認状態へ遷移
+    | BulkActConfirmDeleteFolderTrash
+      -- ^ フォルダ削除 (配下ゴミ箱移動) を確定実行
+    | BulkActToggleTagManager
+      -- ^ タグ一括管理パネルの開閉
+    | BulkActSelectManageTag !Tag
+      -- ^ 編集・削除対象のタグを選択
+    | BulkActCloseManageTag
+      -- ^ タグ個別編集パネルを閉じる
+    | BulkActUpdateTagRenameInput !Text
+      -- ^ タグリネーム／統合先の入力値更新
+    | BulkActSubmitRenameTag
+      -- ^ タグの一括リネーム／統合を実行
+    | BulkActRequestDeleteTag
+      -- ^ タグ一括削除の確認状態へ遷移
+    | BulkActConfirmDeleteTag
+      -- ^ タグ一括削除を確定実行
+    deriving (Eq)
+
+-- | 複数選択一括操作・フォルダ管理・タグ管理の独立 UI 状態 (M66)。
+data BulkOrganizeState = BulkOrganizeState
+    { bulkSelectMode           :: !Bool
+      -- ^ サイドバーで複数選択モードが有効か
+    , selectedDocIds           :: !(Set DocumentId)
+      -- ^ 選択中の文書 ID 集合 (上限 'maxBatchDocumentIds')
+    , activePanel              :: !BulkPanelMode
+      -- ^ 一括操作バー内で展開中のインライン入力パネル
+    , bulkFolderInput            :: !Text
+      -- ^ 一括フォルダ移動先入力値
+    , bulkTagsInput              :: !Text
+      -- ^ 一括タグ追加／削除入力値 (カンマ区切り)
+    , isMutating               :: !Bool
+      -- ^ 一括操作・フォルダ管理・タグ管理 API 通信中フラグ (二重送信防止)
+    , confirmBulkPermanentDelete :: !Bool
+      -- ^ 選択文書の一括完全削除確認モーダル表示中フラグ
+    , managingFolder           :: !(Maybe FolderPath)
+      -- ^ 現在管理パネルを開いているフォルダパス
+    , folderRenameInput        :: !Text
+      -- ^ フォルダリネーム先パス入力値
+    , confirmingFolderTrashDel :: !Bool
+      -- ^ フォルダ削除 (配下ゴミ箱移動) の確認ボタン表示中か
+    , tagManagerOpen           :: !Bool
+      -- ^ タグ一括管理パネルを展開中か
+    , managingTag              :: !(Maybe Tag)
+      -- ^ 現在リネーム／削除対象として選択中のタグ
+    , tagRenameInput           :: !Text
+      -- ^ タグリネーム／統合先入力値
+    , confirmingTagDelete      :: !Bool
+      -- ^ タグ一括削除の確認ボタン表示中か
+    , pendingCreateFolder      :: !(Maybe FolderPath)
+      -- ^ フォルダ指定新規作成のネットワーク切断時オフラインフォールバック用フォルダ保持
+    } deriving (Eq)
+
+-- | 初期状態の 'BulkOrganizeState'。
+emptyBulkOrganizeState :: BulkOrganizeState
+emptyBulkOrganizeState = BulkOrganizeState
+    { bulkSelectMode           = False
+    , selectedDocIds           = Set.empty
+    , activePanel              = BulkPanelNone
+    , bulkFolderInput            = ""
+    , bulkTagsInput              = ""
+    , isMutating               = False
+    , confirmBulkPermanentDelete = False
+    , managingFolder           = Nothing
+    , folderRenameInput        = ""
+    , confirmingFolderTrashDel = False
+    , tagManagerOpen           = False
+    , managingTag              = Nothing
+    , tagRenameInput           = ""
+    , confirmingTagDelete      = False
+    , pendingCreateFolder      = Nothing
+    }
+
 -- | 整理パネルのフォルダ候補 1 件の表示情報。
 data FolderSuggestionItem = FolderSuggestionItem
     { folder   :: !FolderPath
@@ -2190,5 +2335,8 @@ deriving instance Show BackupZipModalState
 deriving instance Show ClientState
 deriving instance Show FolderSuggestionItem
 deriving instance Show TagSuggestionItem
+deriving instance Show BulkPanelMode
+deriving instance Show BulkOrganizeAction
+deriving instance Show BulkOrganizeState
 #endif
 

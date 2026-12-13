@@ -26,7 +26,10 @@ import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import           Miso.String                    (ms)
 import           TamaTsuzura.Client.App
-    ( ClientAction(..)
+    ( BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
+    , BulkPanelMode(..)
+    , ClientAction(..)
     , ClientState(..)
     , FilterState(..)
     , activeDetailFilterCount
@@ -101,7 +104,7 @@ import           TamaTsuzura.Common.Validation  (maxTagsPerDocument)
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListPane msgs state =
     H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ "tt-sidebar" ]
-        [ viewStatusTabs msgs state.filterState.status
+        [ viewStatusTabs msgs state.filterState.status (state.bulkOrganize.isMutating || state.isBulkTrashMutating)
         , viewListFilters msgs state
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
             [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms headingText) ]
@@ -130,6 +133,16 @@ viewListPane msgs state =
                        | state.filterState.status /= StatusTrashed
                        ]
                     <> [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (if state.bulkOrganize.bulkSelectMode then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-select-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-select-toggle-btn")
+                              , HP.aria_ "pressed" (if state.bulkOrganize.bulkSelectMode then "true" else "false")
+                              , HE.onClick (BulkOrganizeAct BulkActToggleSelectMode)
+                              ] <> disabledAttr (state.bulkOrganize.isMutating || state.isLoggingOut || state.isBulkTrashMutating)
+                            )
+                            [ text (ms (if state.bulkOrganize.bulkSelectMode then msgs.organizeUi.actionExitBulkSelect else msgs.organizeUi.actionToggleBulkSelect)) ]
+                       | state.bulkOrganize.bulkSelectMode || not (null state.documentSummaries)
+                       ]
+                    <> [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-quick-switcher-btn"
                             , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
@@ -148,6 +161,9 @@ viewListPane msgs state =
                        ]
                 )
             ]
+        , if state.bulkOrganize.bulkSelectMode
+            then viewBulkActionBar msgs state
+            else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , if state.filterState.status == StatusTrashed
             && not (null state.documentSummaries)
             && isJust (currentAuthSession state)
@@ -172,14 +188,14 @@ viewListPane msgs state =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                   , HE.onClick RequestRestoreAllTrash
-                                  ] <> disabledAttr state.isBulkTrashMutating
+                                  ] <> disabledAttr (state.isBulkTrashMutating || state.bulkOrganize.isMutating)
                                 )
                                 [ text (ms restoreBtnLabel) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
                                   , HE.onClick RequestEmptyTrash
-                                  ] <> disabledAttr state.isBulkTrashMutating
+                                  ] <> disabledAttr (state.isBulkTrashMutating || state.bulkOrganize.isMutating)
                                 )
                                 [ text (ms emptyBtnLabel) ]
                           ]
@@ -216,8 +232,8 @@ viewListPane msgs state =
             msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
         | otherwise = msgs.actionBulkExporting
 
-viewStatusTabs :: UiMessages -> DocumentStatusFilter -> View () () ClientState ClientAction
-viewStatusTabs msgs currentStatus =
+viewStatusTabs :: UiMessages -> DocumentStatusFilter -> Bool -> View () () ClientState ClientAction
+viewStatusTabs msgs currentStatus isDisabled =
     H.div_
         [ HP.class_ "tt-segmented"
         , HP.role_ "tablist"
@@ -235,14 +251,15 @@ viewStatusTabs msgs currentStatus =
             btnClass :: Text
             btnClass = if isActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms btnClass)
-                , HP.role_ "tab"
-                , HP.aria_ "selected" (if isActive then "true" else "false")
-                , HP.aria_ "controls" "tt-doc-list-panel"
-                , textProp "tabindex" (if isActive then "0" else "-1")
-                , HE.onClick (RequestStatusFilter target)
-                ]
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms btnClass)
+                  , HP.role_ "tab"
+                  , HP.aria_ "selected" (if isActive then "true" else "false")
+                  , HP.aria_ "controls" "tt-doc-list-panel"
+                  , textProp "tabindex" (if isActive then "0" else "-1")
+                  , HE.onClick (RequestStatusFilter target)
+                  ] <> disabledAttr isDisabled
+                )
                 [ text (ms labelText) ]
 
 viewListFilters :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -294,6 +311,7 @@ viewListFilters msgs state =
                   ]
                     <> [ viewMultiTagRow | not flt.untaggedOnly && not (null flt.selectedTags) ]
                     <> [ viewSavedSearchControls
+                       , viewTagManagerSection
                        , viewFolderTree
                        ]
                 )
@@ -367,6 +385,12 @@ viewListFilters msgs state =
         let oUi :: OrganizeUiMessages
             oUi = msgs.organizeUi
 
+            bo :: BulkOrganizeState
+            bo = state.bulkOrganize
+
+            isOnlineAuthed :: Bool
+            isOnlineAuthed = isJust (currentAuthSession state) && state.networkStatus == NetworkOnline
+
             treeRoots :: [FolderTreeNode]
             treeRoots = buildFolderTreeWithSelected selectedFolderMay state.folderCountsResponse
 
@@ -407,6 +431,9 @@ viewListFilters msgs state =
             renderFolderRow row =
                 let isAct :: Bool
                     isAct = flt.folderSelection == FolderSelectPath row.path
+
+                    isManaging :: Bool
+                    isManaging = bo.managingFolder == Just row.path
 
                     shownCount :: Int
                     shownCount =
@@ -449,6 +476,36 @@ viewListFilters msgs state =
                                 [ text (if row.isExpanded then "▾" else "▸") ]
                         | otherwise =
                             H.span_ [ HP.class_ "tt-folder-tree-spacer", HP.aria_ "hidden" "true" ] []
+
+                    folderRowActions :: [View () () ClientState ClientAction]
+                    folderRowActions
+                        | flt.status == StatusTrashed = []
+                        | otherwise =
+                            [ H.div_ [ HP.class_ "tt-folder-tree-actions" ]
+                                ( [ H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.class_ "tt-folder-tree-action-btn tt-folder-tree-create-btn"
+                                          , HP.aria_ "label" (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
+                                          , HP.title_ (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
+                                          , HE.onClick (RequestCreateDocumentInFolder row.path)
+                                          ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.isBulkTrashMutating)
+                                        )
+                                        [ text "+" ]
+                                  ]
+                                    <> [ H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ (if isManaging then "tt-folder-tree-action-btn tt-folder-tree-manage-btn tt-folder-tree-action-btn-active" else "tt-folder-tree-action-btn tt-folder-tree-manage-btn")
+                                              , HP.aria_ "label" (ms (oUi.actionManageFolderAria <> toText row.path))
+                                              , HP.title_ (ms (oUi.actionManageFolderAria <> toText row.path))
+                                              , HP.aria_ "expanded" (if isManaging then "true" else "false")
+                                              , HE.onClick (BulkOrganizeAct (BulkActOpenFolderManage row.path))
+                                              ] <> disabledAttr (bo.isMutating || state.isBulkTrashMutating)
+                                            )
+                                            [ text "…" ]
+                                       | isOnlineAuthed
+                                       ]
+                                )
+                            ]
                 in  H.li_
                         ( [ HP.class_ "tt-folder-tree-item"
                           , HP.role_ "treeitem"
@@ -461,31 +518,216 @@ viewListFilters msgs state =
                             [ HP.class_ (ms rowClass)
                             , textProp "data-folder-depth" (ms (Txt.pack (show row.depth)))
                             ]
-                            [ toggleEl
-                            , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
-                                  , textProp "tabindex" (if isAct then "0" else "-1")
-                                  , HP.title_ (ms tooltipText)
-                                  , textProp "data-folder-path" (ms (toText row.path))
-                                  , HE.onClick (SelectFilterFolder (FolderSelectPath row.path))
-                                  ]
-                                    <> [ HP.aria_ "current" "true" | isAct ]
-                                )
-                                [ H.span_ [ HP.class_ "tt-folder-tree-label" ] [ text (ms row.segmentName) ]
-                                , H.span_ [ HP.class_ "tt-folder-tree-count" ] [ text (ms (Txt.pack (show shownCount))) ]
-                                ]
-                            ]
+                            ( [ toggleEl
+                              , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
+                                      , textProp "tabindex" (if isAct then "0" else "-1")
+                                      , HP.title_ (ms tooltipText)
+                                      , textProp "data-folder-path" (ms (toText row.path))
+                                      , HE.onClick (SelectFilterFolder (FolderSelectPath row.path))
+                                      ]
+                                        <> [ HP.aria_ "current" "true" | isAct ]
+                                    )
+                                    [ H.span_ [ HP.class_ "tt-folder-tree-label" ] [ text (ms row.segmentName) ]
+                                    , H.span_ [ HP.class_ "tt-folder-tree-count" ] [ text (ms (Txt.pack (show shownCount))) ]
+                                    ]
+                              ] <> folderRowActions
+                            )
                         ]
-        in  H.ul_
-                [ HP.class_ "tt-folder-tree"
-                , HP.role_ "tree"
-                , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
+
+            viewFolderManagePanel :: View () () ClientState ClientAction
+            viewFolderManagePanel = case bo.managingFolder of
+                Just managedFp | flt.status /= StatusTrashed && isOnlineAuthed ->
+                    let isFolderBusy :: Bool
+                        isFolderBusy = bo.isMutating || state.isBulkTrashMutating
+                    in  H.div_ [ HP.class_ "tt-folder-manage-panel" ]
+                            [ H.div_ [ HP.class_ "tt-folder-manage-header" ]
+                                [ H.span_ [ HP.class_ "tt-folder-manage-title", HP.title_ (ms (toText managedFp)) ]
+                                    [ text (ms (oUi.folderManageTitlePrefix <> toText managedFp)) ]
+                                , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-folder-manage-close"
+                                    , HP.aria_ "label" (ms msgs.actionDismissError)
+                                    , HE.onClick (BulkOrganizeAct BulkActCloseFolderManage)
+                                    ]
+                                    [ text "×" ]
+                                ]
+                            , H.form_
+                                [ HP.class_ "tt-folder-manage-rename-form"
+                                , HE.onSubmit (BulkOrganizeAct BulkActSubmitRenameFolder)
+                                ]
+                                [ H.input_
+                                    [ HP.type_ "text"
+                                    , HP.class_ "tt-input tt-folder-rename-input"
+                                    , HP.value_ (ms bo.folderRenameInput)
+                                    , HP.placeholder_ (ms oUi.folderRenamePlaceholder)
+                                    , HP.aria_ "label" (ms oUi.folderRenamePlaceholder)
+                                    , HE.onInput (BulkOrganizeAct . BulkActUpdateFolderRenameInput . toTextFromMiso)
+                                    ]
+                                , H.button_
+                                    ( [ HP.type_ "submit"
+                                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-folder-rename-submit"
+                                      ] <> disabledAttr isFolderBusy
+                                    )
+                                    [ text (ms oUi.actionFolderRename) ]
+                                ]
+                            , H.div_ [ HP.class_ "tt-folder-manage-delete-row" ]
+                                ( [ H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-folder-delete-root-btn"
+                                          , HE.onClick (BulkOrganizeAct BulkActSubmitDeleteFolderRoot)
+                                          ] <> disabledAttr isFolderBusy
+                                        )
+                                        [ text (ms oUi.actionFolderDeleteMoveRoot) ]
+                                  ]
+                                    <> ( if bo.confirmingFolderTrashDel
+                                            then
+                                                [ H.button_
+                                                    ( [ HP.type_ "button"
+                                                      , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-folder-delete-trash-confirm-btn"
+                                                      , HE.onClick (BulkOrganizeAct BulkActConfirmDeleteFolderTrash)
+                                                      ] <> disabledAttr isFolderBusy
+                                                    )
+                                                    [ text (ms oUi.actionFolderDeleteTrashConfirm) ]
+                                                , H.button_
+                                                    [ HP.type_ "button"
+                                                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                                    , HE.onClick (BulkOrganizeAct BulkActCloseFolderManage)
+                                                    ]
+                                                    [ text (ms msgs.actionCancel) ]
+                                                ]
+                                            else
+                                                [ H.button_
+                                                    ( [ HP.type_ "button"
+                                                      , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-folder-delete-trash-btn"
+                                                      , HE.onClick (BulkOrganizeAct BulkActRequestDeleteFolderTrash)
+                                                      ] <> disabledAttr isFolderBusy
+                                                    )
+                                                    [ text (ms oUi.actionFolderDeleteTrash) ]
+                                                ]
+                                       )
+                                )
+                            ]
+                _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        in  H.div_ [ HP.class_ "tt-folder-tree-wrap" ]
+                [ H.ul_
+                    [ HP.class_ "tt-folder-tree"
+                    , HP.role_ "tree"
+                    , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
+                    ]
+                    ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
+                    : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
+                    : map renderFolderRow rows
+                    )
+                , viewFolderManagePanel
                 ]
-                ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
-                : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
-                : map renderFolderRow rows
-                )
+
+    viewTagManagerSection :: View () () ClientState ClientAction
+    viewTagManagerSection
+        | flt.status == StatusTrashed || not (isJust (currentAuthSession state) && state.networkStatus == NetworkOnline) || null state.availableTags =
+            H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise =
+            let oUi :: OrganizeUiMessages
+                oUi = msgs.organizeUi
+
+                bo :: BulkOrganizeState
+                bo = state.bulkOrganize
+
+                isTagBusy :: Bool
+                isTagBusy = bo.isMutating || state.isBulkTrashMutating
+
+                renderTagRow :: Tag -> View () () ClientState ClientAction
+                renderTagRow tg =
+                    let isEditing :: Bool
+                        isEditing = bo.managingTag == Just tg
+
+                        mCnt :: Maybe Int
+                        mCnt = Map.lookup tg state.availableTagCounts
+
+                        countBadge :: [View () () ClientState ClientAction]
+                        countBadge = case mCnt of
+                            Just cnt -> [ H.span_ [ HP.class_ "tt-tag-manager-count" ] [ text (ms (Txt.pack (show cnt))) ] ]
+                            Nothing  -> []
+                    in  H.li_ [ HP.class_ "tt-tag-manager-item" ]
+                            ( [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (if isEditing then "tt-tag-manager-row-btn tt-tag-manager-row-btn-active" else "tt-tag-manager-row-btn")
+                                      , HP.aria_ "expanded" (if isEditing then "true" else "false")
+                                      , HE.onClick (BulkOrganizeAct (BulkActSelectManageTag tg))
+                                      ] <> disabledAttr isTagBusy
+                                    )
+                                    ( H.span_ [ HP.class_ "tt-tag-manager-name" ] [ text (ms ("#" <> toText tg)) ]
+                                    : countBadge
+                                    )
+                              ]
+                                <> [ H.div_ [ HP.class_ "tt-tag-manager-editor" ]
+                                        [ H.form_
+                                            [ HP.class_ "tt-tag-manager-rename-form"
+                                            , HE.onSubmit (BulkOrganizeAct BulkActSubmitRenameTag)
+                                            ]
+                                            [ H.input_
+                                                [ HP.type_ "text"
+                                                , HP.class_ "tt-input tt-tag-rename-input"
+                                                , HP.value_ (ms bo.tagRenameInput)
+                                                , HP.placeholder_ (ms oUi.tagRenamePlaceholder)
+                                                , HP.aria_ "label" (ms oUi.tagRenamePlaceholder)
+                                                , HE.onInput (BulkOrganizeAct . BulkActUpdateTagRenameInput . toTextFromMiso)
+                                                ]
+                                            , H.button_
+                                                ( [ HP.type_ "submit"
+                                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-tag-rename-submit"
+                                                  ] <> disabledAttr isTagBusy
+                                                )
+                                                [ text (ms oUi.actionTagRename) ]
+                                            ]
+                                        , H.div_ [ HP.class_ "tt-tag-manager-delete-row" ]
+                                            ( if bo.confirmingTagDelete
+                                                then
+                                                    [ H.button_
+                                                        ( [ HP.type_ "button"
+                                                          , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-tag-delete-confirm-btn"
+                                                          , HE.onClick (BulkOrganizeAct BulkActConfirmDeleteTag)
+                                                          ] <> disabledAttr isTagBusy
+                                                        )
+                                                        [ text (ms oUi.actionTagDeleteConfirm) ]
+                                                    , H.button_
+                                                        [ HP.type_ "button"
+                                                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                                        , HE.onClick (BulkOrganizeAct BulkActCloseManageTag)
+                                                        ]
+                                                        [ text (ms msgs.actionCancel) ]
+                                                    ]
+                                                else
+                                                    [ H.button_
+                                                        ( [ HP.type_ "button"
+                                                          , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-tag-delete-btn"
+                                                          , HE.onClick (BulkOrganizeAct BulkActRequestDeleteTag)
+                                                          ] <> disabledAttr isTagBusy
+                                                        )
+                                                        [ text (ms oUi.actionTagDelete) ]
+                                                    ]
+                                            )
+                                        ]
+                                   | isEditing
+                                   ]
+                            )
+            in  H.div_ [ HP.class_ "tt-tag-manager-section" ]
+                    ( [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ (if bo.tagManagerOpen then "tt-btn tt-btn-primary tt-btn-xs tt-tag-manager-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-tag-manager-toggle-btn")
+                            , HP.aria_ "expanded" (if bo.tagManagerOpen then "true" else "false")
+                            , HE.onClick (BulkOrganizeAct BulkActToggleTagManager)
+                            ]
+                            [ text (ms oUi.actionToggleTagManager) ]
+                      ]
+                        <> [ H.div_ [ HP.class_ "tt-tag-manager-panel" ]
+                                [ H.div_ [ HP.class_ "tt-tag-manager-heading" ] [ text (ms oUi.tagManagerHeading) ]
+                                , H.ul_ [ HP.class_ "tt-tag-manager-list" ] (map renderTagRow state.availableTags)
+                                ]
+                           | bo.tagManagerOpen
+                           ]
+                    )
 
     -- 絞り込み中のタグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     tagChoices :: [Tag]
@@ -497,6 +739,14 @@ viewListFilters msgs state =
     remainingAddTags :: [Tag]
     remainingAddTags = filter (`notElem` flt.selectedTags) state.availableTags
 
+    formatTagWithCount :: Tag -> Text
+    formatTagWithCount tag =
+        let base :: Text
+            base = "#" <> toText tag
+        in  case Map.lookup tag state.availableTagCounts of
+                Just cnt -> base <> " (" <> Txt.pack (show cnt) <> ")"
+                Nothing  -> base
+
     tagOption :: Tag -> View () () ClientState ClientAction
     tagOption tag =
         let txt :: Text
@@ -505,7 +755,7 @@ viewListFilters msgs state =
                 [ HP.value_ (ms txt)
                 , HP.selected_ (firstSelectedTag == Just tag)
                 ]
-                [ text (ms ("#" <> txt)) ]
+                [ text (ms (formatTagWithCount tag)) ]
 
     onTagFilterChange :: Text -> ClientAction
     onTagFilterChange raw =
@@ -686,7 +936,7 @@ viewListFilters msgs state =
                             , HE.onChange (onAddTagChange . toTextFromMiso)
                             ]
                             ( H.option_ [ HP.value_ "", HP.selected_ True ] [ text (ms oUi.filterAddTagPlaceholder) ]
-                            : map (\ tg -> H.option_ [ HP.value_ (ms (toText tg)) ] [ text (ms ("#" <> toText tg)) ]) remainingAddTags
+                            : map (\ tg -> H.option_ [ HP.value_ (ms (toText tg)) ] [ text (ms (formatTagWithCount tg)) ]) remainingAddTags
                             )
                        | not (null remainingAddTags) && length flt.selectedTags < maxTagsPerDocument
                        ]
@@ -875,15 +1125,222 @@ viewDocumentListBody msgs state
         | state.filterState.status == StatusTrashed  = msgs.emptyTrashDocuments
         | otherwise                                  = msgs.emptyDocuments
 
+viewBulkActionBar :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewBulkActionBar msgs state =
+    H.div_ [ HP.class_ "tt-bulk-action-bar", HP.role_ "region", HP.aria_ "label" (ms oUi.actionToggleBulkSelect) ]
+        ( [ H.div_ [ HP.class_ "tt-bulk-bar-header" ]
+                [ H.span_ [ HP.class_ "tt-bulk-selected-count" ]
+                    [ text (ms (Txt.pack (show selectedCount) <> oUi.bulkSelectedCountSuffix)) ]
+                , H.div_ [ HP.class_ "tt-bulk-bar-selection-btns" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-bulk-select-all-btn"
+                          , HE.onClick (BulkOrganizeAct BulkActSelectAllVisible)
+                          ] <> disabledAttr (bo.isMutating || null state.documentSummaries)
+                        )
+                        [ text (ms oUi.actionBulkSelectAll) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-bulk-clear-btn"
+                          , HE.onClick (BulkOrganizeAct BulkActClearSelection)
+                          ] <> disabledAttr (bo.isMutating || selectedCount == 0)
+                        )
+                        [ text (ms oUi.actionBulkClearSelection) ]
+                    ]
+                ]
+          , H.div_ [ HP.class_ "tt-bulk-bar-actions" ]
+                ( if isTrash
+                    then
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-restore-btn"
+                              , HE.onClick (BulkOrganizeAct BulkActSubmitRestore)
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkRestore) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-bulk-permanent-delete-btn"
+                              , HE.onClick (BulkOrganizeAct BulkActRequestPermanentDelete)
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkPermanentDelete) ]
+                        ]
+                    else
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (ms (panelBtnClass BulkPanelMoveFolder))
+                              , HP.aria_ "pressed" (if bo.activePanel == BulkPanelMoveFolder then "true" else "false")
+                              , HE.onClick (BulkOrganizeAct (BulkActSetPanel BulkPanelMoveFolder))
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkMoveFolder) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (ms (panelBtnClass BulkPanelAddTags))
+                              , HP.aria_ "pressed" (if bo.activePanel == BulkPanelAddTags then "true" else "false")
+                              , HE.onClick (BulkOrganizeAct (BulkActSetPanel BulkPanelAddTags))
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkAddTags) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (ms (panelBtnClass BulkPanelRemoveTags))
+                              , HP.aria_ "pressed" (if bo.activePanel == BulkPanelRemoveTags then "true" else "false")
+                              , HE.onClick (BulkOrganizeAct (BulkActSetPanel BulkPanelRemoveTags))
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkRemoveTags) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-pin-btn"
+                              , HE.onClick (BulkOrganizeAct (BulkActSubmitSetPinned True))
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkPin) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-unpin-btn"
+                              , HE.onClick (BulkOrganizeAct (BulkActSubmitSetPinned False))
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkUnpin) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-bulk-soft-delete-btn"
+                              , HE.onClick (BulkOrganizeAct BulkActSubmitSoftDelete)
+                              ] <> disabledAttr (not canRunAction)
+                            )
+                            [ text (ms oUi.actionBulkSoftDelete) ]
+                        ]
+                )
+          ]
+            <> [ viewInlinePanel | not isTrash && bo.activePanel /= BulkPanelNone ]
+            <> [ H.p_ [ HP.class_ "tt-bulk-offline-hint" ] [ text (ms oUi.errBulkRequiresOnline) ]
+               | not isOnlineAuthed
+               ]
+        )
+  where
+    oUi :: OrganizeUiMessages
+    oUi = msgs.organizeUi
+
+    bo :: BulkOrganizeState
+    bo = state.bulkOrganize
+
+    selectedCount :: Int
+    selectedCount = Set.size bo.selectedDocIds
+
+    isTrash :: Bool
+    isTrash = state.filterState.status == StatusTrashed
+
+    isOnlineAuthed :: Bool
+    isOnlineAuthed = isJust (currentAuthSession state) && state.networkStatus == NetworkOnline
+
+    canRunAction :: Bool
+    canRunAction = selectedCount > 0 && not bo.isMutating && not state.isBulkTrashMutating && isOnlineAuthed
+
+    panelBtnClass :: BulkPanelMode -> Text
+    panelBtnClass pm =
+        if bo.activePanel == pm
+            then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-panel-btn"
+            else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-panel-btn"
+
+    canSubmitInline :: Bool
+    canSubmitInline = selectedCount > 0 && not bo.isMutating && not state.isBulkTrashMutating && isOnlineAuthed
+
+    viewInlinePanel :: View () () ClientState ClientAction
+    viewInlinePanel = case bo.activePanel of
+        BulkPanelNone -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        BulkPanelMoveFolder ->
+            H.div_ [ HP.class_ "tt-bulk-inline-panel" ]
+                [ H.form_
+                    [ HP.class_ "tt-bulk-inline-form"
+                    , HE.onSubmit (BulkOrganizeAct BulkActSubmitMoveFolder)
+                    ]
+                    [ H.input_
+                        [ HP.type_ "text"
+                        , HP.class_ "tt-input tt-bulk-folder-input"
+                        , textProp "list" "tt-bulk-folder-datalist"
+                        , HP.value_ (ms bo.bulkFolderInput)
+                        , HP.placeholder_ (ms oUi.bulkFolderInputPlaceholder)
+                        , HP.aria_ "label" (ms oUi.bulkFolderInputPlaceholder)
+                        , HE.onInput (BulkOrganizeAct . BulkActUpdateFolderInput . toTextFromMiso)
+                        ]
+                    , H.datalist_ [ HP.id_ "tt-bulk-folder-datalist" ]
+                        (map (\ fp -> H.option_ [ HP.value_ (ms (toText fp)) ] []) state.availableFolders)
+                    , H.button_
+                        ( [ HP.type_ "submit"
+                          , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-bulk-apply-btn"
+                          ] <> disabledAttr (not canSubmitInline)
+                        )
+                        [ text (ms oUi.actionBulkApply) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-move-root-btn"
+                          , HE.onClick (BulkOrganizeAct BulkActSubmitMoveToRoot)
+                          ] <> disabledAttr (not canSubmitInline)
+                        )
+                        [ text (ms oUi.actionBulkMoveToRoot) ]
+                    ]
+                ]
+        BulkPanelAddTags ->
+            viewTagsForm (BulkOrganizeAct BulkActSubmitAddTags)
+        BulkPanelRemoveTags ->
+            viewTagsForm (BulkOrganizeAct BulkActSubmitRemoveTags)
+
+    viewTagsForm :: ClientAction -> View () () ClientState ClientAction
+    viewTagsForm submitAct =
+        H.div_ [ HP.class_ "tt-bulk-inline-panel" ]
+            [ H.form_
+                [ HP.class_ "tt-bulk-inline-form"
+                , HE.onSubmit submitAct
+                ]
+                [ H.input_
+                    [ HP.type_ "text"
+                    , HP.class_ "tt-input tt-bulk-tags-input"
+                    , HP.value_ (ms bo.bulkTagsInput)
+                    , HP.placeholder_ (ms oUi.bulkTagsInputPlaceholder)
+                    , HP.aria_ "label" (ms oUi.bulkTagsInputPlaceholder)
+                    , HE.onInput (BulkOrganizeAct . BulkActUpdateTagsInput . toTextFromMiso)
+                    ]
+                , H.button_
+                    ( [ HP.type_ "submit"
+                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-bulk-apply-btn"
+                      ] <> disabledAttr (not canSubmitInline)
+                    )
+                    [ text (ms oUi.actionBulkApply) ]
+                ]
+            ]
+
 viewDocumentRow :: UiMessages -> ClientState -> Int -> Int -> DocumentSummary -> View () () ClientState ClientAction
 viewDocumentRow msgs state rowIdx totalRows summary =
     H.li_ [ HP.class_ (ms rowClass) ]
-        [ rowTrigger
-        , if isSummaryTrashed summary
-            then viewTrashQuickActions msgs state summary.id
-            else viewActiveRowQuickActions msgs state openMenuUpward summary
-        ]
+        ( [ H.label_ [ HP.class_ "tt-doc-bulk-checkbox-wrap" ]
+                [ H.input_
+                    ( [ HP.type_ "checkbox"
+                      , HP.class_ "tt-doc-select-checkbox"
+                      , HP.checked_ isBulkSelected
+                      , HP.aria_ "label" (ms (msgs.organizeUi.bulkDocCheckboxAriaPrefix <> displayTitle msgs summary.title))
+                      , HE.onChecked (\ _ -> BulkOrganizeAct (BulkActToggleDoc summary.id))
+                      ] <> disabledAttr state.bulkOrganize.isMutating
+                    )
+                ]
+          | isBulkMode
+          ]
+            <> [ rowTrigger ]
+            <> ( if isBulkMode
+                    then []
+                    else if isSummaryTrashed summary
+                        then [ viewTrashQuickActions msgs state summary.id ]
+                        else [ viewActiveRowQuickActions msgs state openMenuUpward summary ]
+               )
+        )
   where
+    isBulkMode :: Bool
+    isBulkMode = state.bulkOrganize.bulkSelectMode
+
+    isBulkSelected :: Bool
+    isBulkSelected = isBulkMode && Set.member summary.id state.bulkOrganize.selectedDocIds
     isMenuOpen :: Bool
     isMenuOpen = not (isSummaryTrashed summary) && state.openDocRowMenuId == Just summary.id
 
@@ -917,6 +1374,15 @@ viewDocumentRow msgs state rowIdx totalRows summary =
 
     rowTrigger :: View () () ClientState ClientAction
     rowTrigger
+        | isBulkMode =
+            H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-doc-select-btn"
+                  , HP.aria_ "pressed" (if isBulkSelected then "true" else "false")
+                  , HE.onClick (BulkOrganizeAct (BulkActToggleDoc summary.id))
+                  ] <> disabledAttr state.bulkOrganize.isMutating
+                )
+                rowContent
         | isLocalDocumentId summary.id =
             -- オフライン未同期の仮 ID (local-*) はオンライン復帰時の正規 ID 昇格で失効するため、
             -- 昇格完了まではボタンを維持し、正規 ID 確定後に自動でディープリンク <a> へ切り替える。
@@ -1029,6 +1495,8 @@ viewDocumentRow msgs state rowIdx totalRows summary =
             <> (if isSelected then " tt-doc-item-active" else "")
             <> (if summary.isPinned then " tt-doc-item-pinned" else "")
             <> (if isMenuOpen then " tt-doc-item-menu-open" else "")
+            <> (if isBulkMode then " tt-doc-item-bulk-mode" else "")
+            <> (if isBulkSelected then " tt-doc-item-bulk-selected" else "")
 
     folderBadge :: Maybe FolderPath -> [View () () ClientState ClientAction]
     folderBadge Nothing   = []
@@ -1056,6 +1524,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                 || state.restoringRevisionDoc == Just summary.id
                 || isJust state.mutatingDocumentId
                 || state.isBulkTrashMutating
+                || state.bulkOrganize.isMutating
                 || state.syncingDocId == Just summary.id
 
         isDupBusy :: Bool
@@ -1067,6 +1536,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                 || isJust state.restoringRevisionDoc
                 || isJust state.mutatingDocumentId
                 || state.isBulkTrashMutating
+                || state.bulkOrganize.isMutating
 
         pinMenuLabel :: Text
         pinMenuLabel =
@@ -1180,7 +1650,7 @@ viewTrashQuickActions msgs state docId =
         ]
   where
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating
+    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || state.bulkOrganize.isMutating
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline

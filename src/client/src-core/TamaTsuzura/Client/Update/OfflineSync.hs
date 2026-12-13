@@ -111,6 +111,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , TabDeleteKind(..)
     , TabSyncEvent(..)
+    , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
     , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
@@ -208,6 +209,7 @@ import           TamaTsuzura.Client.State
     , emptyEditorDraft
     , DraftReconcileResult(..)
     , SearchPanelState(..)
+    , BulkOrganizeState(..)
     , RevisionHistoryState(..)
     , closeDiffBeforeSaveState
     , MetadataField(..)
@@ -1022,10 +1024,20 @@ handleTabEventReceived env ev = do
                             _ -> s.selectedDocument
                         | otherwise = s.selectedDocument
 
+                    nextBulkSelectedIds :: Set DocumentId
+                    nextBulkSelectedIds = Set.delete docId s.bulkOrganize.selectedDocIds
+
+                    nextBulkOrganize :: BulkOrganizeState
+                    nextBulkOrganize = s.bulkOrganize
+                        { selectedDocIds             = nextBulkSelectedIds
+                        , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelectedIds)
+                        }
+
                     base :: ClientState
                     base = (if shouldClearLocalSelected then clearDirtyFlags else id) s
                         { confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
                         , confirmPermanentDelete   = if isPermanent && s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
+                        , bulkOrganize             = nextBulkOrganize
                         , pendingSaves             = Map.delete docId s.pendingSaves
                         , syncSkippedDocIds        = Set.delete docId s.syncSkippedDocIds
                         , syncConflicts            = if isPermanent then Map.delete docId s.syncConflicts else s.syncConflicts
@@ -1066,6 +1078,9 @@ handleTabEventReceived env ev = do
                             let activeSummaries :: [DocumentSummary]
                                 activeSummaries = filterOfflineSummariesForState uid base
 
+                                cachedTagCounts :: Map Tag Int
+                                cachedTagCounts = collectCachedTagCountsByStatus uid base.filterState.status base.cachedDocSummaries
+
                                 cachedTags :: [Tag]
                                 cachedTags = collectCachedTagsByStatus uid base.filterState.status base.cachedDocSummaries
                                 cachedFolderRes :: FolderListResponse
@@ -1074,6 +1089,7 @@ handleTabEventReceived env ev = do
                                     { documentSummaries    = activeSummaries
                                     , totalDocuments       = length activeSummaries
                                     , availableTags        = cachedTags
+                                    , availableTagCounts   = cachedTagCounts
                                     , availableFolders     = cachedFolderRes.folders
                                     , folderCountsResponse = cachedFolderRes
                                     }

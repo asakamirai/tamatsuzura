@@ -31,6 +31,8 @@ import           TamaTsuzura.Client.App
     , AuthState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
     , ClientAction(..)
     , ClientState(..)
     , ConflictMergeState(..)
@@ -303,6 +305,19 @@ viewModals msgs state =
                             msgs.actionCancel
                             ConfirmEmptyTrash
                             CancelEmptyTrash
+                            "tt-btn tt-btn-danger"
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.bulkOrganize.confirmBulkPermanentDelete
+                then
+                    let cnt :: Int
+                        cnt = Set.size state.bulkOrganize.selectedDocIds
+                    in  viewConfirmModal
+                            msgs.organizeUi.confirmBulkPermanentDelTitle
+                            (msgs.organizeUi.confirmBulkPermanentDelPrefix <> Txt.pack (show cnt) <> msgs.organizeUi.confirmBulkPermanentDelSuffix)
+                            msgs.actionConfirmPermanentDel
+                            msgs.actionCancel
+                            (BulkOrganizeAct BulkActConfirmPermanentDelete)
+                            (BulkOrganizeAct BulkActCancelPermanentDelete)
                             "tt-btn tt-btn-danger"
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , case state.revisionHistory.confirmRestoreRev of

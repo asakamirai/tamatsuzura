@@ -120,6 +120,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedSummariesByFilter
     , collectCachedTagsAndFolders
     , collectCachedTagsByStatus
+    , collectCachedTagCountsByStatus
     , sortDocumentSummaries
     , isConflictError
     , isDocumentInTrashError
@@ -2514,14 +2515,14 @@ matchesFolderFilter (FolderFilterPath targetFolder includeSubfolders) mDocFold =
                 then isFolderPrefixOf targetFolder docFolder
                 else docFolder == targetFolder
 
--- | キャッシュ済み文書の軽量メタデータ一覧から、指定ステータス文書が保有する一意・ソート済みの
--- タグ一覧を再集計する (オフライン起動・ゴミ箱タブ切替時のフィルタ補完用)。
-collectCachedTagsByStatus ::
+-- | キャッシュ済み文書の軽量メタデータ一覧から、指定ステータス文書が保有する
+-- タグごとの所属文書件数マップを再集計する (オフライン起動・ゴミ箱タブ切替時の件数表示用)。
+collectCachedTagCountsByStatus ::
        UserId
     -> DocumentStatusFilter
     -> Map DocumentId CachedDocumentSummary
-    -> [Tag]
-collectCachedTagsByStatus uid statusFilter summariesMap =
+    -> Map Tag Int
+collectCachedTagCountsByStatus uid statusFilter summariesMap =
     let matchedSummaries :: [DocumentSummary]
         matchedSummaries =
             [ cs.summary
@@ -2530,9 +2531,20 @@ collectCachedTagsByStatus uid statusFilter summariesMap =
             , matchesDocumentStatus statusFilter cs.summary.deletedAt
             ]
 
-        tagsSet :: Set Tag
-        tagsSet = foldl' (\ acc s -> Set.union acc (Set.fromList (tagSetToList s.tags))) Set.empty matchedSummaries
-    in  sortOn toText (Set.toList tagsSet)
+        addSummaryTags :: Map Tag Int -> DocumentSummary -> Map Tag Int
+        addSummaryTags acc s =
+            foldl' (\ m tg -> Map.insertWith (+) tg 1 m) acc (tagSetToList s.tags)
+    in  foldl' addSummaryTags Map.empty matchedSummaries
+
+-- | キャッシュ済み文書の軽量メタデータ一覧から、指定ステータス文書が保有する一意・ソート済みの
+-- タグ一覧を再集計する (オフライン起動・ゴミ箱タブ切替時のフィルタ補完用)。
+collectCachedTagsByStatus ::
+       UserId
+    -> DocumentStatusFilter
+    -> Map DocumentId CachedDocumentSummary
+    -> [Tag]
+collectCachedTagsByStatus uid statusFilter summariesMap =
+    sortOn toText (Map.keys (collectCachedTagCountsByStatus uid statusFilter summariesMap))
 
 -- | キャッシュ済み文書の軽量メタデータ一覧から、稼働中文書が保有する一意・ソート済みの
 -- タグ一覧およびフォルダ一覧を再集計する (オフライン起動・オフライン保存時のフィルタ補完用)。

@@ -96,6 +96,10 @@ module TamaTsuzura.Client.App
     , effectiveDiffDisplayMode
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
+    , BulkPanelMode(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
+    , emptyBulkOrganizeState
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -353,6 +357,10 @@ import           TamaTsuzura.Client.State
     , isBackupRestoreQuotaError
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
+    , BulkPanelMode(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
+    , emptyBulkOrganizeState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -846,6 +854,16 @@ updateClientCore env action = case action of
         UpdateDocs.handleSelectedDocumentRefreshed env a1 a2 a3 a4
     RequestCreateDocument ->
         UpdateDocs.handleRequestCreateDocument env
+    RequestCreateDocumentInFolder a1 ->
+        UpdateDocs.handleRequestCreateDocumentInFolder env a1
+    BulkOrganizeAct a1 ->
+        UpdateDocs.handleBulkOrganizeAction env a1
+    BulkActionFinished a1 a2 a3 ->
+        UpdateDocs.handleBulkActionFinished env a1 a2 a3
+    FolderMutationFinished a1 a2 a3 a4 a5 ->
+        UpdateDocs.handleFolderMutationFinished env a1 a2 a3 a4 a5
+    TagMutationFinished a1 a2 a3 a4 ->
+        UpdateDocs.handleTagMutationFinished env a1 a2 a3 a4
     DocumentCreated a1 a2 ->
         UpdateDocs.handleDocumentCreated env a1 a2
     LocalDocumentCreated a1 a2 a3 ->
@@ -1052,8 +1070,8 @@ updateClientCore env action = case action of
         UpdateDocs.handleCancelBulkTrash env
     BulkTrashTargetsLoaded a1 a2 a3 a4 ->
         UpdateDocs.handleBulkTrashTargetsLoaded env a1 a2 a3 a4
-    BulkTrashStepCompleted a1 a2 a3 a4 a5 a6 a7 a8 ->
-        UpdateDocs.handleBulkTrashStepCompleted env a1 a2 a3 a4 a5 a6 a7 a8
+    BulkTrashStepCompleted a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
+        UpdateDocs.handleBulkTrashStepCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9
     BulkRestoreAllTrashFinished a1 a2 ->
         UpdateDocs.handleBulkRestoreAllTrashFinished env a1 a2
     RequestEmptyTrash ->

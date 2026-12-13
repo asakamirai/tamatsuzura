@@ -67,16 +67,26 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest
+    , DeleteFolderRequest
+    , DocumentBatchRequest
+    , DocumentBatchResponse
     , DocumentListResponse
     , FolderListResponse
+    , FolderMutationResponse
     , HealthStatus(..)
+    , RenameFolderRequest
+    , RenameTagRequest
     , SystemVersionInfo
     , TagListResponse
+    , TagMutationResponse
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
     , emptySystemVersionInfo
     , healthOk
     , validateCreateDocumentRequest
+    , validateDocumentBatchRequest
+    , validateRenameFolderRequest
+    , validateRenameTagRequest
     , validateUpdateDocumentRequest
     , validationErrorToApiError
     )
@@ -92,7 +102,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber)
+import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkTag)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
     , BatchUpsertCursorsResponse
@@ -118,6 +128,8 @@ import           TamaTsuzura.Server.Api
     , DocumentRevisionByNumberApi
     , DocumentRevisionsApi
     , DocumentsApi
+    , FoldersApi
+    , TagsApi
     , RawCookieHeader(..)
     , RawDocumentListQuery(..)
     , RawRevisionListQuery(..)
@@ -224,6 +236,11 @@ maxPreferencesRequestBodyBytes = 512 * 1024
 -- | カーソル位置バッチ同期 (@PUT /api/auth/preferences/cursors@) に対する生リクエストボディ上限 (64 KiB)。
 maxCursorRequestBodyBytes :: Int
 maxCursorRequestBodyBytes = 64 * 1024
+
+-- | 文書一括操作 (@POST /api/documents/batch@) に対する生リクエストボディ上限 (64 KiB)。
+-- 最大 200 件の UUID と最大 50 個の日本語タグ群を収容しつつ巨大ボディを遮断する。
+maxBatchRequestBodyBytes :: Int
+maxBatchRequestBodyBytes = 64 * 1024
 
 -- | 成功時にもリセットされない Argon2id 実行スロットリング (固定窓) の上限設定。
 argon2UserBurstMaxRequests :: Int
@@ -555,6 +572,7 @@ limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req re
     resolveRouteBodyLimit method pathSegs =
         case (method, filter (not . Txt.null) pathSegs) of
             (m, ["api", "documents"])                       | m == Http.methodPost -> defaultMaxBytes
+            (m, ["api", "documents", "batch"])              | m == Http.methodPost -> min defaultMaxBytes maxBatchRequestBodyBytes
             (m, ["api", "documents", _])                    | m == Http.methodPut  -> defaultMaxBytes
             (m, ["api", "auth", "preferences"])             | m == Http.methodPut  -> min defaultMaxBytes maxPreferencesRequestBodyBytes
             (m, ["api", "auth", "preferences", "cursors"])  | m == Http.methodPut  -> min defaultMaxBytes maxCursorRequestBodyBytes
@@ -674,8 +692,8 @@ serverHandlers versionInfo authCfg storageRunner authUserIdRef =
         :<|> handleSystemVersion versionInfo
         :<|> authHandlers authCfg storageRunner authUserIdRef
         :<|> documentsHandlers storageRunner
-        :<|> handleListTags storageRunner
-        :<|> handleListFolders storageRunner
+        :<|> tagsHandlers storageRunner
+        :<|> foldersHandlers storageRunner
 
 authHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server AuthApi
 authHandlers authCfg storageRunner authUserIdRef =
@@ -699,7 +717,21 @@ documentsHandlers :: StorageRunner -> Server DocumentsApi
 documentsHandlers storageRunner =
     handleListDocuments storageRunner
         :<|> handleCreateDocument storageRunner
+        :<|> handleBatchMutateDocuments storageRunner
         :<|> documentByIdHandlers storageRunner
+
+tagsHandlers :: StorageRunner -> Server TagsApi
+tagsHandlers storageRunner =
+    handleListTags storageRunner
+        :<|> handleRenameTag storageRunner
+        :<|> handleDeleteTagQuery storageRunner
+        :<|> handleDeleteTagPath storageRunner
+
+foldersHandlers :: StorageRunner -> Server FoldersApi
+foldersHandlers storageRunner =
+    handleListFolders storageRunner
+        :<|> handleRenameFolder storageRunner
+        :<|> handleDeleteFolder storageRunner
 
 documentByIdHandlers :: StorageRunner -> Text -> Server DocumentByIdApi
 documentByIdHandlers storageRunner rawId =
@@ -1303,15 +1335,85 @@ handleRestoreDocumentRevision storageRunner rawId rawRev csrfSession req = do
     targetRev <- parseRevisionOrThrow rawRev
     runStorage storageRunner (\ handle -> Storage.restoreDocumentRevision handle ownerId docId targetRev req)
 
+handleBatchMutateDocuments ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> DocumentBatchRequest
+    -> Handler DocumentBatchResponse
+handleBatchMutateDocuments storageRunner csrfSession rawReq = do
+    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateDocumentBatchRequest rawReq)
+    runStorage storageRunner (\ handle -> Storage.batchMutateDocuments handle csrfSession.authenticated.user.id req)
+
 handleListTags :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler TagListResponse
 handleListTags storageRunner sessionCtx mRawStatus = do
     statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
     runStorage storageRunner (\ handle -> Storage.listTagsWithStatus handle sessionCtx.authenticated.user.id statusFilter)
 
+handleRenameTag ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> RenameTagRequest
+    -> Handler TagMutationResponse
+handleRenameTag storageRunner csrfSession rawReq = do
+    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateRenameTagRequest rawReq)
+    runStorage storageRunner (\ handle -> Storage.renameTag handle csrfSession.authenticated.user.id req)
+
+handleDeleteTagQuery ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> Maybe Text
+    -> Handler TagMutationResponse
+handleDeleteTagQuery storageRunner csrfSession mRawTag = do
+    rawTag <- case mRawTag of
+        Nothing ->
+            Servant.throwError $ apiErrorToServerError ApiError
+                { code    = ErrValidation
+                , message = "Query parameter \"tag\" is required"
+                , field   = Just "tag"
+                }
+        Just t -> pure t
+    targetTag <- parseTagParamOrThrow rawTag
+    runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id targetTag)
+
+handleDeleteTagPath ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> Handler TagMutationResponse
+handleDeleteTagPath storageRunner rawTag csrfSession = do
+    targetTag <- parseTagParamOrThrow rawTag
+    runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id targetTag)
+
+parseTagParamOrThrow :: Text -> Handler Tag
+parseTagParamOrThrow rawTag =
+    case mkTag rawTag of
+        Right tg -> pure tg
+        Left err ->
+            let baseErr :: ApiError
+                baseErr = validationErrorToApiError err
+            in  Servant.throwError (apiErrorToServerError (baseErr { field = Just "tag" }))
+
 handleListFolders :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler FolderListResponse
 handleListFolders storageRunner sessionCtx mRawStatus = do
     statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
     runStorage storageRunner (\ handle -> Storage.listFolders handle sessionCtx.authenticated.user.id statusFilter)
+
+handleRenameFolder ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> RenameFolderRequest
+    -> Handler FolderMutationResponse
+handleRenameFolder storageRunner csrfSession rawReq = do
+    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateRenameFolderRequest rawReq)
+    runStorage storageRunner (\ handle -> Storage.renameFolder handle csrfSession.authenticated.user.id req)
+
+handleDeleteFolder ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> DeleteFolderRequest
+    -> Handler FolderMutationResponse
+handleDeleteFolder storageRunner csrfSession req =
+    runStorage storageRunner (\ handle -> Storage.deleteFolder handle csrfSession.authenticated.user.id req)
 
 extractPreviousSessionHash :: CookieName -> Maybe RawCookieHeader -> Maybe SessionTokenHash
 extractPreviousSessionHash _ Nothing = Nothing

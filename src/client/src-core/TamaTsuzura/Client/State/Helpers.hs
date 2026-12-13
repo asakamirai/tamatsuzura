@@ -308,6 +308,8 @@ import           TamaTsuzura.Client.State
     , emptyMacroUiState
     , BackupZipModalState(..)
     , resetBackupZipModalState
+    , BulkOrganizeState(..)
+    , emptyBulkOrganizeState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
@@ -479,8 +481,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
+    , availableTagCounts           = Map.empty
     , availableFolders             = []
     , folderCountsResponse         = emptyFolderListResponse
+    , bulkOrganize                 = emptyBulkOrganizeState
     , collapsedFolders             = Set.empty
     , pinningDocIds                = Set.empty
     , duplicatingDocId             = Nothing
@@ -1068,6 +1072,7 @@ shouldGuardUnload state =
         || isJust state.duplicatingDocId
         || isJust state.restoringRevisionDoc
         || state.isBulkTrashMutating
+        || state.bulkOrganize.isMutating
         || state.isImportingDocument
         || state.backupZip.isRestoring
         || case state.conflictMerge of
@@ -1802,6 +1807,7 @@ hasBlockingModalOpen st =
         || isJust st.confirmSoftDelete
         || isJust st.confirmPermanentDelete
         || st.confirmEmptyTrash
+        || st.bulkOrganize.confirmBulkPermanentDelete
         || isJust st.revisionHistory.confirmRestoreRev
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
@@ -1828,8 +1834,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
+    , availableTagCounts           = Map.empty
     , availableFolders             = []
     , folderCountsResponse         = emptyFolderListResponse
+    , bulkOrganize                 = emptyBulkOrganizeState
     , collapsedFolders             = Set.empty
     , pinningDocIds                = Set.empty
     , duplicatingDocId             = Nothing
@@ -2013,8 +2021,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
+    , availableTagCounts           = Map.empty
     , availableFolders             = []
     , folderCountsResponse         = emptyFolderListResponse
+    , bulkOrganize                 = emptyBulkOrganizeState
     , collapsedFolders             = Set.empty
     , pinningDocIds                = Set.empty
     , duplicatingDocId             = Nothing
