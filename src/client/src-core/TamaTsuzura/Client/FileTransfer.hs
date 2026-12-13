@@ -17,6 +17,10 @@ module TamaTsuzura.Client.FileTransfer
     , withImportFileName
     , unwrapFileImportError
     , FilePickResult(..)
+    , BackupOrZipPickResult(..)
+    , ZipEntryReadResult(..)
+    , FileDropEvent(..)
+    , filePickToBackupOrZipPick
     , FileTransferClient(..)
     , importFileAcceptFilter
       -- * 純粋なファイル名生成・形式推論・インポート変換関数
@@ -37,12 +41,17 @@ module TamaTsuzura.Client.FileTransfer
     , stripUtf8Bom
     , normalizeLineEndings
     , prepareImportedDocumentRequest
+    , prepareImportedDocumentRequestWithFrontmatter
       -- * 純粋な JSFFI 応答デコード関数
     , decodeExportResultJson
     , decodeBulkBeginJson
     , decodeFilePickResultJson
-      -- * ブラウザ実装
+    , decodeBackupOrZipPickResultJson
+    , decodeZipEntryReadResultJson
+    , decodeFileDropEventJson
+      -- * ブラウザ実装・Miso Subscription
     , browserFileTransferClient
+    , fileDropSub
     ) where
 
 import           Data.Aeson                    (FromJSON(..))
@@ -56,6 +65,20 @@ import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
 import           Data.Time.Clock               (UTCTime)
 import           Data.Time.Format              (defaultTimeLocale, formatTime)
+import           Miso.Effect                   (Sub)
+import           TamaTsuzura.Client.BackupZip
+    ( BackupParseError(..)
+    , ParsedFrontmatter(..)
+    , ZipEntrySpec(..)
+    , ZipScanEntry(..)
+    , ZipScanIssue(..)
+    , clampFolderPathSafe
+    , clampTagsSafe
+    , clampTitleSafe
+    , maxBackupDocumentCount
+    , maxBackupFileBytes
+    , parseYamlFrontmatter
+    )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
     , HtmlWritingDirection(..)
@@ -89,16 +112,13 @@ import           TamaTsuzura.Common.Validation
 #ifdef WASM
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           GHC.Wasm.Prim                 (JSVal)
-import           Miso.DSL                      (fromJSVal, toJSVal)
+import           Miso.DSL                      (asyncCallback1, fromJSVal, toJSVal)
 import           TamaTsuzura.Client.BackupZip
-    ( ZipEntrySpec(..)
-    , backupFileAcceptFilter
+    ( backupFileAcceptFilter
+    , backupOrZipFileAcceptFilter
     , buildZipExportFileName
-    , maxBackupFileBytes
     )
 import           TamaTsuzura.Common.Preferences (maxUserPreferencesBytes)
-#else
-import           TamaTsuzura.Client.BackupZip  (ZipEntrySpec)
 #endif
 
 -- | ダウンロード対象テキストファイルの出力仕様。
@@ -209,40 +229,94 @@ data FilePickResult
     = FilePickSelected !ImportedFile
       -- ^ 単一ファイルが選択され UTF-8 読み込みに成功した
     | FilePickSelectedMany ![ImportedFile] ![FileImportError]
-      -- ^ 複数ファイルが選択された (読込成功一覧, 読込エラー一覧)
+      -- ^ 複数ファイルが選択された (後方互換・テスト用の一括読込結果)
+    | FilePickSession !Int ![Text]
+      -- ^ 複数ファイルが選択され、JS 側逐次読込セッションハンドルが発行された (ハンドル, ファイル名一覧)
     | FilePickCancelled
       -- ^ ユーザーがファイル選択をキャンセルした
     | FilePickError !FileImportError
       -- ^ 読み込みまたは事前検証でエラーが発生した
     deriving (Eq)
 
+-- | JSON バックアップまたはフォルダ階層 ZIP アーカイブの選択・事前スキャン結果。
+data BackupOrZipPickResult
+    = BackupPickCancelled
+      -- ^ ファイル選択がキャンセルされた
+    | BackupPickJson !ImportedFile
+      -- ^ JSON バックアップファイルが選択された
+    | BackupPickZip !Text !Int !Int ![ZipScanEntry] ![ZipScanIssue]
+      -- ^ ZIP アーカイブが事前スキャンされた (ファイル名, JS ハンドル, 総ファイル数, 有効エントリ一覧, 個別問題一覧)
+    | BackupPickZipError !Text !BackupParseError
+      -- ^ ZIP アーカイブの致命的な検証エラー (ファイル名, 解析エラー)
+    | BackupPickError !FileImportError
+      -- ^ ファイル読込エラー (サイズ超過・UTF-8 不正等)
+    deriving (Eq)
+
+-- | JS 側 ZIP インポートセッションからの 1 エントリオンデマンド読込結果。
+data ZipEntryReadResult
+    = ZipEntryReadOk !Text !Text
+      -- ^ 読込成功 (エントリ相対パス, UTF-8 テキスト全文)
+    | ZipEntryReadError !Text !Text
+      -- ^ 読込失敗 (エラーコード, 詳細メッセージ)
+    deriving (Eq)
+
+-- | ワークスペースへのドラッグ＆ドロップ取り込みイベント。
+data FileDropEvent
+    = FileDropTextPick !FilePickResult ![Text]
+      -- ^ @.md@ / @.txt@ ファイルのドロップ結果と、混在してスキップされた未対応ファイル名一覧
+    | FileDropBackupOrZip !BackupOrZipPickResult
+      -- ^ 単一の @.json@ または @.zip@ バックアップファイルのドロップ結果
+    | FileDropUnsupported ![Text]
+      -- ^ 未対応拡張子ファイルのみのドロップ (ファイル名一覧)
+    | FileDropMixedBackup ![Text]
+      -- ^ @.json@ / @.zip@ を含む複数ファイルの同時ドロップ (ファイル名一覧)
+    deriving (Eq)
+
+-- | 従来の単一 'FilePickResult' を 'BackupOrZipPickResult' へ変換する (テスト・後方互換用)。
+filePickToBackupOrZipPick :: FilePickResult -> BackupOrZipPickResult
+filePickToBackupOrZipPick FilePickCancelled             = BackupPickCancelled
+filePickToBackupOrZipPick (FilePickSelected imp)        = BackupPickJson imp
+filePickToBackupOrZipPick (FilePickSelectedMany (x:_) _) = BackupPickJson x
+filePickToBackupOrZipPick (FilePickSelectedMany [] (e:_)) = BackupPickError e
+filePickToBackupOrZipPick (FilePickSelectedMany [] [])  = BackupPickCancelled
+filePickToBackupOrZipPick (FilePickSession _ _)         = BackupPickCancelled
+filePickToBackupOrZipPick (FilePickError err)           = BackupPickError err
+
 -- | 差し替え可能なローカルファイル入出力クライアント抽象。
 data FileTransferClient = FileTransferClient
-    { exportFile           :: !(ExportSpec -> IO (Either Text ()))
+    { exportFile            :: !(ExportSpec -> IO (Either Text ()))
       -- ^ テキストファイルをブラウザからダウンロードする
-    , pickImportFile       :: !(IO FilePickResult)
-      -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む
-    , pickBackupJsonFile   :: !(IO FilePickResult)
-      -- ^ 単一の JSON バックアップファイル (@.json@、上限 50 MiB) を選択・読み込む
-    , pickPrefsJsonFile    :: !(IO FilePickResult)
+    , pickImportFile        :: !(IO FilePickResult)
+      -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む (複数選択時は逐次セッションを返す)
+    , readImportSessionFile :: !(Int -> Int -> IO FilePickResult)
+      -- ^ 逐次マルチファイルインポートセッションから指定インデックスの 1 ファイルを読み込む (ハンドル, 0 始まり添字)
+    , abortImportSession    :: !(Int -> IO ())
+      -- ^ 逐次マルチファイルインポートセッションを終了・解放する
+    , pickBackupOrZipFile   :: !(IO BackupOrZipPickResult)
+      -- ^ 単一の JSON バックアップ (@.json@) またはフォルダ階層 ZIP (@.zip@) を選択・事前スキャンする
+    , readZipImportEntry    :: !(Int -> Int -> IO ZipEntryReadResult)
+      -- ^ JS 側 ZIP インポートセッションから指定エントリ番号の本文テキストをオンデマンド展開する (ハンドル, エントリ番号)
+    , abortZipImport        :: !(Int -> IO ())
+      -- ^ JS 側 ZIP インポートセッションを終了・メモリ解放する
+    , pickPrefsJsonFile     :: !(IO FilePickResult)
       -- ^ 単一の設定定義 JSON ファイル (@.json@、上限 256 KiB) を選択・読み込む
-    , beginBulkExport      :: !(UTCTime -> IO (Either Text Int))
+    , beginBulkExport       :: !(UTCTime -> IO (Either Text Int))
       -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
-    , appendBulkExportDoc  :: !(Int -> Document -> IO (Either Text ()))
+    , appendBulkExportDoc   :: !(Int -> Document -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートへ文書 1 件を JSON エンコードして逐次追記する
-    , finishBulkExport     :: !(Int -> Int -> IO (Either Text ()))
+    , finishBulkExport      :: !(Int -> Int -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
-    , abortBulkExport      :: !(Int -> IO ())
+    , abortBulkExport       :: !(Int -> IO ())
       -- ^ キャンセル・エラー時に進行中の一括エクスポートチャンクを解放する
-    , beginZipExport       :: !(UTCTime -> IO (Either Text Int))
+    , beginZipExport        :: !(UTCTime -> IO (Either Text Int))
       -- ^ フォルダ階層付き ZIP 一括エクスポートを開始し、ストリーミングハンドルを返す
-    , appendZipExportEntry :: !(Int -> ZipEntrySpec -> IO (Either Text ()))
+    , appendZipExportEntry  :: !(Int -> ZipEntrySpec -> IO (Either Text ()))
       -- ^ 進行中の ZIP アーカイブへ 1 文書分のエントリを逐次追記する
-    , finishZipExport      :: !(Int -> IO (Either Text ()))
+    , finishZipExport       :: !(Int -> IO (Either Text ()))
       -- ^ 進行中の ZIP アーカイブを完結させ、@.zip@ Blob ダウンロードを実行する
-    , abortZipExport       :: !(Int -> IO ())
+    , abortZipExport        :: !(Int -> IO ())
       -- ^ キャンセル・エラー時に進行中の ZIP ライタとバッファを解放する
-    , copyText             :: !(Text -> IO (Either Text ()))
+    , copyText              :: !(Text -> IO (Either Text ()))
       -- ^ テキストをブラウザのクリップボードへコピーする
     }
 
@@ -521,27 +595,72 @@ prepareImportedDocumentRequest ::
     -> Maybe FolderPath
     -> TagSet
     -> Either FileImportError CreateDocumentRequest
-prepareImportedDocumentRequest imported mFolder tags = do
+prepareImportedDocumentRequest = prepareImportedDocumentRequestWithFrontmatter False
+
+-- | 読み込まれたファイルと現在のフォルダ・タグ選択から 'CreateDocumentRequest' を構築する。
+-- 第 1 引数が 'True' かつ Markdown ファイルの場合、先頭の有効な YAML Frontmatter から
+-- タイトル・形式・フォルダ・タグ・ピン留めを安全クランプ付きで復元し、本文から Frontmatter を剥離する。
+prepareImportedDocumentRequestWithFrontmatter ::
+       Bool
+    -> ImportedFile
+    -> Maybe FolderPath
+    -> TagSet
+    -> Either FileImportError CreateDocumentRequest
+prepareImportedDocumentRequestWithFrontmatter parseFrontmatter imported mFolder tags = do
     let derivedTitle :: Text
         derivedTitle = deriveTitleFromFileName imported.fileName
 
-        cleanBody :: DocumentBody
-        cleanBody = DocumentBody (normalizeLineEndings (stripUtf8Bom imported.content))
-
         inferredFormat :: DocumentFormat
         inferredFormat = inferDocumentFormatFromFileName imported.fileName
+    if parseFrontmatter && inferredFormat == FormatMarkdown
+        then case parseYamlFrontmatter imported.content of
+            Just (fm, strippedBody) -> do
+                let cleanBody :: DocumentBody
+                    cleanBody = DocumentBody (normalizeLineEndings strippedBody)
+                validTitle <- case fm.fmTitle of
+                    Just rawTitle -> Right (clampTitleSafe rawTitle)
+                    Nothing       -> mapValidation (mkDocumentTitle derivedTitle)
+                validBody <- mapValidation (validateDocumentBody cleanBody)
+                let resolvedFormat :: DocumentFormat
+                    resolvedFormat = fromMaybe inferredFormat fm.fmFormat
 
-    validTitle <- mapValidation (mkDocumentTitle derivedTitle)
-    validBody  <- mapValidation (validateDocumentBody cleanBody)
-    Right CreateDocumentRequest
-        { title    = validTitle
-        , body     = validBody
-        , format   = inferredFormat
-        , folder   = mFolder
-        , tags     = tags
-        , isPinned = False
-        }
+                    resolvedFolder :: Maybe FolderPath
+                    resolvedFolder = case fm.fmFolder of
+                        Nothing         -> mFolder
+                        Just Nothing    -> Nothing
+                        Just (Just raw) -> clampFolderPathSafe raw
+
+                    resolvedTags :: TagSet
+                    resolvedTags = maybe tags clampTagsSafe fm.fmTags
+
+                    resolvedPinned :: Bool
+                    resolvedPinned = fromMaybe False fm.fmIsPinned
+                Right CreateDocumentRequest
+                    { title    = validTitle
+                    , body     = validBody
+                    , format   = resolvedFormat
+                    , folder   = resolvedFolder
+                    , tags     = resolvedTags
+                    , isPinned = resolvedPinned
+                    }
+            Nothing -> buildPlain derivedTitle inferredFormat
+        else buildPlain derivedTitle inferredFormat
   where
+    buildPlain :: Text -> DocumentFormat -> Either FileImportError CreateDocumentRequest
+    buildPlain derivedTitle inferredFormat = do
+        let cleanBody :: DocumentBody
+            cleanBody = DocumentBody (normalizeLineEndings (stripUtf8Bom imported.content))
+        validTitle <- mapValidation (mkDocumentTitle derivedTitle)
+        validBody  <- mapValidation (validateDocumentBody cleanBody)
+        Right CreateDocumentRequest
+            { title    = validTitle
+            , body     = validBody
+            , format   = inferredFormat
+            , folder   = mFolder
+            , tags     = tags
+            , isPinned = False
+            }
+
     mapValidation :: Either ValidationError a -> Either FileImportError a
     mapValidation (Left err)  = Left (ImportValidationFailed err)
     mapValidation (Right val) = Right val
@@ -622,6 +741,10 @@ instance FromJSON FilePickResult where
                 files  <- obj Aeson..:? "files"  Aeson..!= []
                 errors <- obj Aeson..:? "errors" Aeson..!= []
                 pure (FilePickSelectedMany files errors)
+            "session" -> do
+                handle    <- obj Aeson..:  "handle"
+                fileNames <- obj Aeson..:? "fileNames" Aeson..!= []
+                pure (FilePickSession handle fileNames)
             "error" ->
                 FilePickError <$> parseImportErrorObject obj
             other ->
@@ -634,6 +757,116 @@ decodeFilePickResultJson rawJson =
         Left parseErr ->
             FilePickError (ImportReadFailed ("Malformed JSFFI file picker payload: " <> Txt.pack parseErr))
         Right res -> res
+
+clampNonNegIntFromInteger :: Integer -> Int
+clampNonNegIntFromInteger n
+    | n < 0                           = 0
+    | n > toInteger (maxBound :: Int) = maxBound :: Int
+    | otherwise                       = fromInteger n
+
+instance FromJSON BackupOrZipPickResult where
+    parseJSON = Aeson.withObject "BackupOrZipPickResult" $ \ obj -> do
+        kindText <- obj Aeson..: "kind" :: Parser Text
+        case kindText of
+            "cancelled" -> pure BackupPickCancelled
+            "json" -> do
+                name <- obj Aeson..: "fileName"
+                body <- obj Aeson..: "content"
+                pure $ BackupPickJson ImportedFile
+                    { fileName = name
+                    , content  = body
+                    }
+            "zip" -> do
+                name     <- obj Aeson..:  "fileName"
+                handle   <- obj Aeson..:  "handle"
+                totalCnt <- obj Aeson..:  "totalEntryCount"
+                entries  <- obj Aeson..:? "entries" Aeson..!= []
+                issues   <- obj Aeson..:? "issues"  Aeson..!= []
+                pure (BackupPickZip name handle totalCnt entries issues)
+            "zip_error" -> do
+                name   <- obj Aeson..:? "fileName" Aeson..!= ""
+                code   <- obj Aeson..:? "code"     Aeson..!= ("zip_malformed" :: Text)
+                detail <- obj Aeson..:? "message"  Aeson..!= ("Malformed ZIP archive" :: Text)
+                parseErr <- case code of
+                    "too_large" -> do
+                        actualRaw <- obj Aeson..:? "actualBytes" Aeson..!= toInteger (maxBackupFileBytes + 1)
+                        limitRaw  <- obj Aeson..:? "maxBytes"    Aeson..!= toInteger maxBackupFileBytes
+                        pure (BackupFileTooLarge (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
+                    "zip_encrypted" ->
+                        pure BackupZipEncrypted
+                    "zip_unsupported_method" ->
+                        pure (BackupZipUnsupportedMethod detail)
+                    "zip_bomb" ->
+                        pure (BackupZipBomb detail)
+                    "zip_path_traversal" ->
+                        pure (BackupZipPathTraversal detail)
+                    "zip_empty" ->
+                        pure BackupZipEmpty
+                    "zip_too_many_entries" -> do
+                        actualRaw <- obj Aeson..:? "actualCount" Aeson..!= toInteger (maxBackupDocumentCount + 1)
+                        limitRaw  <- obj Aeson..:? "maxCount"    Aeson..!= toInteger maxBackupDocumentCount
+                        pure (BackupZipTooManyEntries (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
+                    _ ->
+                        pure (BackupZipMalformed detail)
+                pure (BackupPickZipError name parseErr)
+            "error" ->
+                BackupPickError <$> parseImportErrorObject obj
+            other ->
+                fail ("Unknown backup/zip pick kind: " <> Txt.unpack other)
+
+-- | JSFFI の @pickBackupOrZipFile()@ 応答 JSON を 'BackupOrZipPickResult' へ純粋にデコードする。
+decodeBackupOrZipPickResultJson :: Text -> BackupOrZipPickResult
+decodeBackupOrZipPickResultJson rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr ->
+            BackupPickError (ImportReadFailed ("Malformed JSFFI backup/zip picker payload: " <> Txt.pack parseErr))
+        Right res -> res
+
+instance FromJSON ZipEntryReadResult where
+    parseJSON = Aeson.withObject "ZipEntryReadResult" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then ZipEntryReadOk
+                <$> obj Aeson..: "entryPath"
+                <*> obj Aeson..: "content"
+            else ZipEntryReadError
+                <$> obj Aeson..:? "code"    Aeson..!= ("corrupt_entry" :: Text)
+                <*> obj Aeson..:? "message" Aeson..!= ("Failed to read ZIP entry" :: Text)
+
+-- | JSFFI の @readZipImportEntry()@ 応答 JSON を 'ZipEntryReadResult' へ純粋にデコードする。
+decodeZipEntryReadResultJson :: Text -> ZipEntryReadResult
+decodeZipEntryReadResultJson rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr ->
+            ZipEntryReadError "malformed_payload" ("Malformed JSFFI ZIP entry payload: " <> Txt.pack parseErr)
+        Right res -> res
+
+instance FromJSON FileDropEvent where
+    parseJSON = Aeson.withObject "FileDropEvent" $ \ obj -> do
+        evKind <- obj Aeson..: "eventKind" :: Parser Text
+        case evKind of
+            "text_pick" -> do
+                pickRes     <- obj Aeson..:  "payload"
+                unsupported <- obj Aeson..:? "unsupportedFileNames" Aeson..!= []
+                pure (FileDropTextPick pickRes unsupported)
+            "backup_or_zip" -> do
+                bzRes <- obj Aeson..: "payload"
+                pure (FileDropBackupOrZip bzRes)
+            "unsupported" -> do
+                names <- obj Aeson..:? "fileNames" Aeson..!= []
+                pure (FileDropUnsupported names)
+            "mixed_backup_drop" -> do
+                names <- obj Aeson..:? "fileNames" Aeson..!= []
+                pure (FileDropMixedBackup names)
+            other ->
+                fail ("Unknown file drop eventKind: " <> Txt.unpack other)
+
+-- | JSFFI のドラッグ＆ドロップイベント JSON を 'FileDropEvent' へ純粋にデコードする。
+decodeFileDropEventJson :: Text -> Either Text FileDropEvent
+decodeFileDropEventJson rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr -> Left ("Malformed JSFFI file drop payload: " <> Txt.pack parseErr)
+        Right evt     -> Right evt
 
 markdownExtensions :: [Text]
 markdownExtensions =
@@ -698,25 +931,53 @@ foreign import javascript unsafe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyText === 'function') { return await globalThis.__tamatsuzuraFiles.copyText($1); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
     jsCopyText :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.readImportSessionFile === 'function') { return await globalThis.__tamatsuzuraFiles.readImportSessionFile($1, $2, $3); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    jsReadImportSessionFile :: Int -> Int -> Int -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortImportSession === 'function') { globalThis.__tamatsuzuraFiles.abortImportSession($1); }"
+    jsAbortImportSession :: Int -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickBackupOrZipFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickBackupOrZipFile($1, $2, $3); } return JSON.stringify({ kind: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    jsPickBackupOrZipFile :: JSVal -> Int -> Int -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.readZipImportEntry === 'function') { return await globalThis.__tamatsuzuraFiles.readZipImportEntry($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
+    jsReadZipImportEntry :: Int -> Int -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortZipImport === 'function') { globalThis.__tamatsuzuraFiles.abortZipImport($1); }"
+    jsAbortZipImport :: Int -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.registerFileDropListener === 'function') { globalThis.__tamatsuzuraFiles.registerFileDropListener($1, $2, $3, $4); }"
+    jsRegisterFileDropListener :: JSVal -> Int -> Int -> Int -> IO ()
 #endif
 
 -- | ブラウザの Blob / File API ブリッジを用いる標準 'FileTransferClient'。
 -- ネイティブ (非 Wasm) ビルド時は安全なフォールバック実装を返す。
 browserFileTransferClient :: FileTransferClient
 browserFileTransferClient = FileTransferClient
-    { exportFile           = exportFileBrowser
-    , pickImportFile       = pickImportFileBrowser
-    , pickBackupJsonFile   = pickBackupJsonFileBrowser
-    , pickPrefsJsonFile    = pickPrefsJsonFileBrowser
-    , beginBulkExport      = beginBulkExportBrowser
-    , appendBulkExportDoc  = appendBulkExportDocBrowser
-    , finishBulkExport     = finishBulkExportBrowser
-    , abortBulkExport      = abortBulkExportBrowser
-    , beginZipExport       = beginZipExportBrowser
-    , appendZipExportEntry = appendZipExportEntryBrowser
-    , finishZipExport      = finishZipExportBrowser
-    , abortZipExport       = abortZipExportBrowser
-    , copyText             = copyTextBrowser
+    { exportFile            = exportFileBrowser
+    , pickImportFile        = pickImportFileBrowser
+    , readImportSessionFile = readImportSessionFileBrowser
+    , abortImportSession    = abortImportSessionBrowser
+    , pickBackupOrZipFile   = pickBackupOrZipFileBrowser
+    , readZipImportEntry    = readZipImportEntryBrowser
+    , abortZipImport        = abortZipImportBrowser
+    , pickPrefsJsonFile     = pickPrefsJsonFileBrowser
+    , beginBulkExport       = beginBulkExportBrowser
+    , appendBulkExportDoc   = appendBulkExportDocBrowser
+    , finishBulkExport      = finishBulkExportBrowser
+    , abortBulkExport       = abortBulkExportBrowser
+    , beginZipExport        = beginZipExportBrowser
+    , appendZipExportEntry  = appendZipExportEntryBrowser
+    , finishZipExport       = finishZipExportBrowser
+    , abortZipExport        = abortZipExportBrowser
+    , copyText              = copyTextBrowser
     }
 
 data BulkBeginJsPayload = BulkBeginJsPayload
@@ -822,18 +1083,58 @@ pickImportFileBrowser =
     pure FilePickCancelled
 #endif
 
-pickBackupJsonFileBrowser :: IO FilePickResult
+readImportSessionFileBrowser :: Int -> Int -> IO FilePickResult
 #ifdef WASM
-pickBackupJsonFileBrowser = do
-    acceptVal <- toJSVal backupFileAcceptFilter
-    rawVal    <- jsPickSingleTextFile acceptVal maxBackupFileBytes
-    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+readImportSessionFileBrowser handle idx = do
+    rawVal  <- jsReadImportSessionFile handle idx maxDocumentBodyBytes
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
-        Nothing     -> FilePickError (ImportReadFailed "JSFFI pickSingleTextFile returned a non-string value")
+        Nothing     -> FilePickError (ImportReadFailed "JSFFI readImportSessionFile returned a non-string value")
         Just rawTxt -> decodeFilePickResultJson rawTxt
 #else
-pickBackupJsonFileBrowser =
-    pure FilePickCancelled
+readImportSessionFileBrowser _handle _idx =
+    pure (FilePickError (ImportReadFailed "Browser import session is only available in the WebAssembly runtime"))
+#endif
+
+abortImportSessionBrowser :: Int -> IO ()
+#ifdef WASM
+abortImportSessionBrowser = jsAbortImportSession
+#else
+abortImportSessionBrowser _handle = pure ()
+#endif
+
+pickBackupOrZipFileBrowser :: IO BackupOrZipPickResult
+#ifdef WASM
+pickBackupOrZipFileBrowser = do
+    acceptVal <- toJSVal backupOrZipFileAcceptFilter
+    rawVal    <- jsPickBackupOrZipFile acceptVal maxBackupFileBytes maxBackupFileBytes
+    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> BackupPickError (ImportReadFailed "JSFFI pickBackupOrZipFile returned a non-string value")
+        Just rawTxt -> decodeBackupOrZipPickResultJson rawTxt
+#else
+pickBackupOrZipFileBrowser =
+    pure BackupPickCancelled
+#endif
+
+readZipImportEntryBrowser :: Int -> Int -> IO ZipEntryReadResult
+#ifdef WASM
+readZipImportEntryBrowser handle entryIdx = do
+    rawVal  <- jsReadZipImportEntry handle entryIdx
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> ZipEntryReadError "malformed_payload" "JSFFI readZipImportEntry returned a non-string value"
+        Just rawTxt -> decodeZipEntryReadResultJson rawTxt
+#else
+readZipImportEntryBrowser _handle _entryIdx =
+    pure (ZipEntryReadError "unavailable" "Browser ZIP import is only available in the WebAssembly runtime")
+#endif
+
+abortZipImportBrowser :: Int -> IO ()
+#ifdef WASM
+abortZipImportBrowser = jsAbortZipImport
+#else
+abortZipImportBrowser _handle = pure ()
 #endif
 
 pickPrefsJsonFileBrowser :: IO FilePickResult
@@ -915,6 +1216,22 @@ copyTextBrowser _txt =
     pure (Left "Browser clipboard copy is only available in the WebAssembly runtime")
 #endif
 
+-- | ブラウザのドラッグ＆ドロップ取り込みイベントを購読する Miso Subscription。
+fileDropSub :: (FileDropEvent -> action) -> Sub model action
+#ifdef WASM
+fileDropSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        case mTxt of
+            Nothing  -> pure ()
+            Just txt -> case decodeFileDropEventJson txt of
+                Left _    -> pure ()
+                Right evt -> sink (toAction evt)
+    jsRegisterFileDropListener cb maxDocumentBodyBytes maxBackupFileBytes maxBackupFileBytes
+#else
+fileDropSub _toAction _sink _getModel = pure ()
+#endif
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show ExportSpec
@@ -924,4 +1241,7 @@ deriving instance Show ExportConversionOptions
 deriving instance Show ImportedFile
 deriving instance Show FileImportError
 deriving instance Show FilePickResult
+deriving instance Show BackupOrZipPickResult
+deriving instance Show ZipEntryReadResult
+deriving instance Show FileDropEvent
 #endif

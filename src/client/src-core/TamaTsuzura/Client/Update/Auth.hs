@@ -71,9 +71,6 @@ import           TamaTsuzura.Client.DraftStorage
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     )
-import           TamaTsuzura.Client.FileTransfer
-    ( FileTransferClient(..)
-    )
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , formatApiClientError
@@ -143,7 +140,6 @@ import           TamaTsuzura.Client.State
     , MobilePane(..)
     , PendingNavigation(..)
     , PrefsSyncStatus(..)
-    , BackupZipModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -171,6 +167,7 @@ import           TamaTsuzura.Client.Update.Core
     , reloadDocumentsForCurrentFilter
     , handleSessionExpired
     , handleAuthUserMismatch
+    , abortAllTransferHandles
     , withAuthedApi
     , guardAuthResponse
     , closeVersionInfoIfIdle
@@ -504,8 +501,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                     io_ (env.draftStorage.setActiveDraftContext Nothing)
                     io_ (env.offlineStore.setActiveCursorContext Nothing)
                     stCur <- get
-                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
-                    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) stCur.backupZip.zipExportHandle
+                    abortAllTransferHandles env stCur
                     releaseSyncLockIfHeld env
                     modify $ \ s ->
                         (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)

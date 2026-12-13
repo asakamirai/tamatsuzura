@@ -2309,6 +2309,56 @@ data BackupZipUiMessages = BackupZipUiMessages
       -- ^ コマンドパレット項目名
     , cmdOpenBackupZipModalDesc         :: !Text
       -- ^ コマンドパレット説明文
+    , errZipEncrypted                   :: !Text
+      -- ^ 暗号化 ZIP エラー
+    , errZipUnsupportedMethod           :: !Text
+      -- ^ 未対応圧縮方式 ZIP エラー
+    , errZipBomb                        :: !Text
+      -- ^ ZIP bomb 検知エラー
+    , errZipPathTraversal               :: !Text
+      -- ^ パストラバーサル / シンボリックリンク検知エラー
+    , errZipMalformed                   :: !Text
+      -- ^ ZIP 形式不正エラー
+    , errZipEmpty                       :: !Text
+      -- ^ 取り込み対象ファイルなし ZIP エラー
+    , errZipTooManyEntriesPrefix        :: !Text
+      -- ^ ZIP エントリ数上限超過接頭辞
+    , errZipTooManyEntriesSuffix        :: !Text
+      -- ^ ZIP エントリ数上限超過接尾辞
+    , errZipEntryUnsupportedType        :: !Text
+      -- ^ ZIP 個別エントリ: 未対応拡張子
+    , errZipEntryTooLarge               :: !Text
+      -- ^ ZIP 個別エントリ: 5 MiB 超過
+    , errZipEntryCorrupt                :: !Text
+      -- ^ ZIP 個別エントリ: CRC 不一致・破損
+    , errZipEntryInvalidUtf8            :: !Text
+      -- ^ ZIP 個別エントリ: UTF-8 不正
+    , errZipEntryUnsupportedMethod      :: !Text
+      -- ^ ZIP 個別エントリ: 未対応圧縮方式
+    , importFrontmatterLabel            :: !Text
+      -- ^ 通常 .md インポート時の任意 YAML Frontmatter 復元チェックボックスラベル
+    , importFrontmatterHint             :: !Text
+      -- ^ 通常 .md インポート時の任意 YAML Frontmatter 復元補足説明
+    , dropOverlayTitle                  :: !Text
+      -- ^ ドラッグ＆ドロップ重ね表示見出し
+    , dropOverlayDesc                   :: !Text
+      -- ^ ドラッグ＆ドロップ重ね表示補足
+    , errDropUnsupportedPrefix          :: !Text
+      -- ^ 未対応ファイルドロップエラー接頭辞
+    , errDropUnsupportedFile            :: !Text
+      -- ^ 混在ドロップ時の個別未対応ファイル理由
+    , errDropMixedBackup                :: !Text
+      -- ^ .json/.zip を含む複数同時ドロップ拒否メッセージ
+    , multiImportProgressPrefix         :: !Text
+      -- ^ 複数ファイル逐次インポート進捗接頭辞
+    , noticeMultiImportCancelled        :: !Text
+      -- ^ 複数ファイル逐次インポートキャンセル通知
+    , noticeMultiImportQuotaStopped     :: !Text
+      -- ^ 複数ファイル逐次インポートクォータ到達中断メッセージ
+    , noticeMultiImportOfflineStopped   :: !Text
+      -- ^ 複数ファイル逐次インポート通信エラー中断メッセージ
+    , noticeMultiImportPartialSuffix    :: !Text
+      -- ^ 複数ファイル逐次インポート途中中断通知接尾辞
     } deriving (Eq)
 
 -- | 保存前差分確認モーダル・Unified / Side-by-Side 切替・コンテキスト行数切替用の独立文言レコード (M53)。
@@ -3544,7 +3594,7 @@ jaMessages = UiMessages
         { actionOpenBackupZipModal          = "復元・ZIP"
         , actionOpenBackupZipModalAria      = "JSON バックアップ復元とフォルダ階層 ZIP 一括出力を開く"
         , modalTitle                        = "バックアップ復元・ZIP 一括出力"
-        , modalLead                         = "フォルダ階層と YAML Frontmatter を保持した ZIP 一括出力、または JSON バックアップからの復元インポートを実行できます。"
+        , modalLead                         = "フォルダ階層と YAML Frontmatter を保持した ZIP 一括出力、または JSON / ZIP バックアップからの復元インポートを実行できます。"
         , zipSectionTitle                   = "フォルダ階層 ZIP 一括出力"
         , zipSectionDesc                    = "各文書のフォルダ階層をディレクトリ構造へ展開し、タイトル・タグ・ピン留め等の YAML Frontmatter を付与した .md / .txt ファイル群を ZIP 出力します。"
         , zipScopeLabel                     = "出力対象範囲"
@@ -3557,9 +3607,9 @@ jaMessages = UiMessages
         , noticeZipExportCancelled          = "ZIP 一括エクスポートをキャンセルしました。"
         , noticeZipExportDonePrefix         = "全 "
         , noticeZipExportDoneSuffix         = " 件の文書をフォルダ階層 ZIP へ出力しました。"
-        , restoreSectionTitle               = "JSON バックアップ復元インポート"
-        , restoreSectionDesc                = "一括保存で出力した tamatsuzura-backup-*.json を読み込み、タイトル・本文・形式・フォルダ・タグ・ピン留め状態を維持して新規文書として復元します。"
-        , actionPickBackupFile              = "JSON ファイルを選択"
+        , restoreSectionTitle               = "JSON / ZIP バックアップ復元インポート"
+        , restoreSectionDesc                = "JSON バックアップ (.json) またはフォルダ階層 ZIP (.zip) を読み込み、タイトル・本文・形式・フォルダ・タグ・ピン留め状態を維持して新規文書として復元します（モーダルや画面へのドラッグ＆ドロップにも対応）。"
+        , actionPickBackupFile              = "JSON / ZIP ファイルを選択"
         , actionChangeBackupFile            = "別のファイルを選択"
         , actionClearBackupFile             = "クリア"
         , restoreLoadingExisting            = "既存文書との重複を確認しています..."
@@ -3603,7 +3653,32 @@ jaMessages = UiMessages
         , errEntryMissingFieldPrefix        = "必須フィールド不足: "
         , errEntryInvalidFieldPrefix        = "フィールド書式不正: "
         , cmdOpenBackupZipModal             = "バックアップ復元・ZIP 一括出力を開く"
-        , cmdOpenBackupZipModalDesc         = "フォルダ階層 ZIP 一括出力および JSON バックアップ復元インポートを開く"
+        , cmdOpenBackupZipModalDesc         = "フォルダ階層 ZIP 一括出力および JSON / ZIP バックアップ復元インポートを開く"
+        , errZipEncrypted                   = "暗号化（パスワード付き）ZIP アーカイブはインポートできません。"
+        , errZipUnsupportedMethod           = "未対応の圧縮方式が含まれる ZIP アーカイブです（無圧縮・Deflate のみ対応）。"
+        , errZipBomb                        = "安全上の理由により ZIP 読み込みを中断しました（異常な圧縮比または展開後サイズ上限超過）。"
+        , errZipPathTraversal               = "不正なファイルパス（パストラバーサル・絶対パス・シンボリックリンク等）を含む ZIP は取り込めません。"
+        , errZipMalformed                   = "ZIP アーカイブの構造が破損しているか未対応形式（ZIP64 等）です。"
+        , errZipEmpty                       = "ZIP アーカイブ内に取り込み可能なファイルが含まれていません。"
+        , errZipTooManyEntriesPrefix        = "ZIP 内のファイル数が上限 ("
+        , errZipTooManyEntriesSuffix        = " 件) を超えています。"
+        , errZipEntryUnsupportedType        = "未対応のファイル形式（.md / .txt のみ対応）"
+        , errZipEntryTooLarge               = "1 文書の上限サイズ (5 MiB) を超えています"
+        , errZipEntryCorrupt                = "ZIP エントリが破損しています（CRC 不一致または展開エラー）"
+        , errZipEntryInvalidUtf8            = "UTF-8 テキストとして読み込めませんでした"
+        , errZipEntryUnsupportedMethod      = "未対応の ZIP 圧縮方式です"
+        , importFrontmatterLabel            = "通常 .md インポート時に YAML Frontmatter を復元"
+        , importFrontmatterHint             = "オンにすると .md ファイル先頭の YAML Frontmatter（タイトル・フォルダ・タグ・ピン留め）をメタデータへ反映して本文から取り除きます。"
+        , dropOverlayTitle                  = "ファイルをドロップしてインポート"
+        , dropOverlayDesc                   = ".md / .txt は新規文書へ取り込み、.json / .zip はバックアップ復元プレビューを開きます"
+        , errDropUnsupportedPrefix          = "未対応のファイル形式です（対応: .md / .txt / .json / .zip）: "
+        , errDropUnsupportedFile            = "未対応のファイル形式です"
+        , errDropMixedBackup                = "バックアップファイル (.json / .zip) は他のファイルと混ぜず 1 件ずつドロップしてください。"
+        , multiImportProgressPrefix         = "ファイルをインポート中..."
+        , noticeMultiImportCancelled        = "複数ファイルのインポートをキャンセルしました。"
+        , noticeMultiImportQuotaStopped     = "サーバの保存上限（文書件数または容量クォータ）に達したため、残りのファイルインポートを中断しました。"
+        , noticeMultiImportOfflineStopped   = "通信エラーが発生したため、残りのファイルインポートを中断しました。"
+        , noticeMultiImportPartialSuffix    = " 件を取り込んで中断しました"
         }
     , diffUi = DiffUiMessages
         { actionOpenDiffBeforeSave      = "差分確認"
@@ -3981,6 +4056,20 @@ formatBackupParseError bUi err = case err of
         bUi.errBackupEmptyDocuments
     BackupTooManyDocuments _actual limit ->
         bUi.errBackupTooManyDocumentsPrefix <> Txt.pack (show limit) <> bUi.errBackupTooManyDocumentsSuffix
+    BackupZipEncrypted ->
+        bUi.errZipEncrypted
+    BackupZipUnsupportedMethod{} ->
+        bUi.errZipUnsupportedMethod
+    BackupZipBomb{} ->
+        bUi.errZipBomb
+    BackupZipPathTraversal{} ->
+        bUi.errZipPathTraversal
+    BackupZipMalformed{} ->
+        bUi.errZipMalformed
+    BackupZipEmpty ->
+        bUi.errZipEmpty
+    BackupZipTooManyEntries _actual limit ->
+        bUi.errZipTooManyEntriesPrefix <> Txt.pack (show limit) <> bUi.errZipTooManyEntriesSuffix
 
 -- | 個別バックアップエントリの検証失敗診断を 1 行の日本語表示文言へ整形する。
 formatBackupEntryIssue :: UiMessages -> BackupEntryIssue -> Text
@@ -4004,4 +4093,10 @@ formatBackupEntryIssue msgs issue =
                 bUi.errEntryInvalidFieldPrefix <> fieldName
             BackupEntryValidationFailed vErr ->
                 formatValidationError msgs vErr
+            BackupEntryZipIssue code _ -> case code of
+                "unsupported_file_type" -> bUi.errZipEntryUnsupportedType
+                "entry_too_large"       -> bUi.errZipEntryTooLarge
+                "invalid_utf8"          -> bUi.errZipEntryInvalidUtf8
+                "unsupported_method"    -> bUi.errZipEntryUnsupportedMethod
+                _                       -> bUi.errZipEntryCorrupt
     in  "#" <> Txt.pack (show issue.entryIndex) <> titleHint <> ": " <> detail

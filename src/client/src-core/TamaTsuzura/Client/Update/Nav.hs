@@ -590,6 +590,8 @@ executeNavigation env nav = case nav of
         syncEditorFromCurrentState env True
     NavImportDocument ->
         io (ImportFilePicked <$> env.fileTransfer.pickImportFile)
+    NavDropImport pickRes unsupNames ->
+        io (pure (DropImportConfirmed pickRes unsupNames))
     NavRecoverOrphanedDraft docId -> do
         st <- get
         case (currentAuthSession st, Map.lookup docId st.orphanedDrafts) of

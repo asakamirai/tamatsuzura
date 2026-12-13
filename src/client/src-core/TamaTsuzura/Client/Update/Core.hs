@@ -24,6 +24,8 @@ module TamaTsuzura.Client.Update.Core
     , reloadDocumentsForCurrentFilter
     , handleSessionExpired
     , handleAuthUserMismatch
+    , abortAllTransferHandles
+    , abortPendingNavHandle
     , withAuthedApi
     , guardAuthResponse
     , isOfflineLogoutContext
@@ -87,6 +89,9 @@ import           TamaTsuzura.Client.Api
     , logoutUser
     , updateDocument
     , withExpectedUserId
+    )
+import           TamaTsuzura.Client.BackupZip
+    ( ParsedZipArchive(..)
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -206,6 +211,7 @@ import           TamaTsuzura.Client.State
     , currentUserId
     , MobilePane(..)
     , PendingNavigation(..)
+    , extractPendingNavImportHandle
     , FilterState(..)
     , PendingSearchJump(..)
     , EditorDraft(..)
@@ -218,6 +224,7 @@ import           TamaTsuzura.Client.State
     , ExtensionCatalogEntry(..)
     , MacroUiState(..)
     , BackupZipModalState(..)
+    , MultiImportState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -243,6 +250,7 @@ import           TamaTsuzura.Client.State.Helpers
     , buildShortcutSyncPayload
     , setAutoDismissNotice
     , syncPreviewSearchStatus
+    , isStickyRouteError
     )
 
 -- | 現在のルート状態（認証画面・一覧・文書詳細・ゴミ箱）に応じてブラウザの履歴 URL を同期する。
@@ -632,7 +640,7 @@ reloadDocumentsForCurrentFilter env = do
                         { listRequestSeq         = nextSeq
                         , isLoadingDocuments     = True
                         , isLoadingMoreDocuments = False
-                        , lastError              = Nothing
+                        , lastError              = if isStickyRouteError env.messages s.lastError then s.lastError else Nothing
                         }
                     withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
   where
@@ -670,17 +678,31 @@ reloadDocumentsForCurrentFilter env = do
             , isLoadingDocuments     = False
             , isLoadingMoreDocuments = False
             , isServingOfflineCache  = True
-            , lastError              = Nothing
+            , lastError              = if isStickyRouteError env.messages s.lastError then s.lastError else Nothing
             }
         unless (Txt.null searchQuery) $
             io (OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid searchQuery)
+
+-- | 保留中の 'PendingNavigation' に含まれる JS マルチファイルインポートセッションハンドルがあれば解放する。
+abortPendingNavHandle :: ClientEnv -> Maybe PendingNavigation -> Effect () () ClientState ClientAction
+abortPendingNavHandle env mNav =
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (mNav >>= extractPendingNavImportHandle)
+
+-- | JS 側に保持中のすべてのストリーミング／インポートセッションハンドルを安全に解放する。
+abortAllTransferHandles :: ClientEnv -> ClientState -> Effect () () ClientState ClientAction
+abortAllTransferHandles env st = do
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipImport . (.zipHandle)) st.backupZip.parsedZipArchive
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) st.multiImport.multiImportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (st.pendingNavigation >>= extractPendingNavImportHandle)
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (st.pendingNavAfterSave >>= extractPendingNavImportHandle . snd)
 
 -- | 401 セッション失効を検知した際に同期ロックを解放し、未認証状態へ安全にリセットする。
 handleSessionExpired :: ClientEnv -> Effect () () ClientState ClientAction
 handleSessionExpired env = do
     st <- get
-    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
-    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+    abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
     syncBrowserUrl env HistoryReplace RouteHome
@@ -741,8 +763,7 @@ handleAuthUserMismatch env = do
     st <- get
     let mPrevUid :: Maybe UserId
         mPrevUid = currentUserId st
-    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
-    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+    abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     modify $ \ s ->
         (resetWorkspaceForUnauthenticated
@@ -822,8 +843,7 @@ closeBackupZipIfIdle bz
 finalizeLocalLogout :: ClientEnv -> Maybe UserId -> NoticePersistence -> Text -> Effect () () ClientState ClientAction
 finalizeLocalLogout env mPrevUid persist noticeMsg = do
     stCur <- get
-    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
-    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) stCur.backupZip.zipExportHandle
+    abortAllTransferHandles env stCur
     releaseSyncLockIfHeld env
     modify $ \ s ->
         (resetWorkspaceForUnauthenticated
@@ -925,7 +945,8 @@ triggerSaveCurrentDocument env = do
                 && isNothing st.conflictMerge
                 && st.syncingDocId /= Just doc.id ->
                 case validateEditorDraft st.draft of
-                    Left vErr ->
+                    Left vErr -> do
+                        abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
                         modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
                     Right updateReq ->
                         case currentAuthSession st of
@@ -976,7 +997,9 @@ triggerSaveCurrentDocument env = do
                                                 }
                                         in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
                             _ -> queueOfflineDraftSave env doc.id (Just doc) st.draft
-        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+        _ -> do
+            abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
+            modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 取得・保存済み文書を IndexedDB のオフラインキャッシュへ格納し、メモリ内 LRU キャッシュも更新する。
 cacheDocumentLocally :: ClientEnv -> Document -> Effect () () ClientState ClientAction
@@ -1090,7 +1113,8 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
     case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
         (Just uid, Just doc) ->
             case validateEditorDraft targetDraft of
-                Left vErr ->
+                Left vErr -> do
+                    abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
                     modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Just (formatValidationError env.messages vErr) })
                 Right validReq -> do
                     let baseRev :: RevisionNumber
@@ -1218,7 +1242,9 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
                         when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
                         pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
                     when stillDirty (syncLocalDraftForCurrentState env)
-        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+        _ -> do
+            abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
+            modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 保存時 409 競合発生時のローカルドラフト内容を 'SyncConflict' として IndexedDB へ退避する。
 stashSaveConflictFromDraft :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction

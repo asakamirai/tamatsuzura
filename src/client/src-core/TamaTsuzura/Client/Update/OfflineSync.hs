@@ -255,6 +255,7 @@ import           TamaTsuzura.Client.Update.Core
     , handleAuthUserMismatch
     , withAuthedApi
     , guardAuthResponse
+    , abortPendingNavHandle
     , syncLocalDraftForCurrentState
     , cacheDocumentLocally
     , markConflictInTrash
@@ -740,12 +741,16 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
             case stAfter.pendingNavAfterSave of
                 Just (navDocId, nav) | navDocId == docId -> do
                     modify (\ s -> s { pendingNavAfterSave = Nothing })
-                    unless (isCurrentDocumentDirty stAfter) $ case nav of
-                        NavImportDocument ->
-                            modify (setStickyNotice env.messages.noticeSavedRetryImport)
-                        _ -> executeNavigation env nav
+                    if isCurrentDocumentDirty stAfter
+                        then abortPendingNavHandle env (Just nav)
+                        else case nav of
+                            NavImportDocument ->
+                                modify (setStickyNotice env.messages.noticeSavedRetryImport)
+                            _ -> executeNavigation env nav
                 _ -> pure ()
-        Left errMsg ->
+        Left errMsg -> do
+            stFail <- get
+            abortPendingNavHandle env (fmap snd stFail.pendingNavAfterSave)
             modify $ \ s ->
                 let mRollback :: Maybe (Document, Maybe PendingSyncSave)
                     mRollback = Map.lookup docId s.pendingSaveRollbacks

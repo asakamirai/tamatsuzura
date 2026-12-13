@@ -33,6 +33,7 @@ import           TamaTsuzura.Client.BackupZip
     ( BackupDocumentEntry(..)
     , BackupRestoreConflictPolicy(..)
     , ZipExportScope(..)
+    , ZipImportCandidate(..)
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorageEvent(..)
@@ -47,9 +48,12 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
-    ( ExportBoutenOption(..)
+    ( BackupOrZipPickResult(..)
+    , ExportBoutenOption(..)
     , ExportTarget(..)
+    , FileDropEvent(..)
     , FilePickResult(..)
+    , ZipEntryReadResult(..)
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -144,6 +148,7 @@ import           TamaTsuzura.Common.Document
     , FolderPath
     , RevisionNumber
     , Tag
+    , TagSet
     , isTrashed
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
@@ -605,9 +610,11 @@ data ClientAction
     | ZipExportFinished !Int !Int !(Either ApiClientError (Either Text Int))
       -- ^ フォルダ階層 ZIP 一括エクスポートの完了結果 (認証世代, ZIP世代, 結果件数)
     | RequestPickBackupJsonFile
-      -- ^ 復元対象の JSON バックアップファイル選択ダイアログを開く
+      -- ^ 復元対象の JSON / ZIP バックアップファイル選択ダイアログを開く
     | BackupJsonFilePicked !Int !FilePickResult
-      -- ^ バックアップ JSON ファイル選択結果 (認証世代, 選択結果)
+      -- ^ バックアップ JSON ファイル選択結果 (認証世代, 選択結果、後方互換・テスト用)
+    | BackupOrZipFilePicked !Int !BackupOrZipPickResult
+      -- ^ バックアップ JSON または ZIP ファイル選択・事前スキャン結果 (認証世代, 結果)
     | ClearBackupRestoreFile
       -- ^ 選択済みのバックアップファイルとプレビューをクリアする
     | SetBackupRestoreConflictPolicy !BackupRestoreConflictPolicy
@@ -617,15 +624,35 @@ data ClientAction
     | BackupRestoreExistingOfflineLoaded !Int !Int !(Either Text [CachedDocumentSummary])
       -- ^ 重複スキップ判定用のキャッシュサマリ一覧取得結果 (オフライン)
     | StartBackupRestore
-      -- ^ 検証済みバックアップからの直列復元インポートを開始する
+      -- ^ 検証済み JSON / ZIP バックアップからの直列復元インポートを開始する
     | CancelBackupRestore
       -- ^ 進行中のバックアップ復元インポートを中断する
     | BackupRestoreItemCompleted !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either ApiClientError Document)
-      -- ^ オンライン復元 1 件完了応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, API結果)
+      -- ^ オンライン JSON 復元 1 件完了応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, API結果)
     | BackupRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either Text (Document, PendingSyncSave, CachedDocument))
-      -- ^ オフライン復元 1 件永続化応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, 永続化結果)
+      -- ^ オフライン JSON 復元 1 件永続化応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, 永続化結果)
+    | ZipRestoreEntryRead !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) !ZipImportCandidate ![ZipImportCandidate] !ZipEntryReadResult
+      -- ^ ZIP 復元 1 件のオンデマンド本文展開結果 (認証世代, 復元世代, JSハンドル, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 対象候補, 残候補, 展開結果)
+    | ZipRestoreItemCompleted !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either ApiClientError Document)
+      -- ^ オンライン ZIP 復元 1 件作成完了応答
+    | ZipRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either Text (Document, PendingSyncSave, CachedDocument))
+      -- ^ オフライン ZIP 復元 1 件永続化応答
     | MultiImportFinished !Int !(Either ApiClientError ([Document], Int, Maybe Text))
       -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
+    | MultiImportFileRead !Int !Int !Int !Int !Int !(Maybe FolderPath) !TagSet !Bool !FilePickResult
+      -- ^ 複数ファイル逐次インポートの 1 ファイル読込結果 (認証世代, 逐次世代, JSハンドル, 次添字, 総件数, フォルダ, タグ, Frontmatter解析, 読込結果)
+    | MultiImportItemCompleted !Int !Int !Int !Int !Int !Text !(Maybe FolderPath) !TagSet !Bool !(Either ApiClientError Document)
+      -- ^ オンライン複数ファイル逐次インポートの 1 件作成完了応答
+    | MultiImportOfflineItemSaved !Int !Int !Int !Int !Int !Text !(Maybe FolderPath) !TagSet !Bool !(Either Text (Document, PendingSyncSave, CachedDocument))
+      -- ^ オフライン複数ファイル逐次インポートの 1 件永続化応答
+    | CancelMultiImport
+      -- ^ 進行中の複数ファイル逐次インポートをキャンセルする
+    | ToggleImportParseFrontmatter
+      -- ^ 通常 @.md@ インポート時の任意 YAML Frontmatter メタデータ復元トグルを切り替える
+    | FileDropped !FileDropEvent
+      -- ^ ワークスペースへのドラッグ＆ドロップ取り込みイベント受信
+    | DropImportConfirmed !FilePickResult ![Text]
+      -- ^ 未保存確認ダイアログ経由で承認されたドラッグ＆ドロップテキストファイルの取り込み実行
     | RequestRestoreAllTrash
       -- ^ ゴミ箱内の文書をすべて復元する
     | CancelBulkTrash
@@ -1040,7 +1067,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdExportOriginal        -> not hasDoc
             AppCmdOpenExportModal       -> not hasDoc
             AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
-            AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
+            AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || isCreatingOrImporting || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
             AppCmdPrintDocument         -> not hasDoc
             AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
@@ -1523,6 +1550,7 @@ mayAffectPreview action = case action of
     ZipExportFinished{}                   -> False
     RequestPickBackupJsonFile             -> False
     BackupJsonFilePicked{}                -> False
+    BackupOrZipFilePicked{}               -> False
     ClearBackupRestoreFile                -> False
     SetBackupRestoreConflictPolicy{}      -> False
     BackupRestoreExistingPageLoaded{}     -> False
@@ -1531,6 +1559,12 @@ mayAffectPreview action = case action of
     CancelBackupRestore                   -> False
     BackupRestoreItemCompleted{}          -> False
     BackupRestoreOfflineItemSaved{}       -> False
+    ZipRestoreEntryRead{}                 -> False
+    ZipRestoreItemCompleted{}             -> False
+    ZipRestoreOfflineItemSaved{}          -> False
+    ToggleImportParseFrontmatter          -> False
+    FileDropped{}                         -> False
+    DropImportConfirmed{}                 -> False
     ToggleMergeCleanRegion{}              -> False
     JumpToNextUnresolvedConflict          -> False
     ExpandPreviewBlocks{}                 -> False
@@ -1705,6 +1739,7 @@ mayAffectWritingStats action = case action of
     ZipExportFinished{}                            -> False
     RequestPickBackupJsonFile                      -> False
     BackupJsonFilePicked{}                         -> False
+    BackupOrZipFilePicked{}                        -> False
     ClearBackupRestoreFile                         -> False
     SetBackupRestoreConflictPolicy{}               -> False
     BackupRestoreExistingPageLoaded{}              -> False
@@ -1713,6 +1748,12 @@ mayAffectWritingStats action = case action of
     CancelBackupRestore                            -> False
     BackupRestoreItemCompleted{}                   -> False
     BackupRestoreOfflineItemSaved{}                -> False
+    ZipRestoreEntryRead{}                          -> False
+    ZipRestoreItemCompleted{}                      -> False
+    ZipRestoreOfflineItemSaved{}                   -> False
+    ToggleImportParseFrontmatter                   -> False
+    FileDropped{}                                  -> False
+    DropImportConfirmed{}                          -> False
     SetDiffDisplayMode{}                           -> False
     SetCompareContextLines{}                       -> False
     OpenDiffBeforeSaveModal                        -> False
@@ -1775,6 +1816,7 @@ shouldCloseOverflowMenus action = case action of
     RequestPermanentDelete{} -> True
     RefreshAll             -> True
     RequestImportDocument  -> True
+    FileDropped{}          -> True
     RequestLogout          -> True
     RequestCreateDocument  -> True
     RequestCreateDocumentInFolder{} -> True
@@ -1956,6 +1998,7 @@ mayChangeSelectedDocument action = case action of
     ZipExportFinished{}                       -> False
     RequestPickBackupJsonFile                 -> False
     BackupJsonFilePicked{}                    -> False
+    BackupOrZipFilePicked{}                   -> False
     ClearBackupRestoreFile                    -> False
     SetBackupRestoreConflictPolicy{}          -> False
     BackupRestoreExistingPageLoaded{}         -> False
@@ -1964,6 +2007,12 @@ mayChangeSelectedDocument action = case action of
     CancelBackupRestore                       -> False
     BackupRestoreItemCompleted{}              -> False
     BackupRestoreOfflineItemSaved{}           -> False
+    ZipRestoreEntryRead{}                     -> False
+    ZipRestoreItemCompleted{}                 -> False
+    ZipRestoreOfflineItemSaved{}              -> False
+    ToggleImportParseFrontmatter              -> False
+    FileDropped{}                             -> False
+    DropImportConfirmed{}                     -> False
     SetDiffDisplayMode{}                      -> False
     SetCompareContextLines{}                  -> False
     OpenDiffBeforeSaveModal                   -> False

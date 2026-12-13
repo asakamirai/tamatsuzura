@@ -328,6 +328,7 @@ import           TamaTsuzura.Client.Update.Core
     , reloadDocumentsForCurrentFilter
     , withAuthedApi
     , guardAuthResponse
+    , abortPendingNavHandle
     , isOfflineLogoutContext
     , finalizeLocalLogout
     , syncLocalDraftForCurrentState
@@ -1480,6 +1481,15 @@ handleConfirmDiscardNavigation env = do
                 , pendingImportDiscardDocId = mDiscardDocId
                 }
             executeNavigation env NavImportDocument
+        Just (NavDropImport pickRes unsupNames) -> do
+            let mDiscardDocId :: Maybe DocumentId
+                mDiscardDocId = fmap (.id) st.selectedDocument
+            modify $ \ s -> s
+                { pendingNavigation         = Nothing
+                , pendingNavAfterSave       = Nothing
+                , pendingImportDiscardDocId = mDiscardDocId
+                }
+            executeNavigation env (NavDropImport pickRes unsupNames)
         Just NavLogout
             | isOfflineLogoutContext st ->
                 finalizeLocalLogout env (currentUserId st) NoticeSticky env.messages.noticeOfflineLocalLoggedOut
@@ -1524,8 +1534,11 @@ handleConfirmDiscardNavigation env = do
             for_ mNav (executeNavigation env)
 
 -- | 'CancelPendingNavigation' アクションを処理する: 未保存変更破棄の確認ダイアログを閉じる
-handleCancelPendingNavigation :: Effect () () ClientState ClientAction
-handleCancelPendingNavigation =
+handleCancelPendingNavigation :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelPendingNavigation env = do
+    st <- get
+    abortPendingNavHandle env st.pendingNavigation
+    abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
     modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 'ConfirmSaveAndNavigate' アクションを処理する: 未保存変更を保存してから保留中の遷移を実行する
@@ -1548,7 +1561,8 @@ handleConfirmSaveAndNavigate env = do
                             then do
                                 modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
                                 triggerSaveCurrentDocument env
-                            else
+                            else do
+                                abortPendingNavHandle env (Just nav)
                                 modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, pendingImportDiscardDocId = Nothing })
                 _ -> do
                     modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
@@ -1871,6 +1885,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                     then syncDirtyFlagsKeepPending nextS
                                     else nextS
                         cacheDocumentLocally env doc
+                        abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
                         stAfter <- get
                         let mMigratedDraft :: Maybe StoredDraft
                             mMigratedDraft =
@@ -1992,17 +2007,20 @@ handleDocumentSaved env seqNo docId eDoc =
                             (Just (inFlightId, _), Just (navDocId, nav))
                                 | inFlightId == docId && navDocId == docId -> do
                                     modify (\ s -> s { pendingNavAfterSave = Nothing })
-                                    unless (isCurrentDocumentDirty stAfter) $ case nav of
-                                        NavImportDocument ->
-                                            -- 非同期保存後はブラウザのユーザージェスチャ期限切れで input.click() が
-                                            -- ブロックされ得るため、保存完了を通知して再押下を案内する。
-                                            modify (setStickyNotice env.messages.noticeSavedRetryImport)
-                                        NavDuplicateDocument targetId
-                                            | idChanged && targetId == docId ->
-                                                executeNavigation env (NavDuplicateDocument doc.id)
-                                        _ -> executeNavigation env nav
-                            (_, Just (navDocId, _))
-                                | navDocId == docId ->
+                                    if isCurrentDocumentDirty stAfter
+                                        then abortPendingNavHandle env (Just nav)
+                                        else case nav of
+                                            NavImportDocument ->
+                                                -- 非同期保存後はブラウザのユーザージェスチャ期限切れで input.click() が
+                                                -- ブロックされ得るため、保存完了を通知して再押下を案内する。
+                                                modify (setStickyNotice env.messages.noticeSavedRetryImport)
+                                            NavDuplicateDocument targetId
+                                                | idChanged && targetId == docId ->
+                                                    executeNavigation env (NavDuplicateDocument doc.id)
+                                            _ -> executeNavigation env nav
+                            (_, Just (navDocId, nav))
+                                | navDocId == docId -> do
+                                    abortPendingNavHandle env (Just nav)
                                     modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
                             _ -> pure ()
             Left err
@@ -2015,6 +2033,7 @@ handleDocumentSaved env seqNo docId eDoc =
                     queueOfflineDraftSave env docId stBefore.savingBaseDocument sentDraft
                     scheduleReconnectProbeIfOnline env
                 | isConflictError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
+                    abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
                     let (conflictKind, reasonText) =
                             if isDocumentInTrashError err
                                 then (ConflictInTrash, env.messages.errSyncInTrashReason)
@@ -2022,9 +2041,11 @@ handleDocumentSaved env seqNo docId eDoc =
                     modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
                     stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft conflictKind reasonText
                 | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
+                    abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
                     modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
                     stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft ConflictServerNotFound env.messages.errSyncNotFoundReason
-                | otherwise ->
+                | otherwise -> do
+                    abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
                     modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 'SoftDeleteDocument' アクションを処理する: 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@; 未保存ドラフトがある場合は確認モーダル経由)

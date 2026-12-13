@@ -31,6 +31,7 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleZipExportFinished
     , handleRequestPickBackupJsonFile
     , handleBackupJsonFilePicked
+    , handleBackupOrZipFilePicked
     , handleClearBackupRestoreFile
     , handleSetBackupRestoreConflictPolicy
     , handleBackupRestoreExistingPageLoaded
@@ -39,7 +40,17 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleCancelBackupRestore
     , handleBackupRestoreItemCompleted
     , handleBackupRestoreOfflineItemSaved
+    , handleZipRestoreEntryRead
+    , handleZipRestoreItemCompleted
+    , handleZipRestoreOfflineItemSaved
     , handleMultiImportFinished
+    , handleMultiImportFileRead
+    , handleMultiImportItemCompleted
+    , handleMultiImportOfflineItemSaved
+    , handleCancelMultiImport
+    , handleToggleImportParseFrontmatter
+    , handleFileDropped
+    , handleDropImportConfirmed
     , handleExportCurrentDocument
     , handleOpenExportModal
     , handleCloseExportModal
@@ -71,6 +82,7 @@ import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClient
@@ -85,11 +97,17 @@ import           TamaTsuzura.Client.BackupZip
     ( BackupDocumentEntry(..)
     , BackupRestoreConflictPolicy(..)
     , BackupRestorePlan(..)
+    , ParsedZipArchive(..)
     , ZipExportScope(..)
+    , ZipImportCandidate(..)
+    , ZipImportPlan(..)
     , backupEntryToCreateRequest
+    , buildCreateRequestFromZipEntry
+    , buildParsedZipArchive
     , collectZipDirectoryPaths
     , parseBackupBundleJson
     , planBackupRestore
+    , planZipImport
     , prepareZipEntry
     )
 import           TamaTsuzura.Client.DraftStorage
@@ -99,17 +117,21 @@ import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     )
 import           TamaTsuzura.Client.FileTransfer
-    ( ExportBoutenOption(..)
+    ( BackupOrZipPickResult(..)
+    , ExportBoutenOption(..)
     , ExportConversionOptions(..)
     , ExportSpec(..)
     , ExportTarget(..)
+    , FileDropEvent(..)
     , FileImportError(..)
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
+    , ZipEntryReadResult(..)
     , buildConvertedExportSpec
     , buildExportSpec
-    , prepareImportedDocumentRequest
+    , filePickToBackupOrZipPick
+    , prepareImportedDocumentRequestWithFrontmatter
     , withImportFileName
     )
 import           TamaTsuzura.Client.FolderTree
@@ -121,6 +143,7 @@ import           TamaTsuzura.Client.I18n
     , formatApiClientError
     , formatBackupParseError
     , formatFileImportError
+    , formatValidationError
     )
 import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle, HtmlWritingDirection)
 import           TamaTsuzura.Client.OfflineSync
@@ -198,7 +221,10 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
+    , BulkOrganizeState(..)
+    , MultiImportState(..)
     , isBackupRestoreQuotaError
+    , resetMultiImportState
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -582,11 +608,18 @@ handleBulkExportFinished env seqNo eResult = do
 handleOpenBackupZipModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenBackupZipModal env = do
     st <- get
-    when (isJust (currentUserProfile st) && not st.isLoggingOut && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)) $ do
+    let isOtherImportBusy :: Bool
+        isOtherImportBusy =
+            st.isImportingDocument
+                || st.isCreatingDocument
+                || isJust st.duplicatingDocId
+                || st.bulkOrganize.isMutating
+                || st.isBulkTrashMutating
+    when (isJust (currentUserProfile st) && not st.isLoggingOut && not isOtherImportBusy && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)) $ do
         let shouldRefreshExisting :: Bool
             shouldRefreshExisting =
                 not st.backupZip.backupModalOpen
-                    && isJust st.backupZip.parsedBundle
+                    && (isJust st.backupZip.parsedBundle || isJust st.backupZip.parsedZipArchive)
                     && not st.backupZip.isRestoring
                     && not st.backupZip.isLoadingExisting
         modify $ \ s -> s
@@ -978,67 +1011,94 @@ handleZipExportFinished env seqNo zipSeq eResult = do
                                     (s { backupZip = baseBz { zipExportError = Nothing } })
             _ -> pure ()
 
--- | 'RequestPickBackupJsonFile' アクションを処理する: 復元対象の JSON バックアップファイル選択ダイアログを開く
+-- | 'RequestPickBackupJsonFile' アクションを処理する: 復元対象の JSON / ZIP バックアップファイル選択ダイアログを開く
 handleRequestPickBackupJsonFile :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestPickBackupJsonFile env = do
     st <- get
-    when (isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isLoggingOut) $ do
+    when (isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.isBulkTrashMutating && not st.isLoggingOut) $ do
         let seqNo :: Int
             seqNo = st.authSessionSeq
-        io (BackupJsonFilePicked seqNo <$> env.fileTransfer.pickBackupJsonFile)
+        io (BackupOrZipFilePicked seqNo <$> env.fileTransfer.pickBackupOrZipFile)
 
--- | 'BackupJsonFilePicked' アクションを処理する: バックアップ JSON ファイル選択結果 (認証世代, 選択結果)
+-- | 'BackupJsonFilePicked' アクションを処理する: バックアップ JSON ファイル選択結果 (認証世代, 選択結果、後方互換・テスト用)
 handleBackupJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
-handleBackupJsonFilePicked env seqNo pickRes = do
+handleBackupJsonFilePicked env seqNo pickRes =
+    handleBackupOrZipFilePicked env seqNo (filePickToBackupOrZipPick pickRes)
+
+-- | 'BackupOrZipFilePicked' アクションを処理する: JSON または ZIP バックアップファイルの選択・事前スキャン結果
+handleBackupOrZipFilePicked :: ClientEnv -> Int -> BackupOrZipPickResult -> Effect () () ClientState ClientAction
+handleBackupOrZipFilePicked env seqNo pickRes = do
     st <- get
-    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting) $
-        case pickRes of
-            FilePickCancelled -> pure ()
-            FilePickError importErr ->
+    if not (st.authSessionSeq == seqNo && isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting)
+        then case pickRes of
+            BackupPickZip _ handle _ _ _ -> io_ (env.fileTransfer.abortZipImport handle)
+            _                            -> pure ()
+        else case pickRes of
+            BackupPickCancelled -> pure ()
+            BackupPickError importErr -> do
+                abortExistingZipImportHandle env st.backupZip.parsedZipArchive Nothing
                 let errMsg :: Text
                     errMsg = formatBackupPickError env.messages importErr
-                in  modify $ \ s -> s
-                        { backupZip = s.backupZip
-                            { selectedFileName   = Nothing
-                            , parsedBundle       = Nothing
-                            , parseError         = Just errMsg
-                            , existingSummaries  = Nothing
-                            , isLoadingExisting  = False
-                            , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
-                            , restoreFirstError  = Nothing
-                            , restoreReport      = Nothing
-                            }
+                modify $ \ s -> s
+                    { backupZip = s.backupZip
+                        { selectedFileName   = Nothing
+                        , parsedBundle       = Nothing
+                        , parsedZipArchive   = Nothing
+                        , parseError         = Just errMsg
+                        , existingSummaries  = Nothing
+                        , isLoadingExisting  = False
+                        , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                        , restoreFirstError  = Nothing
+                        , restoreReport      = Nothing
                         }
-            FilePickSelected imported ->
-                applyPickedBackupFile env seqNo imported
-            FilePickSelectedMany (imported : _) _ ->
-                applyPickedBackupFile env seqNo imported
-            FilePickSelectedMany [] (firstErr : _) ->
+                    }
+            BackupPickZipError fileName parseErr -> do
+                abortExistingZipImportHandle env st.backupZip.parsedZipArchive Nothing
                 let errMsg :: Text
-                    errMsg = formatBackupPickError env.messages firstErr
-                in  modify $ \ s -> s
-                        { backupZip = s.backupZip
-                            { selectedFileName   = Nothing
-                            , parsedBundle       = Nothing
-                            , parseError         = Just errMsg
-                            , existingSummaries  = Nothing
-                            , isLoadingExisting  = False
-                            , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
-                            , restoreFirstError  = Nothing
-                            , restoreReport      = Nothing
-                            }
+                    errMsg = formatBackupParseError env.messages.backupZipUi parseErr
+                modify $ \ s -> s
+                    { backupZip = s.backupZip
+                        { selectedFileName   = Just fileName
+                        , parsedBundle       = Nothing
+                        , parsedZipArchive   = Nothing
+                        , parseError         = Just errMsg
+                        , existingSummaries  = Nothing
+                        , isLoadingExisting  = False
+                        , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                        , restoreFirstError  = Nothing
+                        , restoreReport      = Nothing
                         }
-            FilePickSelectedMany [] [] -> pure ()
+                    }
+            BackupPickJson imported -> do
+                abortExistingZipImportHandle env st.backupZip.parsedZipArchive Nothing
+                applyPickedBackupFile env seqNo imported
+            BackupPickZip fileName handle totalCnt scanEntries scanIssues -> do
+                abortExistingZipImportHandle env st.backupZip.parsedZipArchive (Just handle)
+                let parsedZip :: ParsedZipArchive
+                    parsedZip = buildParsedZipArchive handle totalCnt scanEntries scanIssues
+                modify $ \ s -> s
+                    { backupZip = s.backupZip
+                        { selectedFileName  = Just fileName
+                        , parsedBundle      = Nothing
+                        , parsedZipArchive  = Just parsedZip
+                        , parseError        = Nothing
+                        , restoreFirstError = Nothing
+                        , restoreReport     = Nothing
+                        }
+                    }
+                refreshBackupRestoreExistingSummaries env seqNo
 
 -- | 'ClearBackupRestoreFile' アクションを処理する: 選択済みのバックアップファイルとプレビューをクリアする
-handleClearBackupRestoreFile :: Effect () () ClientState ClientAction
-handleClearBackupRestoreFile = do
+handleClearBackupRestoreFile :: ClientEnv -> Effect () () ClientState ClientAction
+handleClearBackupRestoreFile env = do
     st <- get
-    unless (st.backupZip.isRestoring || st.backupZip.isZipExporting) $
+    unless (st.backupZip.isRestoring || st.backupZip.isZipExporting) $ do
+        abortExistingZipImportHandle env st.backupZip.parsedZipArchive Nothing
         modify $ \ s -> s
             { backupZip = s.backupZip
                 { selectedFileName   = Nothing
                 , parsedBundle       = Nothing
+                , parsedZipArchive   = Nothing
                 , parseError         = Nothing
                 , existingSummaries  = Nothing
                 , isLoadingExisting  = False
@@ -1156,43 +1216,61 @@ handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
                 }
             }
 
--- | 'StartBackupRestore' アクションを処理する: 検証済みバックアップからの直列復元インポートを開始する
+-- | 'StartBackupRestore' アクションを処理する: 検証済み JSON / ZIP バックアップからの直列復元インポートを開始する
 handleStartBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
 handleStartBackupRestore env = do
     st <- get
-    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.backupZip.isLoadingExisting && not st.isLoggingOut) $
-        case st.backupZip.parsedBundle of
-            Nothing -> pure ()
-            Just bundle -> do
-                let existing :: [DocumentSummary]
-                    existing = fromMaybe st.documentSummaries st.backupZip.existingSummaries
+    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.backupZip.isLoadingExisting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.isBulkTrashMutating && not st.isLoggingOut) $ do
+        let existing :: [DocumentSummary]
+            existing = fromMaybe st.documentSummaries st.backupZip.existingSummaries
 
-                    plan :: BackupRestorePlan
+            seqNo :: Int
+            seqNo = st.authSessionSeq
+
+            nextRestoreSeq :: Int
+            nextRestoreSeq = st.backupZip.restoreSeq + 1
+        case (st.backupZip.parsedBundle, st.backupZip.parsedZipArchive) of
+            (Just bundle, _) -> do
+                let plan :: BackupRestorePlan
                     plan = planBackupRestore st.backupZip.conflictPolicy existing bundle
 
                     totalToCreate :: Int
                     totalToCreate = length plan.entriesToImport
-                if totalToCreate == 0
-                    then pure ()
-                    else do
-                        let seqNo :: Int
-                            seqNo = st.authSessionSeq
-
-                            nextRestoreSeq :: Int
-                            nextRestoreSeq = st.backupZip.restoreSeq + 1
-                        modify $ \ s -> s
-                            { backupZip = s.backupZip
-                                { isRestoring       = True
-                                , restoreSeq        = nextRestoreSeq
-                                , restoreProgress   = Just (0, totalToCreate)
-                                , restoreLiveCounts = (0, plan.skippedCount, 0)
-                                , restoreFirstError = Nothing
-                                , restoreReport     = Nothing
-                                }
-                            , lastError    = Nothing
-                            , statusNotice = Nothing
+                unless (totalToCreate == 0) $ do
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { isRestoring       = True
+                            , restoreSeq        = nextRestoreSeq
+                            , restoreProgress   = Just (0, totalToCreate)
+                            , restoreLiveCounts = (0, plan.skippedCount, 0)
+                            , restoreFirstError = Nothing
+                            , restoreReport     = Nothing
                             }
-                        stepBackupRestore env seqNo nextRestoreSeq totalToCreate 0 plan.skippedCount 0 Nothing plan.entriesToImport
+                        , lastError    = Nothing
+                        , statusNotice = Nothing
+                        }
+                    stepBackupRestore env seqNo nextRestoreSeq totalToCreate 0 plan.skippedCount 0 Nothing plan.entriesToImport
+            (_, Just archive) -> do
+                let zipPlan :: ZipImportPlan
+                    zipPlan = planZipImport st.backupZip.conflictPolicy existing archive
+
+                    totalToCreate :: Int
+                    totalToCreate = length zipPlan.zipEntriesToImport
+                unless (totalToCreate == 0) $ do
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { isRestoring       = True
+                            , restoreSeq        = nextRestoreSeq
+                            , restoreProgress   = Just (0, totalToCreate)
+                            , restoreLiveCounts = (0, zipPlan.zipSkippedCount, 0)
+                            , restoreFirstError = Nothing
+                            , restoreReport     = Nothing
+                            }
+                        , lastError    = Nothing
+                        , statusNotice = Nothing
+                        }
+                    stepZipRestore env seqNo nextRestoreSeq archive.zipHandle totalToCreate 0 zipPlan.zipSkippedCount 0 Nothing zipPlan.zipEntriesToImport
+            (Nothing, Nothing) -> pure ()
 
 -- | 'CancelBackupRestore' アクションを処理する: 進行中のバックアップ復元インポートを中断する
 handleCancelBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1396,6 +1474,244 @@ handleBackupRestoreOfflineItemSaved env seqNo rSeq totalCnt createdCnt skippedCn
                     for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
                 Left _ -> pure ()
 
+-- | 'ZipRestoreEntryRead' アクションを処理する: ZIP 復元 1 件のオンデマンド本文展開結果
+handleZipRestoreEntryRead ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> ZipImportCandidate
+    -> [ZipImportCandidate]
+    -> ZipEntryReadResult
+    -> Effect () () ClientState ClientAction
+handleZipRestoreEntryRead env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr cand rest readRes = do
+    st <- get
+    when (st.authSessionSeq == seqNo && st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq) $
+        case readRes of
+            ZipEntryReadError _ errDetail -> do
+                let nextFailed :: Int
+                    nextFailed = failedCnt + 1
+
+                    doneCnt :: Int
+                    doneCnt = createdCnt + nextFailed
+
+                    nextFirstErr :: Maybe Text
+                    nextFirstErr = mFirstErr <|> Just (prefixFileNameForError cand.zipCandPath errDetail)
+                modify $ \ s -> s
+                    { backupZip = s.backupZip
+                        { restoreProgress   = Just (doneCnt, totalCnt)
+                        , restoreLiveCounts = (createdCnt, skippedCnt, nextFailed)
+                        , restoreFirstError = nextFirstErr
+                        }
+                    }
+                stepZipRestore env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt nextFailed nextFirstErr rest
+            ZipEntryReadOk _ rawContent ->
+                case buildCreateRequestFromZipEntry cand rawContent of
+                    Left vErr -> do
+                        let nextFailed :: Int
+                            nextFailed = failedCnt + 1
+
+                            doneCnt :: Int
+                            doneCnt = createdCnt + nextFailed
+
+                            nextFirstErr :: Maybe Text
+                            nextFirstErr = mFirstErr <|> Just (prefixFileNameForError cand.zipCandPath (formatValidationError env.messages vErr))
+                        modify $ \ s -> s
+                            { backupZip = s.backupZip
+                                { restoreProgress   = Just (doneCnt, totalCnt)
+                                , restoreLiveCounts = (createdCnt, skippedCnt, nextFailed)
+                                , restoreFirstError = nextFirstErr
+                                }
+                            }
+                        stepZipRestore env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt nextFailed nextFirstErr rest
+                    Right createReq ->
+                        case st.authState of
+                            AuthAuthenticated session | st.networkStatus == NetworkOnline ->
+                                withAuthedApi env (\ api -> ZipRestoreItemCompleted seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr rest <$> createDocument api session.csrfToken createReq)
+                            _ -> case currentUserId st of
+                                Nothing -> pure ()
+                                Just uid -> do
+                                    let nextSeq :: Int
+                                        nextSeq = st.localDocSeq + 1
+                                    modify (\ s -> s { localDocSeq = nextSeq })
+                                    io $ do
+                                        now <- env.getCurrentUtcTime
+                                        eSaved <- persistOfflineCreatedRequest env uid now nextSeq createReq
+                                        pure (ZipRestoreOfflineItemSaved seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eSaved)
+
+-- | 'ZipRestoreItemCompleted' アクションを処理する: オンライン ZIP 復元 1 件作成完了応答
+handleZipRestoreItemCompleted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [ZipImportCandidate]
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleZipRestoreItemCompleted env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        st <- get
+        if st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq
+            then case eDoc of
+                Right createdDoc -> do
+                    let nextCreated :: Int
+                        nextCreated = createdCnt + 1
+
+                        doneCnt :: Int
+                        doneCnt = nextCreated + failedCnt
+
+                        createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary createdDoc
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { restoreProgress   = Just (doneCnt, totalCnt)
+                            , restoreLiveCounts = (nextCreated, skippedCnt, failedCnt)
+                            , existingSummaries = fmap (createdSummary :) s.backupZip.existingSummaries
+                            }
+                        }
+                    stepZipRestore env seqNo rSeq zipHandle totalCnt nextCreated skippedCnt failedCnt mFirstErr rest
+                Left apiErr ->
+                    let nextFailed :: Int
+                        nextFailed = failedCnt + 1
+                    in  if isBackupRestoreQuotaError apiErr
+                            then
+                                let quotaDetail :: Maybe Text
+                                    quotaDetail = mFirstErr <|> formatBackupRestoreQuotaDetail apiErr
+                                in  finishBackupRestore env BackupRestoreReport
+                                        { createdCount   = createdCnt
+                                        , skippedCount   = skippedCnt
+                                        , failedCount    = nextFailed
+                                        , remainingCount = length rest
+                                        , stoppedByQuota = True
+                                        , wasCancelled   = False
+                                        , stoppedOffline = False
+                                        , firstError     = quotaDetail
+                                        }
+                            else
+                                let errDetail :: Text
+                                    errDetail = formatApiClientError env.messages apiErr
+
+                                    nextFirstErr :: Maybe Text
+                                    nextFirstErr = mFirstErr <|> Just errDetail
+                                in  if isBackupRestoreNetworkError apiErr
+                                        then finishBackupRestore env BackupRestoreReport
+                                            { createdCount   = createdCnt
+                                            , skippedCount   = skippedCnt
+                                            , failedCount    = nextFailed
+                                            , remainingCount = length rest
+                                            , stoppedByQuota = False
+                                            , wasCancelled   = False
+                                            , stoppedOffline = True
+                                            , firstError     = nextFirstErr
+                                            }
+                                        else do
+                                            let doneCnt :: Int
+                                                doneCnt = createdCnt + nextFailed
+                                            modify $ \ s -> s
+                                                { backupZip = s.backupZip
+                                                    { restoreProgress   = Just (doneCnt, totalCnt)
+                                                    , restoreLiveCounts = (createdCnt, skippedCnt, nextFailed)
+                                                    , restoreFirstError = nextFirstErr
+                                                    }
+                                                }
+                                            stepZipRestore env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt nextFailed nextFirstErr rest
+            else case eDoc of
+                Right createdDoc -> do
+                    let createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary createdDoc
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { existingSummaries = fmap (createdSummary :) s.backupZip.existingSummaries
+                            , restoreReport     = reconcileCancelledRestoreReport s.backupZip.restoreSeq rSeq s.backupZip.restoreReport
+                            }
+                        }
+                    refreshAfterBackupRestore env True
+                Left _ -> pure ()
+
+-- | 'ZipRestoreOfflineItemSaved' アクションを処理する: オフライン ZIP 復元 1 件永続化応答
+handleZipRestoreOfflineItemSaved ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [ZipImportCandidate]
+    -> Either Text (Document, PendingSyncSave, CachedDocument)
+    -> Effect () () ClientState ClientAction
+handleZipRestoreOfflineItemSaved env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eSaved = do
+    st <- get
+    when (st.authSessionSeq == seqNo) $
+        if st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq
+            then case eSaved of
+                Left dbErr ->
+                    finishBackupRestore env BackupRestoreReport
+                        { createdCount   = createdCnt
+                        , skippedCount   = skippedCnt
+                        , failedCount    = failedCnt + 1
+                        , remainingCount = length rest
+                        , stoppedByQuota = False
+                        , wasCancelled   = False
+                        , stoppedOffline = False
+                        , firstError     = mFirstErr <|> Just dbErr
+                        }
+                Right (localDoc, pendingItem, cachedRec) -> do
+                    let nextCreated :: Int
+                        nextCreated = createdCnt + 1
+
+                        doneCnt :: Int
+                        doneCnt = nextCreated + failedCnt
+
+                        createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary localDoc
+                    modify $ \ s ->
+                        let withLru :: ClientState
+                            withLru = insertCachedDocWithLru cachedRec s
+
+                            withPending :: ClientState
+                            withPending = withLru
+                                { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                , backupZip    = withLru.backupZip
+                                    { restoreProgress   = Just (doneCnt, totalCnt)
+                                    , restoreLiveCounts = (nextCreated, skippedCnt, failedCnt)
+                                    , existingSummaries = fmap (createdSummary :) withLru.backupZip.existingSummaries
+                                    }
+                                }
+                        in  refreshOfflineSummariesInState withPending
+                    stepZipRestore env seqNo rSeq zipHandle totalCnt nextCreated skippedCnt failedCnt mFirstErr rest
+            else case eSaved of
+                Right (localDoc, pendingItem, cachedRec) -> do
+                    let createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary localDoc
+                    modify $ \ s ->
+                        let withLru :: ClientState
+                            withLru = insertCachedDocWithLru cachedRec s
+
+                            withPending :: ClientState
+                            withPending = withLru
+                                { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                , backupZip    = withLru.backupZip
+                                    { existingSummaries = fmap (createdSummary :) withLru.backupZip.existingSummaries
+                                    , restoreReport     = reconcileCancelledRestoreReport withLru.backupZip.restoreSeq rSeq withLru.backupZip.restoreReport
+                                    }
+                                }
+                        in  refreshOfflineSummariesInState withPending
+                    for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+                Left _ -> pure ()
+
 -- | 'MultiImportFinished' アクションを処理する: 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
 handleMultiImportFinished ::
        ClientEnv
@@ -1475,6 +1791,258 @@ handleMultiImportFinished env seqNo eRes =
                 when (okCount > 0) $ do
                     reloadDocumentsForCurrentFilter env
                     reloadTagsAndFolders env
+
+-- | 'MultiImportFileRead' アクションを処理する: 複数ファイル逐次インポートの 1 ファイル読込結果
+handleMultiImportFileRead ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe FolderPath
+    -> TagSet
+    -> Bool
+    -> FilePickResult
+    -> Effect () () ClientState ClientAction
+handleMultiImportFileRead env seqNo importSeq handle idx totalFiles targetFolder targetTags parseFm readRes = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isImportingDocument && st.multiImport.multiImportSeq == importSeq)
+        then io_ (env.fileTransfer.abortImportSession handle)
+        else case readRes of
+            FilePickSelected imported ->
+                case prepareImportedDocumentRequestWithFrontmatter parseFm imported targetFolder targetTags of
+                    Left importErr -> do
+                        let detail :: Text
+                            detail = formatFileImportError env.messages (withImportFileName imported.fileName importErr)
+                        recordSequentialMultiImportFailure detail (idx + 1) totalFiles
+                        stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+                    Right createReq ->
+                        case st.authState of
+                            AuthAuthenticated session | st.networkStatus == NetworkOnline ->
+                                withAuthedApi env (\ api -> MultiImportItemCompleted seqNo importSeq handle idx totalFiles imported.fileName targetFolder targetTags parseFm <$> createDocument api session.csrfToken createReq)
+                            _ -> case currentUserId st of
+                                Nothing -> do
+                                    io_ (env.fileTransfer.abortImportSession handle)
+                                    finalizeSequentialMultiImport env False False False
+                                Just uid -> do
+                                    let nextSeq :: Int
+                                        nextSeq = st.localDocSeq + 1
+                                    modify (\ s -> s { localDocSeq = nextSeq })
+                                    io $ do
+                                        now <- env.getCurrentUtcTime
+                                        eSaved <- persistOfflineCreatedRequest env uid now nextSeq createReq
+                                        pure (MultiImportOfflineItemSaved seqNo importSeq handle idx totalFiles imported.fileName targetFolder targetTags parseFm eSaved)
+            FilePickError importErr -> do
+                let detail :: Text
+                    detail = formatFileImportError env.messages importErr
+                recordSequentialMultiImportFailure detail (idx + 1) totalFiles
+                stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+            _ -> do
+                recordSequentialMultiImportFailure env.messages.errImportFailedPrefix (idx + 1) totalFiles
+                stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+
+-- | 'MultiImportItemCompleted' アクションを処理する: オンライン複数ファイル逐次インポートの 1 件作成完了応答
+handleMultiImportItemCompleted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Text
+    -> Maybe FolderPath
+    -> TagSet
+    -> Bool
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleMultiImportItemCompleted env seqNo importSeq handle idx totalFiles fileName targetFolder targetTags parseFm eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        st <- get
+        if not (st.isImportingDocument && st.multiImport.multiImportSeq == importSeq)
+            then do
+                io_ (env.fileTransfer.abortImportSession handle)
+                case eDoc of
+                    Right createdDoc -> do
+                        cacheDocumentLocally env createdDoc
+                        reloadDocumentsForCurrentFilter env
+                        reloadTagsAndFolders env
+                    Left _ -> pure ()
+            else case eDoc of
+                Right createdDoc -> do
+                    cacheDocumentLocally env createdDoc
+                    modify $ \ s ->
+                        let (okCnt, failCnt) = s.multiImport.multiImportLiveCounts
+                        in  s
+                                { multiImport = s.multiImport
+                                    { multiImportProgress   = Just (idx + 1, totalFiles)
+                                    , multiImportLiveCounts = (okCnt + 1, failCnt)
+                                    , multiImportLastDoc    = Just createdDoc
+                                    }
+                                }
+                    stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+                Left apiErr -> do
+                    let detail :: Text
+                        detail = prefixFileNameForError fileName (formatApiClientError env.messages apiErr)
+                    recordSequentialMultiImportFailure detail (idx + 1) totalFiles
+                    if isBackupRestoreQuotaError apiErr
+                        then do
+                            io_ (env.fileTransfer.abortImportSession handle)
+                            finalizeSequentialMultiImport env False True False
+                        else if isBackupRestoreNetworkError apiErr
+                            then do
+                                io_ (env.fileTransfer.abortImportSession handle)
+                                finalizeSequentialMultiImport env False False True
+                            else stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+
+-- | 'MultiImportOfflineItemSaved' アクションを処理する: オフライン複数ファイル逐次インポートの 1 件永続化応答
+handleMultiImportOfflineItemSaved ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Text
+    -> Maybe FolderPath
+    -> TagSet
+    -> Bool
+    -> Either Text (Document, PendingSyncSave, CachedDocument)
+    -> Effect () () ClientState ClientAction
+handleMultiImportOfflineItemSaved env seqNo importSeq handle idx totalFiles fileName targetFolder targetTags parseFm eSaved = do
+    st <- get
+    when (st.authSessionSeq == seqNo) $
+        if not (st.isImportingDocument && st.multiImport.multiImportSeq == importSeq)
+            then do
+                io_ (env.fileTransfer.abortImportSession handle)
+                case eSaved of
+                    Right (_, pendingItem, cachedRec) -> do
+                        modify $ \ s ->
+                            let withLru :: ClientState
+                                withLru = insertCachedDocWithLru cachedRec s
+
+                                withPending :: ClientState
+                                withPending = withLru
+                                    { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                    }
+                            in  refreshOfflineSummariesInState withPending
+                        for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+                    Left _ -> pure ()
+            else case eSaved of
+                Left dbErr -> do
+                    recordSequentialMultiImportFailure (prefixFileNameForError fileName dbErr) (idx + 1) totalFiles
+                    io_ (env.fileTransfer.abortImportSession handle)
+                    finalizeSequentialMultiImport env False False False
+                Right (localDoc, pendingItem, cachedRec) -> do
+                    modify $ \ s ->
+                        let (okCnt, failCnt) = s.multiImport.multiImportLiveCounts
+
+                            withLru :: ClientState
+                            withLru = insertCachedDocWithLru cachedRec s
+
+                            withPending :: ClientState
+                            withPending = withLru
+                                { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                , multiImport  = withLru.multiImport
+                                    { multiImportProgress   = Just (idx + 1, totalFiles)
+                                    , multiImportLiveCounts = (okCnt + 1, failCnt)
+                                    , multiImportLastDoc    = Just localDoc
+                                    }
+                                }
+                        in  refreshOfflineSummariesInState withPending
+                    stepSequentialMultiImport env seqNo importSeq handle (idx + 1) totalFiles targetFolder targetTags parseFm
+
+-- | 'CancelMultiImport' アクションを処理する: 進行中の複数ファイル逐次インポートを中断する
+handleCancelMultiImport :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelMultiImport env = do
+    st <- get
+    when (st.isImportingDocument && isJust st.multiImport.multiImportProgress) $ do
+        maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) st.multiImport.multiImportHandle
+        finalizeSequentialMultiImport env True False False
+
+-- | 'ToggleImportParseFrontmatter' アクションを処理する: 通常 @.md@ インポート時の YAML Frontmatter 復元設定を切り替える
+handleToggleImportParseFrontmatter :: Effect () () ClientState ClientAction
+handleToggleImportParseFrontmatter =
+    modify (\ s -> s { importParseFrontmatter = not s.importParseFrontmatter })
+
+-- | 'FileDropped' アクションを処理する: ワークスペースへのドラッグ＆ドロップ取り込みを振り分ける
+handleFileDropped :: ClientEnv -> FileDropEvent -> Effect () () ClientState ClientAction
+handleFileDropped env dropEvt = do
+    st <- get
+    let isAuthed :: Bool
+        isAuthed = isJust (currentUserProfile st)
+
+        canAcceptBackupDrop :: Bool
+        canAcceptBackupDrop =
+            isAuthed
+                && not st.isLoggingOut
+                && not st.isImportingDocument
+                && not st.isCreatingDocument
+                && isNothing st.duplicatingDocId
+                && not st.bulkOrganize.isMutating
+                && not st.isBulkTrashMutating
+                && not st.backupZip.isRestoring
+                && not st.backupZip.isZipExporting
+                && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)
+
+        canAcceptTextDrop :: Bool
+        canAcceptTextDrop =
+            isAuthed
+                && not st.isLoggingOut
+                && not (hasBlockingModalOpen st)
+                && not st.isImportingDocument
+                && not st.isCreatingDocument
+                && isNothing st.duplicatingDocId
+                && not st.bulkOrganize.isMutating
+                && not st.isBulkTrashMutating
+                && not st.backupZip.isRestoring
+                && not st.backupZip.isZipExporting
+    case dropEvt of
+        FileDropBackupOrZip bzPick ->
+            if not canAcceptBackupDrop
+                then case bzPick of
+                    BackupPickZip _ handle _ _ _ -> io_ (env.fileTransfer.abortZipImport handle)
+                    _                            -> pure ()
+                else do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+                    modify $ \ s -> s
+                        { backupZip           = s.backupZip
+                            { backupModalOpen = True
+                            , zipExportError  = Nothing
+                            }
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        , shortcutsModalOpen  = False
+                        , exportModalOpen     = False
+                        , headerMenuOpen      = False
+                        , toolbarMenuOpen     = False
+                        }
+                    handleBackupOrZipFilePicked env seqNo bzPick
+        FileDropMixedBackup _ ->
+            when (canAcceptBackupDrop || canAcceptTextDrop) $
+                modify (\ s -> s { lastError = Just env.messages.backupZipUi.errDropMixedBackup })
+        FileDropUnsupported names ->
+            when (canAcceptBackupDrop || canAcceptTextDrop) $ do
+                let label :: Text
+                    label = Txt.intercalate ", " (take 3 (filter (not . Txt.null) (map Txt.strip names)))
+                    msg :: Text
+                    msg = env.messages.backupZipUi.errDropUnsupportedPrefix <> label
+                modify (\ s -> s { lastError = Just msg })
+        FileDropTextPick pickRes unsupNames ->
+            if not canAcceptTextDrop
+                then case pickRes of
+                    FilePickSession handle _ -> io_ (env.fileTransfer.abortImportSession handle)
+                    _                        -> pure ()
+                else if isCurrentDocumentDirty st
+                    then modify (\ s -> s { pendingNavigation = Just (NavDropImport pickRes unsupNames) })
+                    else do
+                        modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+                        handleImportFilePickedWithUnsupported env pickRes unsupNames
+
+-- | 'DropImportConfirmed' アクションを処理する: 未保存確認ダイアログ経由で承認されたドラッグ＆ドロップテキストファイルを取り込む
+handleDropImportConfirmed :: ClientEnv -> FilePickResult -> [Text] -> Effect () () ClientState ClientAction
+handleDropImportConfirmed = handleImportFilePickedWithUnsupported
 
 -- | 'ExportCurrentDocument' アクションを処理する: 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
 handleExportCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1582,21 +2150,61 @@ handleExportFinished env fileName eRes = case eRes of
 handleRequestImportDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestImportDocument env = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isImportingDocument || st.isCreatingDocument
+    if isNothing (currentUserProfile st)
+        || st.isImportingDocument
+        || st.isCreatingDocument
+        || isJust st.duplicatingDocId
+        || st.bulkOrganize.isMutating
+        || st.isBulkTrashMutating
+        || st.backupZip.isRestoring
+        || st.backupZip.isZipExporting
+        || st.isLoggingOut
         then pure ()
-        else if isCurrentDocumentDirty st
-            then modify (\ s -> s { pendingNavigation = Just NavImportDocument })
-            else do
-                modify (\ s -> s { pendingImportDiscardDocId = Nothing })
-                executeNavigation env NavImportDocument
+        else do
+            when st.backupZip.backupModalOpen $
+                modify (\ s -> s { backupZip = s.backupZip { backupModalOpen = False } })
+            if isCurrentDocumentDirty st
+                then modify (\ s -> s { pendingNavigation = Just NavImportDocument })
+                else do
+                    modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+                    executeNavigation env NavImportDocument
 
 -- | 'ImportFilePicked' アクションを処理する: ファイル選択ダイアログからの読み込み結果受信
 handleImportFilePicked :: ClientEnv -> FilePickResult -> Effect () () ClientState ClientAction
-handleImportFilePicked env pickRes = case pickRes of
+handleImportFilePicked env pickRes =
+    handleImportFilePickedWithUnsupported env pickRes []
+
+handleImportFilePickedWithUnsupported :: ClientEnv -> FilePickResult -> [Text] -> Effect () () ClientState ClientAction
+handleImportFilePickedWithUnsupported env pickRes unsupNames = case pickRes of
     FilePickCancelled ->
         modify (\ s -> s { pendingImportDiscardDocId = Nothing })
     FilePickError err ->
         modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
+    FilePickSession handle fileNames -> do
+        st <- get
+        let fromTrash :: Bool
+            fromTrash = st.filterState.status == StatusTrashed
+
+            targetFolder :: Maybe FolderPath
+            targetFolder = if fromTrash then Nothing else selectedFolderPath st.filterState
+
+            targetTags :: TagSet
+            targetTags =
+                if fromTrash || st.filterState.untaggedOnly
+                    then emptyTagSet
+                    else fromRight emptyTagSet (mkTagSet st.filterState.selectedTags)
+
+            canStart :: Bool
+            canStart =
+                isJust (currentUserId st)
+                    && not st.isImportingDocument
+                    && not st.isCreatingDocument
+                    && not st.isLoggingOut
+        if not canStart
+            then do
+                io_ (env.fileTransfer.abortImportSession handle)
+                modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+            else startSequentialMultiImport env st.authSessionSeq fromTrash targetFolder targetTags handle fileNames unsupNames
     FilePickSelectedMany importedFiles readErrors -> do
         st <- get
         let fromTrash :: Bool
@@ -1613,6 +2221,12 @@ handleImportFilePicked env pickRes = case pickRes of
 
             seqNo :: Int
             seqNo = st.authSessionSeq
+
+            parseFm :: Bool
+            parseFm = st.importParseFrontmatter
+
+            unsupErrs :: [Text]
+            unsupErrs = map (\ fn -> prefixFileNameForError fn env.messages.backupZipUi.errDropUnsupportedFile) unsupNames
         case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
@@ -1625,11 +2239,11 @@ handleImportFilePicked env pickRes = case pickRes of
                         , statusNotice                 = Nothing
                         }
                     withAuthedApi env $ \ api -> MultiImportFinished seqNo <$>
-                        runMultiImport env.messages api session.csrfToken targetFolder targetTags importedFiles readErrors
+                        runMultiImport env.messages parseFm api session.csrfToken targetFolder targetTags importedFiles (map (formatFileImportError env.messages) readErrors <> unsupErrs)
             _ | Just uid <- currentUserId st
               , not st.isImportingDocument
               , not st.isCreatingDocument ->
-                runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFiles (map (formatFileImportError env.messages) readErrors)
+                runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm importedFiles (map (formatFileImportError env.messages) readErrors <> unsupErrs)
             _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
     FilePickSelected imported -> do
         st <- get
@@ -1644,12 +2258,15 @@ handleImportFilePicked env pickRes = case pickRes of
                 if fromTrash || st.filterState.untaggedOnly
                     then emptyTagSet
                     else fromRight emptyTagSet (mkTagSet st.filterState.selectedTags)
+
+            parseFm :: Bool
+            parseFm = st.importParseFrontmatter
         case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
                     && not st.isImportingDocument
                     && not st.isCreatingDocument ->
-                    case prepareImportedDocumentRequest imported targetFolder targetTags of
+                    case prepareImportedDocumentRequestWithFrontmatter parseFm imported targetFolder targetTags of
                         Left err ->
                             modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages (withImportFileName imported.fileName err)) })
                         Right createReq -> do
@@ -1663,7 +2280,7 @@ handleImportFilePicked env pickRes = case pickRes of
             _ | Just uid <- currentUserId st
               , not st.isImportingDocument
               , not st.isCreatingDocument ->
-                runOfflineLocalImport env uid st.authSessionSeq fromTrash targetFolder targetTags [imported] []
+                runOfflineLocalImport env uid st.authSessionSeq fromTrash targetFolder targetTags parseFm [imported] []
             _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
 
 -- | 'OfflineImportCreated' アクションを処理する: オフラインインポート (@local-*@) の作成・永続化完了応答 (認証世代, 作成レコード群, 失敗件数, 先頭エラー)
@@ -1828,10 +2445,11 @@ runOfflineLocalImport ::
     -> Bool
     -> Maybe FolderPath
     -> TagSet
+    -> Bool
     -> [ImportedFile]
     -> [Text]
     -> Effect () () ClientState ClientAction
-runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFiles readErrors = do
+runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm importedFiles readErrors = do
     st <- get
     let startSeq :: Int
         startSeq = st.localDocSeq
@@ -1852,7 +2470,7 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFi
                 -> ImportedFile
                 -> (Int, [(Document, PendingSyncSave, CachedDocument)], Int, [Text])
             stepFile (seqIdx, accDocs, accFail, accErrs) imported =
-                case prepareImportedDocumentRequest imported targetFolder targetTags of
+                case prepareImportedDocumentRequestWithFrontmatter parseFm imported targetFolder targetTags of
                     Left importErr ->
                         let msg :: Text
                             msg = formatFileImportError env.messages (withImportFileName imported.fileName importErr)
@@ -1872,7 +2490,7 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFi
                                         , format    = createReq.format
                                         , folder    = createReq.folder
                                         , tags      = createReq.tags
-                                        , isPinned  = False
+                                        , isPinned  = createReq.isPinned
                                         , revision  = initialRevisionNumber
                                         , createdAt = now
                                         , updatedAt = now
@@ -1888,10 +2506,10 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFi
                                         , format        = createReq.format
                                         , folder        = createReq.folder
                                         , tags          = createReq.tags
-                                        , isPinned      = Nothing
+                                        , isPinned      = Just createReq.isPinned
                                         , baseRevision  = initialRevisionNumber
                                         , baseUpdatedAt = Just now
-                                        , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just False))
+                                        , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just createReq.isPinned))
                                         , isLocalCreate = True
                                         , queuedAt      = now
                                         }
@@ -2379,6 +2997,14 @@ appendPendingZipDocs env h used (ps : pss) = do
         Left err -> pure (Left err)
         Right () -> appendPendingZipDocs env h nextUsed pss
 
+abortExistingZipImportHandle :: ClientEnv -> Maybe ParsedZipArchive -> Maybe Int -> Effect () () ClientState ClientAction
+abortExistingZipImportHandle env mPrevZip mKeepHandle =
+    case mPrevZip of
+        Just prevZip
+            | Just prevZip.zipHandle /= mKeepHandle ->
+                io_ (env.fileTransfer.abortZipImport prevZip.zipHandle)
+        _ -> pure ()
+
 applyPickedBackupFile :: ClientEnv -> Int -> ImportedFile -> Effect () () ClientState ClientAction
 applyPickedBackupFile env seqNo imported =
     case parseBackupBundleJson imported.content of
@@ -2387,6 +3013,7 @@ applyPickedBackupFile env seqNo imported =
                 { backupZip = s.backupZip
                     { selectedFileName   = Just imported.fileName
                     , parsedBundle       = Nothing
+                    , parsedZipArchive   = Nothing
                     , parseError         = Just (formatBackupParseError env.messages.backupZipUi parseErr)
                     , existingSummaries  = Nothing
                     , isLoadingExisting  = False
@@ -2400,6 +3027,7 @@ applyPickedBackupFile env seqNo imported =
                 { backupZip = s.backupZip
                     { selectedFileName  = Just imported.fileName
                     , parsedBundle      = Just bundle
+                    , parsedZipArchive  = Nothing
                     , parseError        = Nothing
                     , restoreFirstError = Nothing
                     , restoreReport     = Nothing
@@ -2653,21 +3281,284 @@ summarizeImportErrors errs =
         suffix = if length errs > 3 then " ..." else ""
     in  Just (Txt.intercalate " / " shown <> suffix)
 
+stepZipRestore ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [ZipImportCandidate]
+    -> Effect () () ClientState ClientAction
+stepZipRestore env seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr candidates = do
+    st <- get
+    when (st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq) $
+        case candidates of
+            [] ->
+                finishBackupRestore env BackupRestoreReport
+                    { createdCount   = createdCnt
+                    , skippedCount   = skippedCnt
+                    , failedCount    = failedCnt
+                    , remainingCount = 0
+                    , stoppedByQuota = False
+                    , wasCancelled   = False
+                    , stoppedOffline = False
+                    , firstError     = mFirstErr
+                    }
+            (cand : rest) ->
+                io (ZipRestoreEntryRead seqNo rSeq zipHandle totalCnt createdCnt skippedCnt failedCnt mFirstErr cand rest <$> env.fileTransfer.readZipImportEntry zipHandle cand.zipCandIndex)
+
+persistOfflineCreatedRequest ::
+       ClientEnv
+    -> UserId
+    -> UTCTime
+    -> Int
+    -> CreateDocumentRequest
+    -> IO (Either Text (Document, PendingSyncSave, CachedDocument))
+persistOfflineCreatedRequest env uid now seqIdx createReq =
+    case mkLocalDocumentId now seqIdx of
+        Left _ -> pure (Left env.messages.errImportFailedPrefix)
+        Right localId -> do
+            let localDoc :: Document
+                localDoc = Document
+                    { id        = localId
+                    , title     = createReq.title
+                    , body      = createReq.body
+                    , format    = createReq.format
+                    , folder    = createReq.folder
+                    , tags      = createReq.tags
+                    , isPinned  = createReq.isPinned
+                    , revision  = initialRevisionNumber
+                    , createdAt = now
+                    , updatedAt = now
+                    , deletedAt = Nothing
+                    }
+
+                pendingItem :: PendingSyncSave
+                pendingItem = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = createReq.title
+                    , body          = createReq.body
+                    , format        = createReq.format
+                    , folder        = createReq.folder
+                    , tags          = createReq.tags
+                    , isPinned      = Just createReq.isPinned
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just now
+                    , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just createReq.isPinned))
+                    , isLocalCreate = True
+                    , queuedAt      = now
+                    }
+
+                cachedRec :: CachedDocument
+                cachedRec = CachedDocument
+                    { ownerId  = uid
+                    , document = localDoc
+                    , cachedAt = now
+                    }
+            eCache <- env.offlineStore.putCachedDocument cachedRec
+            case eCache of
+                Left err -> pure (Left err)
+                Right () -> do
+                    ePend <- env.offlineStore.putPendingSave pendingItem
+                    case ePend of
+                        Left err -> do
+                            _ <- env.offlineStore.deleteCachedDocument uid localId
+                            pure (Left err)
+                        Right () -> pure (Right (localDoc, pendingItem, cachedRec))
+
+startSequentialMultiImport ::
+       ClientEnv
+    -> Int
+    -> Bool
+    -> Maybe FolderPath
+    -> TagSet
+    -> Int
+    -> [Text]
+    -> [Text]
+    -> Effect () () ClientState ClientAction
+startSequentialMultiImport env seqNo fromTrash targetFolder targetTags handle fileNames unsupNames = do
+    st <- get
+    let totalFiles :: Int
+        totalFiles = length fileNames
+
+        unsupErrs :: [Text]
+        unsupErrs = map (\ fn -> prefixFileNameForError fn env.messages.backupZipUi.errDropUnsupportedFile) unsupNames
+
+        nextImportSeq :: Int
+        nextImportSeq = st.multiImport.multiImportSeq + 1
+    if totalFiles == 0
+        then do
+            io_ (env.fileTransfer.abortImportSession handle)
+            modify $ \ s -> s
+                { pendingImportDiscardDocId = Nothing
+                , lastError                 = summarizeImportErrors unsupErrs
+                }
+        else do
+            modify $ \ s -> s
+                { isImportingDocument          = True
+                , pendingListReloadAfterImport = fromTrash
+                , lastError                    = Nothing
+                , statusNotice                 = Nothing
+                , multiImport                  = MultiImportState
+                    { multiImportSeq        = nextImportSeq
+                    , multiImportHandle     = Just handle
+                    , multiImportProgress   = Just (0, totalFiles)
+                    , multiImportLiveCounts = (0, length unsupErrs)
+                    , multiImportLastDoc    = Nothing
+                    , multiImportErrorsRev  = reverse unsupErrs
+                    }
+                }
+            stepSequentialMultiImport env seqNo nextImportSeq handle 0 totalFiles targetFolder targetTags st.importParseFrontmatter
+
+stepSequentialMultiImport ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe FolderPath
+    -> TagSet
+    -> Bool
+    -> Effect () () ClientState ClientAction
+stepSequentialMultiImport env seqNo importSeq handle nextIdx totalFiles targetFolder targetTags parseFm = do
+    st <- get
+    when (st.authSessionSeq == seqNo && st.isImportingDocument && st.multiImport.multiImportSeq == importSeq) $
+        if nextIdx >= totalFiles
+            then do
+                io_ (env.fileTransfer.abortImportSession handle)
+                finalizeSequentialMultiImport env False False False
+            else io (MultiImportFileRead seqNo importSeq handle nextIdx totalFiles targetFolder targetTags parseFm <$> env.fileTransfer.readImportSessionFile handle nextIdx)
+
+recordSequentialMultiImportFailure :: Text -> Int -> Int -> Effect () () ClientState ClientAction
+recordSequentialMultiImportFailure errMsg doneCnt totalFiles =
+    modify $ \ s ->
+        let (okCnt, failCnt) = s.multiImport.multiImportLiveCounts
+        in  s
+                { multiImport = s.multiImport
+                    { multiImportProgress   = Just (doneCnt, totalFiles)
+                    , multiImportLiveCounts = (okCnt, failCnt + 1)
+                    , multiImportErrorsRev  = errMsg : s.multiImport.multiImportErrorsRev
+                    }
+                }
+
+finalizeSequentialMultiImport ::
+       ClientEnv
+    -> Bool
+    -> Bool
+    -> Bool
+    -> Effect () () ClientState ClientAction
+finalizeSequentialMultiImport env wasCancelled stoppedByQuota stoppedOffline = do
+    stBefore <- get
+    let bUi :: BackupZipUiMessages
+        bUi = env.messages.backupZipUi
+
+        (okCount, failCount) = stBefore.multiImport.multiImportLiveCounts
+
+        lastCreated :: Maybe Document
+        lastCreated = stBefore.multiImport.multiImportLastDoc
+
+        allErrs :: [Text]
+        allErrs = reverse stBefore.multiImport.multiImportErrorsRev
+
+        mFirstErr :: Maybe Text
+        mFirstErr = summarizeImportErrors allErrs
+
+        shouldReloadList :: Bool
+        shouldReloadList = stBefore.pendingListReloadAfterImport
+
+        mDiscardOldId :: Maybe DocumentId
+        mDiscardOldId = if okCount > 0 then stBefore.pendingImportDiscardDocId else Nothing
+
+        failSuffix :: Text
+        failSuffix
+            | failCount == 0 = ""
+            | otherwise =
+                env.messages.noticeBulkFailCountPrefix
+                    <> Txt.pack (show failCount)
+                    <> env.messages.noticeBulkFailCountSuffix
+                    <> maybe "" (": " <>) mFirstErr
+                    <> env.messages.noticeBulkFailDetailClose
+
+        summaryNotice :: Maybe (NoticePersistence, Text)
+        summaryNotice
+            | stoppedByQuota || stoppedOffline =
+                if okCount > 0
+                    then Just (NoticeSticky, Txt.pack (show okCount) <> bUi.noticeMultiImportPartialSuffix <> failSuffix)
+                    else Nothing
+            | wasCancelled =
+                if okCount > 0
+                    then Just (if failCount > 0 then NoticeSticky else NoticeAutoDismiss, Txt.pack (show okCount) <> bUi.noticeMultiImportPartialSuffix <> failSuffix)
+                    else Just (NoticeAutoDismiss, bUi.noticeMultiImportCancelled)
+            | okCount == 0 = Nothing
+            | otherwise =
+                let persist :: NoticePersistence
+                    persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+
+        summaryErr :: Maybe Text
+        summaryErr
+            | stoppedByQuota = Just bUi.noticeMultiImportQuotaStopped
+            | stoppedOffline = Just bUi.noticeMultiImportOfflineStopped
+            | wasCancelled || okCount > 0 || failCount == 0 = Nothing
+            | otherwise = Just $ case mFirstErr of
+                Just detail -> detail
+                Nothing     -> env.messages.errImportFailedPrefix <> " (" <> Txt.pack (show failCount) <> ")"
+    modify $ \ s ->
+        let base :: ClientState
+            base = case lastCreated of
+                Just doc -> applyDocumentCreated env.messages (Right doc) s
+                Nothing  -> s
+
+            nextState :: ClientState
+            nextState = base
+                { isImportingDocument          = False
+                , pendingListReloadAfterImport = False
+                , pendingImportDiscardDocId    = Nothing
+                , multiImport                  = resetMultiImportState base.multiImport
+                , storedDrafts                 = maybe base.storedDrafts (`Map.delete` base.storedDrafts) mDiscardOldId
+                , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else base.filterState
+                , lastError                    = summaryErr
+                }
+                & setMaybeNotice summaryNotice
+        in  if okCount > 0 && (nextState.isServingOfflineCache || nextState.networkStatus == NetworkOffline || isNothing (currentAuthSession nextState))
+                then refreshOfflineSummariesInState nextState
+                else nextState
+    for_ (currentUserId stBefore) $ \ uid ->
+        for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
+    for_ lastCreated $ \ doc -> do
+        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+        syncBrowserUrl env HistoryPush (RouteDocument doc.id)
+        syncEditorFromCurrentState env False
+    when (okCount > 0) $
+        case stBefore.authState of
+            AuthAuthenticated _ | stBefore.networkStatus == NetworkOnline -> do
+                reloadDocumentsForCurrentFilter env
+                reloadTagsAndFolders env
+            _ ->
+                for_ (currentUserId stBefore) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+
 runMultiImport ::
        UiMessages
+    -> Bool
     -> ApiClient
     -> CsrfToken
     -> Maybe FolderPath
     -> TagSet
     -> [ImportedFile]
-    -> [FileImportError]
+    -> [Text]
     -> IO (Either ApiClientError ([Document], Int, Maybe Text))
-runMultiImport msgs client csrf folder tags files initialErrors =
+runMultiImport msgs parseFm client csrf folder tags files initialErrors =
     let initFailCount :: Int
         initFailCount = length initialErrors
 
         initErrsRev :: [Text]
-        initErrsRev = reverse (map (formatFileImportError msgs) initialErrors)
+        initErrsRev = reverse initialErrors
     in  go files [] initFailCount initErrsRev
   where
     go ::
@@ -2679,7 +3570,7 @@ runMultiImport msgs client csrf folder tags files initialErrors =
     go [] acc failCnt errsRev =
         pure (Right (reverse acc, failCnt, summarizeImportErrors (reverse errsRev)))
     go (imported : rest) acc failCnt errsRev =
-        case prepareImportedDocumentRequest imported folder tags of
+        case prepareImportedDocumentRequestWithFrontmatter parseFm imported folder tags of
             Left importErr ->
                 let detail :: Text
                     detail = formatFileImportError msgs (withImportFileName imported.fileName importErr)
@@ -2689,6 +3580,10 @@ runMultiImport msgs client csrf folder tags files initialErrors =
                 case eCreated of
                     Left apiErr
                         | isUnauthorizedError apiErr || isAuthMismatchError apiErr -> pure (Left apiErr)
+                        | isBackupRestoreQuotaError apiErr || isBackupRestoreNetworkError apiErr ->
+                            let detail :: Text
+                                detail = prefixFileNameForError imported.fileName (formatApiClientError msgs apiErr)
+                            in  pure (Right (reverse acc, failCnt + 1 + length rest, summarizeImportErrors (reverse (detail : errsRev))))
                         | otherwise ->
                             let detail :: Text
                                 detail = prefixFileNameForError imported.fileName (formatApiClientError msgs apiErr)

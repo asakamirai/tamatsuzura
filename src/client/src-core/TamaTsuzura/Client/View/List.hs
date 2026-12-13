@@ -127,7 +127,7 @@ viewListPane msgs state =
                               , HP.aria_ "label" (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HP.title_ (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HE.onClick OpenBackupZipModal
-                              ] <> disabledAttr state.isLoggingOut
+                              ] <> disabledAttr (state.isLoggingOut || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.isBulkTrashMutating)
                             )
                             [ text (ms msgs.backupZipUi.actionOpenBackupZipModal) ]
                        | state.filterState.status /= StatusTrashed

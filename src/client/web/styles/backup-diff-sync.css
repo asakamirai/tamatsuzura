@@ -249,10 +249,124 @@
 .tt-backup-report-note,
 .tt-backup-report-detail {
   margin: 0;
-  font-size: 0.81rem;
+  font-size: 0.82rem;
   line-height: 1.45;
   color: var(--tt-text);
   overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   M66 Phase 2: Frontmatter Import Option, Sequential Multi-Import & D&D Overlay
+   ========================================================================== */
+.tt-import-frontmatter-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 40px;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tt-import-frontmatter-option input[type="checkbox"] {
+  flex-shrink: 0;
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--tt-primary);
+}
+
+.tt-multi-import-banner {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.38rem;
+}
+
+.tt-multi-import-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.tt-file-drop-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  pointer-events: none;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: color-mix(in srgb, var(--tt-bg) 72%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.tt-shell.tt-file-drag-active .tt-file-drop-overlay {
+  display: flex;
+}
+
+.tt-file-drop-overlay-card {
+  max-width: 440px;
+  width: 100%;
+  padding: 1.4rem 1.5rem;
+  border: 2.5px dashed var(--tt-primary);
+  border-radius: 14px;
+  background: var(--tt-surface);
+  box-shadow: var(--tt-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.18));
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tt-file-drop-overlay-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--tt-text);
+}
+
+.tt-file-drop-overlay-desc {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--tt-muted);
+}
+
+.tt-backup-zip-modal.tt-file-drag-active {
+  outline: 3px dashed var(--tt-primary);
+  outline-offset: -4px;
+}
+
+@media (max-width: 899px), (pointer: coarse) {
+  .tt-import-frontmatter-option {
+    min-height: 44px;
+  }
+
+  .tt-banner .tt-multi-import-cancel-btn,
+  :root[data-layout-density="compact"] .tt-banner .tt-multi-import-cancel-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-banner .tt-multi-import-cancel-btn {
+    min-height: 44px;
+    padding: 0 0.75rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .tt-file-drop-overlay {
+    background: Canvas;
+    opacity: 0.94;
+  }
+
+  .tt-file-drop-overlay-card,
+  .tt-backup-zip-modal.tt-file-drag-active {
+    border-color: Highlight;
+    outline-color: Highlight;
+  }
 }
 
 /* Touch-target preservation on narrow/tablet/coarse-pointer environments */

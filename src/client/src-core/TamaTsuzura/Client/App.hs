@@ -84,6 +84,9 @@ module TamaTsuzura.Client.App
     , initialBackupZipModalState
     , resetBackupZipModalState
     , isBackupRestoreQuotaError
+    , MultiImportState(..)
+    , emptyMultiImportState
+    , resetMultiImportState
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
     , PrefsSyncStatus(..)
@@ -203,6 +206,9 @@ import           TamaTsuzura.Client.EditorBridge
     , editorEventsSub
     )
 import qualified TamaTsuzura.Client.Ffi                 as Ffi
+import           TamaTsuzura.Client.FileTransfer
+    ( fileDropSub
+    )
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     )
@@ -355,6 +361,9 @@ import           TamaTsuzura.Client.State
     , initialBackupZipModalState
     , resetBackupZipModalState
     , isBackupRestoreQuotaError
+    , MultiImportState(..)
+    , emptyMultiImportState
+    , resetMultiImportState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , BulkPanelMode(..)
@@ -875,7 +884,7 @@ updateClientCore env action = case action of
     ConfirmSaveAndNavigate ->
         UpdateDocs.handleConfirmSaveAndNavigate env
     CancelPendingNavigation ->
-        UpdateDocs.handleCancelPendingNavigation
+        UpdateDocs.handleCancelPendingNavigation env
     UpdateDraftTitle a1 ->
         UpdateDocs.handleUpdateDraftTitle env a1
     UpdateDraftFormat a1 ->
@@ -1046,8 +1055,10 @@ updateClientCore env action = case action of
         UpdateBackup.handleRequestPickBackupJsonFile env
     BackupJsonFilePicked a1 a2 ->
         UpdateBackup.handleBackupJsonFilePicked env a1 a2
+    BackupOrZipFilePicked a1 a2 ->
+        UpdateBackup.handleBackupOrZipFilePicked env a1 a2
     ClearBackupRestoreFile ->
-        UpdateBackup.handleClearBackupRestoreFile
+        UpdateBackup.handleClearBackupRestoreFile env
     SetBackupRestoreConflictPolicy a1 ->
         UpdateBackup.handleSetBackupRestoreConflictPolicy a1
     BackupRestoreExistingPageLoaded a1 a2 a3 a4 ->
@@ -1062,8 +1073,28 @@ updateClientCore env action = case action of
         UpdateBackup.handleBackupRestoreItemCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9
     BackupRestoreOfflineItemSaved a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
         UpdateBackup.handleBackupRestoreOfflineItemSaved env a1 a2 a3 a4 a5 a6 a7 a8 a9
+    ZipRestoreEntryRead a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 ->
+        UpdateBackup.handleZipRestoreEntryRead env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+    ZipRestoreItemCompleted a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        UpdateBackup.handleZipRestoreItemCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    ZipRestoreOfflineItemSaved a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        UpdateBackup.handleZipRestoreOfflineItemSaved env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     MultiImportFinished a1 a2 ->
         UpdateBackup.handleMultiImportFinished env a1 a2
+    MultiImportFileRead a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
+        UpdateBackup.handleMultiImportFileRead env a1 a2 a3 a4 a5 a6 a7 a8 a9
+    MultiImportItemCompleted a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        UpdateBackup.handleMultiImportItemCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    MultiImportOfflineItemSaved a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        UpdateBackup.handleMultiImportOfflineItemSaved env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    CancelMultiImport ->
+        UpdateBackup.handleCancelMultiImport env
+    ToggleImportParseFrontmatter ->
+        UpdateBackup.handleToggleImportParseFrontmatter
+    FileDropped a1 ->
+        UpdateBackup.handleFileDropped env a1
+    DropImportConfirmed a1 a2 ->
+        UpdateBackup.handleDropImportConfirmed env a1 a2
     RequestRestoreAllTrash ->
         UpdateDocs.handleRequestRestoreAllTrash env
     CancelBulkTrash ->
@@ -1434,6 +1465,7 @@ mkClientComponent env renderView =
             , coarsePointerSub CoarsePointerChanged
             , popStateSub BrowserPopState
             , Ffi.noticeEventsSub NoticeAutoDismissExpired
+            , fileDropSub FileDropped
             ]
         }
 

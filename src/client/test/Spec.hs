@@ -115,6 +115,7 @@ import           TamaTsuzura.Client.App
     , AuthState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
+    , MultiImportState(..)
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , BulkPanelMode(..)
@@ -266,20 +267,33 @@ import           TamaTsuzura.Client.BackupZip
     , BackupRestoreConflictPolicy(..)
     , BackupRestorePlan(..)
     , ParsedBackupBundle(..)
+    , ParsedFrontmatter(..)
+    , ParsedZipArchive(..)
     , ZipEntrySpec(..)
     , ZipExportScope(..)
+    , ZipImportPlan(..)
+    , ZipScanEntry(..)
+    , ZipScanIssue(..)
     , backupEntryToCreateRequest
+    , buildCreateRequestFromZipEntry
+    , buildParsedZipArchive
     , buildZipEntryPath
     , buildZipExportFileName
+    , clampFolderPathSafe
+    , clampTagsSafe
+    , clampTitleSafe
     , collectZipDirectoryPaths
     , maxBackupDocumentCount
     , maxBackupFileBytes
     , parseBackupBundleJson
+    , parseYamlFrontmatter
     , planBackupRestore
+    , planZipImport
     , prepareZipEntry
     , renderDocumentWithFrontmatter
     , renderYamlDoubleQuoted
     , sanitizeZipSegment
+    , splitYamlFrontmatter
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -339,31 +353,39 @@ import           TamaTsuzura.Client.Ffi
     , encodeFetchOptionsJson
     )
 import           TamaTsuzura.Client.FileTransfer
-    ( ExportBoutenOption(..)
+    ( BackupOrZipPickResult(..)
+    , ExportBoutenOption(..)
     , ExportConversionOptions(..)
     , ExportSpec(..)
     , ExportTarget(..)
+    , FileDropEvent(..)
     , FileImportError(..)
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
+    , ZipEntryReadResult(..)
     , buildBulkExportFileName
     , buildBulkExportSpec
     , buildConvertedExportFileName
     , buildConvertedExportSpec
     , buildExportFileName
     , buildExportSpec
+    , decodeBackupOrZipPickResultJson
     , decodeBulkBeginJson
     , decodeExportResultJson
+    , decodeFileDropEventJson
     , decodeFilePickResultJson
+    , decodeZipEntryReadResultJson
     , defaultExportConversionOptions
     , deriveTitleFromFileName
     , encodeBulkExportDocJson
     , encodeBulkExportFooter
     , encodeBulkExportHeader
     , exportMimeType
+    , filePickToBackupOrZipPick
     , inferDocumentFormatFromFileName
     , prepareImportedDocumentRequest
+    , prepareImportedDocumentRequestWithFrontmatter
     , resolveEffectiveBoutenMode
     , sanitizeExportBaseName
     , stripUtf8Bom
@@ -769,6 +791,7 @@ import           TamaTsuzura.Common.Document
     , mkTagSet
     , mkTagSetFromTexts
     , nextRevisionNumber
+    , tagSetToList
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.Merge
@@ -18141,7 +18164,7 @@ spec = do
 
                 backupPickRefIO :: FilePickResult -> FileTransferClient
                 backupPickRefIO pickRes = baseEnv.fileTransfer
-                    { pickBackupJsonFile   = pure pickRes
+                    { pickBackupOrZipFile  = pure (filePickToBackupOrZipPick pickRes)
                     , beginZipExport       = \ _ -> pure (Right 77)
                     , appendZipExportEntry = \ _ zipEntry -> do
                         modifyIORef' zipEntriesRef (<> [zipEntry])
@@ -18422,7 +18445,7 @@ spec = do
                 envWithPick :: FilePickResult -> ClientEnv
                 envWithPick pRes = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
-                        { pickBackupJsonFile   = pure pRes
+                        { pickBackupOrZipFile  = pure (filePickToBackupOrZipPick pRes)
                         , beginZipExport       = \ _ -> pure (Right 55)
                         , appendZipExportEntry = \ _ ze -> modifyIORef' zipEntriesRef (<> [ze]) >> pure (Right ())
                         , finishZipExport      = \ _ -> pure (Right ())
@@ -24343,6 +24366,567 @@ spec = do
             Set.null stAfterUncachedFolderTrash.bulkOrganize.selectedDocIds `shouldBe` True
             stAfterUncachedFolderTrash.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
 
+    describe "M66 Phase 2: YAML Frontmatter, ZIP Import, D&D & Sequential Multi-File Import" $ do
+        it "round-trips renderDocumentWithFrontmatter <-> parseYamlFrontmatter across edge cases" $ do
+            docId1 <- expectRight (mkDocumentId "doc-fm-1")
+            title1 <- expectRight (mkDocumentTitle "第一章 \"旅立ち\" \\ 改訂:v2")
+            fp1    <- expectRight (mkFolderPath "小説/本編")
+            tags1  <- expectRight (mkTagSetFromTexts ["草案", "ファンタジー", "tag:colon"])
+            let doc1 :: Document
+                doc1 = Document
+                    { id        = docId1
+                    , title     = title1
+                    , body      = DocumentBody "\n先頭空行付き本文\n---\n水平線あり"
+                    , format    = FormatMarkdown
+                    , folder    = Just fp1
+                    , tags      = tags1
+                    , isPinned  = True
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                rendered1 :: Text
+                rendered1 = renderDocumentWithFrontmatter doc1
+            case parseYamlFrontmatter rendered1 of
+                Nothing -> expectationFailure "expected valid parsed Frontmatter"
+                Just (fm, bodyOut) -> do
+                    fm.fmTitle `shouldBe` Just (toText title1)
+                    fm.fmFormat `shouldBe` Just FormatMarkdown
+                    fm.fmFolder `shouldBe` Just (Just "小説/本編")
+                    fm.fmTags `shouldBe` Just (map toText (tagSetToList tags1))
+                    fm.fmIsPinned `shouldBe` Just True
+                    bodyOut `shouldBe` "\n先頭空行付き本文\n---\n水平線あり"
+
+            -- Empty title, empty body, null folder, empty tags, plain_text
+            docId2 <- expectRight (mkDocumentId "doc-fm-2")
+            let doc2 :: Document
+                doc2 = Document
+                    { id        = docId2
+                    , title     = emptyDocumentTitle
+                    , body      = DocumentBody ""
+                    , format    = FormatPlainText
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+            case parseYamlFrontmatter (renderDocumentWithFrontmatter doc2) of
+                Nothing -> expectationFailure "expected valid parsed empty-doc Frontmatter"
+                Just (fm2, body2) -> do
+                    fm2.fmTitle `shouldBe` Just ""
+                    fm2.fmFormat `shouldBe` Just FormatPlainText
+                    fm2.fmFolder `shouldBe` Just Nothing
+                    fm2.fmTags `shouldBe` Just []
+                    fm2.fmIsPinned `shouldBe` Just False
+                    body2 `shouldBe` ""
+
+            -- Inline flow tags, single quotes, unknown keys, comments, and non-Frontmatter horizontal rules
+            let extFm :: Text
+                extFm = Txt.unlines
+                    [ "---"
+                    , "# comment"
+                    , "title: 'Obsidian ''Note'''"
+                    , "tags: [alpha, \"beta, gamma\", 'delta']"
+                    , "pinned: yes"
+                    , "custom_block:"
+                    , "  nested: ignored"
+                    , "---"
+                    , "Body line"
+                    ]
+            case parseYamlFrontmatter extFm of
+                Nothing -> expectationFailure "expected external Frontmatter parse"
+                Just (fmExt, bodyExt) -> do
+                    fmExt.fmTitle `shouldBe` Just "Obsidian 'Note'"
+                    fmExt.fmTags `shouldBe` Just ["alpha", "beta, gamma", "delta"]
+                    fmExt.fmIsPinned `shouldBe` Just True
+                    bodyExt `shouldBe` "Body line\n"
+
+            -- Inline flow tags with trailing comments must strip comments outside quotes (M66 review regression)
+            let commentTagsFm :: Text
+                commentTagsFm = Txt.unlines
+                    [ "---"
+                    , "title: \"Comment Test\""
+                    , "tags: [] # empty tags comment"
+                    , "---"
+                    , "Body"
+                    ]
+            case parseYamlFrontmatter commentTagsFm of
+                Nothing -> expectationFailure "expected parse for tags: [] # comment"
+                Just (fmC1, _) -> fmC1.fmTags `shouldBe` Just []
+
+            let commentFlowFm :: Text
+                commentFlowFm = Txt.unlines
+                    [ "---"
+                    , "title: \"Flow Comment\""
+                    , "tags: [alpha, \"beta # hash\", 'gamma''s'] # trailing note"
+                    , "---"
+                    , "Body"
+                    ]
+            case parseYamlFrontmatter commentFlowFm of
+                Nothing -> expectationFailure "expected parse for flow tags with comment"
+                Just (fmC2, _) -> fmC2.fmTags `shouldBe` Just ["alpha", "beta # hash", "gamma's"]
+
+            -- Markdown horizontal rule with prose between --- must NOT be stripped as Frontmatter
+            let hrDoc :: Text
+                hrDoc = "---\nこれは水平線で囲まれたただの本文です。\n---\n続き"
+            splitYamlFrontmatter hrDoc `shouldSatisfy` isJust
+            parseYamlFrontmatter hrDoc `shouldBe` Nothing
+
+        it "QuickCheck: renderDocumentWithFrontmatter round-trips arbitrary titles, folders, tags, pins, and bodies" $
+            property $
+                forAll (resize 30 (listOf (elements ['a', 'Z', '0', 'あ', '"', '\\', ':', '#', '\'', ' ', '-']))) $ \ rawTitleChars ->
+                forAll (resize 40 (listOf (elements ['a', 'あ', '\n', '-', ':', '"', '\\', ' ', '#']))) $ \ rawBodyChars (pinned :: Bool) (isPlain :: Bool) -> do
+                    let rawTitle :: Text
+                        rawTitle = Txt.strip (Txt.pack rawTitleChars)
+                        rawBody :: Text
+                        rawBody = Txt.pack rawBodyChars
+                        fmt :: DocumentFormat
+                        fmt = if isPlain then FormatPlainText else FormatMarkdown
+                    docId <- expectRight (mkDocumentId "doc-qc-fm")
+                    docTitle <- expectRight (mkDocumentTitle rawTitle)
+                    fp <- expectRight (mkFolderPath "親/子")
+                    tSet <- expectRight (mkTagSetFromTexts ["tag1", "日本語"])
+                    let doc :: Document
+                        doc = Document
+                            { id        = docId
+                            , title     = docTitle
+                            , body      = DocumentBody rawBody
+                            , format    = fmt
+                            , folder    = if pinned then Just fp else Nothing
+                            , tags      = if isPlain then emptyTagSet else tSet
+                            , isPinned  = pinned
+                            , revision  = initialRevisionNumber
+                            , createdAt = sampleUtcTime
+                            , updatedAt = sampleUtcTime
+                            , deletedAt = Nothing
+                            }
+                    case parseYamlFrontmatter (renderDocumentWithFrontmatter doc) of
+                        Nothing -> expectationFailure "round-trip parse failed"
+                        Just (fm, bodyOut) -> do
+                            fm.fmTitle `shouldBe` Just rawTitle
+                            fm.fmFormat `shouldBe` Just fmt
+                            fm.fmIsPinned `shouldBe` Just pinned
+                            bodyOut `shouldBe` rawBody
+
+        it "clamps overlong / unsafe titles, folder paths, and tags safely" $ do
+            let longTitle :: Text
+                longTitle = Txt.replicate 300 "あ" <> "\n\t"
+            Txt.length (toText (clampTitleSafe longTitle)) `shouldBe` 255
+
+            let deepFolder :: Text
+                deepFolder = Txt.intercalate "/" (map (\ n -> "seg" <> Txt.pack (show (n :: Int))) [1 .. 15])
+            case clampFolderPathSafe deepFolder of
+                Nothing -> expectationFailure "expected clamped folder"
+                Just fp -> length (Txt.splitOn "/" (toText fp)) `shouldBe` 10
+
+            clampFolderPathSafe "../../\\.." `shouldBe` Nothing
+
+            let manyTags :: [Text]
+                manyTags = map (\ n -> "t" <> Txt.pack (show (n :: Int))) [1 .. 80] <> ["t1", "   ", Txt.replicate 100 "x"]
+            length (tagSetToList (clampTagsSafe manyTags)) `shouldBe` 50
+
+        it "decodes JSFFI backup/ZIP pick, ZIP entry read, session pick, and D&D event JSON payloads" $ do
+            decodeFilePickResultJson "{\"status\":\"session\",\"handle\":9,\"fileNames\":[\"a.md\",\"b.txt\"]}"
+                `shouldBe` FilePickSession 9 ["a.md", "b.txt"]
+            decodeZipEntryReadResultJson "{\"ok\":true,\"entryPath\":\"a/b.md\",\"content\":\"hi\"}"
+                `shouldBe` ZipEntryReadOk "a/b.md" "hi"
+            decodeZipEntryReadResultJson "{\"ok\":false,\"code\":\"corrupt_entry\",\"message\":\"bad crc\"}"
+                `shouldBe` ZipEntryReadError "corrupt_entry" "bad crc"
+            decodeBackupOrZipPickResultJson "{\"kind\":\"zip_error\",\"fileName\":\"evil.zip\",\"code\":\"zip_bomb\",\"message\":\"ratio\"}"
+                `shouldBe` BackupPickZipError "evil.zip" (BackupZipBomb "ratio")
+            decodeBackupOrZipPickResultJson "{\"kind\":\"zip_error\",\"fileName\":\"sec.zip\",\"code\":\"zip_encrypted\",\"message\":\"enc\"}"
+                `shouldBe` BackupPickZipError "sec.zip" BackupZipEncrypted
+            decodeBackupOrZipPickResultJson "{\"kind\":\"zip_error\",\"fileName\":\"slip.zip\",\"code\":\"zip_path_traversal\",\"message\":\"../x\"}"
+                `shouldBe` BackupPickZipError "slip.zip" (BackupZipPathTraversal "../x")
+            decodeFileDropEventJson "{\"eventKind\":\"unsupported\",\"fileNames\":[\"img.png\"]}"
+                `shouldBe` Right (FileDropUnsupported ["img.png"])
+            decodeFileDropEventJson "{\"eventKind\":\"mixed_backup_drop\",\"fileNames\":[\"a.zip\",\"b.md\"]}"
+                `shouldBe` Right (FileDropMixedBackup ["a.zip", "b.md"])
+
+        it "supports opt-in .md Frontmatter restoration without altering default behavior" $ do
+            fpDefault <- expectRight (mkFolderPath "現在フォルダ")
+            tagDefault <- expectRight (mkTagSetFromTexts ["既定タグ"])
+            let mdFile :: ImportedFile
+                mdFile = ImportedFile
+                    { fileName = "note.md"
+                    , content  = "---\ntitle: \"Frontmatter題名\"\nfolder: \"小説/設定\"\ntags:\n  - \"設定\"\nis_pinned: true\n---\n\n本文のみ"
+                    }
+            -- Opt-out (default): keeps Frontmatter in body and uses filename + sidebar folder/tags
+            reqOff <- expectRight (prepareImportedDocumentRequest mdFile (Just fpDefault) tagDefault)
+            toText reqOff.title `shouldBe` "note"
+            reqOff.folder `shouldBe` Just fpDefault
+            reqOff.tags `shouldBe` tagDefault
+            reqOff.isPinned `shouldBe` False
+            toText reqOff.body `shouldSatisfy` Txt.isPrefixOf "---\ntitle:"
+
+            -- Opt-in: restores metadata and strips Frontmatter from body
+            reqOn <- expectRight (prepareImportedDocumentRequestWithFrontmatter True mdFile (Just fpDefault) tagDefault)
+            toText reqOn.title `shouldBe` "Frontmatter題名"
+            fmap toText reqOn.folder `shouldBe` Just "小説/設定"
+            map toText (tagSetToList reqOn.tags) `shouldBe` ["設定"]
+            reqOn.isPinned `shouldBe` True
+            toText reqOn.body `shouldBe` "本文のみ"
+
+        it "plans and executes ZIP restore online (SkipDuplicate, quota early-stop, cancel, handle abort) and offline" $ do
+            authBase <- mkAuthenticatedState
+            docExist <- mkSampleDocument "doc-zip-exist" "既存メモ"
+            fpWork <- expectRight (mkFolderPath "仕事")
+            let docExistInWork :: Document
+                docExistInWork = Document
+                    { id        = docExist.id
+                    , title     = docExist.title
+                    , body      = docExist.body
+                    , format    = FormatMarkdown
+                    , folder    = Just fpWork
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                scanEntries :: [ZipScanEntry]
+                scanEntries =
+                    [ ZipScanEntry 1 "仕事/既存メモ.md" Nothing 10 Nothing
+                    , ZipScanEntry 2 "小説/第1章.md" (Just "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n") 120 Nothing
+                    , ZipScanEntry 3 "plain.txt" Nothing 20 Nothing
+                    ]
+                scanIssues :: [ZipScanIssue]
+                scanIssues =
+                    [ ZipScanIssue 4 "cover.png" "unsupported_file_type" "Only .md/.txt"
+                    ]
+                parsedZip :: ParsedZipArchive
+                parsedZip = buildParsedZipArchive 42 4 scanEntries scanIssues
+                zipPlanSkip :: ZipImportPlan
+                zipPlanSkip = planZipImport BackupConflictSkipDuplicate [toDocumentSummary docExistInWork] parsedZip
+            zipPlanSkip.zipSkippedCount `shouldBe` 1
+            length zipPlanSkip.zipEntriesToImport `shouldBe` 2
+            length zipPlanSkip.zipInvalidEntries `shouldBe` 1
+
+            -- Build CreateDocumentRequest from ZIP entry and verify Frontmatter stripping
+            case zipPlanSkip.zipEntriesToImport of
+                (candFirst : _) -> do
+                    req <- expectRight (buildCreateRequestFromZipEntry candFirst "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n\n本文スタート")
+                    toText req.title `shouldBe` "序章"
+                    fmap toText req.folder `shouldBe` Just "小説/本編"
+                    req.isPinned `shouldBe` True
+                    toText req.body `shouldBe` "本文スタート"
+                [] -> expectationFailure "expected candidates"
+
+            -- MVU flow: Pick ZIP -> SkipDuplicate -> Restore online -> quota 413 early stop on 2nd doc -> Clear aborts handle
+            postedReqsRef <- newIORef ([] :: [CreateDocumentRequest])
+            abortedZipRef <- newIORef ([] :: [Int])
+            failQuotaRef  <- newIORef False
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = case (req.method, req.url) of
+                    (MethodGet, url)
+                        | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docExistInWork] 1 Map.empty))))
+                        | "/api/tags" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        | "/api/folders" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodPost, "/api/documents") ->
+                        case req.body >>= (Aeson.decodeStrict' :: ByteString -> Maybe CreateDocumentRequest) of
+                            Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                            Just cr -> do
+                                hitQuota <- readIORef failQuotaRef
+                                if hitQuota
+                                    then pure (Right (mkHttpResponse 413 (encodeStrict (ApiError ErrPayloadTooLarge "Storage quota exceeded" Nothing))))
+                                    else do
+                                        modifyIORef' postedReqsRef (<> [cr])
+                                        writeIORef failQuotaRef True
+                                        newDocId <- expectRight (mkDocumentId "doc-zip-created-1")
+                                        let createdDoc :: Document
+                                            createdDoc = Document
+                                                { id        = newDocId
+                                                , title     = cr.title
+                                                , body      = cr.body
+                                                , format    = cr.format
+                                                , folder    = cr.folder
+                                                , tags      = cr.tags
+                                                , isPinned  = cr.isPinned
+                                                , revision  = initialRevisionNumber
+                                                , createdAt = sampleLaterUtcTime
+                                                , updatedAt = sampleLaterUtcTime
+                                                , deletedAt = Nothing
+                                                }
+                                        pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
+                    _ -> pure (Left ("unexpected req: " <> req.url))
+
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { pickBackupOrZipFile = pure (BackupPickZip "archive.zip" 42 4 scanEntries scanIssues)
+                        , readZipImportEntry  = \ h idx -> pure $ case (h, idx) of
+                            (42, 2) -> ZipEntryReadOk "小説/第1章.md" "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n\n本文スタート"
+                            (42, 3) -> ZipEntryReadOk "plain.txt" "プレーン本文"
+                            _       -> ZipEntryReadError "not_found" "missing"
+                        , abortZipImport      = \ h -> modifyIORef' abortedZipRef (<> [h])
+                        }
+                    }
+
+            (stPicked, _) <- runActionQueue env [OpenBackupZipModal, RequestPickBackupJsonFile] authBase
+            stPicked.backupZip.parsedZipArchive `shouldSatisfy` isJust
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPicked (viewClient jaMessages stPicked)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "archive.zip"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "cover.png"
+
+            (stRestored, _) <- runActionQueue env [SetBackupRestoreConflictPolicy BackupConflictSkipDuplicate, StartBackupRestore] stPicked
+            case stRestored.backupZip.restoreReport of
+                Nothing -> expectationFailure "expected ZIP restore report"
+                Just rep -> do
+                    rep.createdCount `shouldBe` 1
+                    rep.skippedCount `shouldBe` 1
+                    rep.failedCount `shouldBe` 1
+                    rep.stoppedByQuota `shouldBe` True
+            posted <- readIORef postedReqsRef
+            length posted `shouldBe` 1
+
+            (stCleared, _) <- runActionQueue env [ClearBackupRestoreFile] stRestored
+            stCleared.backupZip.parsedZipArchive `shouldBe` Nothing
+            abortedZip <- readIORef abortedZipRef
+            abortedZip `shouldBe` [42]
+
+            -- Offline ZIP restore persists local documents + pending saves via ZipRestoreOfflineItemSaved
+            let stOfflineZip :: ClientState
+                stOfflineZip = authBase
+                    { networkStatus = NetworkOffline
+                    , backupZip     = authBase.backupZip
+                        { backupModalOpen  = True
+                        , selectedFileName = Just "offline.zip"
+                        , parsedZipArchive = Just (buildParsedZipArchive 42 2 [ZipScanEntry 2 "小説/第1章.md" (Just "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n") 120 Nothing] [])
+                        }
+                    }
+            (stOfflineDone, _) <- runActionQueue env [StartBackupRestore] stOfflineZip
+            case stOfflineDone.backupZip.restoreReport of
+                Nothing -> expectationFailure "expected offline ZIP restore report"
+                Just rep -> do
+                    rep.createdCount `shouldBe` 1
+                    rep.failedCount `shouldBe` 0
+            Map.size stOfflineDone.pendingSaves `shouldBe` 1
+            Map.size stOfflineDone.cachedDocuments `shouldBe` 1
+
+            -- Mutual exclusion: backup drop & StartBackupRestore are blocked while isImportingDocument == True
+            writeIORef abortedZipRef []
+            let stImportingNow :: ClientState
+                stImportingNow = authBase { isImportingDocument = True }
+            (stBlockedDrop, _) <- runActionQueue env
+                [ FileDropped (FileDropBackupOrZip (BackupPickZip "blocked.zip" 99 1 scanEntries [])) ]
+                stImportingNow
+            stBlockedDrop.backupZip.backupModalOpen `shouldBe` False
+            abortedBlocked <- readIORef abortedZipRef
+            abortedBlocked `shouldBe` [99]
+
+        it "executes sequential multi-file import with progress, cancel, quota early-stop, Frontmatter opt-in, and D&D dirty guard" $ do
+            authBase <- mkAuthenticatedState
+            existingDoc <- mkSampleDocument "doc-dirty-orig" "編集中メモ"
+            createdCountRef <- newIORef (0 :: Int)
+            abortedSessRef  <- newIORef ([] :: [Int])
+            quotaOnSecondRef <- newIORef False
+            postedReqsRef <- newIORef ([] :: [CreateDocumentRequest])
+
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = case (req.method, req.url) of
+                    (MethodGet, url)
+                        | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0 Map.empty))))
+                        | "/api/tags" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        | "/api/folders" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodPut, url)
+                        | "/api/documents/" `Txt.isPrefixOf` url ->
+                            case req.body >>= (Aeson.decodeStrict' :: ByteString -> Maybe UpdateDocumentRequest) of
+                                Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                                Just ur ->
+                                    let savedDoc :: Document
+                                        savedDoc = Document
+                                            { id        = existingDoc.id
+                                            , title     = ur.title
+                                            , body      = ur.body
+                                            , format    = ur.format
+                                            , folder    = ur.folder
+                                            , tags      = ur.tags
+                                            , isPinned  = existingDoc.isPinned
+                                            , revision  = nextRevisionNumber existingDoc.revision
+                                            , createdAt = existingDoc.createdAt
+                                            , updatedAt = sampleLaterUtcTime
+                                            , deletedAt = Nothing
+                                            }
+                                    in  pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                    (MethodPost, "/api/documents") ->
+                        case req.body >>= (Aeson.decodeStrict' :: ByteString -> Maybe CreateDocumentRequest) of
+                            Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                            Just cr -> do
+                                cnt <- readIORef createdCountRef
+                                hitQuota <- readIORef quotaOnSecondRef
+                                if hitQuota && cnt >= 1
+                                    then pure (Right (mkHttpResponse 403 (encodeStrict (ApiError ErrForbidden "Document quota reached" Nothing))))
+                                    else do
+                                        let nextN :: Int
+                                            nextN = cnt + 1
+                                        writeIORef createdCountRef nextN
+                                        modifyIORef' postedReqsRef (<> [cr])
+                                        did <- expectRight (mkDocumentId ("doc-seq-" <> Txt.pack (show nextN)))
+                                        let created :: Document
+                                            created = Document
+                                                { id        = did
+                                                , title     = cr.title
+                                                , body      = cr.body
+                                                , format    = cr.format
+                                                , folder    = cr.folder
+                                                , tags      = cr.tags
+                                                , isPinned  = cr.isPinned
+                                                , revision  = initialRevisionNumber
+                                                , createdAt = sampleLaterUtcTime
+                                                , updatedAt = sampleLaterUtcTime
+                                                , deletedAt = Nothing
+                                                }
+                                        pure (Right (mkHttpResponse 201 (encodeStrict created)))
+                    _ -> pure (Left ("unexpected req: " <> req.url))
+
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { readImportSessionFile = \ h idx -> pure $ case (h, idx) of
+                            (7, 0) -> FilePickSelected (ImportedFile "first.md" "---\ntitle: \"一作目\"\nis_pinned: true\n---\n\n本文1")
+                            (7, 1) -> FilePickSelected (ImportedFile "second.txt" "本文2")
+                            (7, 2) -> FilePickSelected (ImportedFile "third.md" "本文3")
+                            _      -> FilePickError (ImportReadFailed "unexpected")
+                        , abortImportSession    = \ h -> modifyIORef' abortedSessRef (<> [h])
+                        }
+                    }
+
+            -- 1. Toggle Frontmatter ON, drop dirty-guarded session -> Cancel aborts session handle
+            let stDirty :: ClientState
+                stDirty = authBase
+                    { selectedDocument = Just existingDoc
+                    , draft            = withDraftBody (DocumentBody "unsaved edit") (draftFromDocument existingDoc)
+                    , draftBodyDirty   = True
+                    }
+            (stWithFm, _) <- runActionQueue env [ToggleImportParseFrontmatter] stDirty
+            stWithFm.importParseFrontmatter `shouldBe` True
+            (stPendingDrop, _) <- runActionQueue env [FileDropped (FileDropTextPick (FilePickSession 7 ["first.md", "second.txt", "third.md"]) ["skip.png"])] stWithFm
+            stPendingDrop.pendingNavigation `shouldBe` Just (NavDropImport (FilePickSession 7 ["first.md", "second.txt", "third.md"]) ["skip.png"])
+            (stCancelledDrop, _) <- runActionQueue env [CancelPendingNavigation] stPendingDrop
+            stCancelledDrop.pendingNavigation `shouldBe` Nothing
+            aborted1 <- readIORef abortedSessRef
+            aborted1 `shouldBe` [7]
+
+            -- 1b. ConfirmSaveAndNavigate with NavDropImport (FilePickSession) online must NOT abort handle before executing import!
+            writeIORef abortedSessRef []
+            writeIORef createdCountRef 0
+            writeIORef postedReqsRef []
+            writeIORef quotaOnSecondRef False
+            let envSaveDrop :: ClientEnv
+                envSaveDrop = env
+                    { fileTransfer = env.fileTransfer
+                        { readImportSessionFile = \ h idx -> do
+                            abortedSoFar <- readIORef abortedSessRef
+                            if h `elem` abortedSoFar
+                                then pure (FilePickError (ImportReadFailed "session already aborted!"))
+                                else pure $ case (h, idx) of
+                                    (17, 0) -> FilePickSelected (ImportedFile "saved-first.md" "Saved Drop 1")
+                                    (17, 1) -> FilePickSelected (ImportedFile "saved-second.txt" "Saved Drop 2")
+                                    _       -> FilePickError (ImportReadFailed "unexpected")
+                        }
+                    }
+            (stAfterSaveAndDrop, _) <- runActionQueue envSaveDrop
+                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) [])
+                , ConfirmSaveAndNavigate
+                ]
+                stDirty
+            stAfterSaveAndDrop.isImportingDocument `shouldBe` False
+            stAfterSaveAndDrop.lastError `shouldBe` Nothing
+            postedAfterSaveDrop <- readIORef postedReqsRef
+            length postedAfterSaveDrop `shouldBe` 2
+            abortedAfterSaveDrop <- readIORef abortedSessRef
+            abortedAfterSaveDrop `shouldBe` [17]
+
+            -- 1c. ConfirmDiscardNavigation with NavDropImport runs drop import cleanly
+            writeIORef abortedSessRef []
+            writeIORef createdCountRef 0
+            writeIORef postedReqsRef []
+            (stAfterDiscardDrop, _) <- runActionQueue envSaveDrop
+                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) [])
+                , ConfirmDiscardNavigation
+                ]
+                stDirty
+            stAfterDiscardDrop.isImportingDocument `shouldBe` False
+            stAfterDiscardDrop.lastError `shouldBe` Nothing
+            postedAfterDiscard <- readIORef postedReqsRef
+            length postedAfterDiscard `shouldBe` 2
+
+            -- 1d. Offline sequential multi-file import persists local docs via MultiImportOfflineItemSaved
+            writeIORef abortedSessRef []
+            let stOfflineAuth :: ClientState
+                stOfflineAuth = authBase { networkStatus = NetworkOffline }
+            (stOfflineMulti, _) <- runActionQueue envSaveDrop
+                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) []) ]
+                stOfflineAuth
+            stOfflineMulti.isImportingDocument `shouldBe` False
+            stOfflineMulti.lastError `shouldBe` Nothing
+            Map.size stOfflineMulti.pendingSaves `shouldBe` 2
+            abortedOfflineMulti <- readIORef abortedSessRef
+            abortedOfflineMulti `shouldBe` [17]
+
+            -- 2. Clean workspace + quota early-stop on 2nd file: 1st doc created with Frontmatter restored, 3rd file never read, handle aborted
+            writeIORef abortedSessRef []
+            writeIORef createdCountRef 0
+            writeIORef postedReqsRef []
+            writeIORef quotaOnSecondRef True
+            (stQuotaStopped, _) <- runActionQueue env
+                [ ToggleImportParseFrontmatter
+                , FileDropped (FileDropTextPick (FilePickSession 7 ["first.md", "second.txt", "third.md"]) [])
+                ]
+                authBase
+            stQuotaStopped.isImportingDocument `shouldBe` False
+            stQuotaStopped.lastError `shouldBe` Just jaMessages.backupZipUi.noticeMultiImportQuotaStopped
+            reqs <- readIORef postedReqsRef
+            length reqs `shouldBe` 1
+            case reqs of
+                (r1 : _) -> do
+                    toText r1.title `shouldBe` "一作目"
+                    r1.isPinned `shouldBe` True
+                    toText r1.body `shouldBe` "本文1"
+                [] -> expectationFailure "expected first doc created"
+            aborted2 <- readIORef abortedSessRef
+            aborted2 `shouldBe` [7]
+
+            -- 3. Unsupported & mixed backup drops report clear errors
+            (stUnsup, _) <- runActionQueue env [FileDropped (FileDropUnsupported ["photo.png"])] authBase
+            stUnsup.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "photo.png")
+            (stMixed, _) <- runActionQueue env [FileDropped (FileDropMixedBackup ["a.zip", "b.md"])] authBase
+            stMixed.lastError `shouldBe` Just jaMessages.backupZipUi.errDropMixedBackup
+
+            -- 4. Mid-flight CancelMultiImport stops cleanly and aborts handle
+            writeIORef abortedSessRef []
+            let stMidImport :: ClientState
+                stMidImport = authBase
+                    { isImportingDocument = True
+                    , multiImport = MultiImportState
+                        { multiImportSeq        = 3
+                        , multiImportHandle     = Just 88
+                        , multiImportProgress   = Just (1, 5)
+                        , multiImportLiveCounts = (1, 0)
+                        , multiImportLastDoc    = Just existingDoc
+                        , multiImportErrorsRev  = []
+                        }
+                    }
+            (stAfterCancelMulti, _) <- runActionQueue env [CancelMultiImport] stMidImport
+            stAfterCancelMulti.isImportingDocument `shouldBe` False
+            stAfterCancelMulti.multiImport.multiImportHandle `shouldBe` Nothing
+            aborted3 <- readIORef abortedSessRef
+            aborted3 `shouldBe` [88]
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -24581,7 +25165,11 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                 modifyIORef' exportsRef (\ xs -> xs <> [exportSpec])
                 pure (Right ())
             , pickImportFile = pickFileIo
-            , pickBackupJsonFile = pure FilePickCancelled
+            , readImportSessionFile = \ _ _ -> pure (FilePickError (ImportReadFailed "mock session unavailable"))
+            , abortImportSession = \ _ -> pure ()
+            , pickBackupOrZipFile = pure BackupPickCancelled
+            , readZipImportEntry = \ _ _ -> pure (ZipEntryReadError "unavailable" "mock zip unavailable")
+            , abortZipImport = \ _ -> pure ()
             , pickPrefsJsonFile = pure FilePickCancelled
             , beginBulkExport = \ exportedAt -> do
                 (nextH, active) <- readIORef bulkStreamRef

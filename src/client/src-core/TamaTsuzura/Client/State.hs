@@ -37,6 +37,7 @@ module TamaTsuzura.Client.State
     , MobilePane(..)
     , EditorViewMode(..)
     , PendingNavigation(..)
+    , extractPendingNavImportHandle
     , FilterState(..)
     , defaultFilterState
     , selectedFirstTag
@@ -86,6 +87,9 @@ module TamaTsuzura.Client.State
     , initialBackupZipModalState
     , resetBackupZipModalState
     , isBackupRestoreQuotaError
+    , MultiImportState(..)
+    , emptyMultiImportState
+    , resetMultiImportState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , BulkPanelMode(..)
@@ -115,6 +119,7 @@ import           TamaTsuzura.Client.Api
 import           TamaTsuzura.Client.BackupZip
     ( BackupRestoreConflictPolicy(..)
     , ParsedBackupBundle(..)
+    , ParsedZipArchive(..)
     , ZipExportScope(..)
     )
 import           TamaTsuzura.Client.DraftStorage
@@ -136,6 +141,7 @@ import           TamaTsuzura.Client.EditorBridge
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
     ( ExportConversionOptions(..)
+    , FilePickResult(..)
     , FileTransferClient(..)
     , browserFileTransferClient
     , defaultExportConversionOptions
@@ -732,6 +738,8 @@ data PendingNavigation
       -- ^ モバイルで一覧画面へ戻る
     | NavImportDocument
       -- ^ ローカルファイルから新規文書をインポートする
+    | NavDropImport !FilePickResult ![Text]
+      -- ^ ドラッグ＆ドロップされたテキストファイルを未保存確認後に取り込む (選択結果, 未対応ファイル名一覧)
     | NavRecoverOrphanedDraft !DocumentId
       -- ^ 孤立ドラフトを新規文書として復元する
     | NavApplyConflictLocal !DocumentId
@@ -743,6 +751,11 @@ data PendingNavigation
     | NavPopStateRoute !AppRoute
       -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
     deriving (Eq)
+
+-- | 保留中の 'PendingNavigation' に JS 側マルチファイルインポートセッションハンドルが含まれている場合に取り出す。
+extractPendingNavImportHandle :: PendingNavigation -> Maybe Int
+extractPendingNavImportHandle (NavDropImport (FilePickSession h _) _) = Just h
+extractPendingNavImportHandle _                                       = Nothing
 
 -- | 文書一覧の検索・整理フィルタ状態。
 data FilterState = FilterState
@@ -1477,7 +1490,9 @@ data BackupZipModalState = BackupZipModalState
     , selectedFileName   :: !(Maybe Text)
       -- ^ 選択されたバックアップ JSON ファイル名
     , parsedBundle       :: !(Maybe ParsedBackupBundle)
-      -- ^ 解析・検証済みのバックアップバンドル
+      -- ^ 解析・検証済みの JSON バックアップバンドル ('parsedZipArchive' と排他)
+    , parsedZipArchive   :: !(Maybe ParsedZipArchive)
+      -- ^ 事前スキャン済みの ZIP アーカイブ ('parsedBundle' と排他)
     , parseError         :: !(Maybe Text)
       -- ^ ファイル選択・JSON 解析で発生したエラー
     , conflictPolicy     :: !BackupRestoreConflictPolicy
@@ -1514,6 +1529,7 @@ initialBackupZipModalState = BackupZipModalState
     , zipExportError     = Nothing
     , selectedFileName   = Nothing
     , parsedBundle       = Nothing
+    , parsedZipArchive   = Nothing
     , parseError         = Nothing
     , conflictPolicy     = BackupConflictCreateAll
     , existingSummaries  = Nothing
@@ -1542,6 +1558,39 @@ isBackupRestoreQuotaError (ClientApiError status apiErr) =
 isBackupRestoreQuotaError (ClientHttpError status _) =
     status == 403 || status == 413
 isBackupRestoreQuotaError _ = False
+
+-- | 複数テキストファイルの逐次インポート状態 (32-bit Wasm 省メモリ・進捗・キャンセル・クォータ早期停止用, M66 Phase 2)。
+data MultiImportState = MultiImportState
+    { multiImportSeq        :: !Int
+      -- ^ キャンセル・再実行・セッション切替時の古い非同期応答を棄却する世代番号
+    , multiImportHandle     :: !(Maybe Int)
+      -- ^ JS 側 'fileImportSessions' のアクティブハンドル (完了・中断・ログアウト時に必ず解放する)
+    , multiImportProgress   :: !(Maybe (Int, Int))
+      -- ^ 進捗 (処理済みファイル数, 総ファイル数)
+    , multiImportLiveCounts :: !(Int, Int)
+      -- ^ 実行中の (作成成功数, 失敗数) カウンタ
+    , multiImportLastDoc    :: !(Maybe Document)
+      -- ^ 実行中に直近で作成成功した文書 (完了・中断時にエディタへ開く)
+    , multiImportErrorsRev  :: ![Text]
+      -- ^ 実行中に蓄積したエラーメッセージ一覧 (逆順)
+    } deriving (Eq)
+
+-- | 複数ファイル逐次インポート状態の初期値。
+emptyMultiImportState :: MultiImportState
+emptyMultiImportState = MultiImportState
+    { multiImportSeq        = 0
+    , multiImportHandle     = Nothing
+    , multiImportProgress   = Nothing
+    , multiImportLiveCounts = (0, 0)
+    , multiImportLastDoc    = Nothing
+    , multiImportErrorsRev  = []
+    }
+
+-- | 認証切替・ログアウト時に世代番号を進めて複数ファイル逐次インポート状態を安全初期化する。
+resetMultiImportState :: MultiImportState -> MultiImportState
+resetMultiImportState mi = emptyMultiImportState
+    { multiImportSeq = mi.multiImportSeq + 1
+    }
 
 -- | クライアントコアの状態モデル (Miso Model)。
 -- 本モジュールは 'tamatsuzura-common' と 'tamatsuzura-extension-api' のみに依存し、
@@ -1920,7 +1969,11 @@ data ClientState = ClientState
     , versionInfo                  :: !VersionInfoModalState
       -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
     , backupZip                    :: !BackupZipModalState
-      -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
+      -- ^ JSON / ZIP バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
+    , importParseFrontmatter       :: !Bool
+      -- ^ 通常 @.md@ インポート時に先頭 YAML Frontmatter をメタデータ復元するオプトイン設定 (既定 'False')
+    , multiImport                  :: !MultiImportState
+      -- ^ 複数ファイル逐次インポートの進捗・セッションハンドル・中断管理状態
     , diffViewMode                 :: !DiffDisplayMode
       -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
     , diffBeforeSave               :: !DiffBeforeSaveState
@@ -2135,6 +2188,8 @@ initialClientStateWithBase initBasePath exts =
             , appBasePath                  = initBasePath
             , versionInfo                  = emptyVersionInfoModalState
             , backupZip                    = initialBackupZipModalState
+            , importParseFrontmatter       = False
+            , multiImport                  = emptyMultiImportState
             , diffViewMode                 = DiffModeUnified
             , diffBeforeSave               = initialDiffBeforeSaveState
             , listSearchMatches            = Map.empty
@@ -2332,6 +2387,7 @@ deriving instance Show ShortcutEditorState
 deriving instance Show MacroUiState
 deriving instance Show BackupRestoreReport
 deriving instance Show BackupZipModalState
+deriving instance Show MultiImportState
 deriving instance Show ClientState
 deriving instance Show FolderSuggestionItem
 deriving instance Show TagSuggestionItem

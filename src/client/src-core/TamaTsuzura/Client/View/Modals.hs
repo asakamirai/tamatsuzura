@@ -65,8 +65,11 @@ import           TamaTsuzura.Client.BackupZip
     , BackupRestoreConflictPolicy(..)
     , BackupRestorePlan(..)
     , ParsedBackupBundle(..)
+    , ParsedZipArchive(..)
     , ZipExportScope(..)
+    , ZipImportPlan(..)
     , planBackupRestore
+    , planZipImport
     )
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.Ffi
@@ -814,6 +817,14 @@ viewBackupZipModal msgs state =
         isBusy :: Bool
         isBusy = bz.isZipExporting || bz.isRestoring
 
+        isWorkspaceImportBusy :: Bool
+        isWorkspaceImportBusy =
+            state.isImportingDocument
+                || state.isCreatingDocument
+                || isJust state.duplicatingDocId
+                || state.bulkOrganize.isMutating
+                || state.isBulkTrashMutating
+
         isOfflineCtx :: Bool
         isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
@@ -834,24 +845,42 @@ viewBackupZipModal msgs state =
                 renderProgressRow bUi.actionRestoring doneCnt totalCnt CancelBackupRestore
             _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
+        previewStats :: Maybe (Int, Int, Int, Int, [BackupEntryIssue])
+        previewStats =
+            let existing :: [DocumentSummary]
+                existing = fromMaybe state.documentSummaries bz.existingSummaries
+            in  case (bz.parsedBundle, bz.parsedZipArchive) of
+                    (Just bundle, _) ->
+                        let plan :: BackupRestorePlan
+                            plan = planBackupRestore bz.conflictPolicy existing bundle
+                        in  Just
+                                ( bundle.totalCount
+                                , length bundle.validEntries
+                                , length plan.entriesToImport
+                                , plan.skippedCount
+                                , bundle.entryIssues
+                                )
+                    (_, Just archive) ->
+                        let zipPlan :: ZipImportPlan
+                            zipPlan = planZipImport bz.conflictPolicy existing archive
+                        in  Just
+                                ( archive.zipTotalCount
+                                , length archive.zipValidCandidates
+                                , length zipPlan.zipEntriesToImport
+                                , zipPlan.zipSkippedCount
+                                , archive.zipEntryIssues
+                                )
+                    (Nothing, Nothing) -> Nothing
+
         previewSection :: View () () ClientState ClientAction
-        previewSection = case bz.parsedBundle of
+        previewSection = case previewStats of
             Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            Just bundle ->
-                let existing :: [DocumentSummary]
-                    existing = fromMaybe state.documentSummaries bz.existingSummaries
-
-                    plan :: BackupRestorePlan
-                    plan = planBackupRestore bz.conflictPolicy existing bundle
-
-                    importCount :: Int
-                    importCount = length plan.entriesToImport
-
-                    issueCount :: Int
-                    issueCount = length bundle.entryIssues
+            Just (totalCountVal, validCountVal, importCount, skippedCountVal, allIssues) ->
+                let issueCount :: Int
+                    issueCount = length allIssues
 
                     shownIssues :: [BackupEntryIssue]
-                    shownIssues = take 5 bundle.entryIssues
+                    shownIssues = take 5 allIssues
 
                     hiddenIssueCount :: Int
                     hiddenIssueCount = max 0 (issueCount - length shownIssues)
@@ -859,6 +888,7 @@ viewBackupZipModal msgs state =
                     canStartRestore :: Bool
                     canStartRestore =
                         not isBusy
+                            && not isWorkspaceImportBusy
                             && not bz.isLoadingExisting
                             && not state.isLoggingOut
                             && importCount > 0
@@ -875,10 +905,10 @@ viewBackupZipModal msgs state =
                                | bz.isLoadingExisting
                                ]
                             <> [ H.div_ [ HP.class_ "tt-backup-preview-stats" ]
-                                    [ statCard bUi.restorePreviewTotalLabel bundle.totalCount "tt-backup-stat-card"
-                                    , statCard bUi.restorePreviewValidLabel (length bundle.validEntries) "tt-backup-stat-card"
+                                    [ statCard bUi.restorePreviewTotalLabel totalCountVal "tt-backup-stat-card"
+                                    , statCard bUi.restorePreviewValidLabel validCountVal "tt-backup-stat-card"
                                     , statCard bUi.restorePreviewImportCountLabel importCount "tt-backup-stat-card tt-backup-stat-primary"
-                                    , statCard bUi.restorePreviewSkipLabel plan.skippedCount "tt-backup-stat-card"
+                                    , statCard bUi.restorePreviewSkipLabel skippedCountVal "tt-backup-stat-card"
                                     , statCard bUi.restorePreviewInvalidLabel issueCount (if issueCount > 0 then "tt-backup-stat-card tt-backup-stat-warn" else "tt-backup-stat-card")
                                     ]
                                ]
@@ -1010,9 +1040,9 @@ viewBackupZipModal msgs state =
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-secondary tt-backup-pick-btn"
                                           , HE.onClick RequestPickBackupJsonFile
-                                          ] <> disabledAttr (isBusy || state.isLoggingOut)
+                                          ] <> disabledAttr (isBusy || isWorkspaceImportBusy || state.isLoggingOut)
                                         )
-                                        [ text (ms (if isJust bz.parsedBundle then bUi.actionChangeBackupFile else bUi.actionPickBackupFile)) ]
+                                        [ text (ms (if isJust bz.parsedBundle || isJust bz.parsedZipArchive then bUi.actionChangeBackupFile else bUi.actionPickBackupFile)) ]
                                   ]
                                     <> [ H.button_
                                             ( [ HP.type_ "button"
@@ -1032,6 +1062,28 @@ viewBackupZipModal msgs state =
                            , reportSection
                            ]
                     )
+                , H.section_ [ HP.class_ "tt-backup-zip-section tt-md-import-options-section" ]
+                    [ H.label_ [ HP.class_ "tt-import-frontmatter-option" ]
+                        [ H.input_
+                            ( [ HP.type_ "checkbox"
+                              , HP.class_ "tt-import-frontmatter-checkbox"
+                              , HP.checked_ state.importParseFrontmatter
+                              , HE.onChange (const ToggleImportParseFrontmatter)
+                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isLoggingOut)
+                            )
+                        , H.span_ [] [ text (ms bUi.importFrontmatterLabel) ]
+                        ]
+                    , H.p_ [ HP.class_ "tt-backup-section-desc" ] [ text (ms bUi.importFrontmatterHint) ]
+                    , H.div_ [ HP.class_ "tt-backup-action-row" ]
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
+                              , HE.onClick RequestImportDocument
+                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.isBulkTrashMutating || state.isLoggingOut)
+                            )
+                            [ text (ms msgs.actionImport) ]
+                        ]
+                    ]
                 ]
             ]
   where

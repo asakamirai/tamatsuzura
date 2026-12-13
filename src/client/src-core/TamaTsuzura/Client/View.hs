@@ -30,7 +30,8 @@ import           TamaTsuzura.Client.App
     , MobilePane(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , UiMessages(..)
     )
 import           TamaTsuzura.Client.View.Chrome
@@ -114,9 +115,23 @@ viewMainBody msgs state = case state.authState of
         H.div_ [ HP.class_ "tt-shell" ]
             [ viewListPane msgs state
             , viewEditorPane msgs state
+            , viewFileDropOverlay msgs
             ]
     AuthOfflineCached{} ->
         H.div_ [ HP.class_ "tt-shell" ]
             [ viewListPane msgs state
             , viewEditorPane msgs state
+            , viewFileDropOverlay msgs
+            ]
+  where
+    viewFileDropOverlay :: UiMessages -> View () () ClientState ClientAction
+    viewFileDropOverlay m =
+        H.div_
+            [ HP.class_ "tt-file-drop-overlay"
+            , HP.aria_ "hidden" "true"
+            ]
+            [ H.div_ [ HP.class_ "tt-file-drop-overlay-card" ]
+                [ H.strong_ [ HP.class_ "tt-file-drop-overlay-title" ] [ text (ms m.backupZipUi.dropOverlayTitle) ]
+                , H.p_ [ HP.class_ "tt-file-drop-overlay-desc" ] [ text (ms m.backupZipUi.dropOverlayDesc) ]
+                ]
             ]

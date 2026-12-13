@@ -33,6 +33,7 @@ import           TamaTsuzura.Client.App
     , ClientAction(..)
     , ClientState(..)
     , ConnectionStatus(..)
+    , MultiImportState(..)
     , NoticePersistence(..)
     , StatusNotice(..)
     , currentAuthSession
@@ -40,7 +41,8 @@ import           TamaTsuzura.Client.App
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
     , UiMessages(..)
@@ -941,6 +943,7 @@ viewNotifications msgs state =
         ( [ if isJust state.conflictMerge
                 then H.div_ [ HP.class_ "tt-slot-empty" ] []
                 else viewErrorBanner msgs state.lastError
+          , viewMultiImportProgressBanner msgs state
           , viewOfflineCacheBanner msgs state
           ]
             <> case state.authState of
@@ -952,6 +955,43 @@ viewNotifications msgs state =
                         <> map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
                 _ -> []
         )
+
+viewMultiImportProgressBanner :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewMultiImportProgressBanner msgs state =
+    case (state.isImportingDocument, state.multiImport.multiImportProgress) of
+        (True, Just (doneCnt, totalCnt)) ->
+            let pct :: Int
+                pct = if totalCnt > 0 then min 100 ((doneCnt * 100) `div` totalCnt) else 0
+
+                labelTxt :: Text
+                labelTxt =
+                    msgs.backupZipUi.multiImportProgressPrefix
+                        <> " ("
+                        <> Txt.pack (show doneCnt)
+                        <> " / "
+                        <> Txt.pack (show totalCnt)
+                        <> msgs.documentsCountUnit
+                        <> ")"
+            in  H.div_ [ HP.class_ "tt-banner tt-banner-info tt-multi-import-banner", HP.role_ "status" ]
+                    [ H.div_ [ HP.class_ "tt-multi-import-header" ]
+                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms labelTxt) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-multi-import-cancel-btn"
+                            , HE.onClick CancelMultiImport
+                            ]
+                            [ text (ms msgs.actionCancel) ]
+                        ]
+                    , H.progress_
+                        [ HP.class_ "tt-backup-progress-bar"
+                        , HP.value_ (ms (Txt.pack (show pct)))
+                        , HP.max_ "100"
+                        , HP.aria_ "label" (ms msgs.backupZipUi.multiImportProgressPrefix)
+                        , HP.aria_ "valuetext" (ms labelTxt)
+                        ]
+                        []
+                    ]
+        _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewOfflineCacheBanner :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewOfflineCacheBanner msgs state

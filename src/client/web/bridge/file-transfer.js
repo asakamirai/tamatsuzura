@@ -1,6 +1,101 @@
-// File export/import, streaming ZIP archive generation, and clipboard transfer bridge.
+// File export/import, streaming ZIP archive generation/reading, sequential multi-file import,
+// drag-and-drop import, and clipboard transfer bridge.
 
 import { StreamingZipWriter } from "../zip-writer.js";
+import {
+  SUPPORTED_TEXT_EXTENSIONS,
+  ZIP_MAX_ARCHIVE_BYTES,
+  ZipImportReader,
+} from "./zip-reader.js";
+
+const DEFAULT_MAX_DOC_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+
+function hasTextImportExtension(fileName) {
+  const lower = String(fileName || "").trim().toLowerCase();
+  return SUPPORTED_TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function isZipFileName(fileName) {
+  return String(fileName || "").trim().toLowerCase().endsWith(".zip");
+}
+
+function isJsonFileName(fileName) {
+  return String(fileName || "").trim().toLowerCase().endsWith(".json");
+}
+
+function hasPkZipSignature(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 4) {
+    return false;
+  }
+  return (
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    ((bytes[2] === 0x03 && bytes[3] === 0x04) || (bytes[2] === 0x05 && bytes[3] === 0x06))
+  );
+}
+
+function classifyDroppedFiles(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (list.length === 0) {
+    return { mode: "empty" };
+  }
+  const backupFiles = [];
+  const textFiles = [];
+  const unsupportedFiles = [];
+
+  for (const file of list) {
+    const name = file && typeof file.name === "string" ? file.name : "";
+    if (isZipFileName(name) || isJsonFileName(name)) {
+      backupFiles.push(file);
+    } else if (hasTextImportExtension(name)) {
+      textFiles.push(file);
+    } else {
+      unsupportedFiles.push(file);
+    }
+  }
+
+  if (backupFiles.length === 1 && list.length === 1) {
+    return { mode: "backup_or_zip", file: backupFiles[0] };
+  }
+  if (backupFiles.length > 0) {
+    return {
+      mode: "mixed_backup_drop",
+      fileNames: list.map((f) => (f && typeof f.name === "string" ? f.name : "")),
+    };
+  }
+  if (textFiles.length === 0) {
+    return {
+      mode: "unsupported",
+      fileNames: list.map((f) => (f && typeof f.name === "string" ? f.name : "")),
+    };
+  }
+  if (textFiles.length === 1 && unsupportedFiles.length === 0) {
+    return { mode: "single_text", file: textFiles[0] };
+  }
+  return {
+    mode: "session_text",
+    textFiles,
+    unsupportedFileNames: unsupportedFiles.map((f) =>
+      f && typeof f.name === "string" ? f.name : ""
+    ),
+  };
+}
+
+function eventHasFiles(evt) {
+  const dt = evt && evt.dataTransfer;
+  if (!dt) {
+    return false;
+  }
+  if (dt.types && typeof dt.types.length === "number") {
+    for (let i = 0; i < dt.types.length; i += 1) {
+      if (dt.types[i] === "Files") {
+        return true;
+      }
+    }
+  }
+  return Boolean(dt.files && dt.files.length > 0);
+}
 
 class TamaTsuzuraFileTransferBridge {
   constructor() {
@@ -8,6 +103,18 @@ class TamaTsuzuraFileTransferBridge {
     this.nextBulkHandle = 1;
     this.zipExports = new Map();
     this.nextZipHandle = 1;
+    this.zipImports = new Map();
+    this.nextZipImportHandle = 1;
+    this.fileImportSessions = new Map();
+    this.nextFileImportHandle = 1;
+    this.fileDropListeners = new Set();
+    this._dropHandlersAttached = false;
+    this._dragEnterDepth = 0;
+    this._dropLimits = {
+      maxDocBytes: DEFAULT_MAX_DOC_BYTES,
+      maxJsonBytes: DEFAULT_MAX_BACKUP_BYTES,
+      maxZipBytes: ZIP_MAX_ARCHIVE_BYTES,
+    };
   }
 
   beginBulkExport(fileName, headerChunk) {
@@ -260,6 +367,276 @@ class TamaTsuzuraFileTransferBridge {
     return JSON.stringify({ ok: false, error: detail });
   }
 
+  async _readSingleTextFile(file, maxBytes) {
+    const fileName = file && typeof file.name === "string" ? file.name : "";
+    if (typeof maxBytes === "number" && maxBytes > 0 && file.size > maxBytes) {
+      return {
+        ok: false,
+        error: {
+          code: "too_large",
+          actualBytes: file.size,
+          maxBytes,
+          fileName,
+        },
+      };
+    }
+    try {
+      const buffer = await file.arrayBuffer();
+      if (typeof maxBytes === "number" && maxBytes > 0 && buffer.byteLength > maxBytes) {
+        return {
+          ok: false,
+          error: {
+            code: "too_large",
+            actualBytes: buffer.byteLength,
+            maxBytes,
+            fileName,
+          },
+        };
+      }
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const content = decoder.decode(buffer);
+      return {
+        ok: true,
+        file: {
+          fileName,
+          content,
+        },
+      };
+    } catch (err) {
+      if (err instanceof TypeError) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_utf8",
+            message: err.message || "Invalid UTF-8 byte sequence",
+            fileName,
+          },
+        };
+      }
+      const msg = err && err.message ? String(err.message) : String(err);
+      return {
+        ok: false,
+        error: {
+          code: "read_failed",
+          message: msg,
+          fileName,
+        },
+      };
+    }
+  }
+
+  _createFileImportSession(fileList) {
+    const handle = this.nextFileImportHandle++;
+    const files = Array.from(fileList);
+    this.fileImportSessions.set(handle, { files });
+    return {
+      handle,
+      fileNames: files.map((f) => (f && typeof f.name === "string" ? f.name : "")),
+    };
+  }
+
+  async readImportSessionFile(handle, index, maxBytes) {
+    const session = this.fileImportSessions.get(handle);
+    if (!session || index < 0 || index >= session.files.length) {
+      return JSON.stringify({
+        status: "error",
+        code: "read_failed",
+        message: "Import session or file index not found",
+      });
+    }
+    const file = session.files[index];
+    // Release File reference immediately so browser memory stays bounded for large batches.
+    session.files[index] = null;
+    if (!file) {
+      return JSON.stringify({
+        status: "error",
+        code: "read_failed",
+        message: "File entry was already consumed",
+      });
+    }
+    const singleRes = await this._readSingleTextFile(file, maxBytes);
+    if (singleRes.ok) {
+      return JSON.stringify({
+        status: "selected",
+        fileName: singleRes.file.fileName,
+        content: singleRes.file.content,
+      });
+    }
+    return JSON.stringify({
+      status: "error",
+      ...singleRes.error,
+    });
+  }
+
+  abortImportSession(handle) {
+    const session = this.fileImportSessions.get(handle);
+    if (session) {
+      session.files.length = 0;
+      this.fileImportSessions.delete(handle);
+    }
+  }
+
+  async _processBackupOrZipFile(file, maxJsonBytes, maxZipBytes) {
+    const fileName = file && typeof file.name === "string" ? file.name : "";
+    const effectiveMaxJson =
+      typeof maxJsonBytes === "number" && maxJsonBytes > 0 ? maxJsonBytes : DEFAULT_MAX_BACKUP_BYTES;
+    const effectiveMaxZip =
+      typeof maxZipBytes === "number" && maxZipBytes > 0 ? maxZipBytes : ZIP_MAX_ARCHIVE_BYTES;
+
+    const declaredZip = isZipFileName(fileName);
+    const sizeLimit = declaredZip ? effectiveMaxZip : Math.max(effectiveMaxJson, effectiveMaxZip);
+    if (file.size > sizeLimit) {
+      return {
+        kind: declaredZip ? "zip_error" : "error",
+        code: "too_large",
+        actualBytes: file.size,
+        maxBytes: declaredZip ? effectiveMaxZip : effectiveMaxJson,
+        fileName,
+      };
+    }
+
+    let buffer;
+    try {
+      buffer = await file.arrayBuffer();
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return {
+        kind: "error",
+        code: "read_failed",
+        message: msg,
+        fileName,
+      };
+    }
+
+    const bytes = new Uint8Array(buffer);
+    const treatAsZip = declaredZip || hasPkZipSignature(bytes);
+
+    if (treatAsZip) {
+      if (bytes.byteLength > effectiveMaxZip) {
+        return {
+          kind: "zip_error",
+          code: "too_large",
+          actualBytes: bytes.byteLength,
+          maxBytes: effectiveMaxZip,
+          fileName,
+        };
+      }
+      try {
+        const { reader, scanResult } = await ZipImportReader.open(bytes, {
+          maxArchiveBytes: effectiveMaxZip,
+        });
+        const handle = this.nextZipImportHandle++;
+        this.zipImports.set(handle, reader);
+        return {
+          kind: "zip",
+          fileName,
+          handle,
+          totalEntryCount: scanResult.totalEntryCount,
+          entries: scanResult.entries,
+          issues: scanResult.issues,
+        };
+      } catch (err) {
+        const code = err && err.zipCode ? err.zipCode : "zip_malformed";
+        const message = err && err.message ? String(err.message) : String(err);
+        const payload = {
+          kind: "zip_error",
+          fileName,
+          code,
+          message,
+        };
+        if (typeof err?.actualBytes === "number") {
+          payload.actualBytes = err.actualBytes;
+        }
+        if (typeof err?.maxBytes === "number") {
+          payload.maxBytes = err.maxBytes;
+        }
+        if (typeof err?.actualCount === "number") {
+          payload.actualCount = err.actualCount;
+        }
+        if (typeof err?.maxCount === "number") {
+          payload.maxCount = err.maxCount;
+        }
+        return payload;
+      }
+    }
+
+    if (bytes.byteLength > effectiveMaxJson) {
+      return {
+        kind: "error",
+        code: "too_large",
+        actualBytes: bytes.byteLength,
+        maxBytes: effectiveMaxJson,
+        fileName,
+      };
+    }
+    try {
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const content = decoder.decode(bytes);
+      return {
+        kind: "json",
+        fileName,
+        content,
+      };
+    } catch (err) {
+      return {
+        kind: "error",
+        code: "invalid_utf8",
+        message: err && err.message ? String(err.message) : "Invalid UTF-8 byte sequence",
+        fileName,
+      };
+    }
+  }
+
+  pickBackupOrZipFile(accept, maxJsonBytes, maxZipBytes) {
+    return this._openFilePicker(
+      accept,
+      false,
+      async (fileList) => {
+        if (fileList.length === 0) {
+          return { kind: "cancelled" };
+        }
+        return this._processBackupOrZipFile(fileList[0], maxJsonBytes, maxZipBytes);
+      },
+      { kind: "cancelled" },
+      (msg) => ({ kind: "error", code: "read_failed", message: msg })
+    );
+  }
+
+  async readZipImportEntry(handle, entryIndex) {
+    const reader = this.zipImports.get(handle);
+    if (!reader) {
+      return JSON.stringify({
+        ok: false,
+        code: "session_not_found",
+        message: "ZIP import session not found",
+      });
+    }
+    try {
+      const res = await reader.readEntryText(entryIndex);
+      return JSON.stringify({
+        ok: true,
+        entryPath: res.entryPath,
+        content: res.content,
+      });
+    } catch (err) {
+      const code = err && err.zipCode ? err.zipCode : "corrupt_entry";
+      const message = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({
+        ok: false,
+        code,
+        message,
+      });
+    }
+  }
+
+  abortZipImport(handle) {
+    const reader = this.zipImports.get(handle);
+    if (reader) {
+      reader.close();
+      this.zipImports.delete(handle);
+    }
+  }
+
   pickTextFile(accept, maxBytes) {
     return this._pickFiles(accept, maxBytes, true);
   }
@@ -269,14 +646,42 @@ class TamaTsuzuraFileTransferBridge {
   }
 
   _pickFiles(accept, maxBytes, allowMultiple) {
+    return this._openFilePicker(
+      accept,
+      allowMultiple,
+      async (fileList) => {
+        if (fileList.length === 0) {
+          return { status: "cancelled" };
+        }
+        if (!allowMultiple || fileList.length === 1) {
+          const singleRes = await this._readSingleTextFile(fileList[0], maxBytes);
+          if (singleRes.ok) {
+            return {
+              status: "selected",
+              fileName: singleRes.file.fileName,
+              content: singleRes.file.content,
+            };
+          }
+          return {
+            status: "error",
+            ...singleRes.error,
+          };
+        }
+        const session = this._createFileImportSession(fileList);
+        return {
+          status: "session",
+          handle: session.handle,
+          fileNames: session.fileNames,
+        };
+      },
+      { status: "cancelled" },
+      (msg) => ({ status: "error", code: "read_failed", message: msg })
+    );
+  }
+
+  _openFilePicker(accept, allowMultiple, onSelect, cancelPayload, errorPayload) {
     if (typeof document === "undefined") {
-      return Promise.resolve(
-        JSON.stringify({
-          status: "error",
-          code: "read_failed",
-          message: "Browser file picker is unavailable",
-        })
-      );
+      return Promise.resolve(JSON.stringify(errorPayload("Browser file picker is unavailable")));
     }
 
     return new Promise((resolve) => {
@@ -316,110 +721,24 @@ class TamaTsuzuraFileTransferBridge {
         focusTimer = setTimeout(() => {
           focusTimer = null;
           if (!settled && (!input.files || input.files.length === 0)) {
-            finish({ status: "cancelled" });
+            finish(cancelPayload);
           }
         }, 2000);
       };
 
       input.addEventListener("cancel", () => {
-        finish({ status: "cancelled" });
+        finish(cancelPayload);
       });
-
-      const readSingleFile = async (file) => {
-        if (typeof maxBytes === "number" && maxBytes > 0 && file.size > maxBytes) {
-          return {
-            ok: false,
-            error: {
-              code: "too_large",
-              actualBytes: file.size,
-              maxBytes,
-              fileName: file.name || "",
-            },
-          };
-        }
-        try {
-          const buffer = await file.arrayBuffer();
-          if (typeof maxBytes === "number" && maxBytes > 0 && buffer.byteLength > maxBytes) {
-            return {
-              ok: false,
-              error: {
-                code: "too_large",
-                actualBytes: buffer.byteLength,
-                maxBytes,
-                fileName: file.name || "",
-              },
-            };
-          }
-          const decoder = new TextDecoder("utf-8", { fatal: true });
-          const content = decoder.decode(buffer);
-          return {
-            ok: true,
-            file: {
-              fileName: file.name || "",
-              content,
-            },
-          };
-        } catch (err) {
-          if (err instanceof TypeError) {
-            return {
-              ok: false,
-              error: {
-                code: "invalid_utf8",
-                message: err.message || "Invalid UTF-8 byte sequence",
-                fileName: file.name || "",
-              },
-            };
-          }
-          const msg = err && err.message ? String(err.message) : String(err);
-          return {
-            ok: false,
-            error: {
-              code: "read_failed",
-              message: msg,
-              fileName: file.name || "",
-            },
-          };
-        }
-      };
 
       input.addEventListener("change", async () => {
         const fileList = input.files ? Array.from(input.files) : [];
-        if (fileList.length === 0) {
-          finish({ status: "cancelled" });
-          return;
+        try {
+          const payload = await onSelect(fileList);
+          finish(payload);
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : String(err);
+          finish(errorPayload(msg));
         }
-        if (!allowMultiple || fileList.length === 1) {
-          const singleRes = await readSingleFile(fileList[0]);
-          if (singleRes.ok) {
-            finish({
-              status: "selected",
-              fileName: singleRes.file.fileName,
-              content: singleRes.file.content,
-            });
-          } else {
-            finish({
-              status: "error",
-              ...singleRes.error,
-            });
-          }
-          return;
-        }
-
-        const files = [];
-        const errors = [];
-        for (const f of fileList) {
-          const r = await readSingleFile(f);
-          if (r.ok) {
-            files.push(r.file);
-          } else {
-            errors.push(r.error);
-          }
-        }
-        finish({
-          status: "selected_many",
-          files,
-          errors,
-        });
       });
 
       document.body.appendChild(input);
@@ -430,14 +749,233 @@ class TamaTsuzuraFileTransferBridge {
         input.click();
       } catch (err) {
         const msg = err && err.message ? String(err.message) : String(err);
-        finish({
-          status: "error",
-          code: "read_failed",
-          message: msg,
-        });
+        finish(errorPayload(msg));
       }
     });
   }
+
+  async _buildFileDropPayload(files, maxDocBytes, maxJsonBytes, maxZipBytes) {
+    const classified = classifyDroppedFiles(files);
+    if (classified.mode === "empty") {
+      return null;
+    }
+    if (classified.mode === "backup_or_zip") {
+      const payload = await this._processBackupOrZipFile(
+        classified.file,
+        maxJsonBytes,
+        maxZipBytes
+      );
+      return {
+        eventKind: "backup_or_zip",
+        payload,
+      };
+    }
+    if (classified.mode === "mixed_backup_drop") {
+      return {
+        eventKind: "mixed_backup_drop",
+        fileNames: classified.fileNames,
+      };
+    }
+    if (classified.mode === "unsupported") {
+      return {
+        eventKind: "unsupported",
+        fileNames: classified.fileNames,
+      };
+    }
+    if (classified.mode === "single_text") {
+      const singleRes = await this._readSingleTextFile(classified.file, maxDocBytes);
+      const payload = singleRes.ok
+        ? {
+            status: "selected",
+            fileName: singleRes.file.fileName,
+            content: singleRes.file.content,
+          }
+        : {
+            status: "error",
+            ...singleRes.error,
+          };
+      return {
+        eventKind: "text_pick",
+        payload,
+        unsupportedFileNames: [],
+      };
+    }
+    const session = this._createFileImportSession(classified.textFiles);
+    return {
+      eventKind: "text_pick",
+      payload: {
+        status: "session",
+        handle: session.handle,
+        fileNames: session.fileNames,
+      },
+      unsupportedFileNames: classified.unsupportedFileNames,
+    };
+  }
+
+  _isDropAllowedInDom() {
+    if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+      return false;
+    }
+    const shell = document.querySelector(".tt-shell");
+    if (!shell) {
+      return false;
+    }
+    const backdrop = document.querySelector(".tt-modal-backdrop");
+    if (backdrop) {
+      return Boolean(document.querySelector(".tt-backup-zip-modal"));
+    }
+    return true;
+  }
+
+  _setDragActiveVisual(active) {
+    if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+      return;
+    }
+    const shell = document.querySelector(".tt-shell");
+    if (shell && shell.classList) {
+      shell.classList.toggle("tt-file-drag-active", Boolean(active));
+    }
+    const backupModal = document.querySelector(".tt-backup-zip-modal");
+    if (backupModal && backupModal.classList) {
+      backupModal.classList.toggle("tt-file-drag-active", Boolean(active));
+    }
+  }
+
+  _attachDropHandlers() {
+    if (this._dropHandlersAttached || typeof document === "undefined" || typeof document.addEventListener !== "function") {
+      return;
+    }
+    this._dropHandlersAttached = true;
+
+    const resetDragState = () => {
+      this._dragEnterDepth = 0;
+      this._setDragActiveVisual(false);
+    };
+
+    const onDragEnter = (evt) => {
+      if (!eventHasFiles(evt)) {
+        return;
+      }
+      if (this._isDropAllowedInDom()) {
+        evt.preventDefault();
+        this._dragEnterDepth += 1;
+        this._setDragActiveVisual(true);
+      }
+    };
+
+    const onDragOver = (evt) => {
+      if (!eventHasFiles(evt)) {
+        return;
+      }
+      // Prevent browser from navigating away from the SPA on accidental file drop anywhere in the workspace.
+      const appShell =
+        typeof document.querySelector === "function"
+          ? document.querySelector(".tt-shell") || document.querySelector(".tt-auth-shell")
+          : null;
+      if (appShell) {
+        evt.preventDefault();
+      }
+      if (this._isDropAllowedInDom()) {
+        if (evt.dataTransfer) {
+          evt.dataTransfer.dropEffect = "copy";
+        }
+        this._setDragActiveVisual(true);
+      } else {
+        if (evt.dataTransfer) {
+          evt.dataTransfer.dropEffect = "none";
+        }
+        this._setDragActiveVisual(false);
+      }
+    };
+
+    const onDragLeave = (evt) => {
+      if (!eventHasFiles(evt)) {
+        return;
+      }
+      if (evt.relatedTarget === null) {
+        resetDragState();
+        return;
+      }
+      this._dragEnterDepth = Math.max(0, this._dragEnterDepth - 1);
+      if (this._dragEnterDepth === 0) {
+        this._setDragActiveVisual(false);
+      }
+    };
+
+    const onDrop = async (evt) => {
+      if (!eventHasFiles(evt)) {
+        return;
+      }
+      const appShell =
+        typeof document.querySelector === "function"
+          ? document.querySelector(".tt-shell") || document.querySelector(".tt-auth-shell")
+          : null;
+      if (appShell) {
+        evt.preventDefault();
+      }
+      const allowed = this._isDropAllowedInDom();
+      resetDragState();
+      if (!allowed || this.fileDropListeners.size === 0) {
+        return;
+      }
+      const files = evt.dataTransfer && evt.dataTransfer.files ? Array.from(evt.dataTransfer.files) : [];
+      if (files.length === 0) {
+        return;
+      }
+      const payload = await this._buildFileDropPayload(
+        files,
+        this._dropLimits.maxDocBytes,
+        this._dropLimits.maxJsonBytes,
+        this._dropLimits.maxZipBytes
+      );
+      if (!payload) {
+        return;
+      }
+      const rawJson = JSON.stringify(payload);
+      for (const listener of Array.from(this.fileDropListeners)) {
+        try {
+          listener(rawJson);
+        } catch (_err) {
+          // Isolate listener errors
+        }
+      }
+    };
+
+    document.addEventListener("dragenter", onDragEnter);
+    document.addEventListener("dragover", onDragOver);
+    document.addEventListener("dragleave", onDragLeave);
+    document.addEventListener("drop", onDrop);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("dragend", resetDragState);
+      window.addEventListener("blur", resetDragState);
+    }
+  }
+
+  registerFileDropListener(callback, maxDocBytes, maxJsonBytes, maxZipBytes) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    if (typeof maxDocBytes === "number" && maxDocBytes > 0) {
+      this._dropLimits.maxDocBytes = maxDocBytes;
+    }
+    if (typeof maxJsonBytes === "number" && maxJsonBytes > 0) {
+      this._dropLimits.maxJsonBytes = maxJsonBytes;
+    }
+    if (typeof maxZipBytes === "number" && maxZipBytes > 0) {
+      this._dropLimits.maxZipBytes = maxZipBytes;
+    }
+    this.fileDropListeners.add(callback);
+    this._attachDropHandlers();
+    return () => {
+      this.fileDropListeners.delete(callback);
+    };
+  }
 }
 
-export { TamaTsuzuraFileTransferBridge };
+export {
+  TamaTsuzuraFileTransferBridge,
+  classifyDroppedFiles,
+  eventHasFiles,
+  hasPkZipSignature,
+  hasTextImportExtension,
+};

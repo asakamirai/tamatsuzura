@@ -145,7 +145,8 @@ import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( BackupZipUiMessages(..)
+    , UiMessages(..)
     , formatValidationError
     )
 import           TamaTsuzura.Client.Macro
@@ -308,6 +309,7 @@ import           TamaTsuzura.Client.State
     , emptyMacroUiState
     , BackupZipModalState(..)
     , resetBackupZipModalState
+    , resetMultiImportState
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
     , FolderSuggestionItem(..)
@@ -642,6 +644,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , importParseFrontmatter       = False
+    , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
     }
@@ -1995,6 +1999,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , importParseFrontmatter       = False
+    , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
     }
@@ -2182,6 +2188,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , importParseFrontmatter       = False
+    , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
     }
@@ -2442,12 +2450,14 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , writingStatsDebounceSeq  = s.writingStatsDebounceSeq + 1
     }
 
--- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク由来エラーかを判定する。
+-- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク・一括取込中断由来エラーかを判定する。
 isStickyRouteError :: UiMessages -> Maybe Text -> Bool
 isStickyRouteError msgs mErr =
     mErr == Just msgs.errInvalidDocumentUrl
         || mErr == Just msgs.errDeepLinkUnavailable
         || mErr == Just msgs.errDeepLinkOfflineUnavailable
+        || mErr == Just msgs.backupZipUi.noticeMultiImportQuotaStopped
+        || mErr == Just msgs.backupZipUi.noticeMultiImportOfflineStopped
 
 -- | 所有者一致の未同期保存キューエントリを検索する。
 findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave

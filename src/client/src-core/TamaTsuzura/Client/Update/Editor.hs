@@ -2101,6 +2101,7 @@ handleMacrosJsonFilePicked env seqNo pickRes = do
                     errMsg = formatPrefsPickError env.messages firstErr
                 in  modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just errMsg } })
             FilePickSelectedMany [] [] -> pure ()
+            FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
             FilePickSelected imported ->
                 applyImportedMacrosFile env imported.content
             FilePickSelectedMany (imported : _) _ ->
@@ -2143,6 +2144,7 @@ handleShortcutsJsonFilePicked env seqNo pickRes = do
                         }
                     }
             FilePickSelectedMany [] [] -> pure ()
+            FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
             FilePickSelected imported ->
                 applyImportedShortcutsFile env imported.content
             FilePickSelectedMany (imported : _) _ ->
