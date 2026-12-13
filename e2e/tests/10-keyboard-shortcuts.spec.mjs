@@ -265,7 +265,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await page.keyboard.press('Control+b');
       expect((await getEditorTextAndSelection(page)).text).toBe('**btnToggle**');
 
-      // 13. Plain text guard: Markdown shortcuts & preview toggle disabled; indent/undo/save/help work
+      // 13. Plain text guard: Markdown formatting shortcuts disabled; preview toggle (M67 Phase 1), indent/undo/save/help work
       const metaBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' });
       await metaBtn.click();
       const formatSelect = page.locator('.tt-metadata-panel select.tt-select');
@@ -276,9 +276,15 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await page.keyboard.press('Control+i');
       await page.keyboard.press('Control+k');
       await page.keyboard.press('Control+Alt+Digit1');
-      await page.keyboard.press('Control+Alt+KeyP');
       expect((await getEditorTextAndSelection(page)).text).toBe('plain text');
+      // M67 Phase 1: PlainText supports Edit -> Split -> Preview -> Edit preview cycle
+      await page.keyboard.press('Control+Alt+KeyP');
+      await expect(page.locator('.tt-workspace-split')).toBeVisible();
+      await page.keyboard.press('Control+Alt+KeyP');
+      await expect(page.locator('.tt-workspace-preview')).toBeVisible();
+      await page.keyboard.press('Control+Alt+KeyP');
       await expect(page.locator('.tt-workspace-edit')).toBeVisible();
+      await expect.poll(async () => (await getEditorTextAndSelection(page))?.isFocused).toBe(true);
 
       // Indent + undo works in plain text
       await page.keyboard.press('Control+BracketRight');

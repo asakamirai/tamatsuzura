@@ -602,20 +602,35 @@ function buildWikiLinkAutocompleteExt(getFormat, getCandidates, getCurrentDocId)
     });
 
     ul.style.display = "block";
-    const coords = view.coordsAtPos(currentCtx.from);
-    if (coords && typeof window !== "undefined") {
-      const vw = window.innerWidth || 800;
-      const vh = window.innerHeight || 600;
-      const menuWidth = Math.min(320, Math.max(200, vw - 24));
-      const left = Math.max(8, Math.min(coords.left, vw - menuWidth - 8));
-      const estHeight = Math.min(240, currentItems.length * 34 + 12);
-      const belowTop = coords.bottom + 4;
-      const top = belowTop + estHeight <= vh - 8
-        ? belowTop
-        : Math.max(8, coords.top - estHeight - 4);
-      ul.style.left = `${Math.round(left)}px`;
-      ul.style.top = `${Math.round(top)}px`;
-      ul.style.maxWidth = `${Math.round(menuWidth)}px`;
+    const targetFrom = currentCtx.from;
+    const itemCount = currentItems.length;
+    const applyCoords = (coords) => {
+      if (!menuEl || !currentCtx || currentCtx.from !== targetFrom || currentItems.length === 0) {
+        return;
+      }
+      if (coords && typeof window !== "undefined") {
+        const vw = window.innerWidth || 800;
+        const vh = window.innerHeight || 600;
+        const menuWidth = Math.min(320, Math.max(200, vw - 24));
+        const left = Math.max(8, Math.min(coords.left, vw - menuWidth - 8));
+        const estHeight = Math.min(240, itemCount * 34 + 12);
+        const belowTop = coords.bottom + 4;
+        const top = belowTop + estHeight <= vh - 8
+          ? belowTop
+          : Math.max(8, coords.top - estHeight - 4);
+        menuEl.style.left = `${Math.round(left)}px`;
+        menuEl.style.top = `${Math.round(top)}px`;
+        menuEl.style.maxWidth = `${Math.round(menuWidth)}px`;
+      }
+    };
+    if (typeof view.requestMeasure === "function") {
+      view.requestMeasure({
+        key: "tt-wikilink-menu-pos",
+        read: (v) => v.coordsAtPos(Math.min(targetFrom, v.state.doc.length)),
+        write: applyCoords,
+      });
+    } else if (typeof view.coordsAtPos === "function") {
+      applyCoords(view.coordsAtPos(targetFrom));
     }
   }
 

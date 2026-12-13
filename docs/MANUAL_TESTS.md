@@ -2594,7 +2594,7 @@
    - 確認項目: 左ペインのエディタ本文が即座に `- [x] タスク1` へ更新され未保存状態になること。エディタ側で `Ctrl+Z` / `⌘Z` を押すと `- [ ] タスク1` へ Undo できること。
    - 文書を保存して **ゴミ箱へ** 移動し、ゴミ箱タブから **プレビュー** で開いてチェックボックスが `disabled` でクリック不可であることを確認する。
 
-**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{CodeHighlight,Markdown,OfflineSync,State,State/Helpers,Action,I18n,Logic,App,FileTransfer,Update/Core,Update/Display,Update/Documents,Update/Editor,Update/OfflineSync,Update/BackupExport,View/Chrome,View/Editor}.hs`、`src/client/web/bridge/layout-scroll.js`、`src/client/web/editor/shortcuts.js`、`src/client/web/styles/{tokens,preview,writing-modes,macros-print-stats}.css`、`src/client/test/Spec.hs`、`src/client/web/browser-bridge.test.mjs` の変更時。
+**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{CodeHighlight,Markdown,OfflineSync,State,State/Helpers,Action,I18n,Logic,App,FileTransfer,Update/Core,Update/Display,Update/Documents,Update/Editor,Update/OfflineSync,Update/BackupExport,View/Chrome,View/Editor}.hs`、`src/client/web/bridge/layout-scroll.js`、`src/client/web/editor/shortcuts.js`、`src/client/web/styles/{tokens,preview,writing-modes,macros-print-stats}.css`、`src/client/test/Spec.hs`、`src/client/web/browser-bridge.test.mjs`、`e2e/tests/{10-keyboard-shortcuts,35-m59-markdown-task-checkbox-visibility,38-m62-doc-preview-mode-persistence,43-m67-markdown-novel-stats-backlinks}.spec.mjs` の変更時。
 
 ---
 
@@ -2616,7 +2616,7 @@
    - `- [ ] 確認項目` の行で `Ctrl+Alt+9`（macOS は `⌘⌥9`）を押し `- [x] 確認項目` ↔ `- [ ] 確認項目` がトグルされること（`Ctrl+Shift+9` のチェックリスト書式切替と独立していること）を確認する。
    - `1. 最初\n2. 二番目\n3. 三番目` の 1 行目末尾で `Enter` を押し後続番号が自動で `3. 二番目`・`4. 三番目` へ繰り上がること、および `Tab` で字下げした項目が `1.` へリセットされ後続親項目が詰め直されることを確認する。
 
-**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Ruby.hs`、`src/client/src-core/TamaTsuzura/Client/{Markdown,Shortcuts,Macro,OfflineSync,EditorBridge,QuickPalette,I18n,Action,App,Update/Display,Update/Editor,View/Chrome,View/Editor}.hs`、`src/client/web/{editor-assist.js,markdown-edit.js,shortcut-keymap.js,macro-engine.js,editor-entry.js}`、`src/client/web/editor/{extensions,shortcuts,commands,macro-runner}.js`、`src/client/web/bridge/layout-scroll.js`、`src/client/web/styles/writing-modes.css` の変更時。
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Ruby.hs`、`src/client/src-core/TamaTsuzura/Client/{Markdown,Shortcuts,Macro,OfflineSync,EditorBridge,QuickPalette,I18n,Action,App,Update/Display,Update/Editor,View/Chrome,View/Editor}.hs`、`src/client/web/{editor-assist.js,markdown-edit.js,shortcut-keymap.js,macro-engine.js,editor-entry.js}`、`src/client/web/editor/{extensions,shortcuts,commands,macro-runner}.js`、`src/client/web/bridge/layout-scroll.js`、`src/client/web/styles/writing-modes.css`、`e2e/tests/{27-m49-vertical-preview-and-html-export,43-m67-markdown-novel-stats-backlinks}.spec.mjs` の変更時。
 
 ---
 
@@ -2639,7 +2639,7 @@
    - 文書 B へ `[直接リンク](/documents/<文書AのID>)` および `[[未作成タイトル]]` も追記して保存し、プレビュー表示で `[[世界観設定]]` と直接リンクをクリックしてフルリロードなしに文書 A へ遷移すること、および `[[未作成タイトル]]` クリック時に未一致通知が出ることを確認する。
    - 文書 A で整理パネル（フォルダ・タグ）を開き、「バックリンク（この文書へのリンク）」に文書 B と抜粋スニペットが表示され、クリックで文書 B へ遷移できることを確認する。さらに DevTools で Network を Offline にして **再読込** を押し、`オフラインキャッシュ` バッジ付きでバックリンクが維持されること、および 360×640 モバイル幅・ダークモードでも表示崩れがないことを確認する。
 
-**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/DocLink.hs`、`src/server/src/TamaTsuzura/Server/{Api,App,Storage,Storage/Schema}.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{Api,EditorBridge,Markdown,FileTransfer,OfflineSync,I18n,State,State/Helpers,Action,App,Update/Core,Update/Display,Update/Documents,Update/BackupExport,Update/Editor,Update/Revisions,View/Editor,View/Modals}.hs`、`src/client/web/{editor-assist.js,editor-entry.js}`、`src/client/web/editor/{extensions,commands}.js`、`src/client/web/bridge/{layout-scroll,file-transfer}.js`、`src/client/web/styles/{preview,writing-modes}.css` の変更時。
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{DocLink,Text}.hs`、`src/server/src/TamaTsuzura/Server/{Api,App,Storage,Storage/Schema}.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{Api,EditorBridge,Markdown,FileTransfer,OfflineSync,I18n,State,State/Helpers,Action,App,Update/Core,Update/Display,Update/Documents,Update/BackupExport,Update/Editor,Update/Revisions,View/Editor,View/Modals}.hs`、`src/client/web/{editor-assist.js,editor-entry.js}`、`src/client/web/editor/{extensions,commands}.js`、`src/client/web/bridge/{layout-scroll,file-transfer}.js`、`src/client/web/styles/{preview,writing-modes}.css`、`scripts/test-live-api.py`、`e2e/tests/{24-m46-writing-stats-and-export-copy,43-m67-markdown-novel-stats-backlinks}.spec.mjs` の変更時。
 
 ---
 

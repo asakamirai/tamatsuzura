@@ -280,10 +280,11 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.locator('.tt-title-input')).toHaveValue(titleA, { timeout: 15_000 });
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 15_000 });
 
-      //    (b) temporarily switching Doc A's draft format to PlainText and back to Markdown
+      //    (b) temporarily switching Doc A's draft format to PlainText and back to Markdown keeps Split active (M67 Phase 1)
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
       await page.locator('.tt-metadata-panel select').selectOption('plain_text');
-      await expect(page.locator('.tt-workspace-edit')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('.tt-preview-pane')).toContainText('分割プレビュー記憶の本文A');
       await page.locator('.tt-metadata-panel select').selectOption('markdown');
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();

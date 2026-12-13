@@ -220,9 +220,10 @@ test.describe('MT-71: Markdown Task Checkbox State Visibility (M59)', () => {
 
         const light = await inspectPreviewTasks(page);
         expect(light.emptyTextSpanCount).toBe(0);
-        // Checked parent task
+        // Checked parent task (M67 Phase 1: active document preview checkboxes are directly interactive)
         expect(light.parentDone.checked).toBe(true);
-        expect(light.parentDone.disabled).toBe(true);
+        expect(light.parentDone.disabled).toBe(false);
+        expect(light.parentDone.boxClass).toContain('tt-md-task-box-interactive');
         expect(light.parentDone.opacity).toBe('1');
         expect(light.parentDone.bg).toBe('rgb(21, 128, 61)');
         expect(light.parentDone.borderColor).toBe('rgb(21, 128, 61)');
@@ -241,7 +242,8 @@ test.describe('MT-71: Markdown Task Checkbox State Visibility (M59)', () => {
         expect(light.quotedDone.bg).toBe('rgb(21, 128, 61)');
         // Nested unchecked subtask & normal child under checked parent must NOT inherit muted color
         expect(light.nestedTodo.checked).toBe(false);
-        expect(light.nestedTodo.disabled).toBe(true);
+        expect(light.nestedTodo.disabled).toBe(false);
+        expect(light.nestedTodo.boxClass).toContain('tt-md-task-box-interactive');
         expect(light.nestedTodo.opacity).toBe('1');
         expect(light.nestedTodo.bg).toBe('rgb(255, 255, 255)');
         expect(light.nestedTodo.borderColor).toBe('rgb(100, 116, 139)');

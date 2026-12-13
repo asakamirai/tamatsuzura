@@ -23,7 +23,7 @@
 - **現象**: iOS Safari は `<meta name="viewport" content="..., interactive-widget=resizes-content">` をサポートしておらず、ソフトキーボード展開時にレイアウトビューポートを縮小せず、ビジュアルビューポートのみを縮小・パンします（`window.visualViewport.offsetTop > 0` が発生）。
 - **実装上の配慮**:
   - `src/client/web/browser-bridge.js` で `window.visualViewport` の `resize` / `scroll` イベントを監視し、`--tt-viewport-height`・`--tt-viewport-offset-top`・`data-vv-offset`・`data-keyboard-open`・`data-keyboard-target`（CodeMirror 本文フォーカス識別）を追従更新しています。
-  - モバイル幅（`<900px`）の編集画面でソフトキーボード展開中は、ヘッダおよびステータスバーを一時的に折りたたみ、編集領域（`.tt-workspace`）の最小高さを確保しつつ縦スクロール可能とすることで領域崩壊を防いでいます。スマートフォン操作バー配置で下部（右手／左手）を選択している場合は、CodeMirror 本文フォーカスかつ編集可能コンテキスト時に限り画面最下段固定ドック（`.tt-editor-bottom-dock`）をキーボード直上の 1 行アクセサリバーへ集約します。
+  - モバイル幅（`<900px`）の編集画面でソフトキーボード展開中は、ヘッダおよびステータスバーを一時的に折りたたみ、編集領域（`.tt-workspace`）の最小高さを確保しつつ縦スクロール可能とすることで領域崩壊を防いでいます。スマートフォン操作バー配置で下部（右手／左手）を選択している場合は、CodeMirror 本文フォーカスかつ編集可能コンテキスト時に限り画面最下段固定ドック（`.tt-editor-bottom-dock`）をキーボード直上の 1 行アクセサリバーへ集約します。また M67 の `[[文書タイトル]]` 補完ポップアップ（`.tt-wikilink-menu`）は `.tt-app` の CSS `transform` 補正の影響を受けないよう `document.body` 直下へマウントし、`view.requestMeasure()` 経由でビューポート座標を安全に反映しています。
 - **残存する制約**: ピンチズーム操作直後やキーボードの高速な開閉時に、OS 側のビューポート通知タイミングにより 1〜数フレーム程度のレイアウト追従遅延（下部固定ドック／1 行アクセサリバー追従を含む）が生じる場合があります。
 
 ### 2-2. IndexedDB / Cache Storage の 7 日間自動削除（ITP / Script-Writable Storage Eviction）
@@ -76,7 +76,7 @@
 - **現象**:
   - iOS Safari や非 HTTPS のローカル検証環境では、`navigator.clipboard.writeText` がユーザージェスチャ制約またはセキュアコンテキスト制約により利用できない・拒否される場合があります。また、編集モード（`ModeEdit`）の CodeMirror 6 は長文時に仮想ビューポート描画を行うため、数千行の文書を `ModeEdit` のまま印刷すると画面外の行が DOM に存在せず一部省略される場合があります。
 - **実装上の配慮・推奨運用**:
-  - `TamaTsuzuraFileTransferBridge.copyText` は `navigator.clipboard.writeText` 失敗時に、`font-size: 16px`・`focus({ preventScroll: true })` 付き非表示 `<textarea>` と `document.execCommand("copy")` によるフォールバックを実行し、iOS Safari の自動ズームやスクロールジャンプを抑止しながらコピーを試行します。
+  - `TamaTsuzuraFileTransferBridge.copyText` は `navigator.clipboard.writeText` 失敗時に、`font-size: 16px`・`focus({ preventScroll: true })` 付き非表示 `<textarea>` と `document.execCommand("copy")` によるフォールバックを実行し、iOS Safari の自動ズームやスクロールジャンプを抑止しながらコピーを試行します。M67 で追加したリッチテキスト HTML コピー（`copyRichHtml`）は `navigator.clipboard.write([new ClipboardItem(...)])` 失敗時にオフスクリーン選択済み一時要素＋`copy` イベント経由の `execCommand("copy")` へフォールバックし、それも不可な環境ではプレーンテキストコピーへ安全に縮退します。
   - `@media print` では `.tt-app` / `.tt-editor-pane` / `.tt-preview-pane` の `100dvh`・`overflow: hidden`・`flex` 制約を解除し、ダークモード変数も白背景・黒文字へリセットしたうえで、分割表示（`ModeSplit`）時はプレビューペインのみを重複なく印刷します。数千行におよぶ長文 Markdown を欠損なく印刷／PDF 保存したい場合は、**プレビュー** または **分割** 表示（あるいはスタンドアロン HTML 出力）からの印刷を推奨します。
 
 ### 2-11. 縦書きプレビュー（`writing-mode: vertical-rl`）・縦中横・`scrollLeft` および縦書き印刷（M49 / M67）

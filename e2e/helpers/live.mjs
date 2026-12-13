@@ -522,7 +522,7 @@ export async function loginViaUi(page, username, password) {
 }
 
 export async function createNewDocumentViaUi(page) {
-  const newBtn = page.locator('.tt-header').getByRole('button', { name: '新規作成' });
+  const newBtn = page.locator('.tt-header').getByRole('button', { name: '新規作成', exact: true });
   const isOffline = await page.locator('.tt-badge-offline').isVisible().catch(() => false);
   if (isOffline) {
     await newBtn.click();

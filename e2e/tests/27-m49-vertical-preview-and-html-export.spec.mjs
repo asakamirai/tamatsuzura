@@ -251,7 +251,8 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
           .toBeLessThan(scrollBeforeWheel - 50);
 
         // 5. Verify readable-width (本文幅: 読書幅) caps column height cleanly in vertical mode
-        await page.setViewportSize({ width: 1280, height: 1120 });
+        // Use height: 1180 so the preview pane exceeds 700px even with multi-row desktop toolbars
+        await page.setViewportSize({ width: 1280, height: 1180 });
         await page.waitForTimeout(150);
         const fullVerticalHeight = await page.evaluate(
           () => document.querySelector('.tt-md-preview-vertical')?.getBoundingClientRect().height || 0
@@ -390,7 +391,10 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         expect(exportedHtml).toContain('<ruby class="tt-md-ruby">銀河<rp>（</rp><rt>ぎんが</rt><rp>）</rp></ruby>');
         expect(exportedHtml).toContain('<span class="tt-md-bouten">決戦</span>');
         expect(exportedHtml).toContain('<div class="tt-md-table-wrap">');
-        expect(exportedHtml).not.toContain('<script');
+        // M67 Phase 2: vertical standalone HTML includes print-only title header and static zero-interpolation wheel helper (no external scripts)
+        expect(exportedHtml).toContain('class="tt-print-doc-title"');
+        expect(exportedHtml).toContain('addEventListener("wheel"');
+        expect(exportedHtml).not.toMatch(/<script[^>]*\ssrc=/i);
 
         // Render the exported standalone HTML in an isolated page to verify real browser CSS & dark-mode print contrast
         const exportPage = await desktopCtx.newPage();

@@ -136,11 +136,13 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
         }))
       );
       expect(rowValues).toEqual([
-        { term: '選択中', val: '2文字' },
+        { term: '選択中', val: '2文字（原稿用紙 1枚）' },
         { term: '総文字数（改行含む）', val: '32文字' },
         { term: '空白・改行を除く', val: '30文字' },
-        { term: '本文（ルビ・傍点記号除く）', val: '12文字' },
+        { term: '本文（記法・ルビ記号除く）', val: '12文字' },
         { term: '400字原稿用紙 (20×20)', val: '1枚（2行）' },
+        { term: '漢字率', val: '75% (9文字)' },
+        { term: '会話文比率', val: '0% (0文字)' },
         { term: '推定読了時間 (500字/分)', val: '約 1分' },
       ]);
 
@@ -154,7 +156,7 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
       // Restore ruby/bouten sample with Markdown heading for goal & export copy tests
       const fullSample = `# 第一章\n${sampleBody}`;
       await setEditorTextAndSelection(page, fullSample, 0, 0);
-      await expect(popover).toContainText('16文字'); // "#第一章" (4) + 12 = 16 net body chars
+      await expect(popover).toContainText('15文字'); // M67 Phase 3: Markdown "# " stripped -> "第一章" (3) + 12 = 15 net body chars
 
       // 4. Writing goal validation (comma-only rejected), goal progress, preset, and persistence across reload
       const goalInput = popover.locator('#tt-stats-goal-input');
@@ -169,13 +171,13 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
       await expect(popover.locator('#tt-stats-goal-error')).toHaveCount(0);
       await expect(popover.locator('.tt-stats-goal-progress')).toBeVisible();
       await expect(popover.locator('.tt-stats-goal-achieved')).toHaveText('達成');
-      await expect(triggerBtn.locator('.tt-status-goal-done')).toContainText('160% 達成');
+      await expect(triggerBtn.locator('.tt-status-goal-done')).toContainText('150% 達成');
 
       // Submitting invalid comma-only input while a goal is active must reject and preserve existing goal
       await goalInput.fill(',');
       await popover.getByRole('button', { name: '設定' }).click();
       await expect(popover.locator('#tt-stats-goal-error')).toBeVisible();
-      await expect(triggerBtn.locator('.tt-status-goal-done')).toContainText('160% 達成');
+      await expect(triggerBtn.locator('.tt-status-goal-done')).toContainText('150% 達成');
 
       // Preset button updates goal and marks aria-pressed="true"
       const preset2000 = popover.getByRole('button', { name: '2,000' });
@@ -221,10 +223,12 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
       await openExportModalOnViewport(page);
       const exportModal = page.locator('.tt-export-modal');
       await expect(exportModal.locator('.tt-export-copy-btn')).toBeVisible();
-      await expect(exportModal.getByRole('button', { name: '変換結果をコピー' })).toBeVisible();
+      await expect(exportModal.locator('.tt-export-copy-rich-btn')).toBeVisible();
+      await expect(exportModal.getByRole('button', { name: 'HTML ソースをコピー' })).toBeVisible();
 
       // Copy as Narou plain text with Markdown stripped
       await exportModal.locator('select.tt-select').first().selectOption('narou');
+      await expect(exportModal.getByRole('button', { name: '変換結果をコピー' })).toBeVisible();
       const stripCheckbox = exportModal.locator('input[type="checkbox"]');
       if (!(await stripCheckbox.isChecked())) {
         await stripCheckbox.check();
@@ -248,6 +252,8 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
       // Copy as Standalone HTML
       await openExportModalOnViewport(page);
       await page.locator('.tt-export-modal select.tt-select').first().selectOption('html');
+      await expect(page.locator('.tt-export-modal .tt-export-copy-rich-btn')).toBeVisible();
+      await expect(page.locator('.tt-export-modal').getByRole('button', { name: 'HTML ソースをコピー' })).toBeVisible();
       await page.locator('.tt-export-modal .tt-export-copy-btn').click();
       await expect(page.locator('.tt-export-modal')).toHaveCount(0);
       await expect(page.locator('.tt-toast')).toContainText('変換結果をクリップボードにコピーしました。');
@@ -307,7 +313,7 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
         await mobilePage.locator('#tt-stats-goal-input').fill('10');
         await mobilePage.locator('#tt-stats-popover').getByRole('button', { name: '設定' }).click();
         await expect(mobilePage.locator('.tt-stats-trigger-btn .tt-status-selection')).toBeVisible();
-        await expect(mobilePage.locator('.tt-stats-trigger-btn .tt-status-goal-done')).toContainText('160% 達成');
+        await expect(mobilePage.locator('.tt-stats-trigger-btn .tt-status-goal-done')).toContainText('150% 達成');
 
         for (const vp of [
           { width: 360, height: 640 },

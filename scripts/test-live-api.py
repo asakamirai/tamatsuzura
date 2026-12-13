@@ -1972,6 +1972,174 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M66 batch operations, folder/tag management & document templates API (MT-84, MT-86)", test_m66_batch_folders_tags_and_templates)
 
+    # 4g. M67 Document Backlinks API (MT-89)
+    def test_m67_document_backlinks() -> str:
+        marker = f"m67-{secrets.token_hex(4)}"
+        target_title = f"M67世界観設定-{marker}"
+        created_alice: List[str] = []
+        created_bob: List[str] = []
+        try:
+            # Unauthenticated request must return 401
+            anon_bl = ctx.new_client()
+            expect_status(
+                anon_bl.request("GET", "/api/documents/nonexistent-id/backlinks"),
+                401,
+                "unauth GET /api/documents/{id}/backlinks",
+            )
+
+            # Create target doc (including self-link which must be excluded)
+            r_tgt = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": target_title,
+                    "body": f"# 世界観\n自己参照 [[{target_title}]] は含まれない。",
+                    "format": "markdown",
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_tgt, 201, "create M67 target doc")
+            tgt_id = r_tgt.json()["id"]
+            created_alice.append(tgt_id)
+
+            # Create wiki-link source doc, explicit /documents/<id> source doc, and PlainText doc (excluded)
+            r_wiki = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M67第一章-{marker}",
+                    "body": f"詳しくは [[{target_title}|設定]] を参照。",
+                    "format": "markdown",
+                    "folder": f"{marker}/novel",
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_wiki, 201, "create M67 wiki source doc")
+            wiki_id = r_wiki.json()["id"]
+            created_alice.append(wiki_id)
+
+            r_url = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M67第二章-{marker}",
+                    "body": f"関連資料: [世界観](/documents/{tgt_id})。",
+                    "format": "markdown",
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_url, 201, "create M67 url source doc")
+            url_id = r_url.json()["id"]
+            created_alice.append(url_id)
+
+            r_plain = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M67プレーン-{marker}",
+                    "body": f"[[{target_title}]] は PlainText のため無視。",
+                    "format": "plain_text",
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_plain, 201, "create M67 plain_text doc")
+            created_alice.append(r_plain.json()["id"])
+
+            if not using_existing_account:
+                r_bob = bob.request(
+                    "POST",
+                    "/api/documents",
+                    json_body={
+                        "title": f"M67ボブ-{marker}",
+                        "body": f"[[{target_title}]] [x](/documents/{tgt_id})",
+                        "format": "markdown",
+                    },
+                    include_csrf=True,
+                )
+                expect_status(r_bob, 201, "create Bob M67 link doc")
+                created_bob.append(r_bob.json()["id"])
+
+                # Bob querying Alice's doc backlinks must return 404
+                expect_status(
+                    bob.request("GET", f"/api/documents/{tgt_id}/backlinks"),
+                    404,
+                    "Bob GET Alice backlinks must return 404",
+                )
+
+            # Query Alice's backlinks: expects wiki_id and url_id only, with no-store & user header
+            bl1 = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
+            expect_status(bl1, 200, "GET /api/documents/{id}/backlinks")
+            expect("no-store" in bl1.headers.get("cache-control", "").lower(), "backlinks must be Cache-Control: no-store")
+            expect(bool(bl1.headers.get("x-tamatsuzura-user-id", "")), "backlinks must include X-TamaTsuzura-User-Id")
+            bl1_json = bl1.json()
+            expect(bl1_json.get("total") == 2, f"expected total=2 backlinks, got {bl1_json}")
+            bl1_ids = {item["id"] for item in bl1_json.get("backlinks", [])}
+            expect(bl1_ids == {wiki_id, url_id}, f"unexpected backlink IDs: {bl1_ids}")
+            for item in bl1_json["backlinks"]:
+                expect(bool(item.get("updated_at")), f"missing updated_at in backlink item: {item}")
+                expect(bool(item.get("snippet")), f"missing snippet in backlink item: {item}")
+
+            # Soft-deleting url_id hides it; restoring brings it back
+            expect_status(alice.request("DELETE", f"/api/documents/{url_id}", include_csrf=True), 200, "soft-delete url_id")
+            bl_trash = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
+            expect_status(bl_trash, 200, "GET backlinks after soft-delete")
+            expect(
+                [item["id"] for item in bl_trash.json()["backlinks"]] == [wiki_id],
+                f"expected only wiki_id after soft-delete, got {bl_trash.json()}",
+            )
+
+            expect_status(alice.request("POST", f"/api/documents/{url_id}/restore", include_csrf=True), 200, "restore url_id")
+            bl_restored = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
+            expect_status(bl_restored, 200, "GET backlinks after restore")
+            expect(bl_restored.json()["total"] == 2, f"expected total=2 after restore, got {bl_restored.json()}")
+
+            # Updating wiki_id to drop the link removes it; restoring rev 1 brings it back
+            upd_wiki = alice.request(
+                "PUT",
+                f"/api/documents/{wiki_id}",
+                json_body={
+                    "title": f"M67第一章-{marker}",
+                    "body": "リンク削除済みの本文。",
+                    "format": "markdown",
+                    "folder": f"{marker}/novel",
+                    "tags": [marker],
+                    "base_revision": 1,
+                },
+                include_csrf=True,
+            )
+            expect_status(upd_wiki, 200, "update wiki_id to remove link")
+            bl_after_upd = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
+            expect_status(bl_after_upd, 200, "GET backlinks after link removal")
+            expect(
+                [item["id"] for item in bl_after_upd.json()["backlinks"]] == [url_id],
+                f"expected only url_id after edit, got {bl_after_upd.json()}",
+            )
+
+            rev_restore = alice.request(
+                "POST",
+                f"/api/documents/{wiki_id}/revisions/1/restore",
+                json_body={"base_revision": 2},
+                include_csrf=True,
+            )
+            expect_status(rev_restore, 200, "restore wiki_id rev 1")
+            bl_after_rev = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
+            expect_status(bl_after_rev, 200, "GET backlinks after revision restore")
+            expect(bl_after_rev.json()["total"] == 2, f"expected total=2 after rev restore, got {bl_after_rev.json()}")
+
+            return "backlinks 200/401/404, wiki+/documents/<id> index, trash/restore, rev-restore & owner isolation ok"
+        finally:
+            for did in created_alice:
+                cleanup_doc_best_effort(alice, did)
+            if not using_existing_account:
+                for did in created_bob:
+                    cleanup_doc_best_effort(bob, did)
+
+    run_step(ctx, "M67 Document backlinks API & owner isolation (MT-89)", test_m67_document_backlinks)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
