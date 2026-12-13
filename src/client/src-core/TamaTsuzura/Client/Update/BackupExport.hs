@@ -13,8 +13,12 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleBulkExportStreamStarted
     , handleBulkExportPageLoaded
     , handleBulkExportDocLoaded
+    , handleBulkExportDocRevisionsLoaded
+    , handleBulkExportDocRevisionDetailLoaded
     , handleBulkExportDocAppended
     , handleBulkExportFinished
+    , handleToggleBackupIncludeTrashed
+    , handleToggleBackupIncludeRevisions
     , handleOpenBackupZipModal
     , handleCloseBackupZipModal
     , handleSetZipExportScope
@@ -77,6 +81,7 @@ import           Control.Monad.State.Class       (get)
 import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
+import           Data.List                       (sortOn)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe, isJust, isNothing)
@@ -91,8 +96,10 @@ import           TamaTsuzura.Client.Api
     , ApiClientError(..)
     , createDocument
     , getDocument
+    , getDocumentRevision
     , isAuthMismatchError
     , isUnauthorizedError
+    , listDocumentRevisions
     , listDocuments
     )
 import           TamaTsuzura.Client.BackupZip
@@ -134,6 +141,7 @@ import           TamaTsuzura.Client.FileTransfer
     , buildConvertedRichHtmlPayload
     , buildExportSpec
     , filePickToBackupOrZipPick
+    , maxBackupRevisionsPerDoc
     , prepareImportedDocumentRequestWithFrontmatter
     , withImportFileName
     )
@@ -164,6 +172,7 @@ import           TamaTsuzura.Client.OfflineSync
     , enqueuePendingSave
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
+    , isLocalDocumentId
     , mkLocalDocumentId
     )
 import           TamaTsuzura.Client.Routing
@@ -177,6 +186,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , ListLimit
     , ListOffset
     , defaultDocumentListQuery
     , defaultListLimitValue
@@ -194,6 +204,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
+    , RevisionNumber
     , Tag
     , TagSet
     , emptyTagSet
@@ -202,6 +213,11 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , mkTagSet
     , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionListResponse(..)
+    , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Search       (ParsedSearchQuery(..), parseSearchQueryText)
 
@@ -261,47 +277,71 @@ import           TamaTsuzura.Client.Update.Nav
     ( executeNavigation
     )
 
--- | 'RequestBulkExport' アクションを処理する: 稼働中文書を JSON バックアップとして一括エクスポートする
+-- | 'ToggleBackupIncludeTrashed' アクションを処理する: JSON バックアップへゴミ箱文書を含めるかを切り替える (M68 Phase 2)
+handleToggleBackupIncludeTrashed :: Effect () () ClientState ClientAction
+handleToggleBackupIncludeTrashed =
+    modify $ \ s ->
+        if s.isBulkExporting || s.backupZip.isZipExporting || s.backupZip.isRestoring
+            then s
+            else s { backupZip = s.backupZip { backupIncludeTrashed = not s.backupZip.backupIncludeTrashed } }
+
+-- | 'ToggleBackupIncludeRevisions' アクションを処理する: JSON バックアップへリビジョン履歴を含めるかを切り替える (M68 Phase 2)
+handleToggleBackupIncludeRevisions :: Effect () () ClientState ClientAction
+handleToggleBackupIncludeRevisions =
+    modify $ \ s ->
+        if s.isBulkExporting || s.backupZip.isZipExporting || s.backupZip.isRestoring
+            then s
+            else s { backupZip = s.backupZip { backupIncludeRevisions = not s.backupZip.backupIncludeRevisions } }
+
+-- | 'RequestBulkExport' アクションを処理する: 稼働中文書（またはオプションによりゴミ箱・リビジョン履歴含む）を JSON バックアップとして一括エクスポートする
 handleRequestBulkExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestBulkExport env = do
     st <- get
-    when (not st.isBulkExporting && not st.isLoggingOut) $ case st.authState of
-        AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
-            let seqNo :: Int
-                seqNo = st.authSessionSeq
+    when (not st.isBulkExporting && not st.isLoggingOut) $ do
+        let incTrashed :: Bool
+            incTrashed = st.backupZip.backupIncludeTrashed
+        case st.authState of
+            AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
 
-                nextExportSeq :: Int
-                nextExportSeq = st.bulkExportSeq + 1
+                    nextExportSeq :: Int
+                    nextExportSeq = st.bulkExportSeq + 1
 
-                firstQuery :: DocumentListQuery
-                firstQuery = defaultDocumentListQuery
-                    { status = StatusActive
-                    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
-                    , offset = defaultListOffsetValue
+                    incRevs :: Bool
+                    incRevs = st.backupZip.backupIncludeRevisions
+
+                    firstQuery :: DocumentListQuery
+                    firstQuery = defaultDocumentListQuery
+                        { status = if incTrashed then StatusAll else StatusActive
+                        , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                        , offset = defaultListOffsetValue
+                        }
+                modify $ \ s -> s
+                    { isBulkExporting    = True
+                    , bulkExportSeq      = nextExportSeq
+                    , bulkExportProgress = Just (0, 0)
+                    , bulkExportOptions  = (incTrashed, incRevs)
+                    , lastError          = Nothing
+                    , statusNotice       = Nothing
                     }
-            modify $ \ s -> s
-                { isBulkExporting    = True
-                , bulkExportSeq      = nextExportSeq
-                , bulkExportProgress = Just (0, 0)
-                , lastError          = Nothing
-                , statusNotice       = Nothing
-                }
-            withAuthedApi env (\ api -> BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments api firstQuery)
-        _ | Just uid <- currentUserId st -> do
-            let seqNo :: Int
-                seqNo = st.authSessionSeq
+                withAuthedApi env (\ api -> BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments api firstQuery)
+            _ | Just uid <- currentUserId st -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
 
-                nextExportSeq :: Int
-                nextExportSeq = st.bulkExportSeq + 1
-            modify $ \ s -> s
-                { isBulkExporting    = True
-                , bulkExportSeq      = nextExportSeq
-                , bulkExportProgress = Just (0, 0)
-                , lastError          = Nothing
-                , statusNotice       = Nothing
-                }
-            io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries uid)
-        _ -> pure ()
+                    nextExportSeq :: Int
+                    nextExportSeq = st.bulkExportSeq + 1
+                modify $ \ s -> s
+                    { isBulkExporting    = True
+                    , bulkExportSeq      = nextExportSeq
+                    , bulkExportProgress = Just (0, 0)
+                    , bulkExportOptions  = (incTrashed, False)
+                    , lastError          = Nothing
+                    , statusNotice       = Nothing
+                    }
+                io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries uid)
+            _ -> pure ()
 
 -- | 'OfflineBulkExportLoaded' アクションを処理する: オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
 handleOfflineBulkExportLoaded ::
@@ -319,12 +359,14 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                 Left err ->
                     io (pure (BulkExportFinished seqNo (Right (Left err))))
                 Right summaries -> do
-                    let memActiveIds :: Set DocumentId
+                    let (incTrashed, _) = st.bulkExportOptions
+
+                        memActiveIds :: Set DocumentId
                         memActiveIds = Set.fromList
                             [ cd.document.id
                             | cd <- Map.elems st.cachedDocuments
                             , cd.ownerId == uid
-                            , not (isTrashed cd.document)
+                            , incTrashed || not (isTrashed cd.document)
                             ]
 
                         storedActiveIds :: Set DocumentId
@@ -332,7 +374,7 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                             [ cs.summary.id
                             | cs <- summaries
                             , cs.ownerId == uid
-                            , isNothing cs.summary.deletedAt
+                            , incTrashed || isNothing cs.summary.deletedAt
                             ]
 
                         cachedIdSet :: Set DocumentId
@@ -357,7 +399,7 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                             modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
                             io $ do
                                 now <- env.getCurrentUtcTime
-                                eHandle <- env.fileTransfer.beginBulkExport now
+                                eHandle <- env.fileTransfer.beginBulkExportWithOptions now incTrashed False
                                 pure (OfflineBulkExportStreamStarted seqNo exportSeq cachedIds localOnlyPending eHandle)
 
 -- | 'OfflineBulkExportStreamStarted' アクションを処理する: オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, 対象ID一覧, ローカル専用未同期, ハンドル結果)
@@ -405,12 +447,12 @@ handleOfflineBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt tar
             Left err -> do
                 io_ (env.fileTransfer.abortBulkExport handle)
                 io (pure (BulkExportFinished seqNo (Right (Left err))))
-            Right (Just cd) | Just cd.ownerId == currentUserId st && not (isTrashed cd.document) -> do
+            Right (Just cd) | Just cd.ownerId == currentUserId st && (fst st.bulkExportOptions || not (isTrashed cd.document)) -> do
                 let effectiveDoc :: Document
                     effectiveDoc = case findOwnedPendingSave cd.ownerId targetId st.pendingSaves of
                         Just ps -> overlayPendingSaveOnDocument ps cd.document
                         Nothing -> cd.document
-                io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
             Right _ ->
                 -- 削除済みまたはキャッシュ消失済みの場合は総件数から除外して次へ進む
                 stepOfflineBulkExport env seqNo exportSeq handle doneCnt (max doneCnt (totalCnt - 1)) rest localOnlyPending
@@ -448,6 +490,7 @@ handleCancelBulkExport env = do
             , bulkExportSeq      = s.bulkExportSeq + 1
             , bulkExportProgress = Nothing
             , bulkExportHandle   = Nothing
+            , bulkExportOptions  = (False, False)
             }
         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
 
@@ -493,6 +536,7 @@ handleBulkExportPageLoaded env seqNo exportSeq accSummaries ePage =
                         { isBulkExporting    = False
                         , bulkExportProgress = Nothing
                         , bulkExportHandle   = Nothing
+                        , bulkExportOptions  = (False, False)
                         , lastError          = Just (formatApiClientError env.messages apiErr)
                         }
                 Right page ->
@@ -501,13 +545,15 @@ handleBulkExportPageLoaded env seqNo exportSeq accSummaries ePage =
 
                         nextOff :: Int
                         nextOff = length merged
+
+                        (incTrashed, _) = st.bulkExportOptions
                     in  if not (null page.documents) && nextOff < page.total
                             then case mkListOffset nextOff of
                                 Left _ -> startBulkExportBodyFetch env seqNo exportSeq merged
                                 Right off ->
                                     let nextQuery :: DocumentListQuery
                                         nextQuery = defaultDocumentListQuery
-                                            { status = StatusActive
+                                            { status = if incTrashed then StatusAll else StatusActive
                                             , limit  = fromRight defaultListLimitValue (mkListLimit 100)
                                             , offset = off
                                             }
@@ -537,6 +583,7 @@ handleBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt remaining 
                         { isBulkExporting    = False
                         , bulkExportProgress = Nothing
                         , bulkExportHandle   = Nothing
+                        , bulkExportOptions  = (False, False)
                         , lastError          = Just (formatApiClientError env.messages apiErr)
                         }
                     io_ (env.fileTransfer.abortBulkExport handle)
@@ -548,7 +595,93 @@ handleBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt remaining 
                         effectiveDoc = case uidMay >>= \ uid -> findOwnedPendingSave uid doc.id st.pendingSaves of
                             Just ps -> overlayPendingSaveOnDocument ps doc
                             Nothing -> doc
-                    io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt remaining localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                    appendOrFetchBulkExportRevisions env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending effectiveDoc
+
+-- | 'BulkExportDocRevisionsLoaded' アクションを処理する: 完全 JSON バックアップ用の単一文書リビジョン一覧取得結果 (M68 Phase 2)
+handleBulkExportDocRevisionsLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Document
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> [RevisionSummary]
+    -> Either ApiClientError RevisionListResponse
+    -> Effect () () ClientState ClientAction
+handleBulkExportDocRevisionsLoaded env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accRevs eRevPage =
+    guardAuthResponse env seqNo eRevPage $ do
+        st <- get
+        if not (st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eRevPage of
+                Left apiErr -> do
+                    modify $ \ s -> s
+                        { isBulkExporting    = False
+                        , bulkExportProgress = Nothing
+                        , bulkExportHandle   = Nothing
+                        , bulkExportOptions  = (False, False)
+                        , lastError          = Just (formatApiClientError env.messages apiErr)
+                        }
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                Right page ->
+                    let merged :: [RevisionSummary]
+                        merged = take maxBackupRevisionsPerDoc (accRevs <> page.revisions)
+
+                        nextOff :: Int
+                        nextOff = length merged
+
+                        remCap :: Int
+                        remCap = maxBackupRevisionsPerDoc - nextOff
+                    in  if not (null page.revisions) && nextOff < page.total && remCap > 0
+                            then case (mkListLimit (min 100 remCap), mkListOffset nextOff) of
+                                (Right lim, Right off) ->
+                                    withAuthedApi env $ \ api ->
+                                        BulkExportDocRevisionsLoaded seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending merged
+                                            <$> listDocumentRevisions api effectiveDoc.id (Just lim) (Just off)
+                                _ ->
+                                    let orderedRevNums :: [RevisionNumber]
+                                        orderedRevNums = map (.revision) (sortOn (.revision) merged)
+                                    in  stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending [] orderedRevNums
+                            else
+                                let orderedRevNums :: [RevisionNumber]
+                                    orderedRevNums = map (.revision) (sortOn (.revision) merged)
+                                in  stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending [] orderedRevNums
+
+-- | 'BulkExportDocRevisionDetailLoaded' アクションを処理する: 完全 JSON バックアップ用の単一リビジョン詳細取得結果 (M68 Phase 2)
+handleBulkExportDocRevisionDetailLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Document
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> [RevisionDetail]
+    -> [RevisionNumber]
+    -> Either ApiClientError RevisionDetail
+    -> Effect () () ClientState ClientAction
+handleBulkExportDocRevisionDetailLoaded env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accDetails restRevNums eDetail =
+    guardAuthResponse env seqNo eDetail $ do
+        st <- get
+        if not (st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eDetail of
+                Left apiErr -> do
+                    modify $ \ s -> s
+                        { isBulkExporting    = False
+                        , bulkExportProgress = Nothing
+                        , bulkExportHandle   = Nothing
+                        , bulkExportOptions  = (False, False)
+                        , lastError          = Just (formatApiClientError env.messages apiErr)
+                        }
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                Right detail ->
+                    stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending (detail : accDetails) restRevNums
 
 -- | 'BulkExportDocAppended' アクションを処理する: 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
 handleBulkExportDocAppended ::
@@ -592,7 +725,12 @@ handleBulkExportFinished env seqNo eResult = do
             _ | st.isBulkExporting ->
                 modify $ \ s ->
                     let base :: ClientState
-                        base = s { isBulkExporting = False, bulkExportProgress = Nothing, bulkExportHandle = Nothing }
+                        base = s
+                            { isBulkExporting    = False
+                            , bulkExportProgress = Nothing
+                            , bulkExportHandle   = Nothing
+                            , bulkExportOptions  = (False, False)
+                            }
                     in  case eResult of
                             Left apiErr ->
                                 base { lastError = Just (formatApiClientError env.messages apiErr) }
@@ -646,14 +784,14 @@ handleOpenBackupZipModal env = do
 handleCloseBackupZipModal :: Effect () () ClientState ClientAction
 handleCloseBackupZipModal = do
     st <- get
-    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring) $
+    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring && not st.isBulkExporting) $
         modify (\ s -> s { backupZip = s.backupZip { backupModalOpen = False } })
 
 -- | 'SetZipExportScope' アクションを処理する: ZIP 一括出力の対象範囲を切り替える (稼働中全文書 / 現在絞込条件)
 handleSetZipExportScope :: ZipExportScope -> Effect () () ClientState ClientAction
 handleSetZipExportScope nextScope =
     modify $ \ s ->
-        if s.backupZip.isZipExporting || s.backupZip.isRestoring
+        if s.backupZip.isZipExporting || s.backupZip.isRestoring || s.isBulkExporting
             then s
             else s { backupZip = s.backupZip { zipScope = nextScope, zipExportError = Nothing } }
 
@@ -661,7 +799,7 @@ handleSetZipExportScope nextScope =
 handleRequestZipExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestZipExport env = do
     st <- get
-    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring && not st.isLoggingOut) $ do
+    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring && not st.isBulkExporting && not st.isLoggingOut) $ do
         let effectiveScope :: ZipExportScope
             effectiveScope = case (st.backupZip.zipScope, st.filterState.status) of
                 (ZipScopeCurrentFilter, StatusTrashed) -> ZipScopeAllActive
@@ -1117,7 +1255,7 @@ handleClearBackupRestoreFile env = do
 handleSetBackupRestoreConflictPolicy :: BackupRestoreConflictPolicy -> Effect () () ClientState ClientAction
 handleSetBackupRestoreConflictPolicy nextPolicy =
     modify $ \ s ->
-        if s.backupZip.isRestoring || s.backupZip.isZipExporting
+        if s.backupZip.isRestoring || s.backupZip.isZipExporting || s.isBulkExporting
             then s
             else s { backupZip = s.backupZip { conflictPolicy = nextPolicy } }
 
@@ -1225,7 +1363,7 @@ handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
 handleStartBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
 handleStartBackupRestore env = do
     st <- get
-    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.backupZip.isLoadingExisting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.isBulkTrashMutating && not st.isLoggingOut) $ do
+    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isBulkExporting && not st.backupZip.isLoadingExisting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.isBulkTrashMutating && not st.isLoggingOut) $ do
         let existing :: [DocumentSummary]
             existing = fromMaybe st.documentSummaries st.backupZip.existingSummaries
 
@@ -2605,11 +2743,56 @@ startBulkExportBodyFetch env seqNo exportSeq summaries = do
     if totalCnt == 0
         then io (pure (BulkExportFinished seqNo (Right (Right 0))))
         else do
+            let (incTrashed, incRevs) = st.bulkExportOptions
             modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
             io $ do
                 now <- env.getCurrentUtcTime
-                eHandle <- env.fileTransfer.beginBulkExport now
+                eHandle <- env.fileTransfer.beginBulkExportWithOptions now incTrashed incRevs
                 pure (BulkExportStreamStarted seqNo exportSeq deduped localOnlyPending eHandle)
+
+appendOrFetchBulkExportRevisions ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Document
+    -> Effect () () ClientState ClientAction
+appendOrFetchBulkExportRevisions env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending effectiveDoc = do
+    st <- get
+    let (_, incRevs) = st.bulkExportOptions
+    if incRevs && not (isLocalDocumentId effectiveDoc.id)
+        then
+            let firstLim :: Maybe ListLimit
+                firstLim = either (const Nothing) Just (mkListLimit (min 100 maxBackupRevisionsPerDoc))
+            in  withAuthedApi env $ \ api ->
+                    BulkExportDocRevisionsLoaded seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending []
+                        <$> listDocumentRevisions api effectiveDoc.id firstLim (Just defaultListOffsetValue)
+        else
+            io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt remaining localOnlyPending <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
+
+stepBulkExportRevisionDetail ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Document
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> [RevisionDetail]
+    -> [RevisionNumber]
+    -> Effect () () ClientState ClientAction
+stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accDetails [] =
+    io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt remaining localOnlyPending <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc (Just (reverse accDetails)))
+stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accDetails (revNum : restRevNums) =
+    withAuthedApi env $ \ api ->
+        BulkExportDocRevisionDetailLoaded seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accDetails restRevNums
+            <$> getDocumentRevision api effectiveDoc.id revNum
 
 stepBulkExportBodyFetch ::
        ClientEnv
@@ -2652,14 +2835,14 @@ stepBulkExportBodyFetch env seqNo exportSeq handle doneCnt totalCnt remaining lo
                             && cd.document.deletedAt == summary.deletedAt ->
                             let effectiveDoc :: Document
                                 effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
-                            in  io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                            in  appendOrFetchBulkExportRevisions env seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending effectiveDoc
                     _ ->
                         withAuthedApi env (\ api -> BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument api summary.id)
   where
     appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
     appendPendingDocs _ [] = pure (Right ())
     appendPendingDocs h (ps : pss) = do
-        eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+        eRes <- env.fileTransfer.appendBulkExportDocWithRevisions h (pendingSaveToDocument ps) Nothing
         case eRes of
             Left err -> pure (Left err)
             Right () -> appendPendingDocs h pss
@@ -2698,11 +2881,13 @@ stepOfflineBulkExport env seqNo exportSeq handle doneCnt totalCnt remaining loca
 
                     mPending :: Maybe PendingSyncSave
                     mPending = uidMay >>= \ uid -> findOwnedPendingSave uid targetId st.pendingSaves
+
+                    (incTrashed, _) = st.bulkExportOptions
                 case (uidMay, Map.lookup targetId st.cachedDocuments) of
-                    (Just uid, Just cd) | cd.ownerId == uid && not (isTrashed cd.document) ->
+                    (Just uid, Just cd) | cd.ownerId == uid && (incTrashed || not (isTrashed cd.document)) ->
                         let effectiveDoc :: Document
                             effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
-                        in  io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                        in  io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
                     (Just uid, _) ->
                         io (OfflineBulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt targetId rest localOnlyPending <$> env.offlineStore.getCachedDocument uid targetId)
                     (Nothing, _) ->
@@ -2711,7 +2896,7 @@ stepOfflineBulkExport env seqNo exportSeq handle doneCnt totalCnt remaining loca
     appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
     appendPendingDocs _ [] = pure (Right ())
     appendPendingDocs h (ps : pss) = do
-        eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+        eRes <- env.fileTransfer.appendBulkExportDocWithRevisions h (pendingSaveToDocument ps) Nothing
         case eRes of
             Left err -> pure (Left err)
             Right () -> appendPendingDocs h pss

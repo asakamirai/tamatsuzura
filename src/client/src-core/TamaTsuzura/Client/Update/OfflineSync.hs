@@ -47,6 +47,27 @@ module TamaTsuzura.Client.Update.OfflineSync
     , handleCloseConflictMerge
     , handleToggleMergeCleanRegion
     , handleJumpToNextUnresolvedConflict
+    , handleOpenDraftCenter
+    , handleCloseDraftCenter
+    , handleDraftCenterDiscardDraft
+    , handleDraftCenterRequestDiscardAllDrafts
+    , handleDraftCenterCancelDiscardAllDrafts
+    , handleDraftCenterConfirmDiscardAllDrafts
+    , handleDraftCenterSyncNow
+    , handleDraftCenterOpenMerge
+    , handleDraftCenterRecoverOrphan
+    , handleDraftCenterDiscardOrphan
+    , handleDraftCenterRecoverConflictAsNew
+    , handleDraftCenterDiscardConflict
+    , handleSetMergeViewTab
+    , handleSetMergeCompareBaseline
+    , handleSetMergePreviewBaseline
+    , handleExpandMergePreviewDiff
+    , handleFocusMergeConflict
+    , handleJumpToMergeConflictStep
+    , handleInsertConflictCustomTemplate
+    , handleSaveMergedAsNewDocument
+    , handleMergedSavedAsNew
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -90,7 +111,8 @@ import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( DiffUiMessages(..)
+    , UiMessages(..)
     , formatApiClientError
     , formatValidationError
     )
@@ -166,6 +188,7 @@ import           TamaTsuzura.Common.Merge
     , MergeOutcome(..)
     , MergeRegion(..)
     , mergeThreeWay
+    , resolveConflictBlock
     , resolveMergeOutcome
     )
 import           TamaTsuzura.Common.Revision
@@ -213,7 +236,11 @@ import           TamaTsuzura.Client.State
     , closeDiffBeforeSaveState
     , MetadataField(..)
     , MetadataChoice(..)
+    , MergeViewTab(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
+    , defaultDiffLineLimit
     , initialMergeMetadataChoices
     , initialMergeMetadataChoicesFromBase
     , resolveMergeMetadata
@@ -243,6 +270,9 @@ import           TamaTsuzura.Client.State.Helpers
     , normalizeViewMode
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
+    , hasBlockingModalOpen
+    , collectDraftCenterStoredDrafts
+    , buildMergeSaveAsNewRequest
     )
 import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
@@ -268,6 +298,7 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorFromCurrentState
     , syncEditorForOpen
     , loadRevisionListForDocument
+    , executeSaveMergedAsNew
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -1990,8 +2021,14 @@ handleConflictMergeLoaded env seqNo reqSeq docId eServerDoc eBaseRev = do
                                     , choices               = Map.empty
                                     , metadataChoices       = initialMergeMetadataChoices baseDetail conflict.localSave serverDoc
                                     , isSavingMerge         = False
+                                    , isSavingAsNew         = False
                                     , expandedCleanRegions  = Set.empty
                                     , lastJumpedConflictIdx = Nothing
+                                    , activeConflictIdx     = if outcome.conflictCount > 0 then Just 0 else Nothing
+                                    , mergeViewTab          = MergeTabResolve
+                                    , compareBaseline       = MergeCompareOursVsTheirs
+                                    , previewBaseline       = MergePreviewVsServer
+                                    , previewDiffLineLimit  = defaultDiffLineLimit
                                     }
                             modify $ \ s -> s
                                 { conflictMerge = Just (MergeReady session)
@@ -2013,9 +2050,12 @@ handleConflictMergeLoaded env seqNo reqSeq docId eServerDoc eBaseRev = do
 handleSelectMergeChoice :: Int -> ConflictChoice -> Effect () () ClientState ClientAction
 handleSelectMergeChoice idx choice =
     modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge ->
+        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             s
-                { conflictMerge = Just (MergeReady ms { choices = Map.insert idx choice ms.choices })
+                { conflictMerge = Just (MergeReady ms
+                    { choices           = Map.insert idx choice ms.choices
+                    , activeConflictIdx = Just idx
+                    })
                 , lastError     = Nothing
                 }
         _ -> s
@@ -2024,7 +2064,7 @@ handleSelectMergeChoice idx choice =
 handleSelectMergeMetadataChoice :: MetadataField -> MetadataChoice -> Effect () () ClientState ClientAction
 handleSelectMergeMetadataChoice field metaChoice =
     modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge ->
+        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             s
                 { conflictMerge = Just (MergeReady ms { metadataChoices = Map.insert field metaChoice ms.metadataChoices })
                 , lastError     = Nothing
@@ -2035,7 +2075,7 @@ handleSelectMergeMetadataChoice field metaChoice =
 handleSelectAllMergeChoices :: ConflictChoice -> Effect () () ClientState ClientAction
 handleSelectAllMergeChoices choice =
     modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge ->
+        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             let allChoices :: Map Int ConflictChoice
                 allChoices = Map.fromList [ (i, choice) | i <- [0 .. ms.mergeOutcome.conflictCount - 1] ]
 
@@ -2076,7 +2116,7 @@ handleSaveResolvedMerge :: ClientEnv -> Effect () () ClientState ClientAction
 handleSaveResolvedMerge env = do
     st <- get
     case (currentAuthSession st, st.conflictMerge) of
-        (Just session, Just (MergeReady ms)) | not ms.isSavingMerge ->
+        (Just session, Just (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             case resolveMergeOutcome ms.choices ms.mergeOutcome of
                 Left _ ->
                     modify (\ s -> s { lastError = Just env.messages.errMergeUnresolved })
@@ -2306,8 +2346,14 @@ handleConflictMergeReloaded env seqNo reqSeq docId preservedLocal eNewServerDoc 
                                 , choices               = Map.empty
                                 , metadataChoices       = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
                                 , isSavingMerge         = False
+                                , isSavingAsNew         = False
                                 , expandedCleanRegions  = Set.empty
                                 , lastJumpedConflictIdx = Nothing
+                                , activeConflictIdx     = if nextOutcome.conflictCount > 0 then Just 0 else Nothing
+                                , mergeViewTab          = MergeTabResolve
+                                , compareBaseline       = prevMs.compareBaseline
+                                , previewBaseline       = prevMs.previewBaseline
+                                , previewDiffLineLimit  = defaultDiffLineLimit
                                 }
                         modify $ \ s -> setStickyNotice env.messages.noticeMergeReloaded s
                             { conflictMerge = Just (MergeReady nextSession)
@@ -2324,7 +2370,7 @@ handleConflictMergeReloaded env seqNo reqSeq docId preservedLocal eNewServerDoc 
 handleCloseConflictMerge :: Effect () () ClientState ClientAction
 handleCloseConflictMerge =
     modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | ms.isSavingMerge -> s
+        Just (MergeReady ms) | ms.isSavingMerge || ms.isSavingAsNew -> s
         _ -> s
             { conflictMerge   = Nothing
             , mergeRequestSeq = s.mergeRequestSeq + 1
@@ -2366,6 +2412,353 @@ handleJumpToNextUnresolvedConflict = do
                                         (x : _) -> x
                                         []      -> firstIdx
                         in  do
-                            modify (\ s -> s { conflictMerge = Just (MergeReady ms { lastJumpedConflictIdx = Just nextIdx }) })
+                            modify $ \ s -> s
+                                { conflictMerge = Just (MergeReady ms
+                                    { lastJumpedConflictIdx = Just nextIdx
+                                    , activeConflictIdx     = Just nextIdx
+                                    , mergeViewTab          = MergeTabResolve
+                                    })
+                                }
                             io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
         _ -> pure ()
+
+-- | 'OpenDraftCenter' アクションを処理する: 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)
+handleOpenDraftCenter :: Effect () () ClientState ClientAction
+handleOpenDraftCenter = do
+    st <- get
+    when (isJust (currentUserProfile st)
+            && not st.isLoggingOut
+            && (not (hasBlockingModalOpen st) || st.draftCenterOpen)) $
+        modify $ \ s -> s
+            { draftCenterOpen         = True
+            , confirmDiscardAllDrafts = False
+            , commandPaletteOpen      = False
+            , commandPaletteQuery     = ""
+            , shortcutsModalOpen      = False
+            , exportModalOpen         = False
+            , headerMenuOpen          = False
+            , toolbarMenuOpen         = False
+            , openDocRowMenuId        = Nothing
+            }
+
+-- | 'CloseDraftCenter' アクションを処理する: ドラフトセンターモーダルを閉じる (M68 Phase 2)
+handleCloseDraftCenter :: Effect () () ClientState ClientAction
+handleCloseDraftCenter =
+    modify $ \ s -> s
+        { draftCenterOpen         = False
+        , confirmDiscardAllDrafts = False
+        }
+
+-- | 'DraftCenterDiscardDraft' アクションを処理する: ドラフトセンターから指定文書の未保存ローカルドラフトを破棄する (M68 Phase 2)
+handleDraftCenterDiscardDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterDiscardDraft env docId = do
+    st <- get
+    when (isNothing st.savingDocument && not st.isLoggingOut) $ do
+        case st.selectedDocument of
+            Just doc | doc.id == docId -> do
+                let serverDraft :: EditorDraft
+                    serverDraft = draftFromDocument doc
+                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne $ clearDirtyFlags s
+                    { draft                   = serverDraft
+                    , storedDrafts            = Map.delete docId s.storedDrafts
+                    , draftSyncState          = DraftSyncIdle
+                    , restoredDraftDocId      = Nothing
+                    , staleDraftPrompt        = Nothing
+                    , confirmDiscardAllDrafts = False
+                    , editorSyncVersion       = s.editorSyncVersion + 1
+                    , editorStats             = computeTextStats (toText serverDraft.body)
+                    , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
+                    , splitFallbackSuppressed = s.splitFallbackSuppressed
+                    , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
+                    , canUndo                 = False
+                    , canRedo                 = False
+                    }
+                syncEditorFromCurrentState env True
+            _ ->
+                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne s
+                    { storedDrafts            = Map.delete docId s.storedDrafts
+                    , restoredDraftDocId      = if s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
+                    , staleDraftPrompt        = case s.staleDraftPrompt of
+                        Just sd | sd.docId == docId -> Nothing
+                        other                       -> other
+                    , confirmDiscardAllDrafts = False
+                    }
+        for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid docId))
+
+-- | 'DraftCenterRequestDiscardAllDrafts' アクションを処理する: 未保存ドラフト全件破棄の 2 段階確認を開始する (M68 Phase 2)
+handleDraftCenterRequestDiscardAllDrafts :: Effect () () ClientState ClientAction
+handleDraftCenterRequestDiscardAllDrafts = do
+    st <- get
+    when (isNothing st.savingDocument && not (null (collectDraftCenterStoredDrafts st))) $
+        modify (\ s -> s { confirmDiscardAllDrafts = True })
+
+-- | 'DraftCenterCancelDiscardAllDrafts' アクションを処理する: 未保存ドラフト全件破棄の 2 段階確認をキャンセルする (M68 Phase 2)
+handleDraftCenterCancelDiscardAllDrafts :: Effect () () ClientState ClientAction
+handleDraftCenterCancelDiscardAllDrafts =
+    modify (\ s -> s { confirmDiscardAllDrafts = False })
+
+-- | 'DraftCenterConfirmDiscardAllDrafts' アクションを処理する: 孤立ドラフトを除く全未保存ローカルドラフトを一括破棄する (M68 Phase 2)
+handleDraftCenterConfirmDiscardAllDrafts :: ClientEnv -> Effect () () ClientState ClientAction
+handleDraftCenterConfirmDiscardAllDrafts env = do
+    st <- get
+    when (isNothing st.savingDocument && not st.isLoggingOut) $ do
+        let targetIds :: [DocumentId]
+            targetIds = map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts st)
+
+            targetIdSet :: Set DocumentId
+            targetIdSet = Set.fromList targetIds
+
+            shouldRevertSelected :: Bool
+            shouldRevertSelected = case st.selectedDocument of
+                Just doc -> not (isTrashed doc) && (isCurrentDocumentDirty st || Set.member doc.id targetIdSet)
+                Nothing  -> False
+        if shouldRevertSelected
+            then for_ st.selectedDocument $ \ doc -> do
+                let serverDraft :: EditorDraft
+                    serverDraft = draftFromDocument doc
+                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded $ clearDirtyFlags s
+                    { draft                   = serverDraft
+                    , storedDrafts            = Map.withoutKeys s.storedDrafts targetIdSet
+                    , draftSyncState          = DraftSyncIdle
+                    , restoredDraftDocId      = Nothing
+                    , staleDraftPrompt        = Nothing
+                    , confirmDiscardAllDrafts = False
+                    , editorSyncVersion       = s.editorSyncVersion + 1
+                    , editorStats             = computeTextStats (toText serverDraft.body)
+                    , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
+                    , splitFallbackSuppressed = s.splitFallbackSuppressed
+                    , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
+                    , canUndo                 = False
+                    , canRedo                 = False
+                    }
+                syncEditorFromCurrentState env True
+            else
+                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded s
+                    { storedDrafts            = Map.withoutKeys s.storedDrafts targetIdSet
+                    , restoredDraftDocId      = case s.restoredDraftDocId of
+                        Just rid | Set.member rid targetIdSet -> Nothing
+                        other                                 -> other
+                    , staleDraftPrompt        = case s.staleDraftPrompt of
+                        Just sd | Set.member sd.docId targetIdSet -> Nothing
+                        other                                     -> other
+                    , confirmDiscardAllDrafts = False
+                    }
+        for_ (currentUserId st) $ \ uid ->
+            for_ targetIds (io_ . env.draftStorage.deleteStoredDraft uid)
+
+-- | 'DraftCenterSyncNow' アクションを処理する: ドラフトセンターから未同期保存キューの一括同期を開始する (M68 Phase 2)
+handleDraftCenterSyncNow :: ClientEnv -> Effect () () ClientState ClientAction
+handleDraftCenterSyncNow = handleTriggerSyncQueue
+
+-- | 'DraftCenterOpenMerge' アクションを処理する: ドラフトセンターを閉じて 3-way マージモーダルを開く (M68 Phase 2)
+handleDraftCenterOpenMerge :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterOpenMerge env docId = do
+    handleCloseDraftCenter
+    handleOpenConflictMerge env docId
+
+-- | 'DraftCenterRecoverOrphan' アクションを処理する: ドラフトセンターを閉じて孤立ドラフトを別文書復元する (M68 Phase 2)
+handleDraftCenterRecoverOrphan :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterRecoverOrphan env docId = do
+    handleCloseDraftCenter
+    handleRecoverOrphanedDraft env docId
+
+-- | 'DraftCenterDiscardOrphan' アクションを処理する: ドラフトセンターから孤立ドラフトを破棄する (M68 Phase 2)
+handleDraftCenterDiscardOrphan :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterDiscardOrphan = handleDiscardOrphanedDraft
+
+-- | 'DraftCenterRecoverConflictAsNew' アクションを処理する: ドラフトセンターを閉じて競合退避を別文書復元する (M68 Phase 2)
+handleDraftCenterRecoverConflictAsNew :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterRecoverConflictAsNew env docId = do
+    handleCloseDraftCenter
+    handleRecoverConflictAsNewDocument env docId
+
+-- | 'DraftCenterDiscardConflict' アクションを処理する: ドラフトセンターから競合退避を破棄する (M68 Phase 2)
+handleDraftCenterDiscardConflict :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleDraftCenterDiscardConflict = handleDismissSyncConflict
+
+-- | 'SetMergeViewTab' アクションを処理する: 3-way マージモーダルの表示タブ（解決 / 結果プレビュー）を切り替える (M68 Phase 2)
+handleSetMergeViewTab :: MergeViewTab -> Effect () () ClientState ClientAction
+handleSetMergeViewTab tab =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) -> s { conflictMerge = Just (MergeReady ms { mergeViewTab = tab }) }
+        _                    -> s
+
+-- | 'SetMergeCompareBaseline' アクションを処理する: 3-way マージ競合カードの比較基準を切り替える (M68 Phase 2)
+handleSetMergeCompareBaseline :: MergeCompareBaseline -> Effect () () ClientState ClientAction
+handleSetMergeCompareBaseline baseline =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) -> s { conflictMerge = Just (MergeReady ms { compareBaseline = baseline }) }
+        _                    -> s
+
+-- | 'SetMergePreviewBaseline' アクションを処理する: 3-way マージ結果プレビューの差分比較基準を切り替える (M68 Phase 2)
+handleSetMergePreviewBaseline :: MergePreviewBaseline -> Effect () () ClientState ClientAction
+handleSetMergePreviewBaseline baseline =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) ->
+            s
+                { conflictMerge = Just (MergeReady ms
+                    { previewBaseline      = baseline
+                    , previewDiffLineLimit = defaultDiffLineLimit
+                    })
+                }
+        _ -> s
+
+-- | 'ExpandMergePreviewDiff' アクションを処理する: 3-way マージ結果プレビュー差分の表示行数上限を拡張する (M68 Phase 2)
+handleExpandMergePreviewDiff :: Bool -> Effect () () ClientState ClientAction
+handleExpandMergePreviewDiff showAll =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) ->
+            let nextLimit :: Int
+                nextLimit
+                    | showAll = maxBound
+                    | ms.previewDiffLineLimit > maxBound - defaultDiffLineLimit = maxBound
+                    | otherwise = ms.previewDiffLineLimit + defaultDiffLineLimit
+            in  s { conflictMerge = Just (MergeReady ms { previewDiffLineLimit = nextLimit }) }
+        _ -> s
+
+-- | 'FocusMergeConflict' アクションを処理する: 3-way マージ内の指定競合ブロックをアクティブ化する (M68 Phase 2)
+handleFocusMergeConflict :: Int -> Effect () () ClientState ClientAction
+handleFocusMergeConflict idx =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) | idx >= 0 && idx < ms.mergeOutcome.conflictCount ->
+            s
+                { conflictMerge = Just (MergeReady ms
+                    { activeConflictIdx = Just idx
+                    , mergeViewTab      = MergeTabResolve
+                    })
+                }
+        _ -> s
+
+-- | 'JumpToMergeConflictStep' アクションを処理する: 3-way マージ内で次 (+1) / 前 (-1) の競合カードへ循環移動しスクロールする (M68 Phase 2)
+handleJumpToMergeConflictStep :: Int -> Effect () () ClientState ClientAction
+handleJumpToMergeConflictStep delta = do
+    st <- get
+    case st.conflictMerge of
+        Just (MergeReady ms) | ms.mergeOutcome.conflictCount > 0 -> do
+            let cnt :: Int
+                cnt = ms.mergeOutcome.conflictCount
+
+                nextIdx :: Int
+                nextIdx = case ms.activeConflictIdx of
+                    Nothing  -> if delta >= 0 then 0 else cnt - 1
+                    Just cur -> (cur + delta) `mod` cnt
+            modify $ \ s -> s
+                { conflictMerge = Just (MergeReady ms
+                    { activeConflictIdx = Just nextIdx
+                    , mergeViewTab      = MergeTabResolve
+                    })
+                }
+            io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
+        _ -> pure ()
+
+-- | 'InsertConflictCustomTemplate' アクションを処理する: カスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける (M68 Phase 2)
+handleInsertConflictCustomTemplate :: Int -> ConflictChoice -> Effect () () ClientState ClientAction
+handleInsertConflictCustomTemplate idx templateChoice =
+    modify $ \ s -> case s.conflictMerge of
+        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+            case [ cb | MergeConflict cb <- ms.mergeOutcome.regions, cb.conflictIndex == idx ] of
+                (cb : _) ->
+                    let tplText :: Text
+                        tplText = resolveConflictBlock templateChoice cb
+                    in  s
+                            { conflictMerge = Just (MergeReady ms
+                                { choices           = Map.insert idx (ChooseCustom tplText) ms.choices
+                                , activeConflictIdx = Just idx
+                                })
+                            , lastError     = Nothing
+                            }
+                [] -> s
+        _ -> s
+
+-- | 'SaveMergedAsNewDocument' アクションを処理する: 解決済み 3-way マージ結果を別名の新規文書として保存する (M68 Phase 2)。
+-- 他文書または同一文書の追加編集が未保存のまま開かれている場合は確認モーダル ('NavSaveMergedAsNew') を挟んで消失を防ぐ。
+handleSaveMergedAsNewDocument :: ClientEnv -> Effect () () ClientState ClientAction
+handleSaveMergedAsNewDocument env = do
+    st <- get
+    case (currentAuthSession st, st.conflictMerge) of
+        (Just _, Just (MergeReady ms))
+            | st.networkStatus == NetworkOnline
+                && not ms.isSavingMerge
+                && not ms.isSavingAsNew
+                && not st.isCreatingDocument
+                && not st.isImportingDocument ->
+                case buildMergeSaveAsNewRequest
+                        env.messages.untitledDocument
+                        env.messages.diffUi.mergeSaveAsNewTitleSuffix
+                        env.messages.diffUi.mergeSaveAsNewNoteSuffix
+                        ms of
+                    Left (Left _) ->
+                        modify (\ s -> s { lastError = Just env.messages.errMergeUnresolved })
+                    Left (Right vErr) ->
+                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                    Right _ ->
+                        let isUnmodifiedSameConflictDraft :: Bool
+                            isUnmodifiedSameConflictDraft =
+                                fmap (.id) st.selectedDocument == Just ms.docId
+                                    && not st.hasPendingEditorBody
+                                    && case validateEditorDraft st.draft of
+                                        Right req ->
+                                            req.title == ms.localSave.title
+                                                && req.body == ms.localSave.body
+                                                && req.format == ms.localSave.format
+                                                && req.folder == ms.localSave.folder
+                                                && req.tags == ms.localSave.tags
+                                        Left _ -> False
+                        in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
+                                then modify (\ s -> s { pendingNavigation = Just NavSaveMergedAsNew })
+                                else executeSaveMergedAsNew env
+        _ -> pure ()
+
+-- | 'MergedSavedAsNew' アクションを処理する: 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答処理 (M68 Phase 2)
+handleMergedSavedAsNew ::
+       ClientEnv
+    -> Int
+    -> DocumentId
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleMergedSavedAsNew env seqNo origDocId eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        stBefore <- get
+        let shouldReloadList :: Bool
+            shouldReloadList = stBefore.pendingListReloadAfterCreate
+        case eDoc of
+            Right newDoc -> do
+                modify $ \ s ->
+                    let base :: ClientState
+                        base = (applyDocumentCreated env.messages (Right newDoc) s)
+                            { pendingListReloadAfterCreate = False
+                            }
+                    in  setAutoDismissNotice env.messages.diffUi.noticeMergeSavedAsNew base
+                            { conflictMerge            = Nothing
+                            , syncConflicts            = Map.delete origDocId base.syncConflicts
+                            , pendingSaves             = Map.delete origDocId base.pendingSaves
+                            , storedDrafts             = Map.delete origDocId base.storedDrafts
+                            , failedOfflineWriteDocIds = Set.delete origDocId base.failedOfflineWriteDocIds
+                            , pendingSaveRollbacks     = Map.delete origDocId base.pendingSaveRollbacks
+                            , conflictWriteRollbacks   = Map.delete origDocId base.conflictWriteRollbacks
+                            , filterState              = if shouldReloadList then defaultFilterState else base.filterState
+                            , lastError                = Nothing
+                            }
+                syncEditorFromCurrentState env False
+                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                cacheDocumentLocally env newDoc
+                syncBrowserUrl env HistoryPush (RouteDocument newDoc.id)
+                for_ (currentUserId stBefore) $ \ uid ->
+                    io_ $ do
+                        env.offlineStore.deleteSyncConflict uid origDocId
+                        env.offlineStore.deletePendingSave uid origDocId
+                        env.draftStorage.deleteStoredDraft uid origDocId
+                        env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
+                        env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing newDoc.id newDoc.revision)
+                when shouldReloadList (reloadDocumentsForCurrentFilter env)
+                reloadTagsAndFolders env
+                io_ (env.sendEditorCmd CmdFocus)
+            Left apiErr ->
+                modify $ \ s -> s
+                    { isCreatingDocument           = False
+                    , pendingListReloadAfterCreate = False
+                    , conflictMerge                = case s.conflictMerge of
+                        Just (MergeReady ms) | ms.docId == origDocId -> Just (MergeReady ms { isSavingAsNew = False })
+                        other                                        -> other
+                    , lastError                    = Just (formatApiClientError env.messages apiErr)
+                    }

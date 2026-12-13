@@ -44,8 +44,11 @@ module TamaTsuzura.Client.FileTransfer
     , buildConvertedExportSpecWithGfmBreaks
     , buildConvertedRichHtmlPayload
     , buildBulkExportFileName
+    , maxBackupRevisionsPerDoc
     , encodeBulkExportHeader
+    , encodeBulkExportHeaderWithOptions
     , encodeBulkExportDocJson
+    , encodeBulkExportDocWithRevisionsJson
     , encodeBulkExportFooter
     , buildBulkExportSpec
     , inferDocumentFormatFromFileName
@@ -68,6 +71,7 @@ module TamaTsuzura.Client.FileTransfer
 
 import           Data.Aeson                    (FromJSON(..), ToJSON(..), (.!=), (.:?), (.=))
 import qualified Data.Aeson                    as Aeson
+import qualified Data.Aeson.KeyMap             as KeyMap
 import           Data.Aeson.Types              (Parser)
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
@@ -111,6 +115,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentTitle
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Revision   (RevisionDetail(..))
 import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
     , MatchOutcome(..)
@@ -511,8 +516,12 @@ data FileTransferClient = FileTransferClient
       -- ^ 単一の設定定義 JSON ファイル (@.json@、上限 256 KiB) を選択・読み込む
     , beginBulkExport       :: !(UTCTime -> IO (Either Text Int))
       -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
+    , beginBulkExportWithOptions :: !(UTCTime -> Bool -> Bool -> IO (Either Text Int))
+      -- ^ オプション付き (ゴミ箱含む・リビジョン履歴含む) のストリーミング一括エクスポートを開始する (M68 Phase 2)
     , appendBulkExportDoc   :: !(Int -> Document -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートへ文書 1 件を JSON エンコードして逐次追記する
+    , appendBulkExportDocWithRevisions :: !(Int -> Document -> Maybe [RevisionDetail] -> IO (Either Text ()))
+      -- ^ 進行中の一括エクスポートへ文書 1 件と任意リビジョン履歴配列を JSON エンコードして逐次追記する (M68 Phase 2)
     , finishBulkExport      :: !(Int -> Int -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
     , abortBulkExport       :: !(Int -> IO ())
@@ -753,17 +762,66 @@ buildBulkExportFileName exportedAt =
         dateSuffix = Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d" exportedAt)
     in  "tamatsuzura-backup-" <> dateSuffix <> ".json"
 
+-- | 完全バックアップ時に 1 文書あたり出力するリビジョン履歴の上限件数。
+-- 共有ホスティング CGI 環境での過大なリクエスト連鎖と 32-bit Wasm メモリ圧迫を防ぐ。
+maxBackupRevisionsPerDoc :: Int
+maxBackupRevisionsPerDoc = 200
+
 -- | ストリーミング一括エクスポートの JSON ヘッダ部を生成する。
 encodeBulkExportHeader :: UTCTime -> Text
 encodeBulkExportHeader exportedAt =
+    encodeBulkExportHeaderWithOptions exportedAt False False
+
+-- | オプション付きストリーミング一括エクスポートの JSON ヘッダ部を生成する (M68 Phase 2)。
+-- 既定 (ゴミ箱・履歴とも無効) の場合は従来と完全同一のヘッダを生成し後方互換を保つ。
+encodeBulkExportHeaderWithOptions :: UTCTime -> Bool -> Bool -> Text
+encodeBulkExportHeaderWithOptions exportedAt includeTrashed includeRevisions =
     let tsJson :: Text
         tsJson = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode exportedAt))
-    in  "{\"version\":1,\"exported_at\":" <> tsJson <> ",\"documents\":["
+
+        optFields :: Text
+        optFields
+            | not includeTrashed && not includeRevisions = ""
+            | otherwise =
+                ",\"include_trashed\":"
+                    <> (if includeTrashed then "true" else "false")
+                    <> ",\"include_revisions\":"
+                    <> (if includeRevisions then "true" else "false")
+    in  "{\"version\":1,\"exported_at\":" <> tsJson <> optFields <> ",\"documents\":["
 
 -- | ストリーミング一括エクスポートの 1 文書分 JSON 断片を生成する。
 encodeBulkExportDocJson :: Document -> Text
 encodeBulkExportDocJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | 文書 1 件と任意リビジョン履歴配列を結合した JSON 断片を生成する (M68 Phase 2)。
+-- @Nothing@ 指定時は 'encodeBulkExportDocJson' と完全に一致する。
+encodeBulkExportDocWithRevisionsJson :: Document -> Maybe [RevisionDetail] -> Text
+encodeBulkExportDocWithRevisionsJson doc Nothing = encodeBulkExportDocJson doc
+encodeBulkExportDocWithRevisionsJson doc (Just revDetails) =
+    case Aeson.toJSON doc of
+        Aeson.Object obj ->
+            let revVals :: [Aeson.Value]
+                revVals = map encodeRevisionBackupEntry revDetails
+
+                mergedObj :: Aeson.Object
+                mergedObj = KeyMap.insert "revisions" (Aeson.toJSON revVals) obj
+            in  TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode (Aeson.Object mergedObj)))
+        other ->
+            TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode other))
+  where
+    encodeRevisionBackupEntry :: RevisionDetail -> Aeson.Value
+    encodeRevisionBackupEntry rev = Aeson.object
+        [ "revision"       .= rev.revision
+        , "title"          .= rev.title
+        , "format"         .= rev.format
+        , "body"           .= rev.body
+        , "note"           .= rev.note
+        , "snapshot_label" .= rev.snapshotLabel
+        , "added_lines"    .= rev.addedLines
+        , "removed_lines"  .= rev.removedLines
+        , "created_at"     .= rev.createdAt
+        ]
 
 -- | ストリーミング一括エクスポートの JSON フッタ部を生成する。
 encodeBulkExportFooter :: Int -> Text
@@ -1231,7 +1289,9 @@ browserFileTransferClient = FileTransferClient
     , abortZipImport        = abortZipImportBrowser
     , pickPrefsJsonFile     = pickPrefsJsonFileBrowser
     , beginBulkExport       = beginBulkExportBrowser
+    , beginBulkExportWithOptions = beginBulkExportWithOptionsBrowser
     , appendBulkExportDoc   = appendBulkExportDocBrowser
+    , appendBulkExportDocWithRevisions = appendBulkExportDocWithRevisionsBrowser
     , finishBulkExport      = finishBulkExportBrowser
     , abortBulkExport       = abortBulkExportBrowser
     , beginZipExport        = beginZipExportBrowser
@@ -1266,31 +1326,39 @@ decodeBulkBeginJson rawJson =
             | otherwise -> Left (fromMaybe "Failed to start bulk export" payload.errMsg)
 
 beginBulkExportBrowser :: UTCTime -> IO (Either Text Int)
+beginBulkExportBrowser exportedAt =
+    beginBulkExportWithOptionsBrowser exportedAt False False
+
+beginBulkExportWithOptionsBrowser :: UTCTime -> Bool -> Bool -> IO (Either Text Int)
 #ifdef WASM
-beginBulkExportBrowser exportedAt = do
+beginBulkExportWithOptionsBrowser exportedAt includeTrashed includeRevisions = do
     nameVal   <- toJSVal (buildBulkExportFileName exportedAt)
-    headerVal <- toJSVal (encodeBulkExportHeader exportedAt)
+    headerVal <- toJSVal (encodeBulkExportHeaderWithOptions exportedAt includeTrashed includeRevisions)
     rawVal    <- jsBeginBulkExport nameVal headerVal
     mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI beginBulkExport returned a non-string value"
         Just rawTxt -> decodeBulkBeginJson rawTxt
 #else
-beginBulkExportBrowser _exportedAt =
+beginBulkExportWithOptionsBrowser _exportedAt _includeTrashed _includeRevisions =
     pure (Left "Browser bulk export is only available in the WebAssembly runtime")
 #endif
 
 appendBulkExportDocBrowser :: Int -> Document -> IO (Either Text ())
+appendBulkExportDocBrowser handle doc =
+    appendBulkExportDocWithRevisionsBrowser handle doc Nothing
+
+appendBulkExportDocWithRevisionsBrowser :: Int -> Document -> Maybe [RevisionDetail] -> IO (Either Text ())
 #ifdef WASM
-appendBulkExportDocBrowser handle doc = do
-    docVal  <- toJSVal (encodeBulkExportDocJson doc)
+appendBulkExportDocWithRevisionsBrowser handle doc mRevs = do
+    docVal  <- toJSVal (encodeBulkExportDocWithRevisionsJson doc mRevs)
     rawVal  <- jsAppendBulkExportChunk handle docVal
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI appendBulkExportChunk returned a non-string value"
         Just rawTxt -> decodeExportResultJson rawTxt
 #else
-appendBulkExportDocBrowser _handle _doc =
+appendBulkExportDocWithRevisionsBrowser _handle _doc _mRevs =
     pure (Left "Browser bulk export is only available in the WebAssembly runtime")
 #endif
 

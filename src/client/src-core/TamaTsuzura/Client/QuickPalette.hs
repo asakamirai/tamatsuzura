@@ -177,6 +177,8 @@ data AppCommandId
       -- ^ ローカルファイルからインポート
     | AppCmdOpenBackupZipModal
       -- ^ バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを開く
+    | AppCmdOpenDraftCenter
+      -- ^ 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)
     | AppCmdPrintDocument
       -- ^ 現在の文書を印刷 (ブラウザ印刷ダイアログ起動)
     | AppCmdToggleSearch

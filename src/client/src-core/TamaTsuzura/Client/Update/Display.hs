@@ -38,6 +38,8 @@ module TamaTsuzura.Client.Update.Display
     , handleSetMarkdownGfmBreaks
     , handleSetVerticalParagraphIndent
     , handleSetReadingSpeedCpm
+    , handleSetIdleAutoSaveInterval
+    , handleIdleAutoSaveTimerFired
     , handleToggleZenMode
     , handleExitZenMode
     , handleFoldAllEditor
@@ -110,7 +112,9 @@ import           TamaTsuzura.Client.FileTransfer
     ( FileTransferClient(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( formatApiClientError
+    ( DiffUiMessages(..)
+    , UiMessages(..)
+    , formatApiClientError
     )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
@@ -125,6 +129,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , EditorLineHeight(..)
     , ExtQuickBarMode(..)
+    , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -135,6 +140,7 @@ import           TamaTsuzura.Client.OfflineSync
     , clampSplitRatioPercent
     , defaultSplitRatioPercent
     , extractSyncedDisplaySettings
+    , idleAutoSaveIntervalMs
     )
 import           TamaTsuzura.Client.PrefsTransfer
     ( buildShortcutsExportSpec
@@ -153,9 +159,14 @@ import           TamaTsuzura.Client.Shortcuts
     , sanitizeCustomShortcuts
     )
 import           TamaTsuzura.Common.Document
-    ( DocumentFormat(..)
+    ( Document(..)
+    , DocumentFormat(..)
     , DocumentId
     , isTrashed
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionNote
+    , mkRevisionNote
     )
 import           TamaTsuzura.Common.Preferences
     ( UserPreferencesPayload(..)
@@ -183,6 +194,7 @@ import           TamaTsuzura.Client.State
     , EditorViewMode(..)
     , EditorDraft(..)
     , MobilePane(..)
+    , BulkOrganizeState(..)
     , resetRevisionHistory
     , ExtensionCatalogEntry(..)
     , PendingShortcutConflict(..)
@@ -206,6 +218,8 @@ import           TamaTsuzura.Client.State.Helpers
     , canToggleZenMode
     , toggleZenModeState
     , hasBlockingModalOpen
+    , isCurrentDocumentDirty
+    , validateEditorDraft
     , syncWritingStatsCache
     )
 import           TamaTsuzura.Client.Update.Core
@@ -215,6 +229,7 @@ import           TamaTsuzura.Client.Update.Core
     , withAuthedApi
     , guardAuthResponse
     , closeVersionInfoState
+    , triggerSaveCurrentDocumentWithRevisionMeta
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -529,6 +544,66 @@ handleSetReadingSpeedCpm env rawSpeed = do
         clamped = sanitizeReadingSpeedCpm rawSpeed
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { readingSpeedCpm = clamped })
     modify syncWritingStatsCache
+
+-- | 'SetIdleAutoSaveInterval' アクションを処理する: オプトインのアイドル自動保存間隔を端末ローカルへ保存する (M68 Phase 2)。
+-- 間隔を有効化した時点で現在文書に未保存変更があれば、その時点からカウントダウンを開始する。
+handleSetIdleAutoSaveInterval :: ClientEnv -> IdleAutoSaveInterval -> Effect () () ClientState ClientAction
+handleSetIdleAutoSaveInterval env interval = do
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { idleAutoSaveInterval = interval })
+    stAfter <- get
+    let nextSeq :: Int
+        nextSeq = stAfter.idleAutoSaveSeq + 1
+    modify (\ s -> s { idleAutoSaveSeq = nextSeq })
+    case (idleAutoSaveIntervalMs interval, stAfter.selectedDocument) of
+        (Just delayVal, Just doc)
+            | isJust (currentUserProfile stAfter)
+                && not stAfter.isLoggingOut
+                && not (isTrashed doc)
+                && isCurrentDocumentDirty stAfter ->
+                io $ do
+                    env.delayMs delayVal
+                    pure (IdleAutoSaveTimerFired stAfter.authSessionSeq nextSeq doc.id)
+        _ -> pure ()
+
+-- | 'IdleAutoSaveTimerFired' アクションを処理する: オプトインのアイドル自動保存タイマー満了時に、
+-- 認証世代・タイマー世代・未保存変更・バリデーション・非ビジー状態をすべて確認したうえで自動保存を実行する (M68 Phase 2)。
+-- リビジョン履歴で手動保存と識別できるよう既定メモ（例: @アイドル自動保存@）を付与する。
+handleIdleAutoSaveTimerFired :: ClientEnv -> Int -> Int -> DocumentId -> Effect () () ClientState ClientAction
+handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
+    st <- get
+    let isBusy :: Bool
+        isBusy =
+            isJust st.savingDocument
+                || isJust st.mutatingDocumentId
+                || isJust st.restoringRevisionDoc
+                || isJust st.duplicatingDocId
+                || isJust st.syncingDocId
+                || st.isImportingDocument
+                || st.isCreatingDocument
+                || st.isBulkTrashMutating
+                || st.bulkOrganize.isMutating
+                || hasBlockingModalOpen st
+                || st.shortcutsModalOpen
+                || st.exportModalOpen
+                || st.commandPaletteOpen
+    when (st.authSessionSeq == authSeq
+            && st.idleAutoSaveSeq == idleSeq
+            && st.displaySettings.idleAutoSaveInterval /= IdleAutoSaveOff
+            && isJust (currentUserProfile st)
+            && not st.isLoggingOut
+            && not isBusy) $
+        case st.selectedDocument of
+            Just doc
+                | doc.id == docId
+                    && not (isTrashed doc)
+                    && isCurrentDocumentDirty st ->
+                    case validateEditorDraft st.draft of
+                        Right _ ->
+                            let autoNote :: Maybe RevisionNote
+                                autoNote = either (const Nothing) Just (mkRevisionNote env.messages.diffUi.idleAutoSaveRevisionNote)
+                            in  triggerSaveCurrentDocumentWithRevisionMeta env autoNote Nothing
+                        Left _ -> pure ()
+            _ -> pure ()
 
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: Effect () () ClientState ClientAction

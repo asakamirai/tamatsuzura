@@ -1205,6 +1205,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction RequestImportDocument
                     AppCmdOpenBackupZipModal ->
                         dispatch.runAction OpenBackupZipModal
+                    AppCmdOpenDraftCenter ->
+                        dispatch.runAction OpenDraftCenter
                     AppCmdPrintDocument ->
                         dispatch.runAction PrintCurrentDocument
                     AppCmdToggleSearch -> do

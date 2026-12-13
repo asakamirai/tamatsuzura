@@ -68,7 +68,7 @@ import qualified Data.Char                     as Char
 import           Data.Either                   (fromRight)
 import qualified Data.Foldable                 as Foldable
 import qualified Data.List.NonEmpty            as NE
-import           Data.Maybe                    (fromMaybe)
+import           Data.Maybe                    (fromMaybe, isJust)
 import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
@@ -169,10 +169,14 @@ data BackupDocumentEntry = BackupDocumentEntry
       -- ^ 検証済みタグ集合
     , isPinned  :: !Bool
       -- ^ ピン留め状態 (M51 以前のバックアップでは省略されるため既定 'False')
-    , createdAt :: !(Maybe UTCTime)
+    , createdAt     :: !(Maybe UTCTime)
       -- ^ 元の作成日時 (任意メタデータ)
-    , updatedAt :: !(Maybe UTCTime)
+    , updatedAt     :: !(Maybe UTCTime)
       -- ^ 元の更新日時 (任意メタデータ)
+    , deletedAt     :: !(Maybe UTCTime)
+      -- ^ 元のゴミ箱移動日時 (完全バックアップでゴミ箱文書を含む場合の診断用; M68 Phase 2)
+    , revisionCount :: !Int
+      -- ^ 完全バックアップに同梱されていたリビジョン履歴件数 (診断表示用; M68 Phase 2)
     } deriving (Eq)
 
 -- | バックアップ配列内の個別文書エントリで発生した検証エラー種別。
@@ -233,15 +237,19 @@ data BackupParseError
 
 -- | JSON バックアップファイルの解析・個別検証結果。
 data ParsedBackupBundle = ParsedBackupBundle
-    { version      :: !Int
+    { version            :: !Int
       -- ^ 解析されたスキーマバージョン
-    , exportedAt   :: !(Maybe UTCTime)
+    , exportedAt         :: !(Maybe UTCTime)
       -- ^ バックアップ出力日時 (任意)
-    , totalCount   :: !Int
+    , totalCount         :: !Int
       -- ^ @documents@ 配列内の総要素数
-    , validEntries :: ![BackupDocumentEntry]
+    , trashedCount       :: !Int
+      -- ^ 有効エントリのうち元バックアップ時点でゴミ箱に属していた件数 (M68 Phase 2)
+    , totalRevisionCount :: !Int
+      -- ^ 有効エントリに同梱されていたリビジョン履歴の合計件数 (M68 Phase 2)
+    , validEntries       :: ![BackupDocumentEntry]
       -- ^ ドメイン検証を通過した復元候補一覧 (元の出現順を維持)
-    , entryIssues  :: ![BackupEntryIssue]
+    , entryIssues        :: ![BackupEntryIssue]
       -- ^ 個別検証で除外されたエントリのエラー一覧 (元の出現順を維持)
     } deriving (Eq)
 
@@ -301,12 +309,23 @@ parseBackupBundleJson rawInput = do
                     else do
                         let (revValid, revIssues) =
                                 Foldable.foldl' stepEntry ([], []) (zip [1 :: Int ..] (Foldable.toList docArr))
+
+                            orderedValid :: [BackupDocumentEntry]
+                            orderedValid = reverse revValid
+
+                            trashedCnt :: Int
+                            trashedCnt = length (filter (isJust . (.deletedAt)) orderedValid)
+
+                            totalRevCnt :: Int
+                            totalRevCnt = Foldable.foldl' (\ acc e -> acc + e.revisionCount) 0 orderedValid
                         Right ParsedBackupBundle
-                            { version      = ver
-                            , exportedAt   = mExportedAt
-                            , totalCount   = totalDocs
-                            , validEntries = reverse revValid
-                            , entryIssues  = reverse revIssues
+                            { version            = ver
+                            , exportedAt         = mExportedAt
+                            , totalCount         = totalDocs
+                            , trashedCount       = trashedCnt
+                            , totalRevisionCount = totalRevCnt
+                            , validEntries       = orderedValid
+                            , entryIssues        = reverse revIssues
                             }
   where
     parseVersionField :: Aeson.Object -> Either BackupParseError Int
@@ -366,16 +385,26 @@ parseBackupDocumentEntry idx (Aeson.Object obj) = do
 
         mUpdatedAt :: Maybe UTCTime
         mUpdatedAt = extractOptionalUtcField "updated_at" obj
+
+        mDeletedAt :: Maybe UTCTime
+        mDeletedAt = extractOptionalUtcField "deleted_at" obj
+
+        revCount :: Int
+        revCount = case KeyMap.lookup "revisions" obj of
+            Just (Aeson.Array arr) -> length arr
+            _                      -> 0
     Right BackupDocumentEntry
-        { sourceId  = mSourceId
-        , title     = validTitle
-        , body      = validBody
-        , format    = validFormat
-        , folder    = validFolder
-        , tags      = validTags
-        , isPinned  = validPinned
-        , createdAt = mCreatedAt
-        , updatedAt = mUpdatedAt
+        { sourceId      = mSourceId
+        , title         = validTitle
+        , body          = validBody
+        , format        = validFormat
+        , folder        = validFolder
+        , tags          = validTags
+        , isPinned      = validPinned
+        , createdAt     = mCreatedAt
+        , updatedAt     = mUpdatedAt
+        , deletedAt     = mDeletedAt
+        , revisionCount = revCount
         }
   where
     hintTitle :: Maybe Text

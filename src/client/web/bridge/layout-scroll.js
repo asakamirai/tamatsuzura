@@ -490,6 +490,11 @@ function normalizeDisplaySettings(raw) {
     htmlWritingDirection: rawExport && rawExport.htmlWritingDirection === "vertical" ? "vertical" : "horizontal",
     stripMarkdown: Boolean(rawExport && rawExport.stripMarkdown === true),
   };
+  const validIdleAutoSave = new Set(["off", "30s", "60s", "120s"]);
+  const idleAutoSaveInterval =
+    raw && validIdleAutoSave.has(raw.idleAutoSaveInterval)
+      ? raw.idleAutoSaveInterval
+      : "off";
   return {
     theme,
     fontSize,
@@ -514,6 +519,7 @@ function normalizeDisplaySettings(raw) {
     verticalParagraphIndent,
     readingSpeedCpm,
     lastExportOptions,
+    idleAutoSaveInterval,
   };
 }
 
@@ -1105,6 +1111,7 @@ function scrubSyncedDisplaySettingsToGuest() {
     verticalParagraphIndent: current.verticalParagraphIndent,
     readingSpeedCpm: current.readingSpeedCpm,
     lastExportOptions: current.lastExportOptions,
+    idleAutoSaveInterval: current.idleAutoSaveInterval,
   });
   applyDisplaySettingsToDom(scrubbed);
   try {

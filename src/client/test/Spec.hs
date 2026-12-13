@@ -140,7 +140,10 @@ import           TamaTsuzura.Client.App
     , EditorViewMode(..)
     , FilterState(..)
     , FolderSuggestionItem(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
+    , MergeViewTab(..)
     , MetadataChoice(..)
     , MetadataField(..)
     , MobilePane(..)
@@ -202,7 +205,12 @@ import           TamaTsuzura.Client.App
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , buildForkDocumentRequest
+    , buildMergePreviewDiff
+    , buildMergeSaveAsNewRequest
+    , buildMergedPreviewText
+    , collectDraftCenterStoredDrafts
     , computeRevisionDraftDiff
+    , countDraftCenterItems
     , validateRevisionMetaInputs
     , canUseSideBySideDiff
     , computeBrowserTitle
@@ -412,8 +420,10 @@ import           TamaTsuzura.Client.FileTransfer
     , defaultExportConversionOptions
     , deriveTitleFromFileName
     , encodeBulkExportDocJson
+    , encodeBulkExportDocWithRevisionsJson
     , encodeBulkExportFooter
     , encodeBulkExportHeader
+    , encodeBulkExportHeaderWithOptions
     , exportMimeType
     , filePickToBackupOrZipPick
     , inferDocumentFormatFromFileName
@@ -479,6 +489,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , EditorLineHeight(..)
     , ExtQuickBarMode(..)
+    , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -503,6 +514,9 @@ import           TamaTsuzura.Client.OfflineSync
     , clampSplitRatioPercent
     , collectCachedTagCountsByStatus
     , computeSyncStatus
+    , decodeIdleAutoSaveInterval
+    , encodeIdleAutoSaveInterval
+    , idleAutoSaveIntervalMs
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
     , decodeCachedDocumentMaybeJson
@@ -8896,8 +8910,14 @@ spec = do
                     , choices               = Map.empty
                     , metadataChoices       = Map.empty
                     , isSavingMerge         = False
+                    , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 sMerge :: ClientState
                 sMerge = authState0 { conflictMerge = Just (MergeReady ms) }
@@ -12602,6 +12622,9 @@ spec = do
                 env = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
                         { appendBulkExportDoc = \ _ d -> do
+                            modifyIORef' appendedRef (<> [d.id])
+                            pure (Right ())
+                        , appendBulkExportDocWithRevisions = \ _ d _ -> do
                             modifyIORef' appendedRef (<> [d.id])
                             pure (Right ())
                         , finishBulkExport = \ _ _ -> do
@@ -17761,8 +17784,14 @@ spec = do
                     , choices               = Map.empty
                     , metadataChoices       = pinAutoChoices
                     , isSavingMerge         = False
+                    , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Nothing
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 (_, _, _, _, resolvedPinOurs) = resolveMergeMetadata mergeSess
                 (_, _, _, _, resolvedPinTheirs) = resolveMergeMetadata (mergeSess { metadataChoices = Map.insert MetaFieldPinned MetaChooseTheirs pinAutoChoices })
@@ -19084,8 +19113,14 @@ spec = do
                     , choices               = Map.empty
                     , metadataChoices       = Map.empty
                     , isSavingMerge         = False
+                    , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 stMerge :: ClientState
                 stMerge = baseAuth
@@ -19312,8 +19347,14 @@ spec = do
                     , choices               = Map.empty
                     , metadataChoices       = Map.empty
                     , isSavingMerge         = False
+                    , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 fallbackMergeHtml :: Text
                 fallbackMergeHtml = renderHtml (baseAuth { selectedDocument = Just doc1, conflictMerge = Just (MergeReady fallbackSess) })
@@ -26689,6 +26730,620 @@ spec = do
             any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) saveForkReqs `shouldBe` True
 
+    describe "M68 Phase 2: Draft Center, Enhanced 3-way Merge, Opt-in Idle Auto-Save & Full JSON Backup Options" $ do
+        it "manages Draft Center items across folders (open, discard single, 2-step discard all preserving orphans, sync, modal exclusivity)" $ do
+            authBase <- mkAuthenticatedState
+            ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId authBase)
+            docA <- mkSampleDocument "doc-dc-a" "フォルダAの文書"
+            docB <- mkSampleDocument "doc-dc-b" "フォルダBの文書"
+            docOrphanId <- expectRight (mkDocumentId "doc-dc-orphan")
+            docPendingId <- expectRight (mkDocumentId "doc-dc-pending")
+            pendingTitle <- expectRight (mkDocumentTitle "未同期文書")
+            let sdB :: StoredDraft
+                sdB = StoredDraft
+                    { docId         = docB.id
+                    , ownerId       = Just ownerUid
+                    , titleInput    = "フォルダBの未保存下書き"
+                    , body          = DocumentBody "書きかけB"
+                    , format        = FormatMarkdown
+                    , folderInput   = "別フォルダ/下層"
+                    , tagsInput     = "推敲"
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                sdOrphan :: StoredDraft
+                sdOrphan = StoredDraft
+                    { docId         = docOrphanId
+                    , ownerId       = Just ownerUid
+                    , titleInput    = "孤立下書き"
+                    , body          = DocumentBody "削除済み本文"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleUtcTime
+                    }
+                psPending :: PendingSyncSave
+                psPending = PendingSyncSave
+                    { docId         = docPendingId
+                    , ownerId       = ownerUid
+                    , title         = pendingTitle
+                    , body          = DocumentBody "オフライン保存"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                stSeed :: ClientState
+                stSeed = authBase
+                    { selectedDocument = Just docA
+                    , draft            = withDraftBody (DocumentBody "現在編集中の未保存本文") (draftFromDocument docA)
+                    , draftBodyDirty   = True
+                    , storedDrafts     = Map.fromList [(docB.id, sdB), (docOrphanId, sdOrphan)]
+                    , orphanedDrafts   = Map.singleton docOrphanId sdOrphan
+                    , pendingSaves     = Map.singleton docPendingId psPending
+                    }
+            map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts stSeed) `shouldBe` [docB.id, docA.id]
+            countDraftCenterItems stSeed `shouldBe` 4
+
+            (env, _, _, _, deletedIdsRef, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            (stOpen, _) <- runActionQueue env [OpenDraftCenter] stSeed
+            stOpen.draftCenterOpen `shouldBe` True
+            let dcHtml :: Text
+                dcHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
+            dcHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.draftCenterTitle
+            dcHtml `shouldSatisfy` Txt.isInfixOf "フォルダBの未保存下書き"
+            dcHtml `shouldSatisfy` Txt.isInfixOf "未同期文書"
+            dcHtml `shouldSatisfy` Txt.isInfixOf "tt-draft-center-count-badge"
+
+            (stBlocked, _) <- runActionQueue env [OpenBackupZipModal] stOpen
+            stBlocked.backupZip.backupModalOpen `shouldBe` False
+
+            (stNavGuarded, _) <- runActionQueue env [DraftCenterOpenDocument docB.id] stOpen
+            stNavGuarded.draftCenterOpen `shouldBe` False
+            stNavGuarded.pendingNavigation `shouldBe` Just (NavOpenDocument docB.id)
+
+            (stDiscardB, _) <- runActionQueue env [DraftCenterDiscardDraft docB.id] stOpen
+            Map.member docB.id stDiscardB.storedDrafts `shouldBe` False
+            Map.member docOrphanId stDiscardB.orphanedDrafts `shouldBe` True
+            deletedAfterB <- readIORef deletedIdsRef
+            deletedAfterB `shouldBe` [docB.id]
+
+            writeIORef deletedIdsRef []
+            (stConfirmStep, _) <- runActionQueue env [DraftCenterRequestDiscardAllDrafts] stOpen
+            stConfirmStep.confirmDiscardAllDrafts `shouldBe` True
+            (stCancelStep, _) <- runActionQueue env [DraftCenterCancelDiscardAllDrafts] stConfirmStep
+            stCancelStep.confirmDiscardAllDrafts `shouldBe` False
+
+            (stDiscardedAll, _) <- runActionQueue env [DraftCenterRequestDiscardAllDrafts, DraftCenterConfirmDiscardAllDrafts] stOpen
+            stDiscardedAll.confirmDiscardAllDrafts `shouldBe` False
+            isCurrentDocumentDirty stDiscardedAll `shouldBe` False
+            stDiscardedAll.draft.body `shouldBe` docA.body
+            collectDraftCenterStoredDrafts stDiscardedAll `shouldBe` []
+            Map.member docOrphanId stDiscardedAll.orphanedDrafts `shouldBe` True
+            deletedAll <- readIORef deletedIdsRef
+            Set.fromList deletedAll `shouldBe` Set.fromList [docA.id, docB.id]
+
+        it "enhances 3-way merge with Base comparison, full diff preview, conflict stepping, custom template paste, and save-as-new" $ do
+            authBase <- mkAuthenticatedState
+            ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId authBase)
+            rev1 <- expectRight (mkRevisionNumber 1)
+            rev2 <- expectRight (mkRevisionNumber 2)
+            docBase <- mkSampleDocument "doc-m68-merge" "合流テスト"
+            let docSrv :: Document
+                docSrv = withDocRevision rev2 (withDocBody (DocumentBody "共通1\nサーバ変更A\n共通2\nサーバ変更B\n") docBase)
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = ownerUid
+                    , title         = docBase.title
+                    , body          = DocumentBody "共通1\nローカル変更A\n共通2\nローカル変更B\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = rev1
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                outcome :: MergeOutcome
+                outcome = mergeThreeWay
+                    "共通1\n元のA\n共通2\n元のB\n"
+                    (toText localPs.body)
+                    (toText docSrv.body)
+                ms0 :: MergeSession
+                ms0 = MergeSession
+                    { docId                 = docBase.id
+                    , baseRevision          = rev1
+                    , baseTitle             = docBase.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = docSrv
+                    , localSave             = localPs
+                    , baseBody              = DocumentBody "共通1\n元のA\n共通2\n元のB\n"
+                    , mergeOutcome          = outcome
+                    , choices               = Map.empty
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
+                    }
+            outcome.conflictCount `shouldBe` 2
+
+            let (previewUnresTxt, unresCnt) = buildMergedPreviewText "ローカル" "サーバ" ms0
+            unresCnt `shouldBe` 2
+            previewUnresTxt `shouldSatisfy` Txt.isInfixOf "<<<<<<< ローカル"
+
+            savedAsNewDoc <- mkSampleDocument "doc-m68-merge-new" "合流テスト (マージ保存)"
+            (env, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                    then pure (Right (mkHttpResponse 201 (encodeStrict savedAsNewDoc)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            let stMerge0 :: ClientState
+                stMerge0 = authBase
+                    { syncConflicts = Map.singleton docBase.id (SyncConflict docBase.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
+                    , conflictMerge = Just (MergeReady ms0)
+                    }
+
+            (stStep1, _) <- runActionQueue env [JumpToMergeConflictStep 1] stMerge0
+            case stStep1.conflictMerge of
+                Just (MergeReady ms1) -> ms1.activeConflictIdx `shouldBe` Just 1
+                _                     -> expectationFailure "expected MergeReady"
+            (stStepWrap, _) <- runActionQueue env [JumpToMergeConflictStep 1] stStep1
+            case stStepWrap.conflictMerge of
+                Just (MergeReady msW) -> msW.activeConflictIdx `shouldBe` Just 0
+                _                     -> expectationFailure "expected MergeReady"
+
+            (stBaseCmp, _) <- runActionQueue env
+                [ SetMergeCompareBaseline MergeCompareFromBase
+                , InsertConflictCustomTemplate 0 ChooseBothOursFirst
+                , SelectMergeChoice 1 ChooseTheirs
+                ]
+                stStepWrap
+            let baseCmpHtml :: Text
+                baseCmpHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBaseCmp (viewClient jaMessages stBaseCmp)))
+            baseCmpHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.mergeCompareBaseToOursLabel
+            baseCmpHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.mergeCustomInsertBase
+            baseCmpHtml `shouldSatisfy` Txt.isInfixOf "data-merge-shortcut=\"next\""
+
+            (stPrevSrv, _) <- runActionQueue env [SetMergeViewTab MergeTabPreview, ExpandMergePreviewDiff True] stBaseCmp
+            case stPrevSrv.conflictMerge of
+                Just (MergeReady msP) -> do
+                    msP.mergeViewTab `shouldBe` MergeTabPreview
+                    msP.previewDiffLineLimit `shouldBe` maxBound
+                    let (_, addSrv, _, unresP) = buildMergePreviewDiff "ローカル" "サーバ" msP
+                    unresP `shouldBe` 0
+                    addSrv `shouldSatisfy` (> 0)
+                _ -> expectationFailure "expected MergeReady preview"
+            (stPrevBase, _) <- runActionQueue env [SetMergePreviewBaseline MergePreviewVsBase] stPrevSrv
+            let prevHtml :: Text
+                prevHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPrevBase (viewClient jaMessages stPrevBase)))
+            prevHtml `shouldSatisfy` Txt.isInfixOf "tt-merge-preview-pane"
+            prevHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-view"
+
+            case stPrevBase.conflictMerge of
+                Just (MergeReady msFinal) -> do
+                    createReq <- expectRight (buildMergeSaveAsNewRequest "無題" jaMessages.diffUi.mergeSaveAsNewTitleSuffix jaMessages.diffUi.mergeSaveAsNewNoteSuffix msFinal)
+                    toText createReq.title `shouldBe` "合流テスト (マージ保存)"
+                    fmap toText createReq.revisionNote `shouldBe` Just "r2 との 3-way マージ結果を別文書として保存"
+                _ -> expectationFailure "expected MergeReady final"
+
+            writeIORef reqRef []
+            (stSavedNew, _) <- runActionQueue env [SaveMergedAsNewDocument] stPrevBase
+            stSavedNew.conflictMerge `shouldBe` Nothing
+            Map.member docBase.id stSavedNew.syncConflicts `shouldBe` False
+            fmap (.id) stSavedNew.selectedDocument `shouldBe` Just savedAsNewDoc.id
+            statusNoticeMessage stSavedNew `shouldBe` Just jaMessages.diffUi.noticeMergeSavedAsNew
+            postReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) postReqs `shouldBe` True
+
+        it "enforces opt-in IdleAutoSaveInterval defaults, JSON roundtrip, sequence guards, and revision note tagging" $ do
+            defaultDisplaySettings.idleAutoSaveInterval `shouldBe` IdleAutoSaveOff
+            idleAutoSaveIntervalMs IdleAutoSaveOff `shouldBe` Nothing
+            idleAutoSaveIntervalMs IdleAutoSave30s `shouldBe` Just 30000
+            idleAutoSaveIntervalMs IdleAutoSave60s `shouldBe` Just 60000
+            idleAutoSaveIntervalMs IdleAutoSave120s `shouldBe` Just 120000
+            decodeIdleAutoSaveInterval (encodeIdleAutoSaveInterval IdleAutoSave60s) `shouldBe` IdleAutoSave60s
+            decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
+            let ds30 :: DisplaySettings
+                ds30 = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson ds30) `shouldBe` ds30
+            (applySyncedDisplaySettings (extractSyncedDisplaySettings defaultDisplaySettings) ds30).idleAutoSaveInterval `shouldBe` IdleAutoSave30s
+
+            authBase <- mkAuthenticatedState
+            doc0 <- mkSampleDocument "doc-m68-idle" "自動保存テスト"
+            let savedDoc :: Document
+                savedDoc = withDocRevision (nextRevisionNumber doc0.revision) (withDocBody (DocumentBody "自動保存本文") doc0)
+            putBodiesRef <- newIORef ([] :: [ByteString])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-idle" req.url
+                    then do
+                        forM_ req.body (\ b -> modifyIORef' putBodiesRef (<> [b]))
+                        pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            let stDirty :: ClientState
+                stDirty = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftBody (DocumentBody "自動保存本文") (draftFromDocument doc0)
+                    , draftBodyDirty   = True
+                    }
+
+            (stStillDirty, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stDirty.authSessionSeq stDirty.idleAutoSaveSeq doc0.id] stDirty
+            isCurrentDocumentDirty stStillDirty `shouldBe` True
+            readIORef putBodiesRef `shouldReturn` []
+
+            let stEnabledModal :: ClientState
+                stEnabledModal = stDirty
+                    { displaySettings = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    , idleAutoSaveSeq = 5
+                    , draftCenterOpen = True
+                    }
+            (_, _) <- runActionQueue baseEnv
+                [ IdleAutoSaveTimerFired stEnabledModal.authSessionSeq 4 doc0.id
+                , IdleAutoSaveTimerFired stEnabledModal.authSessionSeq 5 doc0.id
+                ]
+                stEnabledModal
+            readIORef putBodiesRef `shouldReturn` []
+
+            let stEnabledReady :: ClientState
+                stEnabledReady = stEnabledModal { draftCenterOpen = False }
+            (stAutoSaved, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stEnabledReady.authSessionSeq 5 doc0.id] stEnabledReady
+            isCurrentDocumentDirty stAutoSaved `shouldBe` False
+            bodies <- readIORef putBodiesRef
+            length bodies `shouldBe` 1
+            case bodies of
+                (rawB : _) -> TxtEnc.decodeUtf8Lenient rawB `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.idleAutoSaveRevisionNote
+                []         -> expectationFailure "expected PUT body"
+
+        it "supports full JSON backup options (include trashed & include revisions) and parses metadata counts backward-compatibly" $ do
+            encodeBulkExportHeaderWithOptions sampleUtcTime False False `shouldBe` encodeBulkExportHeader sampleUtcTime
+            let hdrFull :: Text
+                hdrFull = encodeBulkExportHeaderWithOptions sampleUtcTime True True
+            hdrFull `shouldSatisfy` Txt.isInfixOf "\"include_trashed\":true"
+            hdrFull `shouldSatisfy` Txt.isInfixOf "\"include_revisions\":true"
+
+            docActive <- mkSampleDocument "doc-bk-active" "通常文書"
+            docTrashed0 <- mkSampleDocument "doc-bk-trashed" "ゴミ箱文書"
+            let docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docTrashed0
+            revId1 <- expectRight (mkRevisionId "rev-bk-1")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let revDet1 :: RevisionDetail
+                revDet1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = docActive.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = docActive.title
+                    , body             = docActive.body
+                    , format           = FormatMarkdown
+                    , diff             = emptyUnifiedDiff
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 2
+                    , removedLines     = 0
+                    }
+                revSum1 :: RevisionSummary
+                revSum1 = RevisionSummary revId1 docActive.id initialRevisionNumber Nothing docActive.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 2 0
+
+            let fullJson :: Text
+                fullJson =
+                    hdrFull
+                        <> encodeBulkExportDocWithRevisionsJson docActive (Just [revDet1])
+                        <> ","
+                        <> encodeBulkExportDocWithRevisionsJson docTrashed (Just [])
+                        <> encodeBulkExportFooter 2
+            parsedFull <- expectRight (parseBackupBundleJson fullJson)
+            parsedFull.totalCount `shouldBe` 2
+            parsedFull.trashedCount `shouldBe` 1
+            parsedFull.totalRevisionCount `shouldBe` 1
+
+            (env, reqRef, _, _, _, exportsRef) <- mkFullMockClientEnv
+                (\ req ->
+                    if req.method == MethodGet && Txt.isInfixOf "/api/documents?" req.url
+                        then do
+                            let docs = if Txt.isInfixOf "status=all" req.url
+                                    then [toDocumentSummary docActive, toDocumentSummary docTrashed]
+                                    else [toDocumentSummary docActive]
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docs (length docs) Map.empty))))
+                    else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-active" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docActive)))
+                    else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-trashed" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docTrashed)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions/1" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict revDet1)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [revSum1] 1))))
+                    else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-trashed/revisions" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            authBase <- mkAuthenticatedState
+            (stDone, _) <- runActionQueue env
+                [ ToggleBackupIncludeTrashed
+                , ToggleBackupIncludeRevisions
+                , RequestBulkExport
+                ]
+                authBase
+            stDone.isBulkExporting `shouldBe` False
+            reqs <- readIORef reqRef
+            any (\ r -> Txt.isInfixOf "status=all" r.url) reqs `shouldBe` True
+            any (\ r -> Txt.isInfixOf "/doc-bk-active/revisions/1" r.url) reqs `shouldBe` True
+            specs <- readIORef exportsRef
+            case specs of
+                [outSpec] -> do
+                    parsedOut <- expectRight (parseBackupBundleJson outSpec.content)
+                    parsedOut.totalCount `shouldBe` 2
+                    parsedOut.trashedCount `shouldBe` 1
+                    parsedOut.totalRevisionCount `shouldBe` 1
+                _ -> expectationFailure "expected single exported full backup JSON spec"
+
+        it "guards SaveMergedAsNewDocument against unsaved/pending edits, handles busy & HTTP errors, covers Draft Center offline/conflict/orphan actions, PendingBodySynced/offline idle auto-save, and offline/error full backup" $ do
+            authBase <- mkAuthenticatedState
+            ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId authBase)
+            rev1 <- expectRight (mkRevisionNumber 1)
+            rev2 <- expectRight (mkRevisionNumber 2)
+            docConflict <- mkSampleDocument "doc-m68-edge-conf" "競合文書"
+            docDirtyOther <- mkSampleDocument "doc-m68-edge-other" "編集中別文書"
+            savedNewDoc <- mkSampleDocument "doc-m68-edge-new" "競合文書 (マージ保存)"
+            let docSrv :: Document
+                docSrv = withDocRevision rev2 (withDocBody (DocumentBody "共通\nサーバ行\n") docConflict)
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave
+                    { docId         = docConflict.id
+                    , ownerId       = ownerUid
+                    , title         = docConflict.title
+                    , body          = DocumentBody "共通\nローカル行\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = rev1
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                outcome :: MergeOutcome
+                outcome = mergeThreeWay "共通\n元行\n" (toText localPs.body) (toText docSrv.body)
+                msResolved :: MergeSession
+                msResolved = MergeSession
+                    { docId                 = docConflict.id
+                    , baseRevision          = rev1
+                    , baseTitle             = docConflict.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = docSrv
+                    , localSave             = localPs
+                    , baseBody              = DocumentBody "共通\n元行\n"
+                    , mergeOutcome          = outcome
+                    , choices               = Map.singleton 0 ChooseOurs
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
+                    }
+
+            -- 1. SaveMergedAsNewDocument flushes pending CodeMirror body and prompts NavSaveMergedAsNew when another document is dirty
+            revIdConf1 <- expectRight (mkRevisionId "rev-m68-edge-conf-1")
+            hashConf1 <- expectRight (mkContentHash (Txt.replicate 64 "e"))
+            let baseRevDet :: RevisionDetail
+                baseRevDet = RevisionDetail
+                    { id               = revIdConf1
+                    , documentId       = docConflict.id
+                    , revision         = rev1
+                    , parentRevisionId = Nothing
+                    , title            = docConflict.title
+                    , body             = DocumentBody "共通\n元行\n"
+                    , format           = FormatMarkdown
+                    , diff             = emptyUnifiedDiff
+                    , contentHash      = hashConf1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 2
+                    , removedLines     = 0
+                    }
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                    then pure (Right (mkHttpResponse 201 (encodeStrict savedNewDoc)))
+                else if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-edge-other" req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict (withDocRevision rev2 (withDocBody (DocumentBody "未保存の本文") docDirtyOther)))))
+                else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-m68-edge-conf/revisions/1" req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict baseRevDet)))
+                else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-m68-edge-conf" req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docSrv)))
+                else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            let pendingFlushEnv :: ClientEnv
+                pendingFlushEnv = baseEnv
+                    { consumePendingBody = pure $ Just PendingEditorBody
+                        { body        = "未保存の本文"
+                        , stats       = computeTextStats "未保存の本文"
+                        , docId       = Just (toText docDirtyOther.id)
+                        , syncVersion = Just 0
+                        }
+                    }
+                stDirtyOther :: ClientState
+                stDirtyOther = authBase
+                    { selectedDocument     = Just docDirtyOther
+                    , draft                = draftFromDocument docDirtyOther
+                    , hasPendingEditorBody = True
+                    , syncConflicts        = Map.singleton docConflict.id (SyncConflict docConflict.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
+                    , conflictMerge        = Just (MergeReady msResolved)
+                    }
+            (stGuarded, _) <- runActionQueue pendingFlushEnv [SaveMergedAsNewDocument] stDirtyOther
+            stGuarded.pendingNavigation `shouldBe` Just NavSaveMergedAsNew
+            stGuarded.hasPendingEditorBody `shouldBe` False
+            isCurrentDocumentDirty stGuarded `shouldBe` True
+            guardedReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPost) guardedReqs `shouldBe` False
+            -- ConfirmSaveAndNavigate saves docDirtyOther first then executes NavSaveMergedAsNew
+            (stSavedBoth, _) <- runActionQueue baseEnv [ConfirmSaveAndNavigate] stGuarded
+            fmap (.id) stSavedBoth.selectedDocument `shouldBe` Just savedNewDoc.id
+            stSavedBoth.conflictMerge `shouldBe` Nothing
+            reqsBoth <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-edge-other" r.url) reqsBoth `shouldBe` True
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) reqsBoth `shouldBe` True
+
+            -- ConfirmDiscardNavigation reverts dirty doc and executes NavSaveMergedAsNew
+            writeIORef reqRef []
+            (stDiscardedNav, _) <- runActionQueue baseEnv [ConfirmDiscardNavigation] stGuarded
+            fmap (.id) stDiscardedNav.selectedDocument `shouldBe` Just savedNewDoc.id
+            stDiscardedNav.conflictMerge `shouldBe` Nothing
+
+            -- Unresolved conflict error, isSavingAsNew busy guard, and HTTP 500 error recovery
+            let stUnresolved :: ClientState
+                stUnresolved = authBase { conflictMerge = Just (MergeReady (msResolved { choices = Map.empty })) }
+            (stUnresErr, _) <- runActionQueue baseEnv [SaveMergedAsNewDocument] stUnresolved
+            stUnresErr.lastError `shouldBe` Just jaMessages.errMergeUnresolved
+            let stBusyNew :: ClientState
+                stBusyNew = authBase { conflictMerge = Just (MergeReady (msResolved { isSavingAsNew = True })) }
+            (stStillBusy, _) <- runActionQueue baseEnv [CloseConflictMerge, SelectMergeChoice 0 ChooseTheirs] stBusyNew
+            stStillBusy.conflictMerge `shouldBe` stBusyNew.conflictMerge
+            (stHttpErr, _) <- runActionQueue baseEnv [MergedSavedAsNew authBase.authSessionSeq docConflict.id (Left (ClientHttpError 500 "server error"))] stBusyNew
+            case stHttpErr.conflictMerge of
+                Just (MergeReady msAfterErr) -> msAfterErr.isSavingAsNew `shouldBe` False
+                _                            -> expectationFailure "expected MergeReady with isSavingAsNew=False"
+            stHttpErr.lastError `shouldSatisfy` isJust
+
+            -- 2. Draft Center remaining actions (OpenMerge, RecoverConflictAsNew, DiscardConflict, DiscardOrphan, offline mode)
+            docOrphanId <- expectRight (mkDocumentId "doc-dc-orphan-edge")
+            let sdOrphan :: StoredDraft
+                sdOrphan = StoredDraft docOrphanId (Just ownerUid) "孤立" (DocumentBody "孤立本文") FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+                scConflict :: SyncConflict
+                scConflict = SyncConflict docConflict.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch
+                stDc :: ClientState
+                stDc = authBase
+                    { draftCenterOpen = True
+                    , orphanedDrafts  = Map.singleton docOrphanId sdOrphan
+                    , syncConflicts   = Map.singleton docConflict.id scConflict
+                    }
+            (stDcDiscOrph, _) <- runActionQueue baseEnv [DraftCenterDiscardOrphan docOrphanId] stDc
+            Map.null stDcDiscOrph.orphanedDrafts `shouldBe` True
+            stDcDiscOrph.draftCenterOpen `shouldBe` True
+            (stDcDiscConf, _) <- runActionQueue baseEnv [DraftCenterDiscardConflict docConflict.id] stDc
+            Map.null stDcDiscConf.syncConflicts `shouldBe` True
+            (stDcMerge, _) <- runActionQueue baseEnv [DraftCenterOpenMerge docConflict.id] stDc
+            stDcMerge.draftCenterOpen `shouldBe` False
+            stDcMerge.conflictMerge `shouldSatisfy` isJust
+            let stDcOffline :: ClientState
+                stDcOffline = stDc { networkStatus = NetworkOffline }
+                dcOffHtml :: Text
+                dcOffHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDcOffline (viewClient jaMessages stDcOffline)))
+            dcOffHtml `shouldSatisfy` Txt.isInfixOf "tt-draft-center-modal"
+
+            -- 3. Idle Auto-Save: validation failure stays silent, offline queues pendingSave with revisionNote
+            let stInvalidTitle :: ClientState
+                stInvalidTitle = authBase
+                    { selectedDocument = Just docDirtyOther
+                    , draft            = withDraftTitle (Txt.replicate 300 "長") (draftFromDocument docDirtyOther)
+                    , draftMetaDirty   = True
+                    , displaySettings  = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    , idleAutoSaveSeq  = 7
+                    }
+            (stStillInvalid, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stInvalidTitle.authSessionSeq 7 docDirtyOther.id] stInvalidTitle
+            stStillInvalid.lastError `shouldBe` Nothing
+            isCurrentDocumentDirty stStillInvalid `shouldBe` True
+
+            let stOfflineDirty :: ClientState
+                stOfflineDirty = authBase
+                    { networkStatus    = NetworkOffline
+                    , selectedDocument = Just docDirtyOther
+                    , draft            = withDraftBody (DocumentBody "オフライン自動保存") (draftFromDocument docDirtyOther)
+                    , draftBodyDirty   = True
+                    , displaySettings  = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    , idleAutoSaveSeq  = 8
+                    }
+            (stOffQueued, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stOfflineDirty.authSessionSeq 8 docDirtyOther.id] stOfflineDirty
+            case Map.lookup docDirtyOther.id stOffQueued.pendingSaves of
+                Just ps -> fmap toText ps.revisionNote `shouldBe` Just jaMessages.diffUi.idleAutoSaveRevisionNote
+                Nothing -> expectationFailure "expected offline idle auto-save to enqueue PendingSyncSave"
+
+            -- 4. Offline full JSON backup forces includeRevisions=False, includes trashed cached docs, and revision fetch error aborts handle
+            docTrashed0 <- mkSampleDocument "doc-bk-off-trash" "オフラインゴミ箱文書"
+            let docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docTrashed0
+            abortedHandlesRef <- newIORef ([] :: [Int])
+            (envOffBk0, _, _, _, _, exportsOffRef) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let envOffBk :: ClientEnv
+                envOffBk = envOffBk0
+                    { offlineStore = envOffBk0.offlineStore
+                        { listCachedDocumentSummaries = \ _ -> pure (Right [CachedDocumentSummary ownerUid (toDocumentSummary docTrashed) sampleLaterUtcTime])
+                        , getCachedDocument = \ _ _ -> pure (Right (Just (CachedDocument ownerUid docTrashed sampleLaterUtcTime)))
+                        }
+                    , fileTransfer = envOffBk0.fileTransfer
+                        { abortBulkExport = \ h -> modifyIORef' abortedHandlesRef (<> [h])
+                        }
+                    }
+                stOffBk :: ClientState
+                stOffBk = authBase
+                    { networkStatus   = NetworkOffline
+                    , cachedDocuments = Map.singleton docTrashed.id (CachedDocument ownerUid docTrashed sampleLaterUtcTime)
+                    , backupZip       = authBase.backupZip { backupIncludeTrashed = True, backupIncludeRevisions = True }
+                    }
+            (stOffBkDone, _) <- runActionQueue envOffBk [RequestBulkExport] stOffBk
+            stOffBkDone.isBulkExporting `shouldBe` False
+            offSpecs <- readIORef exportsOffRef
+            case offSpecs of
+                [offSpec] -> do
+                    offSpec.content `shouldSatisfy` Txt.isInfixOf "\"include_trashed\":true"
+                    offSpec.content `shouldSatisfy` Txt.isInfixOf "\"include_revisions\":false"
+                    parsedOff <- expectRight (parseBackupBundleJson offSpec.content)
+                    parsedOff.trashedCount `shouldBe` 1
+                _ -> expectationFailure "expected offline backup JSON with trashed doc"
+
+            -- Revision list API error aborts active bulkExportHandle
+            let stExpMid :: ClientState
+                stExpMid = authBase
+                    { isBulkExporting  = True
+                    , bulkExportSeq    = 3
+                    , bulkExportHandle = Just 42
+                    }
+            (stAfterRevErr, _) <- runActionQueue envOffBk
+                [BulkExportDocRevisionsLoaded authBase.authSessionSeq 3 42 0 1 docConflict [] [] [] (Left (ClientHttpError 500 "server error"))]
+                stExpMid
+            stAfterRevErr.isBulkExporting `shouldBe` False
+            stAfterRevErr.lastError `shouldSatisfy` isJust
+            readIORef abortedHandlesRef `shouldReturn` [42]
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -26941,6 +27596,14 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                     hdr = encodeBulkExportHeader exportedAt
                 writeIORef bulkStreamRef (nextH + 1, Map.insert nextH (fName, [hdr], 0) active)
                 pure (Right nextH)
+            , beginBulkExportWithOptions = \ exportedAt incTrashed incRevs -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                let fName :: Text
+                    fName = buildBulkExportFileName exportedAt
+                    hdr :: Text
+                    hdr = encodeBulkExportHeaderWithOptions exportedAt incTrashed incRevs
+                writeIORef bulkStreamRef (nextH + 1, Map.insert nextH (fName, [hdr], 0) active)
+                pure (Right nextH)
             , appendBulkExportDoc = \ h doc -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 case Map.lookup h active of
@@ -26950,6 +27613,17 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                             sep = ["," | cnt > 0]
                             nextChunks :: [Text]
                             nextChunks = chunks <> sep <> [encodeBulkExportDocJson doc]
+                        writeIORef bulkStreamRef (nextH, Map.insert h (fName, nextChunks, cnt + 1) active)
+                        pure (Right ())
+            , appendBulkExportDocWithRevisions = \ h doc mRevs -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                case Map.lookup h active of
+                    Nothing -> pure (Left "Bulk export session not found")
+                    Just (fName, chunks, cnt) -> do
+                        let sep :: [Text]
+                            sep = ["," | cnt > 0]
+                            nextChunks :: [Text]
+                            nextChunks = chunks <> sep <> [encodeBulkExportDocWithRevisionsJson doc mRevs]
                         writeIORef bulkStreamRef (nextH, Map.insert h (fName, nextChunks, cnt + 1) active)
                         pure (Right ())
             , finishBulkExport = \ h docCnt -> do

@@ -2458,6 +2458,24 @@ data BackupZipUiMessages = BackupZipUiMessages
       -- ^ 複数ファイル逐次インポート通信エラー中断メッセージ
     , noticeMultiImportPartialSuffix    :: !Text
       -- ^ 複数ファイル逐次インポート途中中断通知接尾辞
+    , jsonBackupSectionTitle            :: !Text
+      -- ^ JSON 完全バックアップ出力セクション見出し (M68 Phase 2)
+    , jsonBackupSectionDesc             :: !Text
+      -- ^ JSON 完全バックアップ出力セクション説明 (M68 Phase 2)
+    , jsonBackupIncludeTrashedLabel     :: !Text
+      -- ^ ゴミ箱文書を含めるチェックボックスラベル (M68 Phase 2)
+    , jsonBackupIncludeRevisionsLabel   :: !Text
+      -- ^ リビジョン履歴を含めるチェックボックスラベル (M68 Phase 2)
+    , jsonBackupRevisionsOfflineHint    :: !Text
+      -- ^ オフライン時はリビジョン履歴出力が無効である旨の案内 (M68 Phase 2)
+    , actionStartJsonBackup             :: !Text
+      -- ^ JSON バックアップ実行ボタン (M68 Phase 2)
+    , previewTrashedBadgePrefix         :: !Text
+      -- ^ 復元プレビュー: 元バックアップ内のゴミ箱文書件数接頭辞 (M68 Phase 2)
+    , previewRevisionsBadgePrefix       :: !Text
+      -- ^ 復元プレビュー: 元バックアップ内のリビジョン履歴合計件数接頭辞 (M68 Phase 2)
+    , previewRevisionsBadgeUnit         :: !Text
+      -- ^ 復元プレビュー: リビジョン件数単位 (M68 Phase 2)
     } deriving (Eq)
 
 -- | 保存前差分確認モーダル・Unified / Side-by-Side 切替・コンテキスト行数切替用の独立文言レコード (M53)。
@@ -2606,6 +2624,112 @@ data DiffUiMessages = DiffUiMessages
       -- ^ バリデーション: スナップショットラベル文字数超過
     , valSnapshotLabelControlChar   :: !Text
       -- ^ バリデーション: スナップショットラベル制御文字
+    , actionOpenDraftCenter         :: !Text
+      -- ^ ヘッダ: ドラフトセンターを開くボタンラベル (M68 Phase 2)
+    , actionOpenDraftCenterAria     :: !Text
+      -- ^ ヘッダ: ドラフトセンターボタンの aria-label (M68 Phase 2)
+    , cmdOpenDraftCenter            :: !Text
+      -- ^ コマンドパレット: ドラフトセンターを開く (M68 Phase 2)
+    , cmdOpenDraftCenterDesc        :: !Text
+      -- ^ コマンドパレット: ドラフトセンター説明 (M68 Phase 2)
+    , draftCenterTitle              :: !Text
+      -- ^ ドラフトセンターモーダル見出し (M68 Phase 2)
+    , draftCenterLead               :: !Text
+      -- ^ ドラフトセンターモーダル説明 (M68 Phase 2)
+    , draftCenterEmpty              :: !Text
+      -- ^ 未保存ドラフト・未同期キュー・競合がすべて 0 件のときの案内 (M68 Phase 2)
+    , draftCenterStatDrafts         :: !Text
+      -- ^ サマリ: 未保存ドラフト (M68 Phase 2)
+    , draftCenterStatOrphans        :: !Text
+      -- ^ サマリ: 孤立ドラフト (M68 Phase 2)
+    , draftCenterStatPending        :: !Text
+      -- ^ サマリ: 未同期キュー (M68 Phase 2)
+    , draftCenterStatConflicts      :: !Text
+      -- ^ サマリ: 同期競合 (M68 Phase 2)
+    , draftCenterSecDrafts          :: !Text
+      -- ^ セクション: 未保存ローカルドラフト (M68 Phase 2)
+    , draftCenterSecOrphans         :: !Text
+      -- ^ セクション: 孤立ドラフト (M68 Phase 2)
+    , draftCenterSecPending         :: !Text
+      -- ^ セクション: 未同期保存キュー (M68 Phase 2)
+    , draftCenterSecConflicts       :: !Text
+      -- ^ セクション: 同期競合 (M68 Phase 2)
+    , draftCenterCurrentBadge       :: !Text
+      -- ^ 現在編集中の文書であることを示すバッジ (M68 Phase 2)
+    , draftCenterLocalCreateBadge   :: !Text
+      -- ^ オフライン新規作成文書バッジ (M68 Phase 2)
+    , draftCenterActionOpen         :: !Text
+      -- ^ ドラフトセンター: 文書を開く (M68 Phase 2)
+    , draftCenterActionDiscard      :: !Text
+      -- ^ ドラフトセンター: 個別破棄 (M68 Phase 2)
+    , draftCenterActionSyncAll      :: !Text
+      -- ^ ドラフトセンター: 今すぐ一括同期 (M68 Phase 2)
+    , draftCenterActionDiscardAll   :: !Text
+      -- ^ ドラフトセンター: 未保存ドラフトをすべて破棄 (M68 Phase 2)
+    , draftCenterConfirmDiscardAll  :: !Text
+      -- ^ ドラフトセンター: 全件破棄確認ボタン (M68 Phase 2)
+    , noticeDraftsAllDiscarded      :: !Text
+      -- ^ ドラフトセンター: 未保存ドラフト全件破棄完了通知 (M68 Phase 2)
+    , noticeDraftDiscardedOne       :: !Text
+      -- ^ ドラフトセンター: 個別ドラフト破棄完了通知 (M68 Phase 2)
+    , mergeTabResolveLabel          :: !Text
+      -- ^ 3-way マージタブ: 競合の解決 (M68 Phase 2)
+    , mergeTabPreviewLabel          :: !Text
+      -- ^ 3-way マージタブ: 結果プレビュー (M68 Phase 2)
+    , mergeCompareOursTheirsLabel   :: !Text
+      -- ^ 3-way マージ対比切替: ローカル vs サーバ (M68 Phase 2)
+    , mergeCompareFromBaseLabel     :: !Text
+      -- ^ 3-way マージ対比切替: Base からの差分対比 (M68 Phase 2)
+    , mergeCompareBaseToOursLabel   :: !Text
+      -- ^ Base 対比左ペイン見出し (M68 Phase 2)
+    , mergeCompareBaseToTheirsLabel :: !Text
+      -- ^ Base 対比右ペイン見出し (M68 Phase 2)
+    , mergePreviewVsServerLabel     :: !Text
+      -- ^ 結果プレビュー基準: サーバ最新版との差分 (M68 Phase 2)
+    , mergePreviewVsBaseLabel       :: !Text
+      -- ^ 結果プレビュー基準: 共通祖先 (Base) との差分 (M68 Phase 2)
+    , mergePreviewUnresolvedWarn    :: !Text
+      -- ^ 結果プレビュー: 未解決ブロック残存警告 (M68 Phase 2)
+    , mergePreviewNoDiff            :: !Text
+      -- ^ 結果プレビュー: 基準版と差分なし (M68 Phase 2)
+    , mergeActionPrevConflict       :: !Text
+      -- ^ 3-way マージ: 前の競合へ (M68 Phase 2)
+    , mergeActionNextConflictStep   :: !Text
+      -- ^ 3-way マージ: 次の競合へ (M68 Phase 2)
+    , mergeKeyboardGuide            :: !Text
+      -- ^ 3-way マージ: キーボードショートカット案内 (M68 Phase 2)
+    , mergeCustomInsertOurs         :: !Text
+      -- ^ カスタム編集補助: ローカルを貼付 (M68 Phase 2)
+    , mergeCustomInsertTheirs       :: !Text
+      -- ^ カスタム編集補助: サーバを貼付 (M68 Phase 2)
+    , mergeCustomInsertBoth         :: !Text
+      -- ^ カスタム編集補助: 両方を貼付 (M68 Phase 2)
+    , mergeCustomInsertBase         :: !Text
+      -- ^ カスタム編集補助: Base を貼付 (M68 Phase 2)
+    , mergeActionSaveAsNew          :: !Text
+      -- ^ 3-way マージ: 別文書として保存 (M68 Phase 2)
+    , mergeActionSavingAsNew        :: !Text
+      -- ^ 3-way マージ: 別文書保存中 (M68 Phase 2)
+    , mergeSaveAsNewTitleSuffix     :: !Text
+      -- ^ 別文書保存タイトル接尾辞 (M68 Phase 2)
+    , mergeSaveAsNewNoteSuffix      :: !Text
+      -- ^ 別文書保存時の初版リビジョンメモ接尾辞 (M68 Phase 2)
+    , noticeMergeSavedAsNew         :: !Text
+      -- ^ 3-way マージ結果を別文書として保存完了通知 (M68 Phase 2)
+    , displayIdleAutoSaveLabel      :: !Text
+      -- ^ 詳細設定: アイドル自動保存ラベル (M68 Phase 2)
+    , displayIdleAutoSaveHint       :: !Text
+      -- ^ 詳細設定: アイドル自動保存説明 (M68 Phase 2)
+    , displayIdleAutoSaveOff        :: !Text
+      -- ^ アイドル自動保存: オフ (既定) (M68 Phase 2)
+    , displayIdleAutoSave30s        :: !Text
+      -- ^ アイドル自動保存: 30秒 (M68 Phase 2)
+    , displayIdleAutoSave60s        :: !Text
+      -- ^ アイドル自動保存: 60秒 (M68 Phase 2)
+    , displayIdleAutoSave120s       :: !Text
+      -- ^ アイドル自動保存: 2分 (M68 Phase 2)
+    , idleAutoSaveRevisionNote      :: !Text
+      -- ^ アイドル自動保存で作成されたリビジョンへ付与する識別用メモ (M68 Phase 2)
     } deriving (Eq)
 
 -- | ユーザー設定マルチ端末同期 UI およびマクロ／ショートカット JSON 入出力 UI 用の独立文言レコード (M54)。
@@ -4017,6 +4141,15 @@ jaMessages = UiMessages
         , noticeMultiImportQuotaStopped     = "サーバの保存上限（文書件数または容量クォータ）に達したため、残りのファイルインポートを中断しました。"
         , noticeMultiImportOfflineStopped   = "通信エラーが発生したため、残りのファイルインポートを中断しました。"
         , noticeMultiImportPartialSuffix    = " 件を取り込んで中断しました"
+        , jsonBackupSectionTitle            = "JSON バックアップ出力（完全バックアップ選択肢）"
+        , jsonBackupSectionDesc             = "全文書を復元可能な JSON 形式でダウンロードします。任意でゴミ箱内の文書やリビジョン履歴も同梱できます。"
+        , jsonBackupIncludeTrashedLabel     = "ゴミ箱の文書も含める"
+        , jsonBackupIncludeRevisionsLabel   = "リビジョン履歴も含める（オンライン専用・各文書最大 200 版）"
+        , jsonBackupRevisionsOfflineHint    = "オフライン中はキャッシュ済み本文のみ出力できます（リビジョン履歴はオンライン時のみ選択可能）。"
+        , actionStartJsonBackup             = "JSON バックアップをダウンロード"
+        , previewTrashedBadgePrefix         = "ゴミ箱由来: "
+        , previewRevisionsBadgePrefix       = "同梱履歴: "
+        , previewRevisionsBadgeUnit         = " 版"
         }
     , diffUi = DiffUiMessages
         { actionOpenDiffBeforeSave      = "差分確認"
@@ -4091,6 +4224,59 @@ jaMessages = UiMessages
         , valSnapshotLabelEmpty         = "スナップショット名が空です"
         , valSnapshotLabelTooLong       = "スナップショット名の文字数上限超過"
         , valSnapshotLabelControlChar   = "スナップショット名に改行や制御文字は使用できません"
+        , actionOpenDraftCenter         = "下書き"
+        , actionOpenDraftCenterAria     = "ドラフトセンター（未保存ドラフト・未同期キュー・競合一覧）を開く"
+        , cmdOpenDraftCenter            = "ドラフトセンターを開く"
+        , cmdOpenDraftCenterDesc        = "全フォルダ横断で未保存ドラフト・未同期キュー・競合を一望・同期・破棄します"
+        , draftCenterTitle              = "ドラフトセンター"
+        , draftCenterLead               = "すべてのフォルダ・ページを横断して、未保存ローカルドラフト・孤立ドラフト・未同期保存キュー・同期競合を確認・同期・破棄できます。"
+        , draftCenterEmpty              = "未保存ドラフト・未同期キュー・同期競合はありません。すべての文書が同期済みです。"
+        , draftCenterStatDrafts         = "未保存ドラフト"
+        , draftCenterStatOrphans        = "孤立ドラフト"
+        , draftCenterStatPending        = "未同期キュー"
+        , draftCenterStatConflicts      = "同期競合"
+        , draftCenterSecDrafts          = "未保存ローカルドラフト"
+        , draftCenterSecOrphans         = "孤立ドラフト（サーバ上から削除済み）"
+        , draftCenterSecPending         = "未同期保存キュー（オフライン保存済み）"
+        , draftCenterSecConflicts       = "同期競合（解決が必要）"
+        , draftCenterCurrentBadge       = "編集中"
+        , draftCenterLocalCreateBadge   = "ローカル新規"
+        , draftCenterActionOpen         = "開く"
+        , draftCenterActionDiscard      = "破棄"
+        , draftCenterActionSyncAll      = "今すぐ一括同期"
+        , draftCenterActionDiscardAll   = "未保存ドラフトをすべて破棄"
+        , draftCenterConfirmDiscardAll  = "本当に全件破棄する"
+        , noticeDraftsAllDiscarded      = "未保存ローカルドラフトをすべて破棄しました。"
+        , noticeDraftDiscardedOne       = "未保存ローカルドラフトを破棄しました。"
+        , mergeTabResolveLabel          = "競合の解決"
+        , mergeTabPreviewLabel          = "結果プレビュー"
+        , mergeCompareOursTheirsLabel   = "ローカル vs サーバ"
+        , mergeCompareFromBaseLabel     = "Base からの差分対比"
+        , mergeCompareBaseToOursLabel   = "Base → ローカルの変更"
+        , mergeCompareBaseToTheirsLabel = "Base → サーバの変更"
+        , mergePreviewVsServerLabel     = "サーバ最新版との差分"
+        , mergePreviewVsBaseLabel       = "共通祖先 (Base) との差分"
+        , mergePreviewUnresolvedWarn    = "未解決の競合ブロックが残っています（プレビューでは競合マーカーを仮表示しています）。"
+        , mergePreviewNoDiff            = "比較基準とマージ結果の本文は一致しています。"
+        , mergeActionPrevConflict       = "前の競合"
+        , mergeActionNextConflictStep   = "次の競合"
+        , mergeKeyboardGuide            = "キーボード: N/P（または Alt+↓/↑）移動 · 1:ローカル 2:サーバ 3:両方(自→サ) 4:両方(サ→自) 5:Base · E:手動編集"
+        , mergeCustomInsertOurs         = "ローカルを貼付"
+        , mergeCustomInsertTheirs       = "サーバを貼付"
+        , mergeCustomInsertBoth         = "両方を貼付"
+        , mergeCustomInsertBase         = "Base を貼付"
+        , mergeActionSaveAsNew          = "別文書として保存"
+        , mergeActionSavingAsNew        = "別文書を保存中..."
+        , mergeSaveAsNewTitleSuffix     = " (マージ保存)"
+        , mergeSaveAsNewNoteSuffix      = " との 3-way マージ結果を別文書として保存"
+        , noticeMergeSavedAsNew         = "3-way マージ結果を新しい文書として保存しました。"
+        , displayIdleAutoSaveLabel      = "アイドル自動保存"
+        , displayIdleAutoSaveHint       = "既定はオフ（明示的保存のみ）。有効にすると入力停止から指定時間後に未保存変更がある場合のみ自動保存します。"
+        , displayIdleAutoSaveOff        = "オフ"
+        , displayIdleAutoSave30s        = "30秒"
+        , displayIdleAutoSave60s        = "60秒"
+        , displayIdleAutoSave120s       = "2分"
+        , idleAutoSaveRevisionNote      = "アイドル自動保存"
         }
     , prefsSyncUi = PrefsSyncUiMessages
         { syncSectionTitle                    = "設定・カーソル位置のマルチ端末同期"

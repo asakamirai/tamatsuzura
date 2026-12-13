@@ -1056,3 +1056,357 @@
     padding: 0.3rem 0.4rem;
   }
 }
+
+/* ==========================================================================
+   M68 Phase 2: Draft Center, Enhanced 3-way Merge & Full Backup Options
+   ========================================================================== */
+.tt-header-draft-center-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+}
+
+.tt-draft-center-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.2rem;
+  height: 1.2rem;
+  padding: 0 0.32rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--tt-primary);
+  color: #ffffff;
+}
+
+.tt-draft-center-modal {
+  max-width: 680px;
+  width: min(680px, calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.tt-draft-center-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 0.45rem;
+}
+
+.tt-draft-center-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-subtle);
+}
+
+.tt-draft-center-stat-primary {
+  border-color: var(--tt-primary-border);
+  background: var(--tt-primary-soft);
+}
+
+.tt-draft-center-stat-warn {
+  border-color: var(--tt-warn-border);
+  background: var(--tt-warn-bg);
+}
+
+.tt-draft-center-stat-label {
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+}
+
+.tt-draft-center-stat-value {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--tt-text);
+}
+
+.tt-draft-center-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tt-draft-center-section {
+  border: 1px solid var(--tt-border);
+  border-radius: var(--tt-radius);
+  background: var(--tt-surface-subtle);
+  padding: 0.65rem 0.78rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-draft-center-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.tt-draft-center-section-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--tt-text);
+}
+
+.tt-draft-center-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-draft-center-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+
+.tt-draft-center-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.65rem;
+  padding: 0.5rem 0.62rem;
+  border-radius: 8px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface);
+  min-width: 0;
+}
+
+.tt-draft-center-row-warn {
+  border-color: var(--tt-warn-border);
+}
+
+.tt-draft-center-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.tt-draft-center-row-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+  min-width: 0;
+}
+
+.tt-draft-center-row-title {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--tt-text);
+  overflow-wrap: anywhere;
+}
+
+.tt-draft-center-row-meta {
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  overflow-wrap: anywhere;
+}
+
+.tt-draft-center-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-subtle);
+  color: var(--tt-muted);
+}
+
+.tt-draft-center-badge-current,
+.tt-draft-center-badge-local {
+  border-color: var(--tt-primary-border);
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-draft-center-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+}
+
+.tt-backup-checkbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+}
+
+.tt-backup-bundle-meta-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.tt-backup-meta-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  border: 1px solid var(--tt-primary-border);
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+/* Enhanced 3-way Merge UI (M68 Phase 2) */
+.tt-merge-modal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+}
+
+.tt-merge-subtoolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.65rem;
+  margin-bottom: 0.45rem;
+}
+
+.tt-merge-kbd-guide {
+  font-size: 0.74rem;
+  color: var(--tt-muted);
+  overflow-wrap: anywhere;
+}
+
+.tt-merge-conflict-card-active {
+  outline: 2px solid var(--tt-primary);
+  outline-offset: 1px;
+}
+
+.tt-merge-conflict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin-bottom: 0.35rem;
+  cursor: pointer;
+}
+
+.tt-merge-conflict-num {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--tt-muted);
+}
+
+.tt-merge-conflict-status {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--tt-primary-text);
+}
+
+.tt-merge-custom-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.tt-merge-custom-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.tt-merge-custom-linecount {
+  margin-left: auto;
+  font-size: 0.74rem;
+  color: var(--tt-muted);
+}
+
+.tt-merge-custom-input {
+  resize: vertical;
+  min-height: 150px;
+  font-family: var(--tt-font-mono, "SFMono-Regular", Menlo, Monaco, Consolas, monospace);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.tt-merge-preview-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.tt-merge-preview-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.tt-merge-preview-stats {
+  display: flex;
+  align-items: center;
+  gap: 0.32rem;
+}
+
+.tt-merge-preview-warn {
+  padding: 0.48rem 0.68rem;
+  border-radius: 8px;
+  border: 1px solid var(--tt-warn-border);
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  font-size: 0.82rem;
+  line-height: 1.42;
+}
+
+.tt-merge-preview-diff-body {
+  max-height: 55vh;
+  overflow: auto;
+}
+
+@media (max-width: 600px) {
+  .tt-draft-center-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tt-draft-center-row-actions {
+    justify-content: flex-end;
+  }
+
+  .tt-merge-kbd-guide {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .tt-draft-center-count-badge,
+  .tt-backup-meta-badge,
+  .tt-draft-center-badge {
+    border: 1px solid CanvasText;
+  }
+
+  .tt-merge-conflict-card-active {
+    outline: 2px solid Highlight;
+  }
+}

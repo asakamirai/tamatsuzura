@@ -38,12 +38,14 @@ import           TamaTsuzura.Client.App
     , StatusNotice(..)
     , TemplateAction(..)
     , TemplateModalState(..)
+    , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
@@ -58,6 +60,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontFamily(..)
     , EditorFontSize(..)
     , EditorLineHeight(..)
+    , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -397,6 +400,16 @@ viewDisplaySettingsBar msgs state =
                             , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-idle-autosave-group", HP.role_ "group", HP.aria_ "label" (ms msgs.diffUi.displayIdleAutoSaveLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint) ]
+                            [ text (ms msgs.diffUi.displayIdleAutoSaveLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ idleAutoSaveBtn IdleAutoSaveOff  msgs.diffUi.displayIdleAutoSaveOff
+                            , idleAutoSaveBtn IdleAutoSave30s  msgs.diffUi.displayIdleAutoSave30s
+                            , idleAutoSaveBtn IdleAutoSave60s  msgs.diffUi.displayIdleAutoSave60s
+                            , idleAutoSaveBtn IdleAutoSave120s msgs.diffUi.displayIdleAutoSave120s
+                            ]
+                        ]
                     ]
                         <> ( if isJust (currentUserProfile state)
                                 then
@@ -672,6 +685,21 @@ viewDisplaySettingsBar msgs state =
                 ]
                 [ text (ms labelTxt) ]
 
+    idleAutoSaveBtn :: IdleAutoSaveInterval -> Text -> View () () ClientState ClientAction
+    idleAutoSaveBtn interval labelTxt =
+        let active :: Bool
+            active = ds.idleAutoSaveInterval == interval
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetIdleAutoSaveInterval interval)
+                ]
+                [ text (ms labelTxt) ]
+
 -- | アプリケーション上部ヘッダ（ブランド・接続/同期バッジ・新規作成・メニュー）を描画する。
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
@@ -816,6 +844,31 @@ viewHeader msgs state =
                 )
                 [ text (ms msgs.templateUi.actionOpenTemplateModal) ]
 
+    draftCenterButton :: View () () ClientState ClientAction
+    draftCenterButton =
+        let itemCount :: Int
+            itemCount = countDraftCenterItems state
+
+            btnClass :: Text
+            btnClass =
+                "tt-btn tt-btn-secondary tt-btn-compact tt-header-draft-center-btn"
+                    <> (if state.draftCenterOpen then " tt-btn-active" else "")
+                    <> (if itemCount > 0 then " tt-draft-center-has-items" else "")
+        in  H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms btnClass)
+                  , HP.aria_ "label" (ms msgs.diffUi.actionOpenDraftCenterAria)
+                  , HP.title_ (ms msgs.diffUi.actionOpenDraftCenterAria)
+                  , HP.aria_ "expanded" (if state.draftCenterOpen then "true" else "false")
+                  , HE.onClick OpenDraftCenter
+                  ] <> disabledAttr state.isLoggingOut
+                )
+                [ H.span_ [] [ text (ms msgs.diffUi.actionOpenDraftCenter) ]
+                , if itemCount > 0
+                    then H.span_ [ HP.class_ "tt-draft-center-count-badge" ] [ text (ms (Txt.pack (show itemCount))) ]
+                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                ]
+
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
         [ if isOfflineMode
@@ -859,6 +912,7 @@ viewHeader msgs state =
             ]
             [ text (ms msgs.actionCommandPalette) ]
         , templateModalButton
+        , draftCenterButton
         , H.button_
             [ HP.type_ "button"
             , HP.class_ (if state.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")

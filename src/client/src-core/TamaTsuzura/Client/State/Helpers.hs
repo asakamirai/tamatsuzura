@@ -15,6 +15,11 @@ module TamaTsuzura.Client.State.Helpers
     , validateRevisionMetaInputs
     , computeRevisionDraftDiff
     , buildForkDocumentRequest
+    , collectDraftCenterStoredDrafts
+    , countDraftCenterItems
+    , buildMergedPreviewText
+    , buildMergePreviewDiff
+    , buildMergeSaveAsNewRequest
     , resetWorkspaceForOfflineCached
     , resetWorkspaceForAuthenticated
     , filterDraftsForOwner
@@ -242,7 +247,15 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
     , countParsedDiffLines
+    , defaultContextLines
     , generateDiffWithContext
+    )
+import           TamaTsuzura.Common.Merge
+    ( ConflictBlock(..)
+    , MergeOutcome(..)
+    , MergeRegion(..)
+    , resolveConflictBlock
+    , resolveMergeOutcome
     )
 import           TamaTsuzura.Common.DocLink
     ( BacklinksResponse(..)
@@ -284,6 +297,7 @@ import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Validation
     ( ValidationError
     , maxDocumentTitleLength
+    , maxRevisionNoteLength
     , minDiffContextLines
     )
 import           TamaTsuzura.ExtensionApi
@@ -318,6 +332,9 @@ import           TamaTsuzura.Client.State
     , SearchPanelState(..)
     , emptySearchPanelState
     , RevisionHistoryState(..)
+    , MergePreviewBaseline(..)
+    , MergeSession(..)
+    , resolveMergeMetadata
     , resetRevisionHistory
     , PrefsSyncStatus(..)
     , DiffBeforeSaveContext(..)
@@ -679,6 +696,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , draftCenterOpen              = False
+    , confirmDiscardAllDrafts      = False
+    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
+    , bulkExportOptions            = (False, False)
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
     , writingGoals                 = Map.empty
@@ -1976,6 +1997,7 @@ hasBlockingModalOpen st =
         || st.confirmEmptyTrash
         || st.bulkOrganize.confirmBulkPermanentDelete
         || st.templateModal.tplModalOpen
+        || st.draftCenterOpen
         || isJust st.revisionHistory.confirmRestoreRev
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
@@ -2100,6 +2122,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , draftCenterOpen              = False
+    , confirmDiscardAllDrafts      = False
+    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
+    , bulkExportOptions            = (False, False)
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
     , writingGoals                 = Map.empty
@@ -2297,6 +2323,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , draftCenterOpen              = False
+    , confirmDiscardAllDrafts      = False
+    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
+    , bulkExportOptions            = (False, False)
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
     , writingGoals                 = Map.empty
@@ -2799,4 +2829,124 @@ computeOfflineBacklinksForState targetDoc state = case currentUserId state of
             mergedDocs :: [Document]
             mergedDocs = applyPendingSavesToBulkDocs uid state.pendingSaves cachedOwned
         in  computeOfflineBacklinks targetDoc.id targetDoc.title mergedDocs
+
+-- | ドラフトセンターに表示する未保存ローカルドラフト一覧を全フォルダ横断で収集する (M68 Phase 2)。
+-- 現在編集中の文書に未保存変更があり IndexedDB デバウンス前（'storedDrafts' 未反映）の場合も漏れなく含め、
+-- 更新日時降順で返す。各タプルは @(文書ID, ドラフト, 現在選択中文書か)@。
+collectDraftCenterStoredDrafts :: ClientState -> [(DocumentId, StoredDraft, Bool)]
+collectDraftCenterStoredDrafts state =
+    let mSelectedId :: Maybe DocumentId
+        mSelectedId = fmap (.id) state.selectedDocument
+
+        baseMap :: Map DocumentId StoredDraft
+        baseMap =
+            let withLive :: Map DocumentId StoredDraft
+                withLive = case (currentUserId state, state.selectedDocument) of
+                    (Just uid, Just doc) | not (isTrashed doc) && isCurrentDocumentDirty state ->
+                        let liveDraft :: StoredDraft
+                            liveDraft = case Map.lookup doc.id state.storedDrafts of
+                                Just prev -> toStoredDraft uid doc state.draft prev.savedAt
+                                Nothing   -> toStoredDraft uid doc state.draft doc.updatedAt
+                        in  Map.insert doc.id liveDraft state.storedDrafts
+                    _ -> state.storedDrafts
+            in  Map.difference withLive state.orphanedDrafts
+
+        ordered :: [(DocumentId, StoredDraft)]
+        ordered = sortOn (\ (did, sd) -> (Down sd.savedAt, toText did)) (Map.toList baseMap)
+    in  [ (did, sd, mSelectedId == Just did)
+        | (did, sd) <- ordered
+        ]
+
+-- | ドラフトセンターで注意・確認対象となる全項目（未保存ドラフト・孤立ドラフト・未同期キュー・競合）の総件数を返す (M68 Phase 2)。
+countDraftCenterItems :: ClientState -> Int
+countDraftCenterItems state =
+    length (collectDraftCenterStoredDrafts state)
+        + Map.size state.orphanedDrafts
+        + Map.size state.pendingSaves
+        + Map.size state.syncConflicts
+
+-- | 3-way マージセッションの現在の選択状態からマージ結果全文と未解決競合件数を生成する (M68 Phase 2)。
+-- 未解決の競合ブロックが残っている場合は、事前差分確認用に競合マーカーで仮展開する。
+buildMergedPreviewText :: Text -> Text -> MergeSession -> (Text, Int)
+buildMergedPreviewText oursLabel theirsLabel ms =
+    let stepRegion :: MergeRegion -> (Text, Int)
+        stepRegion (MergeClean ls) = (Txt.concat ls, 0)
+        stepRegion (MergeConflict cb) = case Map.lookup cb.conflictIndex ms.choices of
+            Just choice -> (resolveConflictBlock choice cb, 0)
+            Nothing     ->
+                let marker :: Text
+                    marker =
+                        "<<<<<<< " <> oursLabel <> "\n"
+                            <> Txt.concat cb.oursLines
+                            <> "=======\n"
+                            <> Txt.concat cb.theirsLines
+                            <> ">>>>>>> " <> theirsLabel <> "\n"
+                in  (marker, 1)
+
+        parts :: [(Text, Int)]
+        parts = map stepRegion ms.mergeOutcome.regions
+    in  (Txt.concat (map fst parts), sum (map snd parts))
+
+-- | 3-way マージ結果全文と基準版（サーバ最新版または共通祖先 Base）の事前差分プレビューを算出する (M68 Phase 2)。
+buildMergePreviewDiff :: Text -> Text -> MergeSession -> (ParsedDiff, Int, Int, Int)
+buildMergePreviewDiff oursLabel theirsLabel ms =
+    let (mergedTxt, unresolvedCnt) = buildMergedPreviewText oursLabel theirsLabel ms
+
+        baselineTxt :: Text
+        baselineTxt = case ms.previewBaseline of
+            MergePreviewVsServer -> toText ms.serverDocument.body
+            MergePreviewVsBase   -> toText ms.baseBody
+
+        parsed :: ParsedDiff
+        parsed = generateDiffWithContext defaultContextLines baselineTxt mergedTxt
+
+        (addedCnt, removedCnt) = countParsedDiffLines parsed
+    in  (parsed, addedCnt, removedCnt, unresolvedCnt)
+
+-- | 解決済み 3-way マージ結果から別文書新規作成用 'CreateDocumentRequest' を構築する (M68 Phase 2)。
+-- 未解決の競合ブロックが残っている場合は 'Left' を返す（呼出元でエラー表示）。
+buildMergeSaveAsNewRequest ::
+       Text
+    -> Text
+    -> Text
+    -> MergeSession
+    -> Either (Either Int ValidationError) CreateDocumentRequest
+buildMergeSaveAsNewRequest untitledLabel titleSuffix noteSuffix ms =
+    case resolveMergeOutcome ms.choices ms.mergeOutcome of
+        Left unresolvedIdx -> Left (Left unresolvedIdx)
+        Right mergedTxt ->
+            case validateDocumentBody (DocumentBody mergedTxt) of
+                Left vErr -> Left (Right vErr)
+                Right validBody ->
+                    let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags, _) = resolveMergeMetadata ms
+
+                        rawBase :: Text
+                        rawBase =
+                            let t = Txt.strip (toText resolvedTitle)
+                            in  if Txt.null t then untitledLabel else t
+
+                        safeSuffix :: Text
+                        safeSuffix = Txt.take maxDocumentTitleLength titleSuffix
+
+                        maxBaseLen :: Int
+                        maxBaseLen = max 0 (maxDocumentTitleLength - Txt.length safeSuffix)
+
+                        candidateTitle :: Text
+                        candidateTitle = Txt.take maxBaseLen rawBase <> safeSuffix
+
+                        rawNote :: Text
+                        rawNote = Txt.take maxRevisionNoteLength ("r" <> toText ms.serverDocument.revision <> noteSuffix)
+                    in  case mkDocumentTitle candidateTitle of
+                            Left vErr -> Left (Right vErr)
+                            Right newTitle ->
+                                Right CreateDocumentRequest
+                                    { title         = newTitle
+                                    , body          = validBody
+                                    , format        = resolvedFormat
+                                    , folder        = resolvedFolder
+                                    , tags          = resolvedTags
+                                    , isPinned      = False
+                                    , revisionNote  = either (const Nothing) Just (mkRevisionNote rawNote)
+                                    , snapshotLabel = ms.localSave.snapshotLabel
+                                    }
 

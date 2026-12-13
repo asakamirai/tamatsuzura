@@ -142,6 +142,7 @@ import           TamaTsuzura.Client.Update.Core
     , executeCreateFromTemplate
     , executeDuplicateDocument
     , executeForkFromRevision
+    , executeSaveMergedAsNew
     , resetEditorForDocumentLeave
     , reloadTagsAndFolders
     , reloadDocumentsForCurrentFilter
@@ -570,6 +571,8 @@ executeNavigation env nav = case nav of
         executeDuplicateDocument env docId
     NavForkFromRevision docId detail ->
         executeForkFromRevision env docId detail
+    NavSaveMergedAsNew ->
+        executeSaveMergedAsNew env
     NavReturnToList -> do
         flushSelectedCursorPosition env
         modify $ \ s ->

@@ -40,7 +40,10 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , FilterState(..)
     , MacroUiState(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
+    , MergeViewTab(..)
     , MetadataChoice(..)
     , MetadataField(..)
     , PendingNavigation(..)
@@ -51,10 +54,13 @@ import           TamaTsuzura.Client.App
     , TemplateModalState(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
+    , buildMergePreviewDiff
     , buildPaletteCommands
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
+    , collectDraftCenterStoredDrafts
     , compareClientAndServerVersion
+    , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
     , hasActiveFilters
@@ -62,6 +68,7 @@ import           TamaTsuzura.Client.App
     , isCurrentDocumentDirty
     , shouldGuardUnload
     )
+import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.BackupZip
     ( BackupEntryIssue
     , BackupRestoreConflictPolicy(..)
@@ -99,6 +106,7 @@ import           TamaTsuzura.Client.FileTransfer
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
@@ -120,7 +128,9 @@ import           TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
+    , SyncConflict(..)
     , isLocalDocumentId
+    , isMergeableConflict
     )
 import           TamaTsuzura.Client.QuickPalette
     ( EffectivePaletteInput(..)
@@ -154,7 +164,10 @@ import           TamaTsuzura.Client.View.Common
     , viewPrefsSyncBadge
     , viewSyncDisplaySegmented
     )
-import           TamaTsuzura.Client.View.Diff (viewDiffBeforeSaveModal)
+import           TamaTsuzura.Client.View.Diff
+    ( viewDiffBeforeSaveModal
+    , viewRichParsedDiff
+    )
 import           TamaTsuzura.Client.View.Modals.Tools
     ( viewMacroManagerModal
     , viewMacroRepeatModal
@@ -168,10 +181,12 @@ import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , UserProfile(..)
     )
+import           TamaTsuzura.Common.Diff       (ParsedDiff(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody
     , DocumentFormat(..)
+    , DocumentId
     , DocumentSummary(..)
     , TagSet
     , tagSetToList
@@ -216,71 +231,7 @@ viewModals msgs state =
 
     workspaceModals :: [View () () ClientState ClientAction]
     workspaceModals =
-        [ case state.pendingNavigation of
-                Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just NavLogout ->
-                    let hasPendingOrConflicts :: Bool
-                        hasPendingOrConflicts =
-                            not (Map.null state.pendingSaves)
-                                || not (Map.null state.syncConflicts)
-
-                        hasStoredOrOrphanedDrafts :: Bool
-                        hasStoredOrOrphanedDrafts =
-                            not (Map.null state.storedDrafts)
-                                || not (Map.null state.orphanedDrafts)
-
-                        isDirty :: Bool
-                        isDirty = isCurrentDocumentDirty state
-
-                        isOfflineLogout :: Bool
-                        isOfflineLogout =
-                            state.networkStatus == NetworkOffline
-                                || case state.authState of
-                                    AuthOfflineCached{} -> True
-                                    _                   -> False
-                    in  if isOfflineLogout
-                            then viewConfirmModal
-                                msgs.confirmOfflineLogoutTitle
-                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts
-                                    then msgs.confirmOfflineLogoutUnsyncedBody
-                                    else msgs.confirmOfflineLogoutBody)
-                                msgs.actionOfflineLocalLogout
-                                msgs.actionCancel
-                                ConfirmDiscardNavigation
-                                CancelPendingNavigation
-                                "tt-btn tt-btn-danger"
-                            else if isDirty
-                                then viewUnsavedNavModal
-                                    msgs.confirmUnsavedTitle
-                                    (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
-                                    msgs.actionSaveAndLogout
-                                    msgs.actionDiscardAndLogout
-                                    msgs.actionCancel
-                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts
-                                    then viewConfirmModal
-                                        msgs.confirmLogoutPendingTitle
-                                        msgs.confirmLogoutPendingOnlyBody
-                                        msgs.actionLogoutAnyway
-                                        msgs.actionCancel
-                                        ConfirmDiscardNavigation
-                                        CancelPendingNavigation
-                                        "tt-btn tt-btn-danger"
-                                    else viewConfirmModal
-                                        msgs.confirmLogoutPendingTitle
-                                        msgs.confirmLogoutCleanBody
-                                        msgs.actionLogout
-                                        msgs.actionCancel
-                                        ConfirmDiscardNavigation
-                                        CancelPendingNavigation
-                                        "tt-btn tt-btn-primary"
-                Just _ ->
-                    viewUnsavedNavModal
-                        msgs.confirmUnsavedTitle
-                        msgs.confirmUnsavedBody
-                        msgs.actionSaveAndContinue
-                        msgs.actionDiscardAndContinue
-                        msgs.actionCancel
-            , case state.confirmSoftDelete of
+        [ case state.confirmSoftDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
                     if isLocalDocumentId docId
@@ -359,7 +310,7 @@ viewModals msgs state =
                         "tt-btn tt-btn-primary"
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
+                Just mergeState -> viewConflictMergeModal msgs state mergeState
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
                 (True, Just session) -> viewAccountSettingsModal msgs state session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -393,6 +344,73 @@ viewModals msgs state =
             , if state.macroUiState.macroManagerModalOpen
                 then viewMacroManagerModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.draftCenterOpen && isJust (currentUserProfile state)
+                then viewDraftCenterModal msgs state
+                else H.span_ [ HP.class_ "tt-slot-empty" ] []
+            , case state.pendingNavigation of
+                Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Just NavLogout ->
+                    let hasPendingOrConflicts :: Bool
+                        hasPendingOrConflicts =
+                            not (Map.null state.pendingSaves)
+                                || not (Map.null state.syncConflicts)
+
+                        hasStoredOrOrphanedDrafts :: Bool
+                        hasStoredOrOrphanedDrafts =
+                            not (Map.null state.storedDrafts)
+                                || not (Map.null state.orphanedDrafts)
+
+                        isDirty :: Bool
+                        isDirty = isCurrentDocumentDirty state
+
+                        isOfflineLogout :: Bool
+                        isOfflineLogout =
+                            state.networkStatus == NetworkOffline
+                                || case state.authState of
+                                    AuthOfflineCached{} -> True
+                                    _                   -> False
+                    in  if isOfflineLogout
+                            then viewConfirmModal
+                                msgs.confirmOfflineLogoutTitle
+                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                    then msgs.confirmOfflineLogoutUnsyncedBody
+                                    else msgs.confirmOfflineLogoutBody)
+                                msgs.actionOfflineLocalLogout
+                                msgs.actionCancel
+                                ConfirmDiscardNavigation
+                                CancelPendingNavigation
+                                "tt-btn tt-btn-danger"
+                            else if isDirty
+                                then viewUnsavedNavModal
+                                    msgs.confirmUnsavedTitle
+                                    (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
+                                    msgs.actionSaveAndLogout
+                                    msgs.actionDiscardAndLogout
+                                    msgs.actionCancel
+                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                    then viewConfirmModal
+                                        msgs.confirmLogoutPendingTitle
+                                        msgs.confirmLogoutPendingOnlyBody
+                                        msgs.actionLogoutAnyway
+                                        msgs.actionCancel
+                                        ConfirmDiscardNavigation
+                                        CancelPendingNavigation
+                                        "tt-btn tt-btn-danger"
+                                    else viewConfirmModal
+                                        msgs.confirmLogoutPendingTitle
+                                        msgs.confirmLogoutCleanBody
+                                        msgs.actionLogout
+                                        msgs.actionCancel
+                                        ConfirmDiscardNavigation
+                                        CancelPendingNavigation
+                                        "tt-btn tt-btn-primary"
+                Just _ ->
+                    viewUnsavedNavModal
+                        msgs.confirmUnsavedTitle
+                        msgs.confirmUnsavedBody
+                        msgs.actionSaveAndContinue
+                        msgs.actionDiscardAndContinue
+                        msgs.actionCancel
         ]
 
 viewVersionInfoModal ::
@@ -863,7 +881,7 @@ viewBackupZipModal msgs state =
         bz = state.backupZip
 
         isBusy :: Bool
-        isBusy = bz.isZipExporting || bz.isRestoring
+        isBusy = bz.isZipExporting || bz.isRestoring || state.isBulkExporting
 
         isWorkspaceImportBusy :: Bool
         isWorkspaceImportBusy =
@@ -880,6 +898,12 @@ viewBackupZipModal msgs state =
         scrimAttrs =
             HP.class_ "tt-modal-scrim"
                 : [ HE.onClick CloseBackupZipModal | not isBusy ]
+
+        bulkProgressView :: View () () ClientState ClientAction
+        bulkProgressView = case state.bulkExportProgress of
+            Just (doneCnt, totalCnt) | state.isBulkExporting ->
+                renderProgressRow msgs.actionBulkExporting doneCnt totalCnt CancelBulkExport
+            _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
 
         zipProgressView :: View () () ClientState ClientAction
         zipProgressView = case bz.zipExportProgress of
@@ -959,6 +983,20 @@ viewBackupZipModal msgs state =
                                     , statCard bUi.restorePreviewSkipLabel skippedCountVal "tt-backup-stat-card"
                                     , statCard bUi.restorePreviewInvalidLabel issueCount (if issueCount > 0 then "tt-backup-stat-card tt-backup-stat-warn" else "tt-backup-stat-card")
                                     ]
+                               ]
+                            <> [ case bz.parsedBundle of
+                                    Just bundle | bundle.trashedCount > 0 || bundle.totalRevisionCount > 0 ->
+                                        H.div_ [ HP.class_ "tt-backup-bundle-meta-badges" ]
+                                            ( [ H.span_ [ HP.class_ "tt-backup-meta-badge" ]
+                                                    [ text (ms (bUi.previewTrashedBadgePrefix <> Txt.pack (show bundle.trashedCount) <> msgs.documentsCountUnit)) ]
+                                              | bundle.trashedCount > 0
+                                              ]
+                                                <> [ H.span_ [ HP.class_ "tt-backup-meta-badge" ]
+                                                        [ text (ms (bUi.previewRevisionsBadgePrefix <> Txt.pack (show bundle.totalRevisionCount) <> bUi.previewRevisionsBadgeUnit)) ]
+                                                   | bundle.totalRevisionCount > 0
+                                                   ]
+                                            )
+                                    _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                                ]
                             <> [ H.div_ [ HP.class_ "tt-backup-issues-box" ]
                                     ( [ H.p_ [ HP.class_ "tt-backup-issues-heading" ] [ text (ms bUi.restoreIssuesHeading) ]
@@ -1048,6 +1086,47 @@ viewBackupZipModal msgs state =
                         [ text (ms msgs.actionDismissError) ]
                     ]
                 , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms bUi.modalLead) ]
+                , H.section_ [ HP.class_ "tt-backup-zip-section tt-backup-json-export-section" ]
+                    [ H.h3_ [ HP.class_ "tt-backup-section-title" ] [ text (ms bUi.jsonBackupSectionTitle) ]
+                    , H.p_ [ HP.class_ "tt-backup-section-desc" ] [ text (ms bUi.jsonBackupSectionDesc) ]
+                    , H.div_ [ HP.class_ "tt-backup-checkbox-group" ]
+                        [ H.label_ [ HP.class_ "tt-import-frontmatter-option" ]
+                            [ H.input_
+                                ( [ HP.type_ "checkbox"
+                                  , HP.class_ "tt-backup-include-trashed-checkbox"
+                                  , HP.checked_ bz.backupIncludeTrashed
+                                  , HE.onChange (const ToggleBackupIncludeTrashed)
+                                  ] <> disabledAttr (isBusy || state.isBulkExporting || state.isLoggingOut)
+                                )
+                            , H.span_ [] [ text (ms bUi.jsonBackupIncludeTrashedLabel) ]
+                            ]
+                        , H.label_ [ HP.class_ "tt-import-frontmatter-option" ]
+                            [ H.input_
+                                ( [ HP.type_ "checkbox"
+                                  , HP.class_ "tt-backup-include-revisions-checkbox"
+                                  , HP.checked_ (bz.backupIncludeRevisions && not isOfflineCtx)
+                                  , HE.onChange (const ToggleBackupIncludeRevisions)
+                                  ] <> disabledAttr (isBusy || state.isBulkExporting || state.isLoggingOut || isOfflineCtx)
+                                )
+                            , H.span_ [] [ text (ms bUi.jsonBackupIncludeRevisionsLabel) ]
+                            ]
+                        ]
+                    , if isOfflineCtx
+                        then H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.jsonBackupRevisionsOfflineHint) ]
+                        else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                    , if state.isBulkExporting
+                        then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        else H.div_ [ HP.class_ "tt-backup-action-row" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-json-backup-run-btn"
+                                  , HE.onClick RequestBulkExport
+                                  ] <> disabledAttr (isBusy || state.isLoggingOut)
+                                )
+                                [ text (ms bUi.actionStartJsonBackup) ]
+                            ]
+                    , bulkProgressView
+                    ]
                 , H.section_ [ HP.class_ "tt-backup-zip-section tt-backup-zip-export-section" ]
                     ( [ H.h3_ [ HP.class_ "tt-backup-section-title" ] [ text (ms bUi.zipSectionTitle) ]
                       , H.p_ [ HP.class_ "tt-backup-section-desc" ] [ text (ms bUi.zipSectionDesc) ]
@@ -1824,13 +1903,16 @@ viewAccountSettingsModal msgs state userProf acc =
 
 viewConflictMergeModal ::
        UiMessages
-    -> Maybe Text
+    -> ClientState
     -> ConflictMergeState
     -> View () () ClientState ClientAction
-viewConflictMergeModal msgs mErr mergeState =
-    let isSaving :: Bool
+viewConflictMergeModal msgs state mergeState =
+    let mErr :: Maybe Text
+        mErr = state.lastError
+
+        isSaving :: Bool
         isSaving = case mergeState of
-            MergeReady mSess -> mSess.isSavingMerge
+            MergeReady mSess -> mSess.isSavingMerge || mSess.isSavingAsNew
             MergeLoading{}   -> False
 
         modalCard :: View () () ClientState ClientAction
@@ -1860,6 +1942,12 @@ viewConflictMergeModal msgs mErr mergeState =
                     unresolvedCount :: Int
                     unresolvedCount = max 0 (totalConflicts - resolvedCount)
 
+                    isBusy :: Bool
+                    isBusy = mSess.isSavingMerge || mSess.isSavingAsNew
+
+                    isOffline :: Bool
+                    isOffline = state.networkStatus == NetworkOffline
+
                     summaryText :: Text
                     summaryText
                         | totalConflicts == 0 = msgs.mergeAutoCleanHint
@@ -1875,55 +1963,177 @@ viewConflictMergeModal msgs mErr mergeState =
                         if mSess.isSavingMerge
                             then msgs.actionSavingMerged
                             else msgs.actionSaveMerged
-                in  H.div_ [ HP.class_ "tt-modal-card tt-merge-modal" ]
-                        [ H.h2_ [ HP.class_ "tt-modal-title" ]
-                            [ text (ms (msgs.mergeModalTitle <> " — " <> displayTitle msgs mSess.localSave.title)) ]
-                        , viewErrorBanner msgs mErr
-                        , H.div_ [ HP.class_ "tt-merge-summary" ]
-                            [ H.span_ []
-                                [ text (ms ("BASE r" <> toText mSess.baseRevision <> " / SERVER r" <> toText mSess.serverDocument.revision <> " — " <> summaryText)) ]
-                            , if totalConflicts > 0
-                                then H.div_ [ HP.class_ "tt-merge-bulk-actions" ]
-                                    [ H.button_
-                                        ( [ HP.type_ "button"
-                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                          , HE.onClick JumpToNextUnresolvedConflict
-                                          ] <> disabledAttr (mSess.isSavingMerge || unresolvedCount == 0)
-                                        )
-                                        [ text (ms msgs.mergeActionNextConflict) ]
-                                    , H.button_
-                                        ( [ HP.type_ "button"
-                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                          , HE.onClick (SelectAllMergeChoices ChooseOurs)
-                                          ] <> disabledAttr mSess.isSavingMerge
-                                        )
-                                        [ text (ms msgs.mergeActionAllOurs) ]
-                                    , H.button_
-                                        ( [ HP.type_ "button"
-                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                          , HE.onClick (SelectAllMergeChoices ChooseTheirs)
-                                          ] <> disabledAttr mSess.isSavingMerge
-                                        )
-                                        [ text (ms msgs.mergeActionAllTheirs) ]
+
+                    saveAsNewLabel :: Text
+                    saveAsNewLabel =
+                        if mSess.isSavingAsNew
+                            then dUi.mergeActionSavingAsNew
+                            else dUi.mergeActionSaveAsNew
+
+                    tabBtn :: MergeViewTab -> Text -> View () () ClientState ClientAction
+                    tabBtn tab lbl =
+                        let active :: Bool
+                            active = mSess.mergeViewTab == tab
+                        in  H.button_
+                                [ HP.type_ "button"
+                                , HP.role_ "tab"
+                                , HP.aria_ "selected" (if active then "true" else "false")
+                                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
+                                , HE.onClick (SetMergeViewTab tab)
+                                ]
+                                [ text (ms lbl) ]
+
+                    compareBaseBtn :: MergeCompareBaseline -> Text -> View () () ClientState ClientAction
+                    compareBaseBtn baseline lbl =
+                        let active :: Bool
+                            active = mSess.compareBaseline == baseline
+                        in  H.button_
+                                [ HP.type_ "button"
+                                , HP.aria_ "pressed" (if active then "true" else "false")
+                                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
+                                , HE.onClick (SetMergeCompareBaseline baseline)
+                                ]
+                                [ text (ms lbl) ]
+
+                    previewBaseBtn :: MergePreviewBaseline -> Text -> View () () ClientState ClientAction
+                    previewBaseBtn baseline lbl =
+                        let active :: Bool
+                            active = mSess.previewBaseline == baseline
+                        in  H.button_
+                                [ HP.type_ "button"
+                                , HP.aria_ "pressed" (if active then "true" else "false")
+                                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
+                                , HE.onClick (SetMergePreviewBaseline baseline)
+                                ]
+                                [ text (ms lbl) ]
+
+                    resolveTabSlot :: View () () ClientState ClientAction
+                    resolveTabSlot = case mSess.mergeViewTab of
+                        MergeTabResolve ->
+                            H.div_ [ HP.class_ "tt-merge-resolve-pane" ]
+                                [ H.div_ [ HP.class_ "tt-merge-summary" ]
+                                    [ H.span_ []
+                                        [ text (ms ("BASE r" <> toText mSess.baseRevision <> " / SERVER r" <> toText mSess.serverDocument.revision <> " — " <> summaryText)) ]
+                                    , if totalConflicts > 0
+                                        then H.div_ [ HP.class_ "tt-merge-bulk-actions" ]
+                                            [ H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-merge-prev-conflict-btn"
+                                                  , textProp "data-merge-shortcut" "prev"
+                                                  , HE.onClick (JumpToMergeConflictStep (-1))
+                                                  ] <> disabledAttr isBusy
+                                                )
+                                                [ text (ms dUi.mergeActionPrevConflict) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-merge-next-conflict-btn"
+                                                  , textProp "data-merge-shortcut" "next"
+                                                  , HE.onClick (JumpToMergeConflictStep 1)
+                                                  ] <> disabledAttr isBusy
+                                                )
+                                                [ text (ms dUi.mergeActionNextConflictStep) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                                  , HE.onClick JumpToNextUnresolvedConflict
+                                                  ] <> disabledAttr (isBusy || unresolvedCount == 0)
+                                                )
+                                                [ text (ms msgs.mergeActionNextConflict) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                                  , HE.onClick (SelectAllMergeChoices ChooseOurs)
+                                                  ] <> disabledAttr isBusy
+                                                )
+                                                [ text (ms msgs.mergeActionAllOurs) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                                  , HE.onClick (SelectAllMergeChoices ChooseTheirs)
+                                                  ] <> disabledAttr isBusy
+                                                )
+                                                [ text (ms msgs.mergeActionAllTheirs) ]
+                                            ]
+                                        else H.span_ [ HP.class_ "tt-slot-empty" ] []
                                     ]
-                                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                                , if totalConflicts > 0
+                                    then H.div_ [ HP.class_ "tt-merge-subtoolbar" ]
+                                        [ H.div_ [ HP.class_ "tt-segmented tt-merge-compare-toggle" ]
+                                            [ compareBaseBtn MergeCompareOursVsTheirs dUi.mergeCompareOursTheirsLabel
+                                            , compareBaseBtn MergeCompareFromBase     dUi.mergeCompareFromBaseLabel
+                                            ]
+                                        , H.span_ [ HP.class_ "tt-merge-kbd-guide" ] [ text (ms dUi.mergeKeyboardGuide) ]
+                                        ]
+                                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                                , H.div_ [ HP.class_ "tt-merge-regions" ]
+                                    (viewMergeMetadataSection mSess : zipWith (viewMergeRegion mSess) [0 :: Int ..] mSess.mergeOutcome.regions)
+                                ]
+                        MergeTabPreview ->
+                            H.span_ [ HP.class_ "tt-slot-empty" ] []
+
+                    previewTabSlot :: View () () ClientState ClientAction
+                    previewTabSlot = case mSess.mergeViewTab of
+                        MergeTabPreview ->
+                            let (parsedDiff, addedCnt, removedCnt, previewUnresolved) =
+                                    buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
+                            in  H.div_ [ HP.class_ "tt-merge-preview-pane" ]
+                                    [ H.div_ [ HP.class_ "tt-merge-preview-toolbar" ]
+                                        [ H.div_ [ HP.class_ "tt-segmented tt-merge-preview-baseline" ]
+                                            [ previewBaseBtn MergePreviewVsServer dUi.mergePreviewVsServerLabel
+                                            , previewBaseBtn MergePreviewVsBase   dUi.mergePreviewVsBaseLabel
+                                            ]
+                                        , H.div_ [ HP.class_ "tt-merge-preview-stats" ]
+                                            [ H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
+                                                [ text (ms ("+" <> Txt.pack (show addedCnt))) ]
+                                            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
+                                                [ text (ms ("-" <> Txt.pack (show removedCnt))) ]
+                                            ]
+                                        ]
+                                    , if previewUnresolved > 0
+                                        then H.div_ [ HP.class_ "tt-merge-preview-warn", HP.role_ "status" ]
+                                            [ text (ms dUi.mergePreviewUnresolvedWarn) ]
+                                        else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                                    , H.div_ [ HP.class_ "tt-merge-preview-diff-body" ]
+                                        [ if null parsedDiff.hunks
+                                            then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.mergePreviewNoDiff) ]
+                                            else viewRichParsedDiff msgs state mSess.previewDiffLineLimit ExpandMergePreviewDiff Nothing parsedDiff
+                                        ]
+                                    ]
+                        MergeTabResolve ->
+                            H.span_ [ HP.class_ "tt-slot-empty" ] []
+                in  H.div_ [ HP.class_ "tt-modal-card tt-merge-modal" ]
+                        [ H.div_ [ HP.class_ "tt-merge-modal-head" ]
+                            [ H.h2_ [ HP.class_ "tt-modal-title" ]
+                                [ text (ms (msgs.mergeModalTitle <> " — " <> displayTitle msgs mSess.localSave.title)) ]
+                            , H.div_ [ HP.class_ "tt-segmented tt-merge-tabs", HP.role_ "tablist" ]
+                                [ tabBtn MergeTabResolve dUi.mergeTabResolveLabel
+                                , tabBtn MergeTabPreview dUi.mergeTabPreviewLabel
+                                ]
                             ]
-                        , H.div_ [ HP.class_ "tt-merge-regions" ]
-                            (viewMergeMetadataSection mSess : zipWith (viewMergeRegion mSess) [0 :: Int ..] mSess.mergeOutcome.regions)
+                        , viewErrorBanner msgs mErr
+                        , resolveTabSlot
+                        , previewTabSlot
                         , H.div_ [ HP.class_ "tt-modal-actions" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary"
                                   , textProp "data-modal-close" "true"
                                   , HE.onClick CloseConflictMerge
-                                  ] <> disabledAttr mSess.isSavingMerge
+                                  ] <> disabledAttr isBusy
                                 )
                                 [ text (ms msgs.actionCloseHistory) ]
                             , H.button_
                                 ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-primary"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-merge-save-as-new-btn"
+                                  , HE.onClick SaveMergedAsNewDocument
+                                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || state.isCreatingDocument || state.isImportingDocument)
+                                )
+                                [ text (ms saveAsNewLabel) ]
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-merge-save-btn"
                                   , HE.onClick SaveResolvedMerge
-                                  ] <> disabledAttr (mSess.isSavingMerge || unresolvedCount > 0)
+                                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline)
                                 )
                                 [ text (ms saveLabel) ]
                             ]
@@ -1938,6 +2148,9 @@ viewConflictMergeModal msgs mErr mergeState =
                 <> [ modalCard ]
             )
   where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
     viewMergeMetadataSection :: MergeSession -> View () () ClientState ClientAction
     viewMergeMetadataSection mSess =
         let rows :: [View () () ClientState ClientAction]
@@ -2005,7 +2218,7 @@ viewConflictMergeModal msgs mErr mergeState =
                             ( [ HP.type_ "button"
                               , HP.class_ (ms btnClass)
                               , HE.onClick (SelectMergeMetadataChoice field ch)
-                              ] <> disabledAttr mSess.isSavingMerge
+                              ] <> disabledAttr (mSess.isSavingMerge || mSess.isSavingAsNew)
                             )
                             [ text (ms btnLabel) ]
             in  H.div_ [ HP.class_ "tt-merge-meta-row" ]
@@ -2082,10 +2295,19 @@ viewConflictMergeModal msgs mErr mergeState =
         let mSelected :: Maybe ConflictChoice
             mSelected = Map.lookup cb.conflictIndex mSess.choices
 
+            isBusy :: Bool
+            isBusy = mSess.isSavingMerge || mSess.isSavingAsNew
+
+            isActive :: Bool
+            isActive =
+                mSess.activeConflictIdx == Just cb.conflictIndex
+                    || (isNothing mSess.activeConflictIdx && cb.conflictIndex == 0)
+
             cardClass :: Text
-            cardClass = case mSelected of
-                Just _  -> "tt-merge-conflict-card tt-merge-conflict-card-resolved"
-                Nothing -> "tt-merge-conflict-card"
+            cardClass =
+                "tt-merge-conflict-card"
+                    <> (if isJust mSelected then " tt-merge-conflict-card-resolved" else "")
+                    <> (if isActive then " tt-merge-conflict-card-active" else "")
 
             renderLines :: [Text] -> Text
             renderLines ls =
@@ -2096,13 +2318,19 @@ viewConflictMergeModal msgs mErr mergeState =
             conflictInline :: ConflictInlineView
             conflictInline = computeConflictInline cb.oursLines cb.theirsLines
 
-            renderConflictSide :: Text -> [Text] -> [[InlineSegment]] -> [View () () ClientState ClientAction]
-            renderConflictSide markClass rawLines inlineLineSegs =
+            baseToOursInline :: ConflictInlineView
+            baseToOursInline = computeConflictInline cb.baseLines cb.oursLines
+
+            baseToTheirsInline :: ConflictInlineView
+            baseToTheirsInline = computeConflictInline cb.baseLines cb.theirsLines
+
+            renderConflictSide :: Text -> Bool -> [Text] -> [[InlineSegment]] -> [View () () ClientState ClientAction]
+            renderConflictSide markClass isFallback rawLines inlineLineSegs =
                 let joined :: Text
                     joined = Txt.concat rawLines
                 in  if Txt.null joined
                         then [ text (ms msgs.mergeEmptyBlockHint) ]
-                        else if conflictInline.isFallback
+                        else if isFallback
                             then [ text (ms joined) ]
                             else concatMap (map (renderMergeSeg markClass)) inlineLineSegs
 
@@ -2121,8 +2349,13 @@ viewConflictMergeModal msgs mErr mergeState =
                 Just choice -> resolveConflictBlock choice cb
                 Nothing     -> Txt.concat cb.oursLines
 
-            choiceBtn :: ConflictChoice -> Text -> View () () ClientState ClientAction
-            choiceBtn choice labelText =
+            shortcutAttr :: Text -> [Attribute ClientState ClientAction]
+            shortcutAttr keyName
+                | isActive  = [ textProp "data-merge-shortcut" (ms keyName) ]
+                | otherwise = []
+
+            choiceBtn :: ConflictChoice -> Text -> Text -> View () () ClientState ClientAction
+            choiceBtn choice shortcutKey labelText =
                 let isSelected :: Bool
                     isSelected = mSelected == Just choice
 
@@ -2135,7 +2368,7 @@ viewConflictMergeModal msgs mErr mergeState =
                         ( [ HP.type_ "button"
                           , HP.class_ (ms btnClass)
                           , HE.onClick (SelectMergeChoice cb.conflictIndex choice)
-                          ] <> disabledAttr mSess.isSavingMerge
+                          ] <> shortcutAttr shortcutKey <> disabledAttr isBusy
                         )
                         [ text (ms labelText) ]
 
@@ -2144,52 +2377,382 @@ viewConflictMergeModal msgs mErr mergeState =
                 if isCustomSelected
                     then "tt-btn tt-btn-primary tt-btn-xs"
                     else "tt-btn tt-btn-secondary tt-btn-xs"
+
+            customTplBtn :: ConflictChoice -> Text -> View () () ClientState ClientAction
+            customTplBtn tplChoice lbl =
+                H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-merge-custom-tpl-btn"
+                      , HE.onClick (InsertConflictCustomTemplate cb.conflictIndex tplChoice)
+                      ] <> disabledAttr isBusy
+                    )
+                    [ text (ms lbl) ]
+
+            sidesView :: View () () ClientState ClientAction
+            sidesView = case mSess.compareBaseline of
+                MergeCompareOursVsTheirs ->
+                    H.div_ [ HP.class_ "tt-merge-sides" ]
+                        [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
+                            [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelOurs) ]
+                            , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                                (renderConflictSide "tt-merge-inline-ours" conflictInline.isFallback cb.oursLines conflictInline.oursLines)
+                            ]
+                        , H.div_ [ HP.class_ "tt-merge-side tt-merge-side-theirs" ]
+                            [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelTheirs) ]
+                            , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                                (renderConflictSide "tt-merge-inline-theirs" conflictInline.isFallback cb.theirsLines conflictInline.theirsLines)
+                            ]
+                        ]
+                MergeCompareFromBase ->
+                    H.div_ [ HP.class_ "tt-merge-sides tt-merge-sides-from-base" ]
+                        [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
+                            [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms dUi.mergeCompareBaseToOursLabel) ]
+                            , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                                (renderConflictSide "tt-merge-inline-ours" baseToOursInline.isFallback cb.oursLines baseToOursInline.theirsLines)
+                            ]
+                        , H.div_ [ HP.class_ "tt-merge-side tt-merge-side-theirs" ]
+                            [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms dUi.mergeCompareBaseToTheirsLabel) ]
+                            , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                                (renderConflictSide "tt-merge-inline-theirs" baseToTheirsInline.isFallback cb.theirsLines baseToTheirsInline.theirsLines)
+                            ]
+                        ]
         in  H.div_
                 [ HP.id_ (ms ("tt-merge-conflict-" <> Txt.pack (show cb.conflictIndex)))
                 , HP.class_ (ms cardClass)
                 ]
-                [ H.div_ [ HP.class_ "tt-merge-sides" ]
-                    [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
-                        [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelOurs) ]
-                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
-                            (renderConflictSide "tt-merge-inline-ours" cb.oursLines conflictInline.oursLines)
-                        ]
-                    , H.div_ [ HP.class_ "tt-merge-side tt-merge-side-theirs" ]
-                        [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelTheirs) ]
-                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
-                            (renderConflictSide "tt-merge-inline-theirs" cb.theirsLines conflictInline.theirsLines)
-                        ]
+                [ H.div_
+                    [ HP.class_ "tt-merge-conflict-head"
+                    , HE.onClick (FocusMergeConflict cb.conflictIndex)
                     ]
-                , H.div_ [ HP.class_ "tt-merge-side" ]
+                    [ H.span_ [ HP.class_ "tt-merge-conflict-num" ]
+                        [ text (ms ("#" <> Txt.pack (show (cb.conflictIndex + 1)) <> " / " <> Txt.pack (show mSess.mergeOutcome.conflictCount))) ]
+                    , H.span_ [ HP.class_ "tt-merge-conflict-status" ]
+                        [ text (if isJust mSelected then "✓" else "!") ]
+                    ]
+                , sidesView
+                , H.div_ [ HP.class_ "tt-merge-side tt-merge-side-base" ]
                     [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelBase) ]
                     , H.pre_ [ HP.class_ "tt-merge-side-pre" ] [ text (ms (renderLines cb.baseLines)) ]
                     ]
                 , H.div_ [ HP.class_ "tt-merge-choices" ]
-                    [ choiceBtn ChooseOurs            msgs.mergeChoiceOurs
-                    , choiceBtn ChooseTheirs          msgs.mergeChoiceTheirs
-                    , choiceBtn ChooseBothOursFirst   msgs.mergeChoiceBothOursFirst
-                    , choiceBtn ChooseBothTheirsFirst msgs.mergeChoiceBothTheirsFirst
-                    , choiceBtn ChooseBase            msgs.mergeChoiceBase
+                    [ choiceBtn ChooseOurs            "ours"        msgs.mergeChoiceOurs
+                    , choiceBtn ChooseTheirs          "theirs"      msgs.mergeChoiceTheirs
+                    , choiceBtn ChooseBothOursFirst   "both-ours"   msgs.mergeChoiceBothOursFirst
+                    , choiceBtn ChooseBothTheirsFirst "both-theirs" msgs.mergeChoiceBothTheirsFirst
+                    , choiceBtn ChooseBase            "base"        msgs.mergeChoiceBase
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ (ms customBtnClass)
                           , HE.onClick (SelectMergeChoice cb.conflictIndex (ChooseCustom customInitialText))
-                          ] <> disabledAttr mSess.isSavingMerge
+                          ] <> shortcutAttr "custom" <> disabledAttr isBusy
                         )
                         [ text (ms msgs.mergeChoiceCustom) ]
                     ]
                 , case mSelected of
                     Just (ChooseCustom customTxt) ->
-                        H.textarea_
-                            ( [ HP.class_ "tt-merge-custom-input"
-                              , HP.rows_ "4"
-                              , HP.placeholder_ (ms msgs.mergeCustomPlaceholder)
-                              , HP.value_ (ms customTxt)
-                              , HE.onInput (SelectMergeChoice cb.conflictIndex . ChooseCustom . toTextFromMiso)
-                              ] <> disabledAttr mSess.isSavingMerge
-                            )
-                    _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                        let customLineCnt :: Int
+                            customLineCnt = if Txt.null customTxt then 0 else length (Txt.lines customTxt)
+                        in  H.div_ [ HP.class_ "tt-merge-custom-editor-wrap" ]
+                                [ H.div_ [ HP.class_ "tt-merge-custom-toolbar" ]
+                                    [ customTplBtn ChooseOurs          dUi.mergeCustomInsertOurs
+                                    , customTplBtn ChooseTheirs        dUi.mergeCustomInsertTheirs
+                                    , customTplBtn ChooseBothOursFirst dUi.mergeCustomInsertBoth
+                                    , customTplBtn ChooseBase          dUi.mergeCustomInsertBase
+                                    , H.span_ [ HP.class_ "tt-merge-custom-linecount" ]
+                                        [ text (ms (Txt.pack (show customLineCnt) <> msgs.statsLinesUnit)) ]
+                                    ]
+                                , H.textarea_
+                                    ( [ HP.class_ "tt-merge-custom-input"
+                                      , HP.rows_ "8"
+                                      , HP.placeholder_ (ms msgs.mergeCustomPlaceholder)
+                                      , HP.value_ (ms customTxt)
+                                      , HE.onInput (SelectMergeChoice cb.conflictIndex . ChooseCustom . toTextFromMiso)
+                                      ] <> disabledAttr isBusy
+                                    )
+                                ]
+                    _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                 ]
+
+-- | 全フォルダ・ページ横断ドラフトセンターモーダル (M68 Phase 2)。
+-- 未保存ローカルドラフト・孤立ドラフト・未同期保存キュー・同期競合を一元管理する。
+viewDraftCenterModal ::
+       UiMessages
+    -> ClientState
+    -> View () () ClientState ClientAction
+viewDraftCenterModal msgs state =
+    let dUi :: DiffUiMessages
+        dUi = msgs.diffUi
+
+        storedItems :: [(DocumentId, StoredDraft, Bool)]
+        storedItems = collectDraftCenterStoredDrafts state
+
+        orphans :: [StoredDraft]
+        orphans = Map.elems state.orphanedDrafts
+
+        pendingItems :: [PendingSyncSave]
+        pendingItems = Map.elems state.pendingSaves
+
+        conflicts :: [SyncConflict]
+        conflicts = Map.elems state.syncConflicts
+
+        totalCount :: Int
+        totalCount = countDraftCenterItems state
+
+        isOffline :: Bool
+        isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+
+        isSaving :: Bool
+        isSaving = isJust state.savingDocument
+
+        isDocCreateBusy :: Bool
+        isDocCreateBusy = state.isCreatingDocument || state.isImportingDocument
+
+        renderStat :: Text -> Int -> Text -> View () () ClientState ClientAction
+        renderStat lbl cnt cls =
+            H.div_ [ HP.class_ (ms cls) ]
+                [ H.span_ [ HP.class_ "tt-draft-center-stat-label" ] [ text (ms lbl) ]
+                , H.strong_ [ HP.class_ "tt-draft-center-stat-value" ] [ text (ms (Txt.pack (show cnt))) ]
+                ]
+
+        renderStoredDraftRow :: (DocumentId, StoredDraft, Bool) -> View () () ClientState ClientAction
+        renderStoredDraftRow (docId, sd, isCurrent) =
+            let titleTxt :: Text
+                titleTxt =
+                    if Txt.null (Txt.strip sd.titleInput)
+                        then msgs.untitledDocument
+                        else sd.titleInput
+
+                folderTxt :: Text
+                folderTxt = Txt.strip sd.folderInput
+            in  H.li_ [ HP.class_ "tt-draft-center-row" ]
+                    [ H.div_ [ HP.class_ "tt-draft-center-row-info" ]
+                        [ H.div_ [ HP.class_ "tt-draft-center-row-title-wrap" ]
+                            ( [ H.span_ [ HP.class_ "tt-draft-center-row-title" ] [ text (ms titleTxt) ] ]
+                                <> [ H.span_ [ HP.class_ "tt-draft-center-badge tt-draft-center-badge-current" ] [ text (ms dUi.draftCenterCurrentBadge) ]
+                                   | isCurrent
+                                   ]
+                                <> [ H.span_ [ HP.class_ "tt-draft-center-badge" ] [ text (ms folderTxt) ]
+                                   | not (Txt.null folderTxt)
+                                   ]
+                            )
+                        , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
+                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes sd.savedAt)) ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-center-open-btn"
+                            , HE.onClick (DraftCenterOpenDocument docId)
+                            ]
+                            [ text (ms dUi.draftCenterActionOpen) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-draft-center-discard-btn"
+                              , HE.onClick (DraftCenterDiscardDraft docId)
+                              ] <> disabledAttr isSaving
+                            )
+                            [ text (ms dUi.draftCenterActionDiscard) ]
+                        ]
+                    ]
+
+        renderPendingRow :: PendingSyncSave -> View () () ClientState ClientAction
+        renderPendingRow ps =
+            H.li_ [ HP.class_ "tt-draft-center-row" ]
+                [ H.div_ [ HP.class_ "tt-draft-center-row-info" ]
+                    [ H.div_ [ HP.class_ "tt-draft-center-row-title-wrap" ]
+                        ( [ H.span_ [ HP.class_ "tt-draft-center-row-title" ] [ text (ms (displayTitle msgs ps.title)) ] ]
+                            <> [ H.span_ [ HP.class_ "tt-draft-center-badge tt-draft-center-badge-local" ] [ text (ms dUi.draftCenterLocalCreateBadge) ]
+                               | ps.isLocalCreate
+                               ]
+                            <> [ H.span_ [ HP.class_ "tt-draft-center-badge" ] [ text (ms (toText fp)) ]
+                               | Just fp <- [ps.folder]
+                               ]
+                        )
+                    , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
+                        [ text (ms (formatLocalTimestamp state.tzOffsetMinutes ps.queuedAt)) ]
+                    ]
+                , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-center-open-btn"
+                        , HE.onClick (DraftCenterOpenDocument ps.docId)
+                        ]
+                        [ text (ms dUi.draftCenterActionOpen) ]
+                    ]
+                ]
+
+        renderConflictRow :: SyncConflict -> View () () ClientState ClientAction
+        renderConflictRow conflict =
+            H.li_ [ HP.class_ "tt-draft-center-row tt-draft-center-row-warn" ]
+                [ H.div_ [ HP.class_ "tt-draft-center-row-info" ]
+                    [ H.div_ [ HP.class_ "tt-draft-center-row-title-wrap" ]
+                        [ H.span_ [ HP.class_ "tt-draft-center-row-title" ] [ text (ms (displayTitle msgs conflict.localSave.title)) ] ]
+                    , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
+                        [ text (ms (conflict.reason <> " (base r" <> toText conflict.localSave.baseRevision <> ")")) ]
+                    ]
+                , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
+                    ( [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-merge-btn"
+                              , HE.onClick (DraftCenterOpenMerge conflict.docId)
+                              ] <> disabledAttr (isOffline || isJust state.conflictMerge)
+                            )
+                            [ text (ms msgs.actionOpenConflictMerge) ]
+                      | isMergeableConflict conflict
+                      ]
+                        <> [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                  , HE.onClick (DraftCenterRecoverConflictAsNew conflict.docId)
+                                  ] <> disabledAttr (isOffline || isDocCreateBusy)
+                                )
+                                [ text (ms msgs.actionRecoverConflictAsNew) ]
+                           , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                , HE.onClick (DraftCenterDiscardConflict conflict.docId)
+                                ]
+                                [ text (ms msgs.actionDismissConflict) ]
+                           ]
+                    )
+                ]
+
+        renderOrphanRow :: StoredDraft -> View () () ClientState ClientAction
+        renderOrphanRow sd =
+            let titleTxt :: Text
+                titleTxt =
+                    if Txt.null (Txt.strip sd.titleInput)
+                        then msgs.untitledDocument
+                        else sd.titleInput
+            in  H.li_ [ HP.class_ "tt-draft-center-row tt-draft-center-row-warn" ]
+                    [ H.div_ [ HP.class_ "tt-draft-center-row-info" ]
+                        [ H.span_ [ HP.class_ "tt-draft-center-row-title" ] [ text (ms titleTxt) ]
+                        , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
+                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes sd.savedAt)) ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                              , HE.onClick (DraftCenterRecoverOrphan sd.docId)
+                              ] <> disabledAttr (isOffline || isDocCreateBusy)
+                            )
+                            [ text (ms msgs.actionRecoverOrphanDraft) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                            , HE.onClick (DraftCenterDiscardOrphan sd.docId)
+                            ]
+                            [ text (ms msgs.actionDiscardDraft) ]
+                        ]
+                    ]
+
+        discardAllControls :: View () () ClientState ClientAction
+        discardAllControls
+            | state.confirmDiscardAllDrafts =
+                H.div_ [ HP.class_ "tt-draft-center-section-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-draft-center-confirm-discard-all-btn"
+                          , HE.onClick DraftCenterConfirmDiscardAllDrafts
+                          ] <> disabledAttr isSaving
+                        )
+                        [ text (ms dUi.draftCenterConfirmDiscardAll) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                        , HE.onClick DraftCenterCancelDiscardAllDrafts
+                        ]
+                        [ text (ms msgs.actionCancel) ]
+                    ]
+            | otherwise =
+                H.div_ [ HP.class_ "tt-draft-center-section-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-draft-center-discard-all-btn"
+                          , HE.onClick DraftCenterRequestDiscardAllDrafts
+                          ] <> disabledAttr (isSaving || null storedItems)
+                        )
+                        [ text (ms dUi.draftCenterActionDiscardAll) ]
+                    ]
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms dUi.draftCenterTitle)
+            ]
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseDraftCenter ] []
+            , H.div_ [ HP.class_ "tt-modal-card tt-draft-center-modal" ]
+                [ H.div_ [ HP.class_ "tt-modal-header-row" ]
+                    [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms dUi.draftCenterTitle) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                        , textProp "data-modal-close" "true"
+                        , HE.onClick CloseDraftCenter
+                        ]
+                        [ text (ms msgs.actionDismissError) ]
+                    ]
+                , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms dUi.draftCenterLead) ]
+                , H.div_ [ HP.class_ "tt-draft-center-stats" ]
+                    [ renderStat dUi.draftCenterStatDrafts    (length storedItems)  "tt-draft-center-stat"
+                    , renderStat dUi.draftCenterStatPending   (length pendingItems) (if null pendingItems then "tt-draft-center-stat" else "tt-draft-center-stat tt-draft-center-stat-primary")
+                    , renderStat dUi.draftCenterStatConflicts (length conflicts)    (if null conflicts then "tt-draft-center-stat" else "tt-draft-center-stat tt-draft-center-stat-warn")
+                    , renderStat dUi.draftCenterStatOrphans   (length orphans)      (if null orphans then "tt-draft-center-stat" else "tt-draft-center-stat tt-draft-center-stat-warn")
+                    ]
+                , if totalCount == 0
+                    then H.p_ [ HP.class_ "tt-empty tt-draft-center-empty" ] [ text (ms dUi.draftCenterEmpty) ]
+                    else H.div_ [ HP.class_ "tt-draft-center-sections" ]
+                        [ if null conflicts
+                            then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                            else H.section_ [ HP.class_ "tt-draft-center-section" ]
+                                [ H.div_ [ HP.class_ "tt-draft-center-section-head" ]
+                                    [ H.h3_ [ HP.class_ "tt-draft-center-section-title" ] [ text (ms dUi.draftCenterSecConflicts) ] ]
+                                , H.ul_ [ HP.class_ "tt-draft-center-list" ] (map renderConflictRow conflicts)
+                                ]
+                        , if null pendingItems
+                            then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                            else H.section_ [ HP.class_ "tt-draft-center-section" ]
+                                [ H.div_ [ HP.class_ "tt-draft-center-section-head" ]
+                                    [ H.h3_ [ HP.class_ "tt-draft-center-section-title" ] [ text (ms dUi.draftCenterSecPending) ]
+                                    , H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-sync-btn"
+                                          , HE.onClick DraftCenterSyncNow
+                                          ] <> disabledAttr (isOffline || isSaving || isJust state.syncingDocId)
+                                        )
+                                        [ text (ms dUi.draftCenterActionSyncAll) ]
+                                    ]
+                                , H.ul_ [ HP.class_ "tt-draft-center-list" ] (map renderPendingRow pendingItems)
+                                ]
+                        , if null storedItems
+                            then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                            else H.section_ [ HP.class_ "tt-draft-center-section" ]
+                                [ H.div_ [ HP.class_ "tt-draft-center-section-head" ]
+                                    [ H.h3_ [ HP.class_ "tt-draft-center-section-title" ] [ text (ms dUi.draftCenterSecDrafts) ]
+                                    , discardAllControls
+                                    ]
+                                , H.ul_ [ HP.class_ "tt-draft-center-list" ] (map renderStoredDraftRow storedItems)
+                                ]
+                        , if null orphans
+                            then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                            else H.section_ [ HP.class_ "tt-draft-center-section" ]
+                                [ H.div_ [ HP.class_ "tt-draft-center-section-head" ]
+                                    [ H.h3_ [ HP.class_ "tt-draft-center-section-title" ] [ text (ms dUi.draftCenterSecOrphans) ] ]
+                                , H.ul_ [ HP.class_ "tt-draft-center-list" ] (map renderOrphanRow orphans)
+                                ]
+                        ]
+                , H.div_ [ HP.class_ "tt-modal-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary"
+                        , textProp "data-modal-close" "true"
+                        , HE.onClick CloseDraftCenter
+                        ]
+                        [ text (ms msgs.shortcutsModalClose) ]
+                    ]
+                ]
+            ]
 
 viewUnsavedNavModal ::
        Text

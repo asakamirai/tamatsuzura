@@ -97,7 +97,10 @@ import {
   scrubSyncedDisplaySettingsToGuest,
   syncVerticalWheelListener,
 } from "./bridge/layout-scroll.js";
-import { initMobileViewportAndFocusBridge } from "./bridge/mobile-viewport.js";
+import {
+  initMobileViewportAndFocusBridge,
+  resolveMergeModalShortcutSelector,
+} from "./bridge/mobile-viewport.js";
 import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
 import {
   MIN_TOAST_RESUME_MS,
@@ -214,6 +217,7 @@ export {
   reconstructCachedDocument,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveMergeModalShortcutSelector,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,

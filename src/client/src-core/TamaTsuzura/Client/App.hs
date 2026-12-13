@@ -63,6 +63,9 @@ module TamaTsuzura.Client.App
     , resetRevisionHistory
     , MetadataField(..)
     , MetadataChoice(..)
+    , MergeViewTab(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
     , defaultPreviewRenderLimit
     , defaultRevBodyDisplayLimit
@@ -152,6 +155,11 @@ module TamaTsuzura.Client.App
     , buildDocLinkCandidatesForState
     , resolveWikiLinkTitleInState
     , computeOfflineBacklinksForState
+    , collectDraftCenterStoredDrafts
+    , countDraftCenterItems
+    , buildMergedPreviewText
+    , buildMergePreviewDiff
+    , buildMergeSaveAsNewRequest
     , buildPaletteCommands
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
@@ -232,6 +240,7 @@ import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
     , OfflineStore(..)
     , coarsePointerSub
+    , idleAutoSaveIntervalMs
     , networkStatusSub
     , tabHiddenSub
     , tabSyncEventsSub
@@ -359,6 +368,9 @@ import           TamaTsuzura.Client.State
     , closeDiffBeforeSaveState
     , MetadataField(..)
     , MetadataChoice(..)
+    , MergeViewTab(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
     , defaultPreviewRenderLimit
     , defaultRevBodyDisplayLimit
@@ -448,6 +460,11 @@ import           TamaTsuzura.Client.State.Helpers
     , buildDocLinkCandidatesForState
     , resolveWikiLinkTitleInState
     , computeOfflineBacklinksForState
+    , collectDraftCenterStoredDrafts
+    , countDraftCenterItems
+    , buildMergedPreviewText
+    , buildMergePreviewDiff
+    , buildMergeSaveAsNewRequest
     , dismissError
     , dismissNotice
     , setStatusNotice
@@ -586,6 +603,25 @@ updateClient env action = do
                             pure (FlushWritingStats nextStatsSeq)
                 _ ->
                     when (mayAffectWritingStats action) (modify syncWritingStatsCache)
+            stAfterIdle <- get
+            if isIdleAutoSaveResetAction action
+                then do
+                    let nextIdleSeq :: Int
+                        nextIdleSeq = stAfterIdle.idleAutoSaveSeq + 1
+                    modify (\ s -> s { idleAutoSaveSeq = nextIdleSeq })
+                    case (idleAutoSaveIntervalMs stAfterIdle.displaySettings.idleAutoSaveInterval, stAfterIdle.selectedDocument) of
+                        (Just delayVal, Just doc)
+                            | isJust (currentUserProfile stAfterIdle)
+                                && not stAfterIdle.isLoggingOut
+                                && not (isTrashed doc)
+                                && isCurrentDocumentDirty stAfterIdle ->
+                                io $ do
+                                    env.delayMs delayVal
+                                    pure (IdleAutoSaveTimerFired stAfterIdle.authSessionSeq nextIdleSeq doc.id)
+                        _ -> pure ()
+                else when (fmap (.id) stAfterIdle.selectedDocument /= fmap (.id) st0.selectedDocument
+                            || (isCurrentDocumentDirty st0 && not (isCurrentDocumentDirty stAfterIdle))) $
+                    modify (\ s -> s { idleAutoSaveSeq = s.idleAutoSaveSeq + 1 })
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
@@ -1558,6 +1594,63 @@ updateClientCore env action = case action of
         UpdateTemplates.handleTemplateDeleted env a1 a2 a3
     TemplateDocReadyToCreate a1 a2 ->
         UpdateTemplates.handleTemplateDocReadyToCreate env a1 a2
+    OpenDraftCenter ->
+        UpdateOffline.handleOpenDraftCenter
+    CloseDraftCenter ->
+        UpdateOffline.handleCloseDraftCenter
+    DraftCenterOpenDocument a1 -> do
+        UpdateOffline.handleCloseDraftCenter
+        UpdateDocs.handleRequestOpenDocument env a1
+    DraftCenterDiscardDraft a1 ->
+        UpdateOffline.handleDraftCenterDiscardDraft env a1
+    DraftCenterRequestDiscardAllDrafts ->
+        UpdateOffline.handleDraftCenterRequestDiscardAllDrafts
+    DraftCenterCancelDiscardAllDrafts ->
+        UpdateOffline.handleDraftCenterCancelDiscardAllDrafts
+    DraftCenterConfirmDiscardAllDrafts ->
+        UpdateOffline.handleDraftCenterConfirmDiscardAllDrafts env
+    DraftCenterSyncNow ->
+        UpdateOffline.handleDraftCenterSyncNow env
+    DraftCenterOpenMerge a1 ->
+        UpdateOffline.handleDraftCenterOpenMerge env a1
+    DraftCenterRecoverOrphan a1 ->
+        UpdateOffline.handleDraftCenterRecoverOrphan env a1
+    DraftCenterDiscardOrphan a1 ->
+        UpdateOffline.handleDraftCenterDiscardOrphan env a1
+    DraftCenterRecoverConflictAsNew a1 ->
+        UpdateOffline.handleDraftCenterRecoverConflictAsNew env a1
+    DraftCenterDiscardConflict a1 ->
+        UpdateOffline.handleDraftCenterDiscardConflict env a1
+    SetMergeViewTab a1 ->
+        UpdateOffline.handleSetMergeViewTab a1
+    SetMergeCompareBaseline a1 ->
+        UpdateOffline.handleSetMergeCompareBaseline a1
+    SetMergePreviewBaseline a1 ->
+        UpdateOffline.handleSetMergePreviewBaseline a1
+    ExpandMergePreviewDiff a1 ->
+        UpdateOffline.handleExpandMergePreviewDiff a1
+    FocusMergeConflict a1 ->
+        UpdateOffline.handleFocusMergeConflict a1
+    JumpToMergeConflictStep a1 ->
+        UpdateOffline.handleJumpToMergeConflictStep a1
+    InsertConflictCustomTemplate a1 a2 ->
+        UpdateOffline.handleInsertConflictCustomTemplate a1 a2
+    SaveMergedAsNewDocument ->
+        UpdateOffline.handleSaveMergedAsNewDocument env
+    MergedSavedAsNew a1 a2 a3 ->
+        UpdateOffline.handleMergedSavedAsNew env a1 a2 a3
+    SetIdleAutoSaveInterval a1 ->
+        UpdateDisplay.handleSetIdleAutoSaveInterval env a1
+    IdleAutoSaveTimerFired a1 a2 a3 ->
+        UpdateDisplay.handleIdleAutoSaveTimerFired env a1 a2 a3
+    ToggleBackupIncludeTrashed ->
+        UpdateBackup.handleToggleBackupIncludeTrashed
+    ToggleBackupIncludeRevisions ->
+        UpdateBackup.handleToggleBackupIncludeRevisions
+    BulkExportDocRevisionsLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        UpdateBackup.handleBulkExportDocRevisionsLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    BulkExportDocRevisionDetailLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 ->
+        UpdateBackup.handleBulkExportDocRevisionDetailLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
   where
     dispatch :: UpdateEditor.UpdateDispatch
     dispatch = UpdateEditor.UpdateDispatch
@@ -1589,6 +1682,21 @@ mkClientComponent env renderView =
             , fileDropSub FileDropped
             ]
         }
+
+-- | オプトインのアイドル自動保存タイマーをリセット・再予約すべき編集系アクションか判定する (M68 Phase 2)。
+isIdleAutoSaveResetAction :: ClientAction -> Bool
+isIdleAutoSaveResetAction (EditorEventReceived EvtBodyChanged{}) = True
+isIdleAutoSaveResetAction (EditorEventReceived EvtBodyDirty{})   = True
+isIdleAutoSaveResetAction UpdateDraftTitle{}                     = True
+isIdleAutoSaveResetAction UpdateDraftFormat{}                    = True
+isIdleAutoSaveResetAction UpdateDraftFolder{}                    = True
+isIdleAutoSaveResetAction SelectDraftFolderSuggestion{}          = True
+isIdleAutoSaveResetAction UpdateDraftTags{}                      = True
+isIdleAutoSaveResetAction ToggleDraftTagSuggestion{}             = True
+isIdleAutoSaveResetAction TogglePreviewTaskCheckbox{}            = True
+isIdleAutoSaveResetAction RunExtensionCommand{}                  = True
+isIdleAutoSaveResetAction ApplyStaleDraft                        = True
+isIdleAutoSaveResetAction _                                      = False
 
 -- | 'ClientState.statusNotice' の遷移に応じて自動消去トーストタイマーを同期する。
 syncNoticeTimerForTransition ::

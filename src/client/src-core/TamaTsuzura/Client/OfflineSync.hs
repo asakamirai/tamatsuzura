@@ -36,6 +36,10 @@ module TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , ExtQuickBarMode(..)
     , MobileToolbarPosition(..)
+    , IdleAutoSaveInterval(..)
+    , idleAutoSaveIntervalMs
+    , encodeIdleAutoSaveInterval
+    , decodeIdleAutoSaveInterval
     , DisplaySettings(..)
     , defaultDisplaySettings
     , extractSyncedDisplaySettings
@@ -1019,7 +1023,49 @@ data DisplaySettings = DisplaySettings
       -- ^ 推定読了時間の算出速度 (文字/分、端末ローカル設定、@200..1200@、既定 @500@)
     , lastExportOptions       :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで前回選択したオプション (端末ローカル設定)
+    , idleAutoSaveInterval    :: !IdleAutoSaveInterval
+      -- ^ オプトインのアイドル自動保存間隔 (端末ローカル設定、既定 'IdleAutoSaveOff' で明示的保存モデルを維持; M68 Phase 2)
     } deriving (Eq)
+
+-- | オプトインのアイドル自動保存間隔 (M68 Phase 2)。
+-- 'REQUIREMENTS.md' の明示的保存モデルを既定として厳守するため、既定値は常に 'IdleAutoSaveOff' とする。
+data IdleAutoSaveInterval
+    = IdleAutoSaveOff
+      -- ^ 無効 (既定: 明示的保存のみ)
+    | IdleAutoSave30s
+      -- ^ 最後の編集から 30 秒アイドル後に自動保存
+    | IdleAutoSave60s
+      -- ^ 最後の編集から 60 秒アイドル後に自動保存
+    | IdleAutoSave120s
+      -- ^ 最後の編集から 2 分 (120 秒) アイドル後に自動保存
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 'IdleAutoSaveInterval' をミリ秒へ変換する ('IdleAutoSaveOff' は 'Nothing')。
+idleAutoSaveIntervalMs :: IdleAutoSaveInterval -> Maybe Int
+idleAutoSaveIntervalMs IdleAutoSaveOff  = Nothing
+idleAutoSaveIntervalMs IdleAutoSave30s  = Just 30000
+idleAutoSaveIntervalMs IdleAutoSave60s  = Just 60000
+idleAutoSaveIntervalMs IdleAutoSave120s = Just 120000
+
+-- | 'IdleAutoSaveInterval' を永続化用文字列へ変換する。
+encodeIdleAutoSaveInterval :: IdleAutoSaveInterval -> Text
+encodeIdleAutoSaveInterval IdleAutoSaveOff  = "off"
+encodeIdleAutoSaveInterval IdleAutoSave30s  = "30s"
+encodeIdleAutoSaveInterval IdleAutoSave60s  = "60s"
+encodeIdleAutoSaveInterval IdleAutoSave120s = "120s"
+
+-- | 永続化用文字列から 'IdleAutoSaveInterval' を復元する (未知値は安全側 'IdleAutoSaveOff' へフォールバック)。
+decodeIdleAutoSaveInterval :: Text -> IdleAutoSaveInterval
+decodeIdleAutoSaveInterval "30s"  = IdleAutoSave30s
+decodeIdleAutoSaveInterval "60s"  = IdleAutoSave60s
+decodeIdleAutoSaveInterval "120s" = IdleAutoSave120s
+decodeIdleAutoSaveInterval _      = IdleAutoSaveOff
+
+instance ToJSON IdleAutoSaveInterval where
+    toJSON = Aeson.String . encodeIdleAutoSaveInterval
+
+instance FromJSON IdleAutoSaveInterval where
+    parseJSON = Aeson.withText "IdleAutoSaveInterval" (pure . decodeIdleAutoSaveInterval)
 
 -- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
 defaultDisplaySettings :: DisplaySettings
@@ -1047,6 +1093,7 @@ defaultDisplaySettings = DisplaySettings
     , verticalParagraphIndent = False
     , readingSpeedCpm         = defaultReadingSpeedCpm
     , lastExportOptions       = defaultExportConversionOptions
+    , idleAutoSaveInterval    = IdleAutoSaveOff
     }
 
 -- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
@@ -1125,6 +1172,7 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , verticalParagraphIndent = ds.verticalParagraphIndent
     , readingSpeedCpm         = ds.readingSpeedCpm
     , lastExportOptions       = ds.lastExportOptions
+    , idleAutoSaveInterval    = ds.idleAutoSaveInterval
     }
 
 -- | ログアウト・アカウント切替・401 失効時に、端末固有項目を保持したまま
@@ -1158,6 +1206,7 @@ instance ToJSON DisplaySettings where
         , "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
         , "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
         , "lastExportOptions"       Aeson..= ds.lastExportOptions
+        , "idleAutoSaveInterval"    Aeson..= ds.idleAutoSaveInterval
         ]
 
 instance FromJSON DisplaySettings where
@@ -1186,6 +1235,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "verticalParagraphIndent" Aeson..!= False
             <*> (sanitizeReadingSpeedCpm <$> (obj Aeson..:? "readingSpeedCpm" Aeson..!= defaultReadingSpeedCpm))
             <*> obj Aeson..:? "lastExportOptions"       Aeson..!= defaultExportConversionOptions
+            <*> obj Aeson..:? "idleAutoSaveInterval"    Aeson..!= IdleAutoSaveOff
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -2902,7 +2952,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500 })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, idleAutoSaveInterval: 'off' })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -2910,7 +2960,7 @@ foreign import javascript unsafe
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500 })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, idleAutoSaveInterval: 'off' })"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -3457,6 +3507,7 @@ deriving instance Show EditorFontFamily
 deriving instance Show EditorLineHeight
 deriving instance Show EditorContentWidth
 deriving instance Show PreviewWritingDirection
+deriving instance Show IdleAutoSaveInterval
 deriving instance Show DisplaySettings
 deriving instance Show UserExtensionPrefs
 deriving instance Show DocumentCursorPosition

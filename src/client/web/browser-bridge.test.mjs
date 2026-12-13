@@ -63,6 +63,7 @@ import {
   reconstructCachedDocument,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveMergeModalShortcutSelector,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
@@ -3964,5 +3965,89 @@ describe("M67 Phase 3: readingSpeedCpm, lastExportOptions normalization, and cop
       globalThis.Blob = prevBlob;
       globalThis.document = prevDocument;
     }
+  });
+});
+
+describe("M68 Phase 2: idleAutoSaveInterval normalization and 3-way merge keyboard shortcut resolver", () => {
+  it("normalizes idleAutoSaveInterval (off|30s|60s|120s) and preserves it across guest scrubbing", () => {
+    const def = normalizeDisplaySettings({});
+    assert.equal(def.idleAutoSaveInterval, "off");
+
+    for (const val of ["off", "30s", "60s", "120s"]) {
+      assert.equal(normalizeDisplaySettings({ idleAutoSaveInterval: val }).idleAutoSaveInterval, val);
+    }
+    assert.equal(normalizeDisplaySettings({ idleAutoSaveInterval: "5s" }).idleAutoSaveInterval, "off");
+
+    const prevStorage = globalThis.localStorage;
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    try {
+      store.set(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "dark", idleAutoSaveInterval: "60s" }));
+      store.set(GUEST_DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "light", idleAutoSaveInterval: "off" }));
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.theme, "light");
+      assert.equal(scrubbed.idleAutoSaveInterval, "60s");
+    } finally {
+      globalThis.localStorage = prevStorage;
+    }
+  });
+
+  it("resolves 3-way merge shortcuts only when merge modal is topmost and focus is outside text inputs", () => {
+    const mergeBackdrop = {
+      querySelector(sel) {
+        return sel === ".tt-merge-modal" ? {} : null;
+      },
+    };
+    const otherBackdrop = {
+      querySelector() {
+        return null;
+      },
+    };
+    const makeDoc = (backdrops, activeElement = { tagName: "BODY", isContentEditable: false }) => ({
+      activeElement,
+      querySelectorAll(sel) {
+        return sel === ".tt-modal-backdrop" ? backdrops : [];
+      },
+    });
+    const makeKeyEvent = (overrides = {}) => ({
+      key: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 0,
+      defaultPrevented: false,
+      ...overrides,
+    });
+
+    const docWithMerge = makeDoc([mergeBackdrop]);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "n" }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "N", shiftKey: true }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "ArrowDown", altKey: true }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "p" }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "P", shiftKey: true }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "ArrowUp", altKey: true }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", shiftKey: true }), docWithMerge), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), docWithMerge), '[data-merge-shortcut="ours"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "2" }), docWithMerge), '[data-merge-shortcut="theirs"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "3" }), docWithMerge), '[data-merge-shortcut="both-ours"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "4" }), docWithMerge), '[data-merge-shortcut="both-theirs"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "5" }), docWithMerge), '[data-merge-shortcut="base"]:not(:disabled)');
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "e" }), docWithMerge), '[data-merge-shortcut="custom"]:not(:disabled)');
+
+    // Guards: IME, Ctrl/Meta, input/textarea/contentEditable, non-topmost merge modal
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", isComposing: true }), docWithMerge), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", ctrlKey: true }), docWithMerge), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", metaKey: true }), docWithMerge), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([mergeBackdrop], { tagName: "TEXTAREA", isContentEditable: false })), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "n" }), makeDoc([mergeBackdrop], { tagName: "INPUT", isContentEditable: false })), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "2" }), makeDoc([mergeBackdrop], { tagName: "DIV", isContentEditable: true })), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([mergeBackdrop, otherBackdrop])), null);
+    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([])), null);
   });
 });

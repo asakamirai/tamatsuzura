@@ -6,6 +6,7 @@
 module TamaTsuzura.Client.View.Diff
     ( viewRevisionHistoryPanel
     , viewDiffBeforeSaveModal
+    , viewRichParsedDiff
     ) where
 
 import           Data.Maybe
@@ -794,6 +795,8 @@ viewRichDiffWithExtra msgs state lineLimit onExpand mExtraControl diff
         Right parsed ->
             viewRichParsedDiff msgs state lineLimit onExpand mExtraControl parsed
 
+-- | パース済み差分を Unified / Side-by-Side モードでリッチ描画する。
+-- 保存前差分確認・履歴比較・3-way マージ結果事前プレビューで共通利用する。
 viewRichParsedDiff ::
        UiMessages
     -> ClientState

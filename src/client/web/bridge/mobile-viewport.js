@@ -669,6 +669,20 @@ function initMobileViewportAndFocusBridge() {
           }
         }
       }
+      // M68 Phase 2: 3-way merge modal keyboard navigation and conflict choice shortcuts
+      const mergeShortcutSelector = resolveMergeModalShortcutSelector(event, document);
+      if (mergeShortcutSelector) {
+        const topBackdrop = getTopModalBackdrop();
+        const mergeBtn = topBackdrop && typeof topBackdrop.querySelector === "function"
+          ? topBackdrop.querySelector(mergeShortcutSelector)
+          : null;
+        if (mergeBtn && typeof mergeBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          mergeBtn.click();
+          return;
+        }
+      }
       if (event.key !== "Escape" && event.key !== "Tab") {
         return;
       }
@@ -875,4 +889,77 @@ function initMobileViewportAndFocusBridge() {
   }
 }
 
-export { initMobileViewportAndFocusBridge };
+/**
+ * Pure keydown classifier for 3-way merge modal keyboard shortcuts (M68 Phase 2).
+ * Returns a button selector inside `.tt-merge-modal`, or `null` when inactive / inside editable inputs.
+ */
+function resolveMergeModalShortcutSelector(event, doc) {
+  if (
+    !event ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.ctrlKey ||
+    event.metaKey ||
+    !doc ||
+    typeof doc.querySelectorAll !== "function"
+  ) {
+    return null;
+  }
+  const backdrops = doc.querySelectorAll(".tt-modal-backdrop");
+  if (!backdrops || backdrops.length === 0) {
+    return null;
+  }
+  const topBackdrop = backdrops[backdrops.length - 1];
+  if (!topBackdrop || typeof topBackdrop.querySelector !== "function") {
+    return null;
+  }
+  if (!topBackdrop.querySelector(".tt-merge-modal")) {
+    return null;
+  }
+  const active = doc.activeElement;
+  if (active) {
+    const tag = typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) {
+      return null;
+    }
+  }
+  const key = typeof event.key === "string" ? event.key : "";
+  if (event.altKey) {
+    if (key === "ArrowDown") {
+      return '[data-merge-shortcut="next"]:not(:disabled)';
+    }
+    if (key === "ArrowUp") {
+      return '[data-merge-shortcut="prev"]:not(:disabled)';
+    }
+    return null;
+  }
+  const lower = key.toLowerCase();
+  if (lower === "n") {
+    return '[data-merge-shortcut="next"]:not(:disabled)';
+  }
+  if (lower === "p") {
+    return '[data-merge-shortcut="prev"]:not(:disabled)';
+  }
+  if (event.shiftKey) {
+    return null;
+  }
+  switch (lower) {
+    case "1":
+      return '[data-merge-shortcut="ours"]:not(:disabled)';
+    case "2":
+      return '[data-merge-shortcut="theirs"]:not(:disabled)';
+    case "3":
+      return '[data-merge-shortcut="both-ours"]:not(:disabled)';
+    case "4":
+      return '[data-merge-shortcut="both-theirs"]:not(:disabled)';
+    case "5":
+      return '[data-merge-shortcut="base"]:not(:disabled)';
+    case "e":
+      return '[data-merge-shortcut="custom"]:not(:disabled)';
+    default:
+      return null;
+  }
+}
+
+export { initMobileViewportAndFocusBridge, resolveMergeModalShortcutSelector };

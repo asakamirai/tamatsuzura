@@ -268,6 +268,8 @@ import           TamaTsuzura.Client.State
     , currentUserId
     , MobilePane(..)
     , EditorViewMode(..)
+    , ConflictMergeState(..)
+    , MergeSession(..)
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
@@ -1596,6 +1598,7 @@ handleConfirmDiscardNavigation env = do
                     Just NavRecoverOrphanedDraft{} -> True
                     Just NavApplyConflictLocal{}   -> True
                     Just NavRecoverConflictAsNew{} -> True
+                    Just NavSaveMergedAsNew        -> True
                     Just NavLogout                 -> True
                     Just NavPopStateRoute{}        -> True
                     _                              -> False
@@ -1647,17 +1650,23 @@ handleConfirmSaveAndNavigate env = do
             case st.selectedDocument of
                 Just doc
                     | isCurrentDocumentDirty st || isDraftDirty doc st.draft ->
-                        if not (isTrashed doc)
-                            && isNothing st.savingDocument
-                            && isNothing st.restoringRevisionDoc
-                            && isNothing st.conflictMerge
-                            && st.syncingDocId /= Just doc.id
-                            then do
-                                modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
-                                triggerSaveCurrentDocument env
-                            else do
-                                abortPendingNavHandle env (Just nav)
-                                modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, pendingImportDiscardDocId = Nothing })
+                        let mergeAllowsSave :: Bool
+                            mergeAllowsSave = case st.conflictMerge of
+                                Nothing -> True
+                                Just (MergeReady ms) ->
+                                    nav == NavSaveMergedAsNew && not ms.isSavingMerge && not ms.isSavingAsNew
+                                Just MergeLoading{} -> False
+                        in  if not (isTrashed doc)
+                                && isNothing st.savingDocument
+                                && isNothing st.restoringRevisionDoc
+                                && mergeAllowsSave
+                                && st.syncingDocId /= Just doc.id
+                                then do
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
+                                    triggerSaveCurrentDocument env
+                                else do
+                                    abortPendingNavHandle env (Just nav)
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, pendingImportDiscardDocId = Nothing })
                 _ -> do
                     modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                     executeNavigation env nav

@@ -66,6 +66,9 @@ module TamaTsuzura.Client.State
     , closeDiffBeforeSaveState
     , MetadataField(..)
     , MetadataChoice(..)
+    , MergeViewTab(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
     , MergeSession(..)
     , defaultPreviewRenderLimit
     , defaultRevBodyDisplayLimit
@@ -750,6 +753,8 @@ data PendingNavigation
       -- ^ 指定文書を複製して新規作成する
     | NavForkFromRevision !DocumentId !RevisionDetail
       -- ^ 未保存確認後に選択過去リビジョンから別文書を新規作成（フォーク）する (M68 Phase 1)
+    | NavSaveMergedAsNew
+      -- ^ 未保存確認後に 3-way マージ解決結果を別名新規文書として保存する (M68 Phase 2)
     | NavSwitchStatus !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱タブを切り替える
     | NavReturnToList
@@ -1279,6 +1284,30 @@ data MetadataChoice
       -- ^ サーバ側メタデータを採用
     deriving (Eq)
 
+-- | 3-way マージ解決モーダルの表示タブ (M68 Phase 2)。
+data MergeViewTab
+    = MergeTabResolve
+      -- ^ 競合ブロックの解決編集タブ
+    | MergeTabPreview
+      -- ^ マージ結果全文の事前差分プレビュータブ
+    deriving (Eq)
+
+-- | 3-way マージ競合カードの比較ハイライト基準 (M68 Phase 2)。
+data MergeCompareBaseline
+    = MergeCompareOursVsTheirs
+      -- ^ ローカル変更とサーバ変更を直接対比する (既定)
+    | MergeCompareFromBase
+      -- ^ 共通祖先 (Base) からの双方変更を対比する
+    deriving (Eq)
+
+-- | 3-way マージ結果プレビュー差分の比較基準 (M68 Phase 2)。
+data MergePreviewBaseline
+    = MergePreviewVsServer
+      -- ^ サーバ最新版との差分を表示する (既定)
+    | MergePreviewVsBase
+      -- ^ 共通祖先 (Base) との差分を表示する
+    deriving (Eq)
+
 -- | 3-way マージ手動解決セッションの確定状態。
 data MergeSession = MergeSession
     { docId                 :: !DocumentId
@@ -1303,10 +1332,22 @@ data MergeSession = MergeSession
       -- ^ メタデータ項目ごとの採用方針 (未選択項目は既定でローカル側を採用)
     , isSavingMerge         :: !Bool
       -- ^ マージ結果保存 (@PUT@) 実行中フラグ
+    , isSavingAsNew         :: !Bool
+      -- ^ 解決結果の別文書保存 (@POST@) 実行中フラグ (M68 Phase 2)
     , expandedCleanRegions  :: !(Set Int)
       -- ^ 展開表示している無競合 ('MergeClean') 領域のインデックス集合
     , lastJumpedConflictIdx :: !(Maybe Int)
       -- ^ 「次の未解決競合へ」で直近ジャンプした競合ブロック番号
+    , activeConflictIdx     :: !(Maybe Int)
+      -- ^ キーボード操作および強調表示の対象となっている競合ブロック番号 (M68 Phase 2)
+    , mergeViewTab          :: !MergeViewTab
+      -- ^ 現在選択中のマージモーダルタブ (解決 / 結果プレビュー; M68 Phase 2)
+    , compareBaseline       :: !MergeCompareBaseline
+      -- ^ 競合カードの対比ハイライト基準 (ローカル vs サーバ / Base から対比; M68 Phase 2)
+    , previewBaseline       :: !MergePreviewBaseline
+      -- ^ 結果プレビュー差分の比較基準 (サーバ最新版 / Base; M68 Phase 2)
+    , previewDiffLineLimit  :: !Int
+      -- ^ 結果プレビュー差分の表示行数上限 (M68 Phase 2)
     } deriving (Eq)
 
 -- | 共通祖先リビジョン ('RevisionDetail') とローカル編集開始時のメタデータスナップショットから、
@@ -1586,34 +1627,40 @@ data BackupZipModalState = BackupZipModalState
       -- ^ 復元実行中の (作成済み, スキップ済み, 失敗済み) カウンタ (キャンセル時の正確な集計用)
     , restoreFirstError  :: !(Maybe Text)
       -- ^ 復元実行中に発生した先頭エラー (キャンセル中断時のレポート引き継ぎ用)
-    , restoreReport      :: !(Maybe BackupRestoreReport)
+    , restoreReport          :: !(Maybe BackupRestoreReport)
       -- ^ 直近の復元完了・中断レポート
+    , backupIncludeTrashed   :: !Bool
+      -- ^ JSON バックアップ出力へゴミ箱内文書も含めるか (オプトイン、既定 'False'; M68 Phase 2)
+    , backupIncludeRevisions :: !Bool
+      -- ^ JSON バックアップ出力へリビジョン履歴も含めるか (オプトイン・オンライン専用、既定 'False'; M68 Phase 2)
     } deriving (Eq)
 
 -- | バックアップ復元・ZIP 一括出力モーダルの初期状態。
 initialBackupZipModalState :: BackupZipModalState
 initialBackupZipModalState = BackupZipModalState
-    { backupModalOpen    = False
-    , zipScope           = ZipScopeAllActive
-    , isZipExporting     = False
-    , zipExportSeq       = 0
-    , zipExportProgress  = Nothing
-    , zipExportHandle    = Nothing
-    , zipExportError     = Nothing
-    , selectedFileName   = Nothing
-    , parsedBundle       = Nothing
-    , parsedZipArchive   = Nothing
-    , parseError         = Nothing
-    , conflictPolicy     = BackupConflictCreateAll
-    , existingSummaries  = Nothing
-    , isLoadingExisting  = False
-    , restoreExistingSeq = 0
-    , isRestoring        = False
-    , restoreSeq         = 0
-    , restoreProgress    = Nothing
-    , restoreLiveCounts  = (0, 0, 0)
-    , restoreFirstError  = Nothing
-    , restoreReport      = Nothing
+    { backupModalOpen        = False
+    , zipScope               = ZipScopeAllActive
+    , isZipExporting         = False
+    , zipExportSeq           = 0
+    , zipExportProgress      = Nothing
+    , zipExportHandle        = Nothing
+    , zipExportError         = Nothing
+    , selectedFileName       = Nothing
+    , parsedBundle           = Nothing
+    , parsedZipArchive       = Nothing
+    , parseError             = Nothing
+    , conflictPolicy         = BackupConflictCreateAll
+    , existingSummaries      = Nothing
+    , isLoadingExisting      = False
+    , restoreExistingSeq     = 0
+    , isRestoring            = False
+    , restoreSeq             = 0
+    , restoreProgress        = Nothing
+    , restoreLiveCounts      = (0, 0, 0)
+    , restoreFirstError      = Nothing
+    , restoreReport          = Nothing
+    , backupIncludeTrashed   = False
+    , backupIncludeRevisions = False
     }
 
 -- | 認証状態切替・ログアウト時に進行中の世代番号をインクリメントして状態を安全初期化する。
@@ -1885,6 +1932,14 @@ data ClientState = ClientState
       -- ^ 競合解決用 3-way マージモーダルの現在状態
     , mergeRequestSeq              :: !Int
       -- ^ 3-way マージ読み込みリクエストの世代番号
+    , draftCenterOpen              :: !Bool
+      -- ^ 全フォルダ横断ドラフトセンターモーダルを開いているか (M68 Phase 2)
+    , confirmDiscardAllDrafts      :: !Bool
+      -- ^ ドラフトセンター内の「未保存ドラフトをすべて破棄」2 段階確認フラグ (M68 Phase 2)
+    , idleAutoSaveSeq              :: !Int
+      -- ^ オプトインのアイドル自動保存タイマー世代番号 (再入力・保存・切替で無効化; M68 Phase 2)
+    , bulkExportOptions            :: !(Bool, Bool)
+      -- ^ 実行中 JSON 一括エクスポート開始時に確定した @(includeTrashed, includeRevisions)@ オプション (M68 Phase 2)
     , editorSyncVersion            :: !Int
       -- ^ CodeMirror 6 へ外部変更を同期するたびにインクリメントされるバージョン番号
     , editorStats                  :: !EditorStats
@@ -2300,6 +2355,10 @@ initialClientStateWithBase initBasePath exts =
             , templates                    = []
             , templateModal                = emptyTemplateModalState
             , backlinksState               = emptyBacklinksState
+            , draftCenterOpen              = False
+            , confirmDiscardAllDrafts      = False
+            , idleAutoSaveSeq              = 0
+            , bulkExportOptions            = (False, False)
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2628,6 +2687,9 @@ deriving instance Show DiffBeforeSaveContext
 deriving instance Show DiffBeforeSaveState
 deriving instance Show MetadataField
 deriving instance Show MetadataChoice
+deriving instance Show MergeViewTab
+deriving instance Show MergeCompareBaseline
+deriving instance Show MergePreviewBaseline
 deriving instance Show MergeSession
 deriving instance Show ConflictMergeState
 deriving instance Show ExtensionCatalogEntry

@@ -16,6 +16,7 @@ module TamaTsuzura.Client.Update.Core
     , executeCreateFromTemplate
     , executeDuplicateDocument
     , executeForkFromRevision
+    , executeSaveMergedAsNew
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
     , syncDisplaySettingsToDomAndEditor
@@ -252,6 +253,7 @@ import           TamaTsuzura.Client.State.Helpers
     , toStoredDraft
     , buildCreateRequestFromFilter
     , buildForkDocumentRequest
+    , buildMergeSaveAsNewRequest
     , formatTagsInput
     , validateEditorDraft
     , mergeDraftAfterSave
@@ -478,6 +480,38 @@ executeForkFromRevision env targetDocId detail = do
                                 , statusNotice    = Nothing
                                 }
                             withAuthedApi env (\ api -> RevisionForked st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+        _ -> pure ()
+
+-- | 解決済み 3-way マージ結果を別名の新規文書として保存する (@POST /api/documents@; M68 Phase 2)。
+executeSaveMergedAsNew :: ClientEnv -> Effect () () ClientState ClientAction
+executeSaveMergedAsNew env = do
+    st <- get
+    case (currentAuthSession st, st.conflictMerge) of
+        (Just session, Just (MergeReady ms))
+            | st.networkStatus == NetworkOnline
+                && not ms.isSavingMerge
+                && not ms.isSavingAsNew
+                && not st.isCreatingDocument
+                && not st.isImportingDocument ->
+                case buildMergeSaveAsNewRequest
+                        env.messages.untitledDocument
+                        env.messages.diffUi.mergeSaveAsNewTitleSuffix
+                        env.messages.diffUi.mergeSaveAsNewNoteSuffix
+                        ms of
+                    Left (Left _) ->
+                        modify (\ s -> s { lastError = Just env.messages.errMergeUnresolved })
+                    Left (Right vErr) ->
+                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                    Right createReq -> do
+                        let fromTrash :: Bool
+                            fromTrash = st.filterState.status == StatusTrashed
+                        modify $ \ s -> s
+                            { conflictMerge                = Just (MergeReady ms { isSavingAsNew = True })
+                            , isCreatingDocument           = True
+                            , pendingListReloadAfterCreate = fromTrash
+                            , lastError                    = Nothing
+                            }
+                        withAuthedApi env (\ api -> MergedSavedAsNew st.authSessionSeq ms.docId <$> createDocument api session.csrfToken createReq)
         _ -> pure ()
 
 -- | 指定文書をオンライン API またはオフラインフォールバックで複製する。
@@ -1054,6 +1088,14 @@ triggerSaveCurrentDocumentWithRevisionMeta ::
     -> Effect () () ClientState ClientAction
 triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
     st <- get
+    let mergeAllowsSave :: Bool
+        mergeAllowsSave = case st.conflictMerge of
+            Nothing -> True
+            Just (MergeReady ms) ->
+                fmap snd st.pendingNavAfterSave == Just NavSaveMergedAsNew
+                    && not ms.isSavingMerge
+                    && not ms.isSavingAsNew
+            Just MergeLoading{} -> False
     case (currentUserProfile st, st.selectedDocument) of
         (Just _, Just doc)
             | not (isTrashed doc)
@@ -1066,7 +1108,7 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                    )
                 && isNothing st.savingDocument
                 && isNothing st.restoringRevisionDoc
-                && isNothing st.conflictMerge
+                && mergeAllowsSave
                 && st.syncingDocId /= Just doc.id ->
                 case validateEditorDraft st.draft of
                     Left vErr -> do

@@ -95,6 +95,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontFamily(..)
     , EditorFontSize(..)
     , EditorLineHeight(..)
+    , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -194,6 +195,9 @@ import           TamaTsuzura.Client.State
     , RevisionHistoryState(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
+    , MergeViewTab(..)
     , MetadataField(..)
     , MetadataChoice(..)
     , ExtensionCatalogEntry(..)
@@ -1088,6 +1092,63 @@ data ClientAction
       -- ^ @DELETE /api/templates/{id}@ の結果受信 (認証世代, 削除対象テンプレート ID, 結果)
     | TemplateDocReadyToCreate !Int !CreateDocumentRequest
       -- ^ 変数展開済みのテンプレート新規文書リクエスト準備完了 (認証世代, 作成リクエスト)
+    -- M68 Phase 2: ドラフトセンター・3-way マージ UI 強化・アイドル自動保存・完全バックアップ選択肢
+    | OpenDraftCenter
+      -- ^ 全フォルダ横断ドラフトセンターモーダルを開く
+    | CloseDraftCenter
+      -- ^ ドラフトセンターモーダルを閉じる
+    | DraftCenterOpenDocument !DocumentId
+      -- ^ ドラフトセンターから対象文書を開く（未保存変更ガード付き）
+    | DraftCenterDiscardDraft !DocumentId
+      -- ^ ドラフトセンターから指定文書の未保存ローカルドラフトを破棄する
+    | DraftCenterRequestDiscardAllDrafts
+      -- ^ ドラフトセンターの未保存ドラフト全件破棄の 2 段階確認を開始する
+    | DraftCenterCancelDiscardAllDrafts
+      -- ^ ドラフトセンターの未保存ドラフト全件破棄確認をキャンセルする
+    | DraftCenterConfirmDiscardAllDrafts
+      -- ^ ドラフトセンターの未保存ローカルドラフトを全件破棄する
+    | DraftCenterSyncNow
+      -- ^ ドラフトセンターから未同期保存キューの一括同期を開始する
+    | DraftCenterOpenMerge !DocumentId
+      -- ^ ドラフトセンターから対象競合の 3-way マージモーダルを開く
+    | DraftCenterRecoverOrphan !DocumentId
+      -- ^ ドラフトセンターから孤立ドラフトを別文書として復元する
+    | DraftCenterDiscardOrphan !DocumentId
+      -- ^ ドラフトセンターから孤立ドラフトを破棄する
+    | DraftCenterRecoverConflictAsNew !DocumentId
+      -- ^ ドラフトセンターから競合退避変更を別文書として保存する
+    | DraftCenterDiscardConflict !DocumentId
+      -- ^ ドラフトセンターから競合退避を破棄する
+    | SetMergeViewTab !MergeViewTab
+      -- ^ 3-way マージモーダルの表示タブ（解決 / 結果プレビュー）を切り替える
+    | SetMergeCompareBaseline !MergeCompareBaseline
+      -- ^ 3-way マージ競合カードの比較基準（ローカル vs サーバ / Base から対比）を切り替える
+    | SetMergePreviewBaseline !MergePreviewBaseline
+      -- ^ 3-way マージ結果プレビューの差分比較基準（サーバ最新版 / Base）を切り替える
+    | ExpandMergePreviewDiff !Bool
+      -- ^ 3-way マージ結果プレビュー差分の表示行数上限を拡張する ('True' で全表示)
+    | FocusMergeConflict !Int
+      -- ^ 3-way マージ内の指定競合ブロックをキーボード操作対象としてアクティブ化する
+    | JumpToMergeConflictStep !Int
+      -- ^ 3-way マージ内で次 (+1) または前 (-1) の競合ブロックへ移動しスクロールする
+    | InsertConflictCustomTemplate !Int !ConflictChoice
+      -- ^ 3-way マージのカスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける
+    | SaveMergedAsNewDocument
+      -- ^ 解決済み 3-way マージ結果を別名の新規文書として保存 (@POST /api/documents@) する
+    | MergedSavedAsNew !Int !DocumentId !(Either ApiClientError Document)
+      -- ^ 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答 (認証世代, 元競合文書 ID, 結果)
+    | SetIdleAutoSaveInterval !IdleAutoSaveInterval
+      -- ^ オプトインのアイドル自動保存間隔を設定する（端末ローカル永続化・既定オフ）
+    | IdleAutoSaveTimerFired !Int !Int !DocumentId
+      -- ^ アイドル自動保存タイマー満了通知 (認証世代, アイドルタイマー世代, 対象文書 ID)
+    | ToggleBackupIncludeTrashed
+      -- ^ JSON バックアップ出力オプション: ゴミ箱の文書も含める
+    | ToggleBackupIncludeRevisions
+      -- ^ JSON バックアップ出力オプション: リビジョン履歴も含める（オンライン専用）
+    | BulkExportDocRevisionsLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionSummary] !(Either ApiClientError RevisionListResponse)
+      -- ^ 完全 JSON バックアップ用の単一文書リビジョン一覧ページ取得結果
+    | BulkExportDocRevisionDetailLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionDetail] ![RevisionNumber] !(Either ApiClientError RevisionDetail)
+      -- ^ 完全 JSON バックアップ用の単一リビジョン詳細取得結果
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -1162,6 +1223,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdOpenExportModal       -> not hasDoc
             AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
             AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || isCreatingOrImporting || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
+            AppCmdOpenDraftCenter       -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.draftCenterOpen)
             AppCmdPrintDocument         -> not hasDoc
             AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
@@ -1310,6 +1372,8 @@ buildPaletteCommands msgs state =
                 ["import", "load", "upload", "取込", "インポート"] Nothing
             , mkApp AppCmdOpenBackupZipModal PalCatDocument pUi.catDocument msgs.backupZipUi.cmdOpenBackupZipModal msgs.backupZipUi.cmdOpenBackupZipModalDesc
                 ["backup", "restore", "zip", "archive", "frontmatter", "export", "import", "バックアップ", "復元", "一括"] Nothing
+            , mkApp AppCmdOpenDraftCenter PalCatDocument pUi.catDocument msgs.diffUi.cmdOpenDraftCenter msgs.diffUi.cmdOpenDraftCenterDesc
+                ["draft", "center", "pending", "sync", "conflict", "unsaved", "ドラフト", "下書き", "未保存", "未同期", "競合"] Nothing
             , mkApp AppCmdPrintDocument PalCatDocument pUi.catDocument pUi.cmdPrintDocument pUi.cmdPrintDocumentDesc
                 ["print", "pdf", "印刷"] Nothing
             , mkApp AppCmdToggleSearch PalCatEditor pUi.catEditor pUi.cmdToggleSearch pUi.cmdToggleSearchDesc
@@ -1556,6 +1620,14 @@ requiresPendingBodyFlush action = case action of
     TemplateAct TplActRequestCreateDoc{} -> True
     DuplicateDocument{}                  -> True
     ForkFromRevision{}                   -> True
+    OpenDraftCenter                      -> True
+    DraftCenterOpenDocument{}            -> True
+    DraftCenterDiscardDraft{}            -> True
+    DraftCenterConfirmDiscardAllDrafts   -> True
+    DraftCenterRecoverOrphan{}           -> True
+    DraftCenterRecoverConflictAsNew{}    -> True
+    SaveMergedAsNewDocument              -> True
+    IdleAutoSaveTimerFired{}             -> True
     RequestStatusFilter{}                -> True
     ReturnToList                         -> True
     RequestImportDocument                -> True
@@ -1833,6 +1905,28 @@ mayAffectPreview action = case action of
     SaveRevisionMeta                      -> False
     RevisionMetaSaved{}                   -> False
     ForkFromRevision{}                    -> False
+    OpenDraftCenter                       -> False
+    CloseDraftCenter                      -> False
+    DraftCenterRequestDiscardAllDrafts    -> False
+    DraftCenterCancelDiscardAllDrafts     -> False
+    DraftCenterSyncNow                    -> False
+    DraftCenterOpenMerge{}                -> False
+    DraftCenterDiscardOrphan{}            -> False
+    DraftCenterDiscardConflict{}          -> False
+    SetMergeViewTab{}                     -> False
+    SetMergeCompareBaseline{}             -> False
+    SetMergePreviewBaseline{}             -> False
+    ExpandMergePreviewDiff{}              -> False
+    FocusMergeConflict{}                  -> False
+    JumpToMergeConflictStep{}             -> False
+    InsertConflictCustomTemplate{}        -> False
+    SaveMergedAsNewDocument               -> False
+    SetIdleAutoSaveInterval{}             -> False
+    IdleAutoSaveTimerFired{}              -> False
+    ToggleBackupIncludeTrashed            -> False
+    ToggleBackupIncludeRevisions          -> False
+    BulkExportDocRevisionsLoaded{}        -> False
+    BulkExportDocRevisionDetailLoaded{}   -> False
     CopyRevisionBody                      -> False
     RevisionBodyCopied{}                  -> False
     ExportRevisionBody                    -> False
@@ -2001,6 +2095,28 @@ mayAffectWritingStats action = case action of
     TemplatesLoaded{}                              -> False
     TemplateSaved{}                                -> False
     TemplateDeleted{}                              -> False
+    OpenDraftCenter                                -> False
+    CloseDraftCenter                               -> False
+    DraftCenterRequestDiscardAllDrafts             -> False
+    DraftCenterCancelDiscardAllDrafts              -> False
+    DraftCenterSyncNow                             -> False
+    DraftCenterOpenMerge{}                         -> False
+    DraftCenterDiscardOrphan{}                     -> False
+    DraftCenterDiscardConflict{}                   -> False
+    SetMergeViewTab{}                              -> False
+    SetMergeCompareBaseline{}                      -> False
+    SetMergePreviewBaseline{}                      -> False
+    ExpandMergePreviewDiff{}                       -> False
+    FocusMergeConflict{}                           -> False
+    JumpToMergeConflictStep{}                      -> False
+    InsertConflictCustomTemplate{}                 -> False
+    SaveMergedAsNewDocument                        -> False
+    SetIdleAutoSaveInterval{}                      -> False
+    IdleAutoSaveTimerFired{}                       -> False
+    ToggleBackupIncludeTrashed                     -> False
+    ToggleBackupIncludeRevisions                   -> False
+    BulkExportDocRevisionsLoaded{}                 -> False
+    BulkExportDocRevisionDetailLoaded{}            -> False
     _                                              -> True
 
 -- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
@@ -2037,6 +2153,7 @@ shouldCloseOverflowMenus action = case action of
     PrintCurrentDocument     -> True
     OpenExportModal          -> True
     OpenBackupZipModal       -> True
+    OpenDraftCenter          -> True
     OpenDiffBeforeSaveModal  -> True
     ForkFromRevision{}       -> True
     SoftDeleteDocument{}     -> True
@@ -2191,6 +2308,30 @@ mayChangeSelectedDocument action = case action of
     SetMarkdownGfmBreaks{}                    -> False
     SetVerticalParagraphIndent{}              -> False
     SetReadingSpeedCpm{}                      -> False
+    SetIdleAutoSaveInterval{}                 -> False
+    IdleAutoSaveTimerFired{}                  -> False
+    OpenDraftCenter                           -> False
+    CloseDraftCenter                          -> False
+    DraftCenterDiscardDraft{}                 -> False
+    DraftCenterRequestDiscardAllDrafts        -> False
+    DraftCenterCancelDiscardAllDrafts         -> False
+    DraftCenterConfirmDiscardAllDrafts        -> False
+    DraftCenterSyncNow                        -> False
+    DraftCenterOpenMerge{}                    -> False
+    DraftCenterDiscardOrphan{}                -> False
+    DraftCenterDiscardConflict{}              -> False
+    SetMergeViewTab{}                         -> False
+    SetMergeCompareBaseline{}                 -> False
+    SetMergePreviewBaseline{}                 -> False
+    ExpandMergePreviewDiff{}                  -> False
+    FocusMergeConflict{}                      -> False
+    JumpToMergeConflictStep{}                 -> False
+    InsertConflictCustomTemplate{}            -> False
+    SaveMergedAsNewDocument                   -> False
+    ToggleBackupIncludeTrashed                -> False
+    ToggleBackupIncludeRevisions              -> False
+    BulkExportDocRevisionsLoaded{}            -> False
+    BulkExportDocRevisionDetailLoaded{}       -> False
     DocViewModesLoaded{}                      -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
@@ -2417,6 +2558,7 @@ mayAffectDocLinkCandidates act = case act of
     SyncItemCompleted{}             -> True
     ConflictRecoveredAsNew{}        -> True
     ConflictMergeSaved{}            -> True
+    MergedSavedAsNew{}              -> True
     OrphanDraftRecovered{}          -> True
     RevisionRestored{}              -> True
     RevisionForked{}                -> True
