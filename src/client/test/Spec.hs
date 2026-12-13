@@ -50,6 +50,10 @@ import           TamaTsuzura.Client.Api
     , buildBatchMutateDocumentsRequest
     , buildDeleteFolderRequest
     , buildDeleteTagRequest
+    , buildDeleteTemplateRequest
+    , buildCreateTemplateRequest
+    , buildListTemplatesRequest
+    , buildUpdateTemplateRequest
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
@@ -149,6 +153,8 @@ import           TamaTsuzura.Client.App
     , PendingSearchJump(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
+    , TemplateAction(..)
+    , TemplateModalState(..)
     , doesFilterMatchSavedSearch
     , emptyShortcutEditorState
     , applyAuthSessionChecked
@@ -415,6 +421,7 @@ import           TamaTsuzura.Client.I18n
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
     , WritingStatsMessages(..)
@@ -813,6 +820,15 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Search            (SearchMatchInfo(..))
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , TemplateListResponse(..)
+    , UpsertTemplateRequest(..)
+    , mkTemplateBody
+    , mkTemplateId
+    , mkTemplateName
+    , mkTemplateTitlePattern
+    )
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxBatchDocumentIds, maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
@@ -3021,6 +3037,7 @@ spec = do
                         , writingGoals      = Map.empty
                         , savedSearches     = []
                         , savedRecentDocIds = []
+                        , cachedTemplates   = []
                         , syncedDisplay     = Nothing
                         , prefsVersion      = 0
                         , prefsDirty        = True
@@ -19184,6 +19201,7 @@ spec = do
                     , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
                     , savedSearches     = []
                     , savedRecentDocIds = []
+                    , cachedTemplates   = []
                     , syncedDisplay     = Just remoteSynced
                     , prefsVersion      = 2
                     , prefsDirty        = True
@@ -19821,6 +19839,7 @@ spec = do
                     , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
                     , savedSearches     = []
                     , savedRecentDocIds = []
+                    , cachedTemplates   = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
                     , prefsVersion      = 3
                     , prefsDirty        = False
@@ -24926,6 +24945,296 @@ spec = do
             stAfterCancelMulti.multiImport.multiImportHandle `shouldBe` Nothing
             aborted3 <- readIORef abortedSessRef
             aborted3 `shouldBe` [88]
+
+    describe "M66 Phase 3: Document templates CRUD, offline cache, variable expansion, dirty nav guard, and Command Palette" $ do
+        it "builds /api/templates requests and roundtrips cachedTemplates in UserExtensionPrefs JSON safely" $ do
+            csrf <- mkSampleCsrfToken
+            uid <- mkSampleUserId "user-tpl-prefs"
+            tid <- expectRight (mkTemplateId "tpl-pref-1")
+            tname <- expectRight (mkTemplateName "日報テンプレート")
+            ttitle <- expectRight (mkTemplateTitlePattern "{{date}} 日報 - {{title}}")
+            tbody <- expectRight (mkTemplateBody "# {{title}}\n日時: {{datetime}}")
+            tfolder <- expectRight (mkFolderPath "work/daily")
+            ttags <- expectRight (mkTagSetFromTexts ["日報", "work"])
+            let upsertReq :: UpsertTemplateRequest
+                upsertReq = UpsertTemplateRequest
+                    { reqTplName          = tname
+                    , reqTplTitleTemplate = ttitle
+                    , reqTplBodyTemplate  = tbody
+                    , reqTplFormat        = FormatMarkdown
+                    , reqTplFolder        = Just tfolder
+                    , reqTplTags          = ttags
+                    }
+                sampleTpl :: DocumentTemplate
+                sampleTpl = DocumentTemplate
+                    { tplId            = tid
+                    , tplName          = tname
+                    , tplTitleTemplate = ttitle
+                    , tplBodyTemplate  = tbody
+                    , tplFormat        = FormatMarkdown
+                    , tplFolder        = Just tfolder
+                    , tplTags          = ttags
+                    , tplCreatedAt     = sampleUtcTime
+                    , tplUpdatedAt     = sampleUtcTime
+                    }
+            (buildListTemplatesRequest defaultApiBaseUrl).url `shouldBe` "/api/templates"
+            (buildDeleteTemplateRequest defaultApiBaseUrl csrf tid).url `shouldBe` "/api/templates/tpl-pref-1"
+            createHttp <- expectRight (buildCreateTemplateRequest defaultApiBaseUrl csrf upsertReq)
+            createHttp.method `shouldBe` MethodPost
+            createHttp.url `shouldBe` "/api/templates"
+            updateHttp <- expectRight (buildUpdateTemplateRequest defaultApiBaseUrl csrf tid upsertReq)
+            updateHttp.method `shouldBe` MethodPut
+            updateHttp.url `shouldBe` "/api/templates/tpl-pref-1"
+
+            let prefsIn :: UserExtensionPrefs
+                prefsIn = defaultUserExtensionPrefs { cachedTemplates = [sampleTpl] }
+                rawJson :: Text
+                rawJson = encodeUserExtensionPrefsJson uid prefsIn
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"prefs\":" <> rawJson <> "}"
+            decoded <- expectRight (decodeUserExtensionPrefsJson wrapped)
+            fmap (.cachedTemplates) decoded `shouldBe` Just [sampleTpl]
+
+            -- Malformed cached template item is skipped without corrupting valid ones or other prefs
+            let brokenWrapped :: Text
+                brokenWrapped =
+                    "{\"ok\":true,\"prefs\":{\"enabledExtensions\":[\"markdown-formatter\"],\"cachedTemplates\":[{\"bad\":1},"
+                        <> TxtEnc.decodeUtf8Lenient (encodeStrict sampleTpl)
+                        <> "]}}"
+            decodedBroken <- expectRight (decodeUserExtensionPrefsJson brokenWrapped)
+            fmap (.cachedTemplates) decodedBroken `shouldBe` Just [sampleTpl]
+
+        it "handles template CRUD, fill-from-current-doc, offline read-only guard, and IndexedDB cache persistence without prefsDirty" $ do
+            authBase <- mkAuthenticatedState
+            docCur <- mkSampleDocument "doc-cur-tpl" "議事録元"
+            curFolder <- expectRight (mkFolderPath "work/meetings")
+            curTags <- expectRight (mkTagSetFromTexts ["meeting"])
+            let docWithMeta :: Document
+                docWithMeta = Document
+                    { id        = docCur.id
+                    , title     = docCur.title
+                    , body      = DocumentBody "# {{title}}\n- 日付: {{date}}"
+                    , format    = docCur.format
+                    , folder    = Just curFolder
+                    , tags      = curTags
+                    , isPinned  = docCur.isPinned
+                    , revision  = docCur.revision
+                    , createdAt = docCur.createdAt
+                    , updatedAt = docCur.updatedAt
+                    , deletedAt = docCur.deletedAt
+                    }
+                st0 :: ClientState
+                st0 = authBase
+                    { selectedDocument = Just docWithMeta
+                    , draft            = draftFromDocument docWithMeta
+                    , prefsLocalLoaded = True
+                    }
+            tid1 <- expectRight (mkTemplateId "tpl-srv-1")
+            tname1 <- expectRight (mkTemplateName "議事録雛形")
+            tname2 <- expectRight (mkTemplateName "議事録雛形v2")
+            ttitle1 <- expectRight (mkTemplateTitlePattern "議事録元")
+            tbody1 <- expectRight (mkTemplateBody "# {{title}}\n- 日付: {{date}}")
+            let createdTpl :: DocumentTemplate
+                createdTpl = DocumentTemplate
+                    { tplId            = tid1
+                    , tplName          = tname1
+                    , tplTitleTemplate = ttitle1
+                    , tplBodyTemplate  = tbody1
+                    , tplFormat        = FormatMarkdown
+                    , tplFolder        = Just curFolder
+                    , tplTags          = curTags
+                    , tplCreatedAt     = sampleUtcTime
+                    , tplUpdatedAt     = sampleUtcTime
+                    }
+                updatedTpl :: DocumentTemplate
+                updatedTpl = createdTpl
+                    { tplName      = tname2
+                    , tplUpdatedAt = sampleLaterUtcTime
+                    }
+            savedPrefsRef <- newIORef ([] :: [UserExtensionPrefs])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/templates") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TemplateListResponse []))))
+                (MethodPost, "/api/templates") ->
+                    pure (Right (mkHttpResponse 201 (encodeStrict createdTpl)))
+                (MethodPut, "/api/templates/tpl-srv-1") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict updatedTpl)))
+                (MethodDelete, "/api/templates/tpl-srv-1") ->
+                    pure (Right (mkHttpResponse 204 ""))
+                _ ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TemplateListResponse []))))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putUserExtensionPrefs = \ _ p -> modifyIORef' savedPrefsRef (<> [p])
+                        }
+                    }
+
+            -- Open modal -> fill from current doc -> create template
+            (stCreated, _) <- runActionQueue env
+                [ TemplateAct TplActOpenModal
+                , TemplateAct TplActFillFromCurrentDoc
+                , TemplateAct (TplActUpdateName "議事録雛形")
+                , TemplateAct TplActSubmitForm
+                ]
+                st0
+            stCreated.templateModal.tplModalOpen `shouldBe` True
+            map (.tplId) stCreated.templates `shouldBe` [tid1]
+            stCreated.prefsDirty `shouldBe` False
+            savedPrefs1 <- readIORef savedPrefsRef
+            case reverse savedPrefs1 of
+                (latestPref : _) -> latestPref.cachedTemplates `shouldBe` [createdTpl]
+                []               -> expectationFailure "Expected putUserExtensionPrefs call for cachedTemplates"
+
+            -- Edit -> Update -> 2-step Delete
+            (stUpdated, _) <- runActionQueue env
+                [ TemplateAct (TplActStartEdit tid1)
+                , TemplateAct (TplActUpdateName "議事録雛形v2")
+                , TemplateAct TplActSubmitForm
+                ]
+                stCreated
+            map (toText . (.tplName)) stUpdated.templates `shouldBe` ["議事録雛形v2"]
+            (stDeleted, _) <- runActionQueue env
+                [ TemplateAct (TplActRequestDelete tid1)
+                , TemplateAct (TplActConfirmDelete tid1)
+                ]
+                stUpdated
+            stDeleted.templates `shouldBe` []
+
+            -- Offline blocks template creation with clear error
+            let stOff :: ClientState
+                stOff = stCreated { networkStatus = NetworkOffline }
+            (stOffTried, _) <- runActionQueue env
+                [ TemplateAct (TplActUpdateName "オフライン登録")
+                , TemplateAct TplActSubmitForm
+                ]
+                stOff
+            stOffTried.templateModal.tplFormError `shouldBe` Just jaMessages.templateUi.errTemplateRequiresOnline
+
+        it "expands template variables online & offline, guards dirty navigation, and exposes Command Palette entries" $ do
+            authBase <- mkAuthenticatedState
+            existingDoc <- mkSampleDocument "doc-dirty-tpl" "既存編集中"
+            tid1 <- expectRight (mkTemplateId "tpl-daily-1")
+            tname1 <- expectRight (mkTemplateName "日報")
+            ttitle1 <- expectRight (mkTemplateTitlePattern "{{date}} 日報 - {{title}}")
+            tbody1 <- expectRight (mkTemplateBody "# {{title}}\n時刻: {{datetime}}")
+            tfolder1 <- expectRight (mkFolderPath "work/daily")
+            ttags1 <- expectRight (mkTagSetFromTexts ["日報"])
+            let dailyTpl :: DocumentTemplate
+                dailyTpl = DocumentTemplate
+                    { tplId            = tid1
+                    , tplName          = tname1
+                    , tplTitleTemplate = ttitle1
+                    , tplBodyTemplate  = tbody1
+                    , tplFormat        = FormatMarkdown
+                    , tplFolder        = Just tfolder1
+                    , tplTags          = ttags1
+                    , tplCreatedAt     = sampleUtcTime
+                    , tplUpdatedAt     = sampleUtcTime
+                    }
+                stReady :: ClientState
+                stReady = authBase
+                    { tzOffsetMinutes  = 540
+                    , templates        = [dailyTpl]
+                    , selectedDocument = Just existingDoc
+                    , draft            = draftFromDocument existingDoc
+                    }
+
+            -- 1. Command Palette includes both AppCmdOpenTemplateModal and per-template PalKeyTemplateCreate
+            let palCmds :: [QuickCommandCandidate ClientAction]
+                palCmds = buildPaletteCommands jaMessages stReady
+            any (\ c -> c.key == PalKeyApp AppCmdOpenTemplateModal) palCmds `shouldBe` True
+            any (\ c -> c.key == PalKeyTemplateCreate tid1) palCmds `shouldBe` True
+
+            -- 2. Online creation from modal expands JST (+09:00) date/datetime/title
+            postedCreateRef <- newIORef (Nothing :: Maybe CreateDocumentRequest)
+            createdDoc <- mkSampleDocument "doc-from-tpl-1" "2026-11-20 日報 - スプリント計画"
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") -> do
+                    case req.body >>= Aeson.decodeStrict' of
+                        Just cr -> writeIORef postedCreateRef (Just cr)
+                        Nothing -> pure ()
+                    pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
+                (MethodGet, u) | "/api/tags" `Txt.isPrefixOf` u ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleTagListResponse []))))
+                (MethodGet, u) | "/api/folders" `Txt.isPrefixOf` u ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse []))))
+                _ ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TemplateListResponse [dailyTpl]))))
+
+            (stOnlineCreated, _) <- runActionQueue baseEnv
+                [ TemplateAct TplActOpenModal
+                , TemplateAct (TplActUpdateCreateTitle "スプリント計画")
+                , TemplateAct (TplActRequestCreateDoc tid1)
+                ]
+                stReady
+            stOnlineCreated.templateModal.tplModalOpen `shouldBe` False
+            fmap (.id) stOnlineCreated.selectedDocument `shouldBe` Just createdDoc.id
+            mPosted <- readIORef postedCreateRef
+            case mPosted of
+                Nothing -> expectationFailure "Expected POST /api/documents payload from template"
+                Just cr -> do
+                    -- sampleLaterUtcTime = 2026-11-20 09:35 UTC -> +540m JST = 2026-11-20 18:35
+                    toText cr.title `shouldBe` "2026-11-20 日報 - スプリント計画"
+                    toText cr.body `shouldBe` "# スプリント計画\n時刻: 2026-11-20 18:35"
+                    cr.folder `shouldBe` Just tfolder1
+                    cr.tags `shouldBe` ttags1
+
+            -- 3. Dirty document triggers NavCreateFromTemplate confirmation; ConfirmDiscardNavigation proceeds
+            let stDirty :: ClientState
+                stDirty = stReady
+                    { draftBodyDirty = True
+                    , templateModal  = stReady.templateModal
+                        { tplModalOpen        = True
+                        , tplCreateTitleInput = "保留タイトル"
+                        }
+                    }
+            (stPrompted, _) <- runActionQueue baseEnv
+                [ TemplateAct (TplActRequestCreateDoc tid1) ]
+                stDirty
+            stPrompted.pendingNavigation `shouldBe` Just (NavCreateFromTemplate dailyTpl "保留タイトル")
+            writeIORef postedCreateRef Nothing
+            (stAfterDiscard, _) <- runActionQueue baseEnv [ConfirmDiscardNavigation] stPrompted
+            stAfterDiscard.pendingNavigation `shouldBe` Nothing
+            mPostedAfterDiscard <- readIORef postedCreateRef
+            fmap (toText . (.title)) mPostedAfterDiscard `shouldBe` Just "2026-11-20 日報 - 保留タイトル"
+
+            -- 4. Offline creation from cached template (e.g. via Command Palette) creates local-* doc with expanded content
+            let stOfflinePal :: ClientState
+                stOfflinePal = stReady
+                    { networkStatus      = NetworkOffline
+                    , commandPaletteOpen = True
+                    , templateModal      = stReady.templateModal { tplCreateTitleInput = "古い入力は無視される" }
+                    }
+            (stOffCreated, _) <- runActionQueue baseEnv
+                [ TemplateAct (TplActRequestCreateDoc tid1) ]
+                stOfflinePal
+            stOffCreated.commandPaletteOpen `shouldBe` False
+            stOffCreated.recentCmdKeys `shouldSatisfy` elem (PalKeyTemplateCreate tid1)
+            case stOffCreated.selectedDocument of
+                Nothing -> expectationFailure "Expected local offline doc created from template"
+                Just localDoc -> do
+                    isLocalDocumentId localDoc.id `shouldBe` True
+                    toText localDoc.title `shouldBe` "2026-11-20 日報 -"
+                    toText localDoc.body `shouldBe` "# 2026-11-20 日報 -\n時刻: 2026-11-20 18:35"
+                    localDoc.folder `shouldBe` Just tfolder1
+
+            -- 5. View renders header template button and template modal live preview
+            let stViewModal :: ClientState
+                stViewModal = stReady
+                    { templateModal = stReady.templateModal
+                        { tplModalOpen        = True
+                        , tplPreviewId        = Just tid1
+                        , tplPreviewNow       = Just sampleLaterUtcTime
+                        , tplCreateTitleInput = "プレビュー題"
+                        }
+                    }
+                modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stViewModal (viewClient jaMessages stViewModal)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-header-template-btn"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-template-modal"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "2026-11-20 日報 - プレビュー題"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "時刻: 2026-11-20 18:35"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

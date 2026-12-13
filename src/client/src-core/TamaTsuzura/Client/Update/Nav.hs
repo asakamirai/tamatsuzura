@@ -138,6 +138,8 @@ import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
     , currentAppRoute
     , createLocalOfflineDocumentWithFolder
+    , loadUserTemplatesFromServer
+    , executeCreateFromTemplate
     , executeDuplicateDocument
     , resetEditorForDocumentLeave
     , reloadTagsAndFolders
@@ -501,6 +503,7 @@ loadAuthenticatedWorkspace env = do
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
             withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
             withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
+            loadUserTemplatesFromServer env
             for_ (currentUserId st) $ \ uid -> do
                 io $ do
                     eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
@@ -592,6 +595,8 @@ executeNavigation env nav = case nav of
         io (ImportFilePicked <$> env.fileTransfer.pickImportFile)
     NavDropImport pickRes unsupNames ->
         io (pure (DropImportConfirmed pickRes unsupNames))
+    NavCreateFromTemplate tpl customTitle ->
+        executeCreateFromTemplate env tpl customTitle
     NavRecoverOrphanedDraft docId -> do
         st <- get
         case (currentAuthSession st, Map.lookup docId st.orphanedDrafts) of

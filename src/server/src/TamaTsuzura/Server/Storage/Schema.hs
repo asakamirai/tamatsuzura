@@ -102,9 +102,10 @@ data StorageHandle = StorageHandle
 -- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加し、
 -- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加し、
 -- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加し、
--- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加した。
+-- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加し、
+-- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 11
+currentSchemaVersion = 12
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -174,7 +175,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@10@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@11@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -184,7 +185,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 10) ->
+            | version == 0 || (version >= 4 && version <= 11) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -201,6 +202,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -209,6 +211,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -216,24 +219,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
+                                migrateV11ToV12 conn
+                                pure (Right ())
+                            | rechecked == 11 -> do
+                                migrateV11ToV12 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -657,6 +668,8 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createDocumentsFtsInsertTriggerSql
     SQLite.execute_ conn createDocumentsFtsUpdateTriggerSql
     SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
+    SQLite.execute_ conn createDocumentTemplatesTableSql
+    SQLite.execute_ conn createDocumentTemplatesOwnerUpdatedIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -726,6 +739,35 @@ migrateV10ToV11 conn = do
     SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
     void (rebuildFtsIndexInTx conn)
     SQLite.execute_ conn "PRAGMA user_version = 11"
+
+-- | v11 スキーマから v12 スキーマへ文書テンプレートテーブル (@document_templates@) および
+-- 所有者・更新日時降順インデックスを追加する (M66 Phase 3)。
+migrateV11ToV12 :: SQLite.Connection -> IO ()
+migrateV11ToV12 conn = do
+    SQLite.execute_ conn createDocumentTemplatesTableSql
+    SQLite.execute_ conn createDocumentTemplatesOwnerUpdatedIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 12"
+
+createDocumentTemplatesTableSql :: SQLite.Query
+createDocumentTemplatesTableSql =
+    "CREATE TABLE IF NOT EXISTS document_templates (\
+    \ id TEXT PRIMARY KEY NOT NULL,\
+    \ owner_id TEXT NOT NULL,\
+    \ name TEXT NOT NULL,\
+    \ title_template TEXT NOT NULL DEFAULT '',\
+    \ body_template TEXT NOT NULL DEFAULT '',\
+    \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+    \ folder TEXT,\
+    \ tags_json TEXT NOT NULL DEFAULT '[]',\
+    \ created_at TEXT NOT NULL,\
+    \ updated_at TEXT NOT NULL,\
+    \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE\
+    \)"
+
+createDocumentTemplatesOwnerUpdatedIndexSql :: SQLite.Query
+createDocumentTemplatesOwnerUpdatedIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_templates_owner_updated\
+    \ ON document_templates (owner_id, updated_at DESC, id ASC)"
 
 createDocumentFtsMapTableSql :: SQLite.Query
 createDocumentFtsMapTableSql =

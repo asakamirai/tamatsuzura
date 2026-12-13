@@ -64,6 +64,7 @@ import           TamaTsuzura.Client.Macro     (MacroSlotId)
 import           TamaTsuzura.Client.Markdown  (OutlineHeading(..))
 import           TamaTsuzura.Client.Shortcuts (ShortcutId)
 import           TamaTsuzura.Common.Document  (DocumentId, DocumentSummary(..), tagSetToList)
+import           TamaTsuzura.Common.Template  (TemplateId)
 import           TamaTsuzura.Common.Text      (ToText(..))
 import           TamaTsuzura.ExtensionApi     (CommandId, ExtensionId)
 
@@ -154,6 +155,8 @@ data AppCommandCategory
 data AppCommandId
     = AppCmdNewDocument
       -- ^ 新規文書を作成
+    | AppCmdOpenTemplateModal
+      -- ^ テンプレートから新規作成・管理モーダルを開く (M66 Phase 3)
     | AppCmdSaveDocument
       -- ^ 現在の文書を保存
     | AppCmdOpenDiffBeforeSave
@@ -257,6 +260,8 @@ data PaletteCommandKey
       -- ^ マクロ管理モーダル
     | PalKeyMacroRunSlot !MacroSlotId
       -- ^ 個別マクロスロットの直接 1 回再生
+    | PalKeyTemplateCreate !TemplateId
+      -- ^ 指定文書テンプレートからの直接新規作成 (M66 Phase 3)
     deriving (Eq, Ord)
 
 -- | クイックスイッチャーおよびコマンドパレットの共有 UI・MRU 状態。

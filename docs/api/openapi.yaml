@@ -20,6 +20,8 @@ tags:
     description: Append-only document revision history inspection and rollback (scoped to authenticated owner)
   - name: metadata
     description: Organization metadata listing (tags and folders scoped to authenticated owner)
+  - name: templates
+    description: Reusable document templates CRUD (scoped to authenticated owner)
 
 paths:
   /api/health:
@@ -1349,6 +1351,130 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
 
+  /api/templates:
+    get:
+      tags:
+        - templates
+      summary: List document templates owned by the authenticated user
+      description: |
+        Returns all reusable document templates owned by the authenticated user ordered by `updated_at DESC, id ASC`.
+      operationId: listTemplates
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Document template list
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags:
+        - templates
+      summary: Create a new document template
+      description: |
+        Creates a reusable document template scoped to the authenticated user.
+        Up to 100 templates per user and 64 KiB UTF-8 body template size are enforced.
+      operationId: createTemplate
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertTemplateRequest'
+      responses:
+        '201':
+          description: Template created
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentTemplate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/templates/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TemplateIdPath'
+    put:
+      tags:
+        - templates
+      summary: Update an existing document template
+      description: |
+        Replaces all fields of an existing document template owned by the authenticated user.
+        Returns `404 Not Found` if the template does not exist or belongs to another user.
+      operationId: updateTemplate
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertTemplateRequest'
+      responses:
+        '200':
+          description: Template updated
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentTemplate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    delete:
+      tags:
+        - templates
+      summary: Delete a document template
+      description: |
+        Permanently deletes a document template owned by the authenticated user.
+        Returns `404 Not Found` if the template does not exist or belongs to another user.
+      operationId: deleteTemplate
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '204':
+          description: Template deleted
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
 components:
   securitySchemes:
     SessionCookie:
@@ -1380,6 +1506,13 @@ components:
       description: URL-safe document identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
       schema:
         $ref: '#/components/schemas/DocumentId'
+    TemplateIdPath:
+      name: id
+      in: path
+      required: true
+      description: URL-safe document template identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
+      schema:
+        $ref: '#/components/schemas/TemplateId'
     RevisionNumberPath:
       name: revision
       in: path
@@ -1426,7 +1559,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     PayloadTooLarge:
-      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 256 KiB canonical / 512 KiB raw for user preferences, 64 KiB raw for cursor batches, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
+      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 64 KiB body / 256 KiB raw and max 100 templates per user for templates, 256 KiB canonical / 512 KiB raw for user preferences, 64 KiB raw for cursor batches and document batch actions, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
       content:
         application/json:
           schema:
@@ -2549,6 +2682,102 @@ components:
           type: integer
           minimum: 0
           description: Number of entries skipped due to older timestamps or non-owned/deleted documents
+
+    TemplateId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9_-]+$'
+      example: 7f8e9d0c-1a2b-4c3d-8e5f-6a7b8c9d0e1f
+
+    DocumentTemplate:
+      type: object
+      required:
+        - id
+        - name
+        - title_template
+        - body_template
+        - format
+        - folder
+        - tags
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: '#/components/schemas/TemplateId'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Display name shown in template picker and command palette (trimmed non-empty, no control characters)
+          example: 日報テンプレート
+        title_template:
+          type: string
+          minLength: 0
+          maxLength: 255
+          description: Optional document title pattern supporting {{date}}, {{datetime}}, {{time}}, {{year}}, {{month}}, {{day}}, {{title}}
+          example: '{{date}} 日報 - {{title}}'
+        body_template:
+          type: string
+          description: UTF-8 body template supporting variable expansion (max 65,536 UTF-8 bytes / 64 KiB)
+          example: "# {{title}}\n\n- 日付: {{date}}\n"
+        format:
+          $ref: '#/components/schemas/DocumentFormat'
+        folder:
+          $ref: '#/components/schemas/NullableFolderPath'
+        tags:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Tag'
+        created_at:
+          type: string
+          format: date-time
+          example: '2026-12-13T05:00:00Z'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2026-12-13T06:00:00Z'
+
+    UpsertTemplateRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Display name (trimmed non-empty, no control characters)
+        title_template:
+          type: string
+          minLength: 0
+          maxLength: 255
+          default: ''
+        body_template:
+          type: string
+          default: ''
+          description: UTF-8 body template (max 65,536 UTF-8 bytes / 64 KiB)
+        format:
+          $ref: '#/components/schemas/DocumentFormat'
+        folder:
+          $ref: '#/components/schemas/NullableFolderPath'
+        tags:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/Tag'
+
+    TemplateListResponse:
+      type: object
+      required:
+        - templates
+      properties:
+        templates:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentTemplate'
 
     ApiErrorCode:
       type: string

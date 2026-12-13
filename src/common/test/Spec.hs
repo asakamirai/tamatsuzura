@@ -254,6 +254,20 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     , toRevisionSummary
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , TemplateListResponse(..)
+    , UpsertTemplateRequest(..)
+    , applyTemplateToCreateRequest
+    , emptyTemplateBody
+    , emptyTemplateTitlePattern
+    , expandTemplateVariables
+    , hasTitlePlaceholder
+    , mkTemplateBody
+    , mkTemplateId
+    , mkTemplateName
+    , mkTemplateTitlePattern
+    )
 import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
     , MatchOutcome(..)
@@ -3525,3 +3539,92 @@ spec = do
                 locP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssDelSrv, ssAddLoc] }
                 merged = mergeUserPreferencesPayload (Just baseP) srvP locP
             map (.ssId) merged.savedSearches `shouldBe` ["ss-common", "ss-add-loc", "ss-add-srv"]
+
+    describe "M66 Phase 3: Document templates & variable expansion" $ do
+        it "validates template fields, JSON DTOs, and maps TemplateBodyTooLarge to ErrPayloadTooLarge" $ do
+            mkTemplateId "" `shouldBe` Left EmptyTemplateId
+            mkTemplateId "bad/id" `shouldSatisfy` isLeft
+            mkTemplateName "   " `shouldBe` Left EmptyTemplateName
+            mkTemplateName "line\nbreak" `shouldBe` Left TemplateNameContainsControlChar
+            mkTemplateTitlePattern "ok\tno" `shouldBe` Left TemplateTitleContainsControlChar
+            let bigBody :: Text
+                bigBody = Txt.replicate (65 * 1024) "a"
+            case mkTemplateBody bigBody of
+                Left err@TemplateBodyTooLarge{} -> do
+                    validationErrorField err `shouldBe` "body_template"
+                    (validationErrorToApiError err).code `shouldBe` ErrPayloadTooLarge
+                other -> expectationFailure ("expected TemplateBodyTooLarge, got: " <> show other)
+
+            tid <- either (fail . show) pure (mkTemplateId "tpl-1")
+            tn  <- either (fail . show) pure (mkTemplateName "  議事録テンプレート  ")
+            tt  <- either (fail . show) pure (mkTemplateTitlePattern "{{date}} {{title}}")
+            tb  <- either (fail . show) pure (mkTemplateBody "# {{title}}\n日時: {{datetime}}")
+            fp  <- either (fail . show) pure (mkFolderPath "仕事/会議")
+            ts  <- either (fail . show) pure (mkTagSetFromTexts ["議事録"])
+            let nowUtc :: UTCTime
+                nowUtc = UTCTime (fromGregorian 2026 12 13) (secondsToDiffTime (15 * 3600 + 30 * 60))
+                tpl :: DocumentTemplate
+                tpl = DocumentTemplate tid tn tt tb FormatMarkdown (Just fp) ts nowUtc nowUtc
+                req :: UpsertTemplateRequest
+                req = UpsertTemplateRequest tn tt tb FormatMarkdown (Just fp) ts
+                listRes :: TemplateListResponse
+                listRes = TemplateListResponse [tpl]
+            toText tn `shouldBe` "議事録テンプレート"
+            Aeson.decode (Aeson.encode tpl) `shouldBe` Just tpl
+            Aeson.decode (Aeson.encode req) `shouldBe` Just req
+            Aeson.decode (Aeson.encode listRes) `shouldBe` Just listRes
+
+        it "expands {{date}}, {{datetime}}, {{time}}, {{year}}, {{month}}, {{day}}, {{title}} in single pass with timezone awareness" $ do
+            -- 2026-12-13 15:30 UTC == 2026-12-14 00:30 JST (+540)
+            let utcMoment :: UTCTime
+                utcMoment = UTCTime (fromGregorian 2026 12 13) (secondsToDiffTime (15 * 3600 + 30 * 60))
+            expandTemplateVariables 540 utcMoment "企画会議" "{{date}} / {{datetime}} / {{time}} / {{year}}-{{month}}-{{day}} / {{ title }} / {{unknown}}"
+                `shouldBe` "2026-12-14 / 2026-12-14 00:30 / 00:30 / 2026-12-14 / 企画会議 / {{unknown}}"
+            -- Non-recursive single-pass: {{title}} containing {{date}} must NOT be expanded a second time
+            expandTemplateVariables 540 utcMoment "{{date}} literal" "Title={{title}}, Date={{date}}"
+                `shouldBe` "Title={{date}} literal, Date=2026-12-14"
+            -- Unclosed brace before valid placeholder still expands valid placeholder
+            expandTemplateVariables 0 utcMoment "X" "{{unclosed {{date}} end"
+                `shouldBe` "{{unclosed 2026-12-13 end"
+            hasTitlePlaceholder "memo {{ TITLE }}" `shouldBe` True
+            hasTitlePlaceholder "memo {{date}}" `shouldBe` False
+
+        it "applies templates to CreateDocumentRequest with title override, fallback folder/tags, and safe clamping" $ do
+            let utcMoment :: UTCTime
+                utcMoment = UTCTime (fromGregorian 2026 12 13) (secondsToDiffTime (10 * 3600 + 5 * 60))
+            tid <- either (fail . show) pure (mkTemplateId "tpl-2")
+            tn  <- either (fail . show) pure (mkTemplateName "日報")
+            tt  <- either (fail . show) pure (mkTemplateTitlePattern "{{date}} 日報")
+            tb  <- either (fail . show) pure (mkTemplateBody "# {{title}}\n時刻: {{datetime}}")
+            fpFallback <- either (fail . show) pure (mkFolderPath "日誌")
+            tagsFallback <- either (fail . show) pure (mkTagSetFromTexts ["daily"])
+            let tpl :: DocumentTemplate
+                tpl = DocumentTemplate tid tn tt tb FormatMarkdown Nothing emptyTagSet utcMoment utcMoment
+            -- Blank user title: uses expanded pattern and feeds resolved title into body {{title}}
+            reqBlank <- either (fail . show) pure (applyTemplateToCreateRequest 0 utcMoment "" (Just fpFallback) tagsFallback tpl)
+            toText reqBlank.title `shouldBe` "2026-12-13 日報"
+            toText reqBlank.body `shouldBe` "# 2026-12-13 日報\n時刻: 2026-12-13 10:05"
+            reqBlank.folder `shouldBe` Just fpFallback
+            reqBlank.tags `shouldBe` tagsFallback
+
+            -- Explicit user title when title_template has no {{title}}: respects user title
+            reqCustom <- either (fail . show) pure (applyTemplateToCreateRequest 0 utcMoment "特別日報" Nothing emptyTagSet tpl)
+            toText reqCustom.title `shouldBe` "特別日報"
+            toText reqCustom.body `shouldBe` "# 特別日報\n時刻: 2026-12-13 10:05"
+
+            -- Empty title pattern + empty body defaults cleanly
+            let tplEmpty :: DocumentTemplate
+                tplEmpty = DocumentTemplate tid tn emptyTemplateTitlePattern emptyTemplateBody FormatPlainText Nothing emptyTagSet utcMoment utcMoment
+            reqEmpty <- either (fail . show) pure (applyTemplateToCreateRequest 0 utcMoment "メモ" Nothing emptyTagSet tplEmpty)
+            toText reqEmpty.title `shouldBe` "メモ"
+            reqEmpty.format `shouldBe` FormatPlainText
+
+        it "QuickCheck: expandTemplateVariables never crashes or loops on arbitrary brace inputs" $
+            property $ \ (tzOff :: Int) (rawStr :: String) ->
+                let utcMoment :: UTCTime
+                    utcMoment = UTCTime (fromGregorian 2026 12 13) (secondsToDiffTime 0)
+                    txt :: Text
+                    txt = Txt.pack rawStr
+                    out :: Text
+                    out = expandTemplateVariables tzOff utcMoment "{{title}}" txt
+                in  Txt.length out >= 0

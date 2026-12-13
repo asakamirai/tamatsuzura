@@ -103,6 +103,10 @@ module TamaTsuzura.Client.App
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
+    , TemplateAction(..)
+    , TemplateModalState(..)
+    , emptyTemplateModalState
+    , resetTemplateModalState
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -370,6 +374,10 @@ import           TamaTsuzura.Client.State
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
+    , TemplateAction(..)
+    , TemplateModalState(..)
+    , emptyTemplateModalState
+    , resetTemplateModalState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -448,6 +456,7 @@ import qualified TamaTsuzura.Client.Update.Editor       as UpdateEditor
 import qualified TamaTsuzura.Client.Update.OfflineSync  as UpdateOffline
 import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
+import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
 -- 遷移後の状態に応じてブラウザの @beforeunload@ 離脱確認ガード・ドラフト/カーソル回収文脈・
@@ -1437,6 +1446,18 @@ updateClientCore env action = case action of
         UpdateEditor.handleShortcutsJsonExported env a1 a2
     ShortcutsJsonFilePicked a1 a2 ->
         UpdateEditor.handleShortcutsJsonFilePicked env a1 a2
+    TemplateAct a1 ->
+        UpdateTemplates.handleTemplateAction env a1
+    TemplatePreviewTimeLoaded a1 a2 ->
+        UpdateTemplates.handleTemplatePreviewTimeLoaded a1 a2
+    TemplatesLoaded a1 a2 a3 ->
+        UpdateTemplates.handleTemplatesLoaded env a1 a2 a3
+    TemplateSaved a1 a2 a3 ->
+        UpdateTemplates.handleTemplateSaved env a1 a2 a3
+    TemplateDeleted a1 a2 a3 ->
+        UpdateTemplates.handleTemplateDeleted env a1 a2 a3
+    TemplateDocReadyToCreate a1 a2 ->
+        UpdateTemplates.handleTemplateDocReadyToCreate env a1 a2
   where
     dispatch :: UpdateEditor.UpdateDispatch
     dispatch = UpdateEditor.UpdateDispatch

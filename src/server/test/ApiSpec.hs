@@ -69,8 +69,9 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     )
 import           TamaTsuzura.Common.Search          (SearchMatchInfo(..))
+import           TamaTsuzura.Common.Template        (DocumentTemplate(..), TemplateListResponse(..))
 import           TamaTsuzura.Common.Text            (ToText(..))
-import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes, maxTemplateBodyBytes)
 import           TamaTsuzura.Server.Api
     ( RawDocumentListQuery(..)
     , emptyRawDocumentListQuery
@@ -1567,6 +1568,99 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     errBad <- liftDecode resBad :: WaiTest.Session ApiError
                     liftEq errBad.code ErrValidation
                     liftEq errBad.field (Just "untagged")
+                )
+                app
+
+    it "supports M66 Phase 3 /api/templates CRUD, auth/CSRF, owner isolation, and payload limits" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m66_tpl_api_alice") app
+            bob <- WaiTest.runSession (registerTestUser "m66_tpl_api_bob") app
+            WaiTest.runSession
+                ( do
+                    -- Unauthenticated GET returns 401
+                    resUnauth <- sendJsonRequest Http.methodGet "/api/templates" [] Nothing
+                    WaiTest.assertStatus 401 resUnauth
+
+                    let aliceRead :: Http.RequestHeaders
+                        aliceRead = [(Http.hCookie, alice.cookie)]
+                        aliceWrite :: Http.RequestHeaders
+                        aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+                        bobWrite :: Http.RequestHeaders
+                        bobWrite = [(Http.hCookie, bob.cookie), (csrfHeaderName, bob.csrf)]
+
+                    -- Missing CSRF on POST returns 403
+                    let createPayload :: LazyBS.ByteString
+                        createPayload = Aeson.encode $ Aeson.object
+                            [ "name"           Aeson..= ("日報テンプレート" :: Text)
+                            , "title_template" Aeson..= ("{{date}} 日報 - {{title}}" :: Text)
+                            , "body_template"  Aeson..= ("# {{title}}\n日時: {{datetime}}" :: Text)
+                            , "format"         Aeson..= ("markdown" :: Text)
+                            , "folder"         Aeson..= ("work/daily" :: Text)
+                            , "tags"           Aeson..= (["日報", "work"] :: [Text])
+                            ]
+                    resNoCsrf <- sendJsonRequest Http.methodPost "/api/templates" aliceRead (Just createPayload)
+                    WaiTest.assertStatus 403 resNoCsrf
+
+                    -- Create (201) -> List (200) -> Update (200) -> Cross-user isolation (404) -> Delete (204)
+                    resCreate <- sendJsonRequest Http.methodPost "/api/templates" aliceWrite (Just createPayload)
+                    WaiTest.assertStatus 201 resCreate
+                    tpl1 <- liftDecode resCreate :: WaiTest.Session DocumentTemplate
+                    liftEq (toText tpl1.tplName) "日報テンプレート"
+                    liftEq (fmap toText tpl1.tplFolder) (Just "work/daily")
+
+                    resList <- sendJsonRequest Http.methodGet "/api/templates" aliceRead Nothing
+                    WaiTest.assertStatus 200 resList
+                    listRes <- liftDecode resList :: WaiTest.Session TemplateListResponse
+                    liftEq (map (.tplId) listRes.tplItems) [tpl1.tplId]
+
+                    let tplPath :: ByteString
+                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl1.tplId)
+                        updatePayload :: LazyBS.ByteString
+                        updatePayload = Aeson.encode $ Aeson.object
+                            [ "name"           Aeson..= ("週報テンプレート" :: Text)
+                            , "title_template" Aeson..= ("{{year}}-{{month}} 週報" :: Text)
+                            , "body_template"  Aeson..= ("本文更新" :: Text)
+                            , "format"         Aeson..= ("plain_text" :: Text)
+                            , "folder"         Aeson..= (Nothing :: Maybe Text)
+                            , "tags"           Aeson..= ([] :: [Text])
+                            ]
+                    resBobPut <- sendJsonRequest Http.methodPut tplPath bobWrite (Just updatePayload)
+                    WaiTest.assertStatus 404 resBobPut
+                    resBobDel <- sendJsonRequest Http.methodDelete tplPath bobWrite Nothing
+                    WaiTest.assertStatus 404 resBobDel
+
+                    resPut <- sendJsonRequest Http.methodPut tplPath aliceWrite (Just updatePayload)
+                    WaiTest.assertStatus 200 resPut
+                    tplUpdated <- liftDecode resPut :: WaiTest.Session DocumentTemplate
+                    liftEq (toText tplUpdated.tplName) "週報テンプレート"
+                    liftEq tplUpdated.tplFormat FormatPlainText
+
+                    -- Body exceeding 64 KiB returns 413 Payload Too Large
+                    let overBodyPayload :: LazyBS.ByteString
+                        overBodyPayload = Aeson.encode $ Aeson.object
+                            [ "name"          Aeson..= ("大きすぎ" :: Text)
+                            , "body_template" Aeson..= Txt.replicate (maxTemplateBodyBytes + 1) "a"
+                            ]
+                    resOverBody <- sendJsonRequest Http.methodPost "/api/templates" aliceWrite (Just overBodyPayload)
+                    WaiTest.assertStatus 413 resOverBody
+                    errOverBody <- liftDecode resOverBody :: WaiTest.Session ApiError
+                    liftEq errOverBody.code ErrPayloadTooLarge
+
+                    -- Raw body exceeding 256 KiB returns 413 at middleware layer
+                    let overRawPayload :: LazyBS.ByteString
+                        overRawPayload = "{\"name\":\"raw\",\"body_template\":\"" <> LazyBS.fromStrict (BS8.replicate (260 * 1024) 'x') <> "\"}"
+                    resOverRaw <- sendJsonRequest Http.methodPost "/api/templates" aliceWrite (Just overRawPayload)
+                    WaiTest.assertStatus 413 resOverRaw
+
+                    -- Invalid path ID returns 400
+                    resBadId <- sendJsonRequest Http.methodDelete "/api/templates/bad!id" aliceWrite Nothing
+                    WaiTest.assertStatus 400 resBadId
+
+                    -- Delete (204) then second delete returns 404
+                    resDel <- sendJsonRequest Http.methodDelete tplPath aliceWrite Nothing
+                    WaiTest.assertStatus 204 resDel
+                    resDelAgain <- sendJsonRequest Http.methodDelete tplPath aliceWrite Nothing
+                    WaiTest.assertStatus 404 resDelAgain
                 )
                 app
 

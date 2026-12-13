@@ -17,6 +17,7 @@ module TamaTsuzura.Client.I18n
     , BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , PrefsSyncUiMessages(..)
+    , TemplateUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1223,6 +1224,8 @@ data UiMessages = UiMessages
       -- ^ 保存前差分モーダル・Unified/Side-by-Side 切替・コンテキスト行数切替用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , prefsSyncUi                    :: !PrefsSyncUiMessages
       -- ^ 設定マルチ端末同期ステータス・端末分離トグル・マクロ／ショートカット JSON 入出力 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , templateUi                     :: !TemplateUiMessages
+      -- ^ 文書テンプレート管理・変数展開新規作成 UI 用分割文言 (M66 Phase 3)
     } deriving (Eq)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -2529,6 +2532,120 @@ data PrefsSyncUiMessages = PrefsSyncUiMessages
       -- ^ 定義 JSON の必須フィールド不足・型不正・件数超過エラー
     } deriving (Eq)
 
+-- | 文書テンプレート管理・変数展開付き新規作成 UI 用の独立文言レコード (M66 Phase 3)。
+data TemplateUiMessages = TemplateUiMessages
+    { actionOpenTemplateModal        :: !Text
+      -- ^ ヘッダのテンプレートモーダル起動ボタンラベル
+    , actionOpenTemplateModalAria    :: !Text
+      -- ^ ヘッダのテンプレートモーダル起動ボタンの aria-label / title
+    , cmdOpenTemplateModal           :: !Text
+      -- ^ コマンドパレット: テンプレート管理・新規作成モーダルを開く
+    , cmdOpenTemplateModalDesc       :: !Text
+      -- ^ コマンドパレット説明文
+    , cmdCreateFromTemplatePrefix    :: !Text
+      -- ^ コマンドパレット: 個別テンプレート作成項目の接頭辞
+    , modalTitle                     :: !Text
+      -- ^ モーダル見出し
+    , modalLead                      :: !Text
+      -- ^ モーダル冒頭の案内文
+    , offlineReadOnlyHint            :: !Text
+      -- ^ オフライン時は作成のみ利用可能な旨の注意文
+    , loadingLabel                   :: !Text
+      -- ^ テンプレート一覧読み込み中ラベル
+    , emptyListHint                  :: !Text
+      -- ^ テンプレート未登録時の案内文
+    , countPrefix                    :: !Text
+      -- ^ 登録件数表示の接頭辞
+    , createTitleLabel               :: !Text
+      -- ^ 新規文書タイトル任意入力欄のラベル
+    , createTitlePlaceholder         :: !Text
+      -- ^ 新規文書タイトル任意入力欄のプレースホルダ
+    , variableHint                   :: !Text
+      -- ^ 対応プレースホルダ変数の案内文
+    , previewHeading                 :: !Text
+      -- ^ 変数展開プレビュー領域の見出し
+    , previewTitlePrefix             :: !Text
+      -- ^ プレビュー展開後タイトルの接頭辞
+    , actionTogglePreview            :: !Text
+      -- ^ プレビュー開閉ボタンラベル
+    , actionCreateDoc                :: !Text
+      -- ^ テンプレートから新規文書を作成するボタンラベル
+    , actionEditTemplate             :: !Text
+      -- ^ テンプレート編集開始ボタンラベル
+    , actionDeleteTemplate           :: !Text
+      -- ^ テンプレート削除開始ボタンラベル
+    , actionConfirmDeleteTemplate    :: !Text
+      -- ^ テンプレート削除 2 段階確認の確定ボタンラベル
+    , badgeNoFolder                  :: !Text
+      -- ^ フォルダ未指定 (現在フォルダまたはルート) を示すバッジ
+    , formHeadingCreate              :: !Text
+      -- ^ 新規登録フォーム見出し
+    , formHeadingEdit                :: !Text
+      -- ^ 編集フォーム見出し
+    , actionFillFromCurrentDoc       :: !Text
+      -- ^ 現在開いている文書の内容をフォームへ取り込むボタンラベル
+    , labelName                      :: !Text
+      -- ^ テンプレート名入力欄ラベル
+    , placeholderName                :: !Text
+      -- ^ テンプレート名入力欄プレースホルダ
+    , labelTitlePattern              :: !Text
+      -- ^ タイトル雛形入力欄ラベル
+    , placeholderTitlePattern        :: !Text
+      -- ^ タイトル雛形入力欄プレースホルダ
+    , labelFormat                    :: !Text
+      -- ^ 記法フォーマット選択ラベル
+    , labelFolder                    :: !Text
+      -- ^ 既定フォルダ入力欄ラベル
+    , placeholderFolder              :: !Text
+      -- ^ 既定フォルダ入力欄プレースホルダ
+    , labelTags                      :: !Text
+      -- ^ 既定タグ入力欄ラベル
+    , placeholderTags                :: !Text
+      -- ^ 既定タグ入力欄プレースホルダ
+    , labelBodyPattern               :: !Text
+      -- ^ 本文雛形入力欄ラベル
+    , placeholderBodyPattern         :: !Text
+      -- ^ 本文雛形入力欄プレースホルダ
+    , actionSaveCreate               :: !Text
+      -- ^ テンプレート新規登録ボタンラベル
+    , actionSaveUpdate               :: !Text
+      -- ^ テンプレート更新保存ボタンラベル
+    , actionSavingTemplate           :: !Text
+      -- ^ テンプレート保存中ボタンラベル
+    , actionCancelEdit               :: !Text
+      -- ^ 編集モード解除ボタンラベル
+    , noticeTemplateCreated          :: !Text
+      -- ^ テンプレート登録完了通知
+    , noticeTemplateUpdated          :: !Text
+      -- ^ テンプレート更新完了通知
+    , noticeTemplateDeleted          :: !Text
+      -- ^ テンプレート削除完了通知
+    , noticeDocCreatedFromTemplate   :: !Text
+      -- ^ テンプレートからのオンライン新規文書作成完了通知
+    , noticeDocCreatedOfflineTpl     :: !Text
+      -- ^ テンプレートからのオフライン新規文書作成完了通知
+    , noticeFilledFromCurrentDoc     :: !Text
+      -- ^ 現在文書からフォーム取り込み完了通知
+    , errTemplateRequiresOnline      :: !Text
+      -- ^ オフライン時のテンプレート登録・編集・削除ブロックエラー
+    , errTemplateNotFoundLocal       :: !Text
+      -- ^ 選択テンプレートが一覧に見つからないときのエラー
+    , valEmptyTemplateName           :: !Text
+      -- ^ テンプレート名空欄エラー
+    , valTemplateNameTooLong         :: !Text
+      -- ^ テンプレート名文字数超過エラー
+    , valTemplateNameControlChar     :: !Text
+      -- ^ テンプレート名制御文字エラー
+    , valTemplateTitleTooLong        :: !Text
+      -- ^ タイトル雛形文字数超過エラー
+    , valTemplateTitleControlChar    :: !Text
+      -- ^ タイトル雛形制御文字エラー
+    , valTemplateBodyTooLarge        :: !Text
+      -- ^ テンプレート本文サイズ上限 (64 KiB) 超過エラー
+    , valTemplateIdInvalid           :: !Text
+      -- ^ テンプレート ID 不正エラー
+    } deriving (Eq)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show UiMessages
@@ -2542,6 +2659,7 @@ deriving instance Show OrganizeUiMessages
 deriving instance Show BackupZipUiMessages
 deriving instance Show DiffUiMessages
 deriving instance Show PrefsSyncUiMessages
+deriving instance Show TemplateUiMessages
 #endif
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -3764,6 +3882,63 @@ jaMessages = UiMessages
         , errTransferEmptyShortcuts           = "現在の環境で有効なショートカット定義が含まれていません。"
         , errTransferInvalidPayload           = "定義ファイルの必須項目または上限値が不正です。"
         }
+    , templateUi                     = TemplateUiMessages
+        { actionOpenTemplateModal        = "テンプレート"
+        , actionOpenTemplateModalAria    = "テンプレートから新規作成・管理"
+        , cmdOpenTemplateModal           = "テンプレートから新規作成・管理"
+        , cmdOpenTemplateModalDesc       = "登録済みテンプレートを使って新規文書を作成・編集します"
+        , cmdCreateFromTemplatePrefix    = "テンプレート作成: "
+        , modalTitle                     = "文書テンプレート"
+        , modalLead                      = "登録済みテンプレートから変数展開つきで新規文書を作成できます。"
+        , offlineReadOnlyHint            = "オフライン中はキャッシュ済みテンプレートからの新規作成のみ利用できます（登録・編集・削除はオンライン復帰後）。"
+        , loadingLabel                   = "テンプレートを読み込み中..."
+        , emptyListHint                  = "登録済みテンプレートはまだありません。下のフォームまたは現在開いている文書から登録できます。"
+        , countPrefix                    = "登録数: "
+        , createTitleLabel               = "新規文書のタイトル（任意 / {{title}} へ展開）"
+        , createTitlePlaceholder         = "未入力時はテンプレートの既定タイトルを使用"
+        , variableHint                   = "対応変数: {{date}} / {{datetime}} / {{time}} / {{year}} / {{month}} / {{day}} / {{title}}"
+        , previewHeading                 = "展開プレビュー"
+        , previewTitlePrefix             = "タイトル: "
+        , actionTogglePreview            = "プレビュー"
+        , actionCreateDoc                = "この雛形で作成"
+        , actionEditTemplate             = "編集"
+        , actionDeleteTemplate           = "削除"
+        , actionConfirmDeleteTemplate    = "削除確定"
+        , badgeNoFolder                  = "現在フォルダ / ルート"
+        , formHeadingCreate              = "新しいテンプレートを登録"
+        , formHeadingEdit                = "テンプレートを編集"
+        , actionFillFromCurrentDoc       = "現在の文書を取り込む"
+        , labelName                      = "テンプレート名（必須）"
+        , placeholderName                = "例: 日報、議事録、小説第1話"
+        , labelTitlePattern              = "タイトル雛形（任意）"
+        , placeholderTitlePattern        = "例: {{date}} 日報 - {{title}}"
+        , labelFormat                    = "記法フォーマット"
+        , labelFolder                    = "既定フォルダ（任意・未指定時は現在フォルダ）"
+        , placeholderFolder              = "例: work/daily"
+        , labelTags                      = "既定タグ（任意・カンマ区切り）"
+        , placeholderTags                = "例: 日報, 仕事"
+        , labelBodyPattern               = "本文雛形"
+        , placeholderBodyPattern         = "# {{title}}\n\n日時: {{datetime}}\n"
+        , actionSaveCreate               = "テンプレートを登録"
+        , actionSaveUpdate               = "変更を保存"
+        , actionSavingTemplate           = "保存中..."
+        , actionCancelEdit               = "編集をやめる"
+        , noticeTemplateCreated          = "テンプレートを登録しました。"
+        , noticeTemplateUpdated          = "テンプレートを更新しました。"
+        , noticeTemplateDeleted          = "テンプレートを削除しました。"
+        , noticeDocCreatedFromTemplate   = "テンプレートから新規文書を作成しました。"
+        , noticeDocCreatedOfflineTpl     = "オフラインでテンプレートから新規文書を作成しました（オンライン復帰時に自動同期されます）。"
+        , noticeFilledFromCurrentDoc     = "現在の文書内容をフォームへ取り込みました。"
+        , errTemplateRequiresOnline      = "テンプレートの登録・編集・削除はオンライン時のみ実行できます。"
+        , errTemplateNotFoundLocal       = "選択されたテンプレートが見つかりません。"
+        , valEmptyTemplateName           = "テンプレート名を入力してください"
+        , valTemplateNameTooLong         = "テンプレート名が文字数上限を超えています"
+        , valTemplateNameControlChar     = "テンプレート名に改行や制御文字は使用できません"
+        , valTemplateTitleTooLong        = "タイトル雛形が文字数上限を超えています"
+        , valTemplateTitleControlChar    = "タイトル雛形に改行や制御文字は使用できません"
+        , valTemplateBodyTooLarge        = "テンプレート本文がサイズ上限 (64 KiB) を超えています。"
+        , valTemplateIdInvalid           = "テンプレート ID の形式が不正です"
+        }
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
@@ -3960,6 +4135,24 @@ formatValidationError msgs err = case err of
         withDetail msgs.organizeUi.valFolderRenameDescendant
     TagRenameSameName{} ->
         withDetail msgs.organizeUi.valTagRenameSame
+    EmptyTemplateId ->
+        withDetail msgs.templateUi.valTemplateIdInvalid
+    TemplateIdTooLong{} ->
+        withDetail msgs.templateUi.valTemplateIdInvalid
+    InvalidTemplateIdChar{} ->
+        withDetail msgs.templateUi.valTemplateIdInvalid
+    EmptyTemplateName ->
+        withDetail msgs.templateUi.valEmptyTemplateName
+    TemplateNameTooLong actual limit ->
+        withLimit msgs.templateUi.valTemplateNameTooLong actual limit
+    TemplateNameContainsControlChar ->
+        withDetail msgs.templateUi.valTemplateNameControlChar
+    TemplateTitleTooLong actual limit ->
+        withLimit msgs.templateUi.valTemplateTitleTooLong actual limit
+    TemplateTitleContainsControlChar ->
+        withDetail msgs.templateUi.valTemplateTitleControlChar
+    TemplateBodyTooLarge{} ->
+        msgs.templateUi.valTemplateBodyTooLarge
     _ ->
         withDetail (Txt.pack (show err))
   where

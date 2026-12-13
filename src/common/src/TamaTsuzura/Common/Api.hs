@@ -1250,6 +1250,11 @@ validationErrorToApiError err@BodyTooLarge{} = ApiError
     , message = toText err
     , field   = Just (validationErrorField err)
     }
+validationErrorToApiError err@TemplateBodyTooLarge{} = ApiError
+    { code    = ErrPayloadTooLarge
+    , message = toText err
+    , field   = Just (validationErrorField err)
+    }
 validationErrorToApiError err = ApiError
     { code    = ErrValidation
     , message = toText err

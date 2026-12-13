@@ -68,6 +68,10 @@ module TamaTsuzura.Client.Api
     , buildListFoldersRequestWithStatus
     , buildRenameFolderRequest
     , buildDeleteFolderRequest
+    , buildListTemplatesRequest
+    , buildCreateTemplateRequest
+    , buildUpdateTemplateRequest
+    , buildDeleteTemplateRequest
     , buildRevisionListQueryString
     , buildListRevisionsRequest
     , buildGetRevisionRequest
@@ -109,6 +113,11 @@ module TamaTsuzura.Client.Api
     , listFoldersWithStatus
     , renameFolder
     , deleteFolder
+      -- * 文書テンプレート REST API クライアント操作 (M66 Phase 3)
+    , listTemplates
+    , createTemplate
+    , updateTemplate
+    , deleteTemplate
       -- * リビジョン履歴 REST API クライアント操作
     , listDocumentRevisions
     , getDocumentRevision
@@ -191,6 +200,13 @@ import           TamaTsuzura.Common.Revision
     , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
+    )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate
+    , TemplateId
+    , TemplateListResponse
+    , UpsertTemplateRequest
+    , validateUpsertTemplateRequest
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError)
@@ -896,6 +912,55 @@ buildDeleteFolderRequest base csrf req = HttpRequest
     , body    = Just (encodeJsonBody req)
     }
 
+-- | @GET /api/templates@ (文書テンプレート一覧取得) のリクエストを構築する (M66 Phase 3)。
+buildListTemplatesRequest :: ApiBaseUrl -> HttpRequest
+buildListTemplatesRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/templates"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @POST /api/templates@ (文書テンプレート新規作成) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66 Phase 3)。
+buildCreateTemplateRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> UpsertTemplateRequest
+    -> Either ValidationError HttpRequest
+buildCreateTemplateRequest base csrf rawReq = do
+    validated <- validateUpsertTemplateRequest rawReq
+    Right HttpRequest
+        { method  = MethodPost
+        , url     = endpointUrl base "/api/templates"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
+-- | @PUT /api/templates/{id}@ (文書テンプレート更新) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66 Phase 3)。
+buildUpdateTemplateRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> TemplateId
+    -> UpsertTemplateRequest
+    -> Either ValidationError HttpRequest
+buildUpdateTemplateRequest base csrf tplId rawReq = do
+    validated <- validateUpsertTemplateRequest rawReq
+    Right HttpRequest
+        { method  = MethodPut
+        , url     = endpointUrl base ("/api/templates/" <> toText tplId)
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
+-- | @DELETE /api/templates/{id}@ (文書テンプレート削除) のリクエストを CSRF ヘッダ付きで構築する (M66 Phase 3)。
+buildDeleteTemplateRequest :: ApiBaseUrl -> CsrfToken -> TemplateId -> HttpRequest
+buildDeleteTemplateRequest base csrf tplId = HttpRequest
+    { method  = MethodDelete
+    , url     = endpointUrl base ("/api/templates/" <> toText tplId)
+    , headers = withCsrfHeader csrf acceptJsonHeaders
+    , body    = Nothing
+    }
+
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
 buildRevisionListQueryString mLimit mOffset =
@@ -1229,6 +1294,49 @@ deleteFolder client csrf req =
         client
         (buildDeleteFolderRequest client.baseUrl csrf req)
         (parseJsonResponse 200)
+
+-- | 文書テンプレート一覧 (@GET /api/templates@) を取得する (M66 Phase 3)。
+listTemplates :: ApiClient -> IO (Either ApiClientError TemplateListResponse)
+listTemplates client =
+    executeRequest
+        client
+        (buildListTemplatesRequest client.baseUrl)
+        (parseJsonResponse 200)
+
+-- | 文書テンプレートを新規登録 (@POST /api/templates@) する (M66 Phase 3)。
+createTemplate ::
+       ApiClient
+    -> CsrfToken
+    -> UpsertTemplateRequest
+    -> IO (Either ApiClientError DocumentTemplate)
+createTemplate client csrf req =
+    case buildCreateTemplateRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 201)
+
+-- | 既存文書テンプレートを更新 (@PUT /api/templates/{id}@) する (M66 Phase 3)。
+updateTemplate ::
+       ApiClient
+    -> CsrfToken
+    -> TemplateId
+    -> UpsertTemplateRequest
+    -> IO (Either ApiClientError DocumentTemplate)
+updateTemplate client csrf tplId req =
+    case buildUpdateTemplateRequest client.baseUrl csrf tplId req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
+
+-- | 既存文書テンプレートを削除 (@DELETE /api/templates/{id}@) する (M66 Phase 3)。
+deleteTemplate ::
+       ApiClient
+    -> CsrfToken
+    -> TemplateId
+    -> IO (Either ApiClientError ())
+deleteTemplate client csrf tplId =
+    executeRequest
+        client
+        (buildDeleteTemplateRequest client.baseUrl csrf tplId)
+        parseNoContentResponse
 
 -- | 文書のリビジョン履歴サマリ一覧 (@GET /api/documents/{id}/revisions@) を取得する。
 listDocumentRevisions ::

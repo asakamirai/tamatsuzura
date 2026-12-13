@@ -105,7 +105,7 @@ scripts/cleanup-live-test-users.sh \
 
 ### 安全ガードとレート制限への注意
 - `--prefix` は **4〜32 文字の英小文字・数字・`_`・`-`（先頭は英数字）** のみ許可（短いプレフィックスによる誤削除防止）。
-- 削除時は SQLite の `ON DELETE CASCADE` および `deleteUserById` により、対象ユーザーの **文書・タグ・リビジョン・セッション・ユーザー設定（`user_preferences`）・カーソル位置（`user_cursor_positions`）・ユーザー単位のレート制限レコード** がすべて削除されます。
+- 削除時は SQLite の `ON DELETE CASCADE` および `deleteUserById` により、対象ユーザーの **文書・タグ・リビジョン・文書テンプレート（`document_templates`）・セッション・ユーザー設定（`user_preferences`）・カーソル位置（`user_cursor_positions`）・ユーザー単位のレート制限レコード** がすべて削除されます。
 - 非対話環境では `--yes`（または `--dry-run`）を明示しない限り削除を実行しません。
 - **新規登録の IP レート制限 (`register-ip:<ip>`)**: サーバ側はブルートフォース防御のため、同一 IP からの新規登録を 24 時間あたり 5 回で一時バックオフ（HTTP 429）します。本テストスイートは 1 回の実行あたり最大 2 名（API テスト 2 名 / E2E テスト 2 名、合計 4 名）のみ登録するよう抑制していますが、短時間にテストを繰り返し実行して 429 になった場合は、サーバ側で以下を実行して実行元 IP のレート制限を解除してください:
   ```bash
@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-83）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-86）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -193,6 +193,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-77 | CSS Variables 単一ソースによるライト／明示ダーク／OS ダーク／`@media print` 配色切替・検索選択ハイライト WCAG AA（`>= 4.5:1`）コントラスト・`prefers-reduced-motion: reduce` 抑止・キーボード操作（スキップリンク・`tablist`・`role="tree"`・折りたたみガターマーカー `Enter`/`Space`）・モバイル 360×640 コンパクト 24px 最小タッチターゲット（`39-m63-quality-and-accessibility.spec.mjs`） | E2E | `prefers-contrast: more` の実機視覚確認およびスクリーンリーダー読み上げ実機確認は単体テスト（`Spec.hs` / `browser-bridge.test.mjs` / `editor-modules.test.mjs`）および一部手動で補完 |
 | MT-78 / MT-79 / MT-80 | M64 性能最適化統合検証：`preload`/`modulepreload` ヒント・並列起動・未使用プリロード警告ゼロ・IndexedDB `DB_VERSION = 8` v7→v8 ストリーミング分離移行（`cached_docs` 軽量メタ＋`cached_doc_bodies` 本文分離）・`lastAccessedAt` 更新・オフライン本文検索＆オープン、カーソル連続移動・検索キャッシュ二分探索（`45件`→`N / 45`）・`ModeSplit` スクロール同期・`ModeEdit` デバウンスアウトライン・`.tt-modals` 限定フォーカストラップ、および SQLite v10 O(1) 使用量カウンタ下の文書 CRUD／ゴミ箱／復元／完全削除往復（`40-m64-performance-and-idb-split.spec.mjs`・`12`/`32`/`38` 更新含む） | E2E | Apache CGI サブディレクトリ配置での `setup.sh` `preload`/`modulepreload` 実展開、v9→v10 DB 実機移行、`tamatsuzura-admin recalculate-storage` 修復、およびシンボリックリンク経由 Warp 配信は単体テスト（`StorageSpec.hs` / `AuthStorageSpec.hs` / `StaticSpec.hs` / `build-assets.test.mjs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-81 / MT-82 / MT-83 | M65 全文検索（FTS5）・高度な横断検索・文書クイックジャンプ統合検証：SQLite FTS5 `trigram`（3 文字以上日本語部分一致）＋1〜2 文字 `LIKE` フォールバック・複数語 AND／フレーズ／除外（`-term`）・複数タグ AND/OR・`untagged`/`format`/`pinned` フィルタ・デバウンス検索、`search_matches` スニペット／一致件数／クリック時エディタ検索連携＆先頭ヒット行ジャンプ、保存済み検索（スマートビュー、未保存時 M61 折りたたみ維持・保存／適用／リロード永続化／削除・M54 設定同期）、`ModePreview` プレビュー内検索（`Ctrl+F`・`<mark>` ハイライト・250 ブロック超自動展開・`ModeEdit` 引き継ぎ・`Escape`）、クイックスイッチャー全件カバレッジ（サイドバーフィルタ外文書検索・一致ハイライト・MRU IndexedDB リロード永続化）、パレット `@` 見出し／`:` 行番号／`>` コマンド切替、およびステータスバー行・列ボタンクリック行ジャンプ（モバイル 360px ゼロ横溢れ含む）（API + `41-m65-fts5-search-and-quick-jump.spec.mjs`） | API + E2E | 既存 v10 SQLite DB 実機移行、オフライン状態でのスニペット＆一致行ジャンプ実ブラウザ操作、縦書きプレビュー内検索／ダークモード／`forced-colors: active` の視覚確認、および全角記号（`＠`/`：`）実 IME 入力は単体テスト（`Common/Search`・`StorageSpec.hs`・`ApiSpec.hs`・`client/test/Spec.hs`・`editor-modules.test.mjs`）および一部手動で補完 |
+| MT-84 / MT-85 / MT-86 | M66 文書一括操作・フォルダ／タグ管理・ZIP／Frontmatter ＆ D&D インポート・文書テンプレート統合検証：`POST /api/documents/batch`（フォルダ移動・タグ追加／削除・ピン切替・ゴミ箱移動・復元・完全削除・CSRF 403）・`POST /api/folders/rename`（子孫パス書換）・`POST /api/folders/delete`（ルート退避／ゴミ箱移動）・`GET /api/tags`（`tag_counts`）・`POST /api/tags/rename`・`DELETE /api/tags/{tag}` ＆スラッシュタグ `?tag=...` 削除、複数選択一括操作バー・フォルダツリー行 `+` 直接新規作成／`…` 管理パネル・タグ管理パネル、ZIP／YAML Frontmatter 往復エクスポート＆インポート（`SkipDuplicate` / `CreateAll`）、通常 `.md` 任意 Frontmatter 復元（既定 OFF→ON 切替）、ワークスペースへの `.md` ドラッグ＆ドロップ取り込み、`GET/POST/PUT/DELETE /api/templates`（401/403/413/所有者分離 404）・テンプレートモーダル CRUD／現在文書取り込み／ライブ変数展開プレビュー（`{{date}}`・`{{datetime}}`・`{{title}}`）／新規作成・コマンドパレット直接実行・オフラインキャッシュ作成（読み取り専用抑止＋作成許可）・二段階削除、およびモバイル 360×640 `≡` メニュー起動＆ゼロ横溢れ（API + `42-m66-organize-import-templates.spec.mjs`） | API + E2E | 既存 v11 SQLite DB 実機移行、暗号化／ZIP bomb／パストラバーサル実ファイル読み込み、5 件超複数ファイル逐次インポート途中キャンセル・クォータ到達早期中断、未保存変更時の D&D／テンプレート作成確認モーダル、およびダークモード・`forced-colors: active` 視覚確認は単体テスト（`Common/Template`・`StorageSpec.hs`・`ApiSpec.hs`・`client/test/Spec.hs`・`zip-reader.test.mjs`・`file-transfer.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

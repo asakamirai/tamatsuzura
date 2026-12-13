@@ -58,6 +58,13 @@ module TamaTsuzura.Server.Storage
     , listUserCursorPositions
     , upsertUserCursorPositions
     , upsertUserCursorPositionsAt
+      -- * 文書テンプレート CRUD (M66 Phase 3, 所有者分離)
+    , listUserTemplates
+    , createUserTemplate
+    , createUserTemplateWith
+    , updateUserTemplate
+    , updateUserTemplateAt
+    , deleteUserTemplate
       -- re-export
     , StorageTarget(..)
     , JournalMode(..)
@@ -218,6 +225,14 @@ import           TamaTsuzura.Server.Storage.Schema
     , userStorageBytesInTx
     , withImmediateTransaction
     , withReadTransaction
+    )
+import           TamaTsuzura.Server.Storage.Templates
+    ( createUserTemplate
+    , createUserTemplateWith
+    , deleteUserTemplate
+    , listUserTemplates
+    , updateUserTemplate
+    , updateUserTemplateAt
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs

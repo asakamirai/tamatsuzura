@@ -252,6 +252,7 @@ import           TamaTsuzura.Client.Update.Core
     , resetEditorForDocumentLeave
     , reloadTagsAndFolders
     , reloadDocumentsForCurrentFilter
+    , loadUserTemplatesFromServer
     , handleAuthUserMismatch
     , withAuthedApi
     , guardAuthResponse
@@ -472,6 +473,7 @@ handleNetworkStatusChanged env nextStatus = do
                 AuthAuthenticated{} -> do
                     unless (Map.null st.pendingSaves) (triggerSyncNext env)
                     triggerPreferencesAndCursorsSync env
+                    loadUserTemplatesFromServer env
                 AuthOfflineCached{} ->
                     triggerRevalidateOfflineAuth env False
                 _ -> pure ()

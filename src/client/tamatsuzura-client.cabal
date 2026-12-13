@@ -55,6 +55,7 @@ library client-core
     TamaTsuzura.Client.Update.OfflineSync
     TamaTsuzura.Client.Update.PrefsSync
     TamaTsuzura.Client.Update.Revisions
+    TamaTsuzura.Client.Update.Templates
     TamaTsuzura.Client.View.Chrome
     TamaTsuzura.Client.View.Common
     TamaTsuzura.Client.View.Diff

@@ -103,8 +103,25 @@ import           TamaTsuzura.Common.Preferences
     )
 import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
 import           TamaTsuzura.Common.Search         (SearchMatchInfo(..))
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , TemplateListResponse(..)
+    , UpsertTemplateRequest(..)
+    , emptyTemplateBody
+    , emptyTemplateTitlePattern
+    , mkTemplateBody
+    , mkTemplateId
+    , mkTemplateName
+    , mkTemplateTitlePattern
+    )
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes, maxTagsPerDocument)
+import           TamaTsuzura.Common.Validation
+    ( ValidationError(..)
+    , maxDocumentBodyBytes
+    , maxTagsPerDocument
+    , maxTemplateBodyBytes
+    , maxTemplatesPerUser
+    )
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
     , hashPasswordWithSalt
@@ -125,12 +142,14 @@ import           TamaTsuzura.Server.Storage
     , createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
+    , createUserTemplateWith
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
     , defaultUserStorageQuotas
     , deleteFolderAt
     , deleteTag
+    , deleteUserTemplate
     , getDocument
     , getUserPreferences
     , getUserStorageUsage
@@ -141,6 +160,7 @@ import           TamaTsuzura.Server.Storage
     , listTags
     , listTagsWithStatus
     , listUserCursorPositions
+    , listUserTemplates
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
@@ -159,6 +179,7 @@ import           TamaTsuzura.Server.Storage
     , totalStorageBytes
     , updateDocument
     , updateDocumentAt
+    , updateUserTemplateAt
     , upsertUserCursorPositionsAt
     , upsertUserPreferencesAt
     , withRequestStorage
@@ -195,6 +216,7 @@ storageSpec = do
     m64StorageCountersSpec
     m65SearchAndFiltersSpec
     m66BatchAndFolderTagSpec
+    m66TemplatesSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -2682,6 +2704,171 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 mi
                     info.firstHitLine `shouldBe` Nothing
                     info.snippet `shouldBe` ""
                     info.matchCount `shouldBe` 1
+
+m66TemplatesSpec :: Spec
+m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolation, quota, and v11->v12 migration" $ do
+    it "migrates v11 databases to v12 losslessly and cascades template deletion on user removal" $
+        withTempDbPath "migrate-v11-to-v12.sqlite3" $ \ v11Path -> do
+            v11Str <- OS.decodeFS v11Path
+            SQLite.withConnection v11Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT, password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL, body TEXT NOT NULL, format TEXT NOT NULL,\
+                    \ folder TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,\
+                    \ client_request_id TEXT, storage_bytes INTEGER NOT NULL DEFAULT 0)"
+                SQLite.execute_ conn
+                    "CREATE TABLE auth_rate_limits (\
+                    \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                    \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v11-a', 'v11_alice', 'Alice', 'dummyhash', '2026-12-13T00:00:00.000000Z', '2026-12-13T00:00:00.000000Z')"
+                SQLite.execute_ conn "PRAGMA user_version = 11"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v11Path
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v11-a")
+            tplId <- mustRight (mkTemplateId "tpl-v11-1")
+            tplName <- mustRight (mkTemplateName "日報")
+            tplTitle <- mustRight (mkTemplateTitlePattern "{{date}} 日報")
+            tplBody <- mustRight (mkTemplateBody "# {{title}}\n- 作業")
+            tplFolder <- mustRight (mkFolderPath "work/daily")
+            tplTags <- mustRight (mkTagSetFromTexts ["daily"])
+            _ <- mustRight =<< withStorage cfg (\ h -> createUserTemplateWith h alice tplId (utcAt 2026 12 13 9 0 0 0) UpsertTemplateRequest
+                { reqTplName          = tplName
+                , reqTplTitleTemplate = tplTitle
+                , reqTplBodyTemplate  = tplBody
+                , reqTplFormat        = FormatMarkdown
+                , reqTplFolder        = Just tplFolder
+                , reqTplTags          = tplTags
+                })
+            listed <- mustRight =<< withStorage cfg (`listUserTemplates` alice)
+            map (.tplId) listed.tplItems `shouldBe` [tplId]
+
+            -- Deleting the owner cascades removal of document_templates rows
+            () <- mustRight =<< withStorage cfg (`deleteUserById` alice)
+            tplRows <- SQLite.withConnection v11Str $ \ conn ->
+                SQLite.query_ conn "SELECT COUNT(*) FROM document_templates" :: IO [Only Int]
+            tplRows `shouldBe` [Only 0]
+
+    it "supports template CRUD, owner isolation, 64 KiB body limit, and 100-template per-user quota" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "user-m66-tpl-a" "m66_tpl_alice"
+            bob <- seedUser storage "user-m66-tpl-b" "m66_tpl_bob"
+
+            let t1 :: UTCTime
+                t1 = utcAt 2026 12 13 10 0 0 0
+                t2 :: UTCTime
+                t2 = utcAt 2026 12 13 10 5 0 0
+                t3 :: UTCTime
+                t3 = utcAt 2026 12 13 10 10 0 0
+
+            tid1 <- mustRight (mkTemplateId "tpl-1")
+            tid2 <- mustRight (mkTemplateId "tpl-2")
+            name1 <- mustRight (mkTemplateName "議事録")
+            name2 <- mustRight (mkTemplateName "小説チャプター")
+            name1Updated <- mustRight (mkTemplateName "議事録 v2")
+            title1 <- mustRight (mkTemplateTitlePattern "{{date}} {{title}}")
+            body1 <- mustRight (mkTemplateBody "# {{title}}\n\n日時: {{datetime}}")
+            folder1 <- mustRight (mkFolderPath "work/meetings")
+            tags1 <- mustRight (mkTagSetFromTexts ["meeting", "work"])
+
+            created1 <- mustRight =<< createUserTemplateWith storage alice tid1 t1 UpsertTemplateRequest
+                { reqTplName          = name1
+                , reqTplTitleTemplate = title1
+                , reqTplBodyTemplate  = body1
+                , reqTplFormat        = FormatMarkdown
+                , reqTplFolder        = Just folder1
+                , reqTplTags          = tags1
+                }
+            created1.tplCreatedAt `shouldBe` t1
+            created1.tplUpdatedAt `shouldBe` t1
+
+            _ <- mustRight =<< createUserTemplateWith storage alice tid2 t2 UpsertTemplateRequest
+                { reqTplName          = name2
+                , reqTplTitleTemplate = emptyTemplateTitlePattern
+                , reqTplBodyTemplate  = emptyTemplateBody
+                , reqTplFormat        = FormatPlainText
+                , reqTplFolder        = Nothing
+                , reqTplTags          = emptyTagSet
+                }
+            listAlice1 <- mustRight =<< listUserTemplates storage alice
+            map (.tplId) listAlice1.tplItems `shouldBe` [tid2, tid1]
+
+            -- Bob sees no templates and gets TemplateNotFound on Alice's template update/delete
+            listBob <- mustRight =<< listUserTemplates storage bob
+            listBob.tplItems `shouldBe` []
+            eBobUpdate <- updateUserTemplateAt storage bob tid1 t3 UpsertTemplateRequest
+                { reqTplName          = name1Updated
+                , reqTplTitleTemplate = title1
+                , reqTplBodyTemplate  = body1
+                , reqTplFormat        = FormatMarkdown
+                , reqTplFolder        = Nothing
+                , reqTplTags          = emptyTagSet
+                }
+            eBobUpdate `shouldBe` Left (TemplateNotFound tid1)
+            eBobDelete <- deleteUserTemplate storage bob tid1
+            eBobDelete `shouldBe` Left (TemplateNotFound tid1)
+
+            -- Alice updates tid1 -> moves to top (updated_at DESC), created_at preserved
+            updated1 <- mustRight =<< updateUserTemplateAt storage alice tid1 t3 UpsertTemplateRequest
+                { reqTplName          = name1Updated
+                , reqTplTitleTemplate = title1
+                , reqTplBodyTemplate  = body1
+                , reqTplFormat        = FormatPlainText
+                , reqTplFolder        = Nothing
+                , reqTplTags          = emptyTagSet
+                }
+            updated1.tplCreatedAt `shouldBe` t1
+            updated1.tplUpdatedAt `shouldBe` t3
+            updated1.tplFormat `shouldBe` FormatPlainText
+            listAlice2 <- mustRight =<< listUserTemplates storage alice
+            map (.tplId) listAlice2.tplItems `shouldBe` [tid1, tid2]
+
+            -- Delete tid2 succeeds; second delete returns TemplateNotFound
+            () <- mustRight =<< deleteUserTemplate storage alice tid2
+            deleteUserTemplate storage alice tid2 `shouldReturnEq` Left (TemplateNotFound tid2)
+
+            -- Quota enforcement: up to maxTemplatesPerUser (100) for Bob; 101st fails with TemplateQuotaExceeded
+            let mkBulk :: Int -> IO (Either StorageError DocumentTemplate)
+                mkBulk idx = do
+                    tid <- mustRight (mkTemplateId ("bob-tpl-" <> Txt.pack (show idx)))
+                    tname <- mustRight (mkTemplateName ("Template " <> Txt.pack (show idx)))
+                    createUserTemplateWith storage bob tid t1 UpsertTemplateRequest
+                        { reqTplName          = tname
+                        , reqTplTitleTemplate = emptyTemplateTitlePattern
+                        , reqTplBodyTemplate  = emptyTemplateBody
+                        , reqTplFormat        = FormatMarkdown
+                        , reqTplFolder        = Nothing
+                        , reqTplTags          = emptyTagSet
+                        }
+            mapM_ (\ idx -> do
+                _ <- mustRight =<< mkBulk idx
+                pure ()
+                ) [1 .. maxTemplatesPerUser]
+            eOver <- mkBulk (maxTemplatesPerUser + 1)
+            eOver `shouldBe` Left (TemplateQuotaExceeded maxTemplatesPerUser)
+            (storageErrorToApiError (TemplateQuotaExceeded maxTemplatesPerUser)).code `shouldBe` ErrPayloadTooLarge
+
+            -- Deleting one Bob template frees a slot
+            bobTpl1 <- mustRight (mkTemplateId "bob-tpl-1")
+            () <- mustRight =<< deleteUserTemplate storage bob bobTpl1
+            _ <- mustRight =<< mkBulk (maxTemplatesPerUser + 1)
+
+            -- Oversized body (> 64 KiB) fails validation
+            mkTemplateBody (Txt.replicate (maxTemplateBodyBytes + 1) "a") `shouldSatisfy` isLeft
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

@@ -11,6 +11,9 @@ module TamaTsuzura.Client.Update.Core
     , triggerRevalidateOfflineAuth
     , createLocalOfflineDocument
     , createLocalOfflineDocumentWithFolder
+    , createLocalOfflineDocumentFromRequest
+    , loadUserTemplatesFromServer
+    , executeCreateFromTemplate
     , executeDuplicateDocument
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
@@ -86,6 +89,7 @@ import           TamaTsuzura.Client.Api
     , listDocuments
     , listFoldersWithStatus
     , listTagsWithStatus
+    , listTemplates
     , logoutUser
     , updateDocument
     , withExpectedUserId
@@ -185,6 +189,10 @@ import           TamaTsuzura.Common.Search
     , computeSearchMatchInfo
     , normalizeSearchText
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate
+    , applyTemplateToCreateRequest
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -225,6 +233,7 @@ import           TamaTsuzura.Client.State
     , MacroUiState(..)
     , BackupZipModalState(..)
     , MultiImportState(..)
+    , TemplateModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -300,6 +309,26 @@ createLocalOfflineDocument env = createLocalOfflineDocumentWithFolder env Nothin
 createLocalOfflineDocumentWithFolder :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
 createLocalOfflineDocumentWithFolder env mTargetFolder = do
     st <- get
+    let baseReq :: CreateDocumentRequest
+        baseReq = buildCreateRequestFromFilter st.filterState
+
+        initialReq :: CreateDocumentRequest
+        initialReq = case mTargetFolder of
+            Just fp -> CreateDocumentRequest
+                { title    = baseReq.title
+                , body     = baseReq.body
+                , format   = baseReq.format
+                , folder   = Just fp
+                , tags     = baseReq.tags
+                , isPinned = baseReq.isPinned
+                }
+            Nothing -> baseReq
+    createLocalOfflineDocumentFromRequest env initialReq
+
+-- | 構築済みの 'CreateDocumentRequest' を用いて、オフライン時にローカル一時 ID (@local-*@) の新規文書を作成する。
+createLocalOfflineDocumentFromRequest :: ClientEnv -> CreateDocumentRequest -> Effect () () ClientState ClientAction
+createLocalOfflineDocumentFromRequest env initialReq = do
+    st <- get
     case currentUserId st of
         Nothing -> pure ()
         Just uid -> do
@@ -308,21 +337,6 @@ createLocalOfflineDocumentWithFolder env mTargetFolder = do
 
                 nextLocalSeq :: Int
                 nextLocalSeq = st.localDocSeq + 1
-
-                baseReq :: CreateDocumentRequest
-                baseReq = buildCreateRequestFromFilter st.filterState
-
-                initialReq :: CreateDocumentRequest
-                initialReq = case mTargetFolder of
-                    Just fp -> CreateDocumentRequest
-                        { title    = baseReq.title
-                        , body     = baseReq.body
-                        , format   = baseReq.format
-                        , folder   = Just fp
-                        , tags     = baseReq.tags
-                        , isPinned = baseReq.isPinned
-                        }
-                    Nothing -> baseReq
             modify $ \ s -> s
                 { isCreatingDocument = True
                 , localDocSeq        = nextLocalSeq
@@ -367,6 +381,43 @@ createLocalOfflineDocumentWithFolder env mTargetFolder = do
                                 , queuedAt      = now
                                 }
                         in  pure (LocalDocumentCreated authSeq localDoc pendingItem)
+
+-- | サーバから文書テンプレート一覧 (@GET /api/templates@) を取得する (M66 Phase 3)。
+loadUserTemplatesFromServer :: ClientEnv -> Effect () () ClientState ClientAction
+loadUserTemplatesFromServer env = do
+    st <- get
+    when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not st.isLoggingOut) $ do
+        let authSeq :: Int
+            authSeq = st.authSessionSeq
+
+            nextTplSeq :: Int
+            nextTplSeq = st.templateModal.tplRequestSeq + 1
+        modify $ \ s -> s
+            { templateModal = s.templateModal
+                { tplLoading    = True
+                , tplRequestSeq = nextTplSeq
+                }
+            }
+        withAuthedApi env (fmap (TemplatesLoaded authSeq nextTplSeq) . listTemplates)
+
+-- | 指定テンプレートへ現在時刻で変数展開を行い、新規文書作成リクエストを確定する (M66 Phase 3)。
+executeCreateFromTemplate :: ClientEnv -> DocumentTemplate -> Text -> Effect () () ClientState ClientAction
+executeCreateFromTemplate env tpl customTitle = do
+    st <- get
+    when (isJust (currentUserProfile st) && not st.isCreatingDocument && not st.isImportingDocument) $ do
+        let authSeq :: Int
+            authSeq = st.authSessionSeq
+
+            baseReq :: CreateDocumentRequest
+            baseReq = buildCreateRequestFromFilter st.filterState
+
+            tzOffset :: Int
+            tzOffset = st.tzOffsetMinutes
+        io $ do
+            now <- env.getCurrentUtcTime
+            pure $ case applyTemplateToCreateRequest tzOffset now customTitle baseReq.folder baseReq.tags tpl of
+                Left vErr       -> DocumentCreated authSeq (Left (ClientValidationError vErr))
+                Right createReq -> TemplateDocReadyToCreate authSeq createReq
 
 -- | 指定文書をオンライン API またはオフラインフォールバックで複製する。
 executeDuplicateDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -577,6 +628,7 @@ triggerRefreshWorkspace env = do
                 withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
                 withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
                 withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
+                loadUserTemplatesFromServer env
                 refreshSelectedDocumentIfClean env
 
 -- | オンラインかつ認証済みで、現在選択中の文書が未編集・未同期キューなしの場合に限り、

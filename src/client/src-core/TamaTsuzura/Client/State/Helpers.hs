@@ -312,6 +312,8 @@ import           TamaTsuzura.Client.State
     , resetMultiImportState
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
+    , TemplateModalState(..)
+    , resetTemplateModalState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
@@ -648,6 +650,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
+    , templates                    = []
+    , templateModal                = resetTemplateModalState state.templateModal
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -1079,6 +1083,8 @@ shouldGuardUnload state =
         || state.bulkOrganize.isMutating
         || state.isImportingDocument
         || state.backupZip.isRestoring
+        || state.templateModal.tplSaving
+        || isJust state.templateModal.tplDeletingId
         || case state.conflictMerge of
             Just (MergeReady ms) -> ms.isSavingMerge
             _                    -> False
@@ -1812,6 +1818,7 @@ hasBlockingModalOpen st =
         || isJust st.confirmPermanentDelete
         || st.confirmEmptyTrash
         || st.bulkOrganize.confirmBulkPermanentDelete
+        || st.templateModal.tplModalOpen
         || isJust st.revisionHistory.confirmRestoreRev
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
@@ -2003,6 +2010,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
+    , templates                    = []
+    , templateModal                = resetTemplateModalState state.templateModal
     }
 
 -- | 新たな認証セッション確立時にワークスペース上の旧ユーザー状態を初期化し、新セッションの実行準備を整える。
@@ -2192,6 +2201,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , multiImport                  = resetMultiImportState state.multiImport
     , diffViewMode                 = DiffModeUnified
     , diffBeforeSave               = initialDiffBeforeSaveState
+    , templates                    = []
+    , templateModal                = resetTemplateModalState state.templateModal
     }
 
 -- | IndexedDB から読み込んだドラフト一覧を、指定された所有ユーザー ID に一致するものだけに絞り込む。

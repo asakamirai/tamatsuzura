@@ -51,6 +51,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth       (UserId, Username)
 import           TamaTsuzura.Common.Document   (DocumentId, RevisionNumber)
+import           TamaTsuzura.Common.Template   (TemplateId)
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError)
 
@@ -269,6 +270,10 @@ data StorageError
       -- ^ 稼働中の文書に対して完全削除を試みた (HTTP 409 相当)
     | DocumentIdAlreadyExists !DocumentId
       -- ^ 既に存在する文書 ID での新規作成を試みた (HTTP 409 相当)
+    | TemplateNotFound !TemplateId
+      -- ^ 指定された文書テンプレートが存在しない、または他ユーザー所有である (HTTP 404 相当)
+    | TemplateQuotaExceeded !Int
+      -- ^ ユーザーあたりのテンプレート登録数上限を超過した (上限件数、HTTP 413 相当)
     | RevisionNotFound !DocumentId !RevisionNumber
       -- ^ 指定された文書のリビジョン番号が存在しない (HTTP 404 相当)
     | RevisionConflict !DocumentId !RevisionNumber !RevisionNumber
@@ -308,6 +313,10 @@ instance ToText StorageError where
         "Document must be moved to trash before permanent deletion: " <> toText docId
     toText (DocumentIdAlreadyExists docId) =
         "Document ID already exists: " <> toText docId
+    toText (TemplateNotFound tplId) =
+        "Template not found: " <> toText tplId
+    toText (TemplateQuotaExceeded limit) =
+        "Maximum template count reached (" <> Txt.pack (show limit) <> ")"
     toText (RevisionNotFound docId rev) =
         "Revision " <> toText rev <> " not found for document: " <> toText docId
     toText (RevisionConflict docId expectedRev actualRev) =
@@ -384,6 +393,16 @@ storageErrorToApiError err@DocumentNotTrashed{}         = ApiError
     }
 storageErrorToApiError err@DocumentIdAlreadyExists{}    = ApiError
     { code    = ErrConflict
+    , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError err@TemplateNotFound{}           = ApiError
+    { code    = ErrNotFound
+    , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError err@TemplateQuotaExceeded{}      = ApiError
+    { code    = ErrPayloadTooLarge
     , message = toText err
     , field   = Nothing
     }

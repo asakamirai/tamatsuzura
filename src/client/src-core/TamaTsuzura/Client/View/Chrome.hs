@@ -36,6 +36,8 @@ import           TamaTsuzura.Client.App
     , MultiImportState(..)
     , NoticePersistence(..)
     , StatusNotice(..)
+    , TemplateAction(..)
+    , TemplateModalState(..)
     , currentAuthSession
     , currentUserProfile
     )
@@ -45,6 +47,7 @@ import           TamaTsuzura.Client.I18n
     , EditorToolsMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
     )
@@ -749,6 +752,24 @@ viewHeader msgs state =
             )
             (viewAdaptiveLabel createLabel createCompactLabel)
 
+    templateModalButton :: View () () ClientState ClientAction
+    templateModalButton =
+        let btnClass :: Text
+            btnClass =
+                if state.templateModal.tplModalOpen
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-header-template-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-header-template-btn"
+        in  H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms btnClass)
+                  , HP.aria_ "label" (ms msgs.templateUi.actionOpenTemplateModalAria)
+                  , HP.title_ (ms msgs.templateUi.actionOpenTemplateModalAria)
+                  , HP.aria_ "expanded" (if state.templateModal.tplModalOpen then "true" else "false")
+                  , HE.onClick (TemplateAct TplActOpenModal)
+                  ] <> disabledAttr state.isLoggingOut
+                )
+                [ text (ms msgs.templateUi.actionOpenTemplateModal) ]
+
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
         [ if isOfflineMode
@@ -791,6 +812,7 @@ viewHeader msgs state =
             , HE.onClick ToggleCommandPalette
             ]
             [ text (ms msgs.actionCommandPalette) ]
+        , templateModalButton
         , H.button_
             [ HP.type_ "button"
             , HP.class_ (if state.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")

@@ -109,7 +109,7 @@
 
 .tt-palette-heading-level {
   font-variant-numeric: tabular-nums;
-  font-family: var(--tt-font-mono);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @media (forced-colors: active) {
@@ -740,8 +740,29 @@
   }
 }
 
-/* Desktop fine-pointer density: toolbar balance + slimmer sidebar chrome & document rows (M51 / M60 / M61) */
+/* Desktop fine-pointer density: header/toolbar balance + slimmer sidebar chrome & document rows (M51 / M60 / M61 / M66) */
 @media (min-width: 900px) and (pointer: fine) {
+  .tt-header {
+    padding: 0.45rem 0.75rem;
+    gap: 0.35rem 0.55rem;
+  }
+
+  .tt-header-actions {
+    gap: 0.3rem;
+  }
+
+  .tt-header-actions .tt-btn-compact {
+    min-height: 32px;
+    padding: 0.24rem 0.52rem;
+    font-size: 0.82rem;
+  }
+
+  .tt-header-actions .tt-user-pill {
+    min-height: 32px;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.8rem;
+  }
+
   .tt-editor-toolbar {
     padding: 0.4rem 0.65rem;
     gap: 0.32rem 0.4rem;
@@ -856,29 +877,29 @@
   }
 
   .tt-sidebar .tt-list-header {
-    gap: 0.2rem 0.24rem;
+    gap: 0.16rem 0.16rem;
     align-items: center;
   }
 
   .tt-sidebar .tt-section-heading {
-    font-size: 0.8rem;
+    font-size: 0.74rem;
     white-space: nowrap;
   }
 
   .tt-sidebar .tt-count {
-    font-size: 0.72rem;
+    font-size: 0.68rem;
     white-space: nowrap;
   }
 
   .tt-sidebar .tt-list-header-right {
-    gap: 0.18rem;
+    gap: 0.14rem;
   }
 
   .tt-sidebar .tt-list-header .tt-btn-xs {
-    min-height: 26px;
-    padding: 0.1rem 0.32rem;
-    font-size: 0.71rem;
-    border-radius: 6px;
+    min-height: 25px;
+    padding: 0.08rem 0.24rem;
+    font-size: 0.68rem;
+    border-radius: 5px;
   }
 
   .tt-sidebar .tt-trash-bulk-bar {
@@ -1547,5 +1568,268 @@
   .tt-folder-tree-action-btn-active,
   .tt-tag-manager-row-btn-active {
     border: 2px solid Highlight;
+  }
+
+  .tt-template-card-editing {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* ============================================================================
+ * M66 Phase 3: Document Templates Modal
+ * ============================================================================ */
+
+.tt-template-modal {
+  max-width: 720px;
+  width: min(720px, calc(100vw - 1.25rem));
+  max-height: min(88dvh, 840px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.tt-template-modal > * {
+  flex-shrink: 0;
+}
+
+.tt-template-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tt-template-count-badge {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--tt-muted);
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  white-space: nowrap;
+}
+
+.tt-template-lead {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--tt-muted);
+}
+
+.tt-template-create-title-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+}
+
+.tt-template-var-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--tt-muted);
+  overflow-wrap: anywhere;
+}
+
+.tt-template-empty {
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px dashed var(--tt-border);
+  border-radius: 8px;
+  font-size: 0.84rem;
+  color: var(--tt-muted);
+  text-align: center;
+}
+
+.tt-template-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 300px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.tt-template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.tt-template-card-editing {
+  border-color: var(--tt-primary-border);
+  background: var(--tt-surface-subtle);
+}
+
+.tt-template-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  min-width: 0;
+}
+
+.tt-template-card-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  min-width: 0;
+}
+
+.tt-template-card-name {
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--tt-text);
+  overflow-wrap: anywhere;
+}
+
+.tt-template-badge {
+  font-size: 0.72rem;
+  color: var(--tt-muted);
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  border-radius: 999px;
+  padding: 0.04rem 0.42rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.tt-template-tag-badge {
+  color: var(--tt-primary-text);
+  border-color: var(--tt-primary-border);
+}
+
+.tt-template-card-pattern {
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.tt-template-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.tt-template-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  background: var(--tt-surface-subtle);
+  min-width: 0;
+}
+
+.tt-template-preview-heading {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--tt-muted);
+}
+
+.tt-template-preview-title {
+  font-size: 0.84rem;
+  color: var(--tt-text);
+  overflow-wrap: anywhere;
+}
+
+.tt-template-preview-body {
+  margin: 0;
+  padding: 0.45rem 0.5rem;
+  border-radius: 5px;
+  background: var(--tt-surface);
+  border: 1px solid var(--tt-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.tt-template-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--tt-border);
+  min-width: 0;
+}
+
+.tt-template-form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.tt-template-form-heading {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--tt-text);
+}
+
+.tt-template-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.tt-template-field-full {
+  grid-column: 1 / -1;
+}
+
+.tt-template-body-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 96px;
+}
+
+.tt-template-form-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+@media (max-width: 600px) {
+  .tt-template-modal {
+    width: 100%;
+    padding: 0.75rem;
+  }
+
+  .tt-template-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .tt-template-modal .tt-template-card-actions .tt-btn-xs,
+  .tt-template-modal .tt-template-fill-current-btn {
+    min-height: 44px;
+    padding: 0.35rem 0.65rem;
   }
 }

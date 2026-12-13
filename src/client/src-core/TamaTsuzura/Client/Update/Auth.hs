@@ -173,6 +173,7 @@ import           TamaTsuzura.Client.Update.Core
     , closeVersionInfoIfIdle
     , closeBackupZipIfIdle
     , finalizeLocalLogout
+    , loadUserTemplatesFromServer
     , executeLogout
     , releaseSyncLockIfHeld
     , triggerSyncNext
@@ -496,6 +497,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                             reloadTagsAndFolders env
                             refreshSelectedDocumentIfClean env
                     triggerPreferencesAndCursorsSync env
+                    loadUserTemplatesFromServer env
                 | otherwise -> do
                     flushSelectedCursorPosition env
                     io_ (env.draftStorage.setActiveDraftContext Nothing)

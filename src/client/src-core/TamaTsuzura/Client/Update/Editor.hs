@@ -275,6 +275,8 @@ import           TamaTsuzura.Client.State
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
     , MacroUiState(..)
+    , TemplateAction(..)
+    , TemplateModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -1174,6 +1176,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                 case appCmdId of
                     AppCmdNewDocument ->
                         dispatch.runAction RequestCreateDocument
+                    AppCmdOpenTemplateModal ->
+                        dispatch.runAction (TemplateAct TplActOpenModal)
                     AppCmdSaveDocument ->
                         dispatch.runAction SaveCurrentDocument
                     AppCmdOpenDiffBeforeSave ->
@@ -1413,6 +1417,10 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             withLocalGoals = s
                                 { writingGoals      = Map.union s.writingGoals localOnlyLoadedGoals
                                 , recentDocIds      = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
+                                , templates         =
+                                    if s.templateModal.tplServerLoaded
+                                        then s.templates
+                                        else loadedPrefs.cachedTemplates
                                 , prefsLocalLoading = False
                                 }
                         in  (applyServerPayloadToState
@@ -1494,6 +1502,10 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , writingGoals                   = sanitizedGoals
                                 , savedSearches                  = sanitizeSavedSearches loadedPrefs.savedSearches
                                 , recentDocIds                   = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
+                                , templates                      =
+                                    if s.templateModal.tplServerLoaded
+                                        then s.templates
+                                        else loadedPrefs.cachedTemplates
                                 , displaySettings                = nextDisplay
                                 , prefsVersion                   = loadedPrefs.prefsVersion
                                 , prefsDirty                     = loadedPrefs.prefsDirty
@@ -1509,15 +1521,18 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
                                 }
                     stAfterLocalApply <- get
-                    when (not (null stBefore.recentDocIds) && stAfterLocalApply.recentDocIds /= loadedPrefs.savedRecentDocIds) $
-                        persistLocalRecentDocIds env
+                    when
+                        ( (not (null stBefore.recentDocIds) && stAfterLocalApply.recentDocIds /= loadedPrefs.savedRecentDocIds)
+                            || (stAfterLocalApply.templateModal.tplServerLoaded && stAfterLocalApply.templates /= loadedPrefs.cachedTemplates)
+                        )
+                        (persistLocalRecentDocIds env)
                     when (stAfterLocalApply.displaySettings /= prevDisplay) $
                         syncDisplaySettingsToDomAndEditor env
                     syncEditorShortcuts env
                 Right Nothing -> do
                     when wasInitialBootLoad $
                         modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
-                    unless (null stBefore.recentDocIds) $
+                    unless (null stBefore.recentDocIds && not stBefore.templateModal.tplServerLoaded) $
                         persistLocalRecentDocIds env
                     syncEditorShortcuts env
                 Left _ -> do

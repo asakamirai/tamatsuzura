@@ -24,6 +24,8 @@ module TamaTsuzura.Server.Api
     , DocumentRevisionByNumberApi
     , TagsApi
     , FoldersApi
+    , TemplatesApi
+    , TemplateByIdApi
     , tamaTsuzuraApiProxy
       -- * リクエストパラメータ検証
     , RawDocumentListQuery(..)
@@ -38,6 +40,7 @@ module TamaTsuzura.Server.Api
     , parseCompareRevisionsQuery
     , parseFoldersStatusQuery
     , parseDocumentIdParam
+    , parseTemplateIdParam
     , parseRevisionNumberParam
       -- * エラーレスポンス変換・フォーマッタ
     , jsonContentType
@@ -159,6 +162,13 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail
     , RevisionListResponse
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate
+    , TemplateId
+    , TemplateListResponse
+    , UpsertTemplateRequest
+    , mkTemplateId
+    )
 import           TamaTsuzura.Common.Validation
     ( maxDiffContextLines
     , maxListLimit
@@ -232,6 +242,8 @@ type TamaTsuzuraApi
                   :> TagsApi
            :<|> "folders"
                   :> FoldersApi
+           :<|> "templates"
+                  :> TemplatesApi
            )
 
 -- | 認証・セッション管理 (@/api/auth/...@) の Servant 型定義。
@@ -394,6 +406,24 @@ type FoldersApi
         :> SessionCsrfAuth
         :> ReqBody '[JSON] DeleteFolderRequest
         :> Post '[JSON] FolderMutationResponse
+
+-- | 文書テンプレート管理 (@/api/templates...@) の Servant 型定義 (M66 Phase 3)。
+type TemplatesApi
+    =      SessionAuth
+        :> Get '[JSON] TemplateListResponse
+      :<|> SessionCsrfAuth
+        :> ReqBody '[JSON] UpsertTemplateRequest
+        :> PostCreated '[JSON] DocumentTemplate
+      :<|> Capture "id" Text
+        :> TemplateByIdApi
+
+-- | 単一文書テンプレートリソース (@/api/templates/{id}@) の Servant 型定義 (M66 Phase 3)。
+type TemplateByIdApi
+    =      SessionCsrfAuth
+        :> ReqBody '[JSON] UpsertTemplateRequest
+        :> Put '[JSON] DocumentTemplate
+      :<|> SessionCsrfAuth
+        :> Verb 'DELETE 204 '[JSON] NoContent
 
 -- | Servant のルーティング解決に用いる API プロキシ。
 tamaTsuzuraApiProxy :: Proxy TamaTsuzuraApi
@@ -615,6 +645,10 @@ parseRevisionListQuery raw = do
 -- | URL パスセグメントの文書 ID を検証して 'DocumentId' へ変換する。
 parseDocumentIdParam :: Text -> Either ApiError DocumentId
 parseDocumentIdParam raw = first validationErrorToApiError (mkDocumentId raw)
+
+-- | URL パスセグメントのテンプレート ID を検証して 'TemplateId' へ変換する。
+parseTemplateIdParam :: Text -> Either ApiError TemplateId
+parseTemplateIdParam raw = first validationErrorToApiError (mkTemplateId raw)
 
 -- | URL パスセグメントのリビジョン番号 (1 以上の整数) を検証して 'RevisionNumber' へ変換する。
 parseRevisionNumberParam :: Text -> Either ApiError RevisionNumber

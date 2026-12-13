@@ -47,6 +47,8 @@ import           TamaTsuzura.Client.App
     , PrefsSyncStatus(..)
     , RevisionHistoryState(..)
     , ServerVersionLoadState(..)
+    , TemplateAction(..)
+    , TemplateModalState(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
     , buildPaletteCommands
@@ -89,6 +91,7 @@ import           TamaTsuzura.Client.I18n
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
     , formatBackupEntryIssue
@@ -172,7 +175,13 @@ import           TamaTsuzura.Common.Merge
     , MergeRegion(..)
     , resolveConflictBlock
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , expandTemplateVariables
+    , hasTitlePlaceholder
+    )
 import           TamaTsuzura.Common.Text      (ToText(..))
+import           TamaTsuzura.Common.Validation (maxTemplatesPerUser)
 
 -- | 現在開いている各種確認・設定・診断・エクスポート・マージモーダル領域を描画する。
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -348,6 +357,9 @@ viewModals msgs state =
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.backupZip.backupModalOpen && isJust (currentUserProfile state)
                 then viewBackupZipModal msgs state
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.templateModal.tplModalOpen && isJust (currentUserProfile state)
+                then viewTemplateModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , case (state.diffBeforeSave.diffModalOpen, state.selectedDocument) of
                 (True, Just doc) -> viewDiffBeforeSaveModal msgs state doc
@@ -2222,3 +2234,338 @@ viewConfirmModal titleText bodyText confirmLabel cancelLabel onConfirm onCancel 
                 ]
             ]
         ]
+
+viewTemplateModal ::
+       UiMessages
+    -> ClientState
+    -> View () () ClientState ClientAction
+viewTemplateModal msgs state =
+    let tui :: TemplateUiMessages
+        tui = msgs.templateUi
+
+        tm :: TemplateModalState
+        tm = state.templateModal
+
+        isOffline :: Bool
+        isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+
+        isMutatingTpl :: Bool
+        isMutatingTpl = tm.tplSaving || isJust tm.tplDeletingId
+
+        isDocBusy :: Bool
+        isDocBusy =
+            state.isCreatingDocument
+                || state.isImportingDocument
+                || isJust state.duplicatingDocId
+                || state.bulkOrganize.isMutating
+                || state.isBulkTrashMutating
+                || isMutatingTpl
+
+        countLabel :: Text
+        countLabel =
+            tui.countPrefix
+                <> Txt.pack (show (length state.templates))
+                <> " / "
+                <> Txt.pack (show maxTemplatesPerUser)
+
+        renderPreview :: DocumentTemplate -> View () () ClientState ClientAction
+        renderPreview tpl =
+            let rawTitlePat :: Text
+                rawTitlePat = toText tpl.tplTitleTemplate
+
+                rawBodyPat :: Text
+                rawBodyPat = toText tpl.tplBodyTemplate
+
+                trimmedCustom :: Text
+                trimmedCustom = Txt.strip tm.tplCreateTitleInput
+
+                expandText :: Text -> Text -> Text
+                expandText titleVar src = case tm.tplPreviewNow of
+                    Just now -> expandTemplateVariables state.tzOffsetMinutes now titleVar src
+                    Nothing  -> src
+
+                previewTitle :: Text
+                previewTitle
+                    | Txt.null rawTitlePat = trimmedCustom
+                    | not (Txt.null trimmedCustom) && not (hasTitlePlaceholder rawTitlePat) = trimmedCustom
+                    | otherwise = expandText trimmedCustom rawTitlePat
+
+                bodyTitleVar :: Text
+                bodyTitleVar =
+                    if Txt.null trimmedCustom
+                        then previewTitle
+                        else trimmedCustom
+
+                previewBody :: Text
+                previewBody = expandText bodyTitleVar rawBodyPat
+            in  H.div_ [ HP.class_ "tt-template-preview" ]
+                    [ H.div_ [ HP.class_ "tt-template-preview-heading" ] [ text (ms tui.previewHeading) ]
+                    , H.div_ [ HP.class_ "tt-template-preview-title" ]
+                        [ H.strong_ [] [ text (ms tui.previewTitlePrefix) ]
+                        , text (ms (if Txt.null (Txt.strip previewTitle) then msgs.untitledDocument else previewTitle))
+                        ]
+                    , H.pre_ [ HP.class_ "tt-template-preview-body" ] [ text (ms previewBody) ]
+                    ]
+
+        renderTemplateCard :: DocumentTemplate -> View () () ClientState ClientAction
+        renderTemplateCard tpl =
+            let isPreviewOpen :: Bool
+                isPreviewOpen = tm.tplPreviewId == Just tpl.tplId
+
+                isEditing :: Bool
+                isEditing = tm.tplEditingId == Just tpl.tplId
+
+                isConfirmingDel :: Bool
+                isConfirmingDel = tm.tplConfirmDeleteId == Just tpl.tplId
+
+                isDeletingThis :: Bool
+                isDeletingThis = tm.tplDeletingId == Just tpl.tplId
+
+                folderBadge :: Text
+                folderBadge = maybe tui.badgeNoFolder toText tpl.tplFolder
+
+                tagLabels :: [Text]
+                tagLabels = map toText (tagSetToList tpl.tplTags)
+
+                titlePatTxt :: Text
+                titlePatTxt = toText tpl.tplTitleTemplate
+
+                cardCls :: Text
+                cardCls =
+                    if isEditing
+                        then "tt-template-card tt-template-card-editing"
+                        else "tt-template-card"
+            in  H.li_ [ HP.class_ (ms cardCls) ]
+                    ( [ H.div_ [ HP.class_ "tt-template-card-head" ]
+                            [ H.div_ [ HP.class_ "tt-template-card-info" ]
+                                ( [ H.span_ [ HP.class_ "tt-template-card-name" ] [ text (ms (toText tpl.tplName)) ]
+                                  , H.span_ [ HP.class_ "tt-template-badge" ] [ text (ms (formatDocumentFormat msgs tpl.tplFormat)) ]
+                                  , H.span_ [ HP.class_ "tt-template-badge" ] [ text (ms folderBadge) ]
+                                  ]
+                                    <> [ H.span_ [ HP.class_ "tt-template-badge tt-template-tag-badge" ] [ text (ms ("#" <> tg)) ]
+                                       | tg <- tagLabels
+                                       ]
+                                )
+                            , if Txt.null titlePatTxt
+                                then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                                else H.div_ [ HP.class_ "tt-template-card-pattern" ] [ text (ms titlePatTxt) ]
+                            ]
+                      , H.div_ [ HP.class_ "tt-template-card-actions" ]
+                            ( [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-template-use-btn"
+                                      , HE.onClick (TemplateAct (TplActRequestCreateDoc tpl.tplId))
+                                      ] <> disabledAttr isDocBusy
+                                    )
+                                    [ text (ms tui.actionCreateDoc) ]
+                              , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ (if isPreviewOpen then "tt-btn tt-btn-secondary tt-btn-xs tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-xs")
+                                    , HP.aria_ "expanded" (if isPreviewOpen then "true" else "false")
+                                    , HE.onClick (TemplateAct (TplActTogglePreview tpl.tplId))
+                                    ]
+                                    [ text (ms tui.actionTogglePreview) ]
+                              , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (if isEditing then "tt-btn tt-btn-secondary tt-btn-xs tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-xs")
+                                      , HE.onClick (TemplateAct (TplActStartEdit tpl.tplId))
+                                      ] <> disabledAttr (isOffline || isMutatingTpl)
+                                    )
+                                    [ text (ms tui.actionEditTemplate) ]
+                              ]
+                                <> if isConfirmingDel
+                                    then
+                                        [ H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-template-confirm-del-btn"
+                                              , HE.onClick (TemplateAct (TplActConfirmDelete tpl.tplId))
+                                              ] <> disabledAttr (isOffline || isMutatingTpl)
+                                            )
+                                            [ text (ms tui.actionConfirmDeleteTemplate) ]
+                                        , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                            , HE.onClick (TemplateAct TplActCancelDelete)
+                                            ]
+                                            [ text (ms msgs.actionCancel) ]
+                                        ]
+                                    else
+                                        [ H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-template-del-btn"
+                                              , HE.onClick (TemplateAct (TplActRequestDelete tpl.tplId))
+                                              ] <> disabledAttr (isOffline || isMutatingTpl || isDeletingThis)
+                                            )
+                                            [ text (ms tui.actionDeleteTemplate) ]
+                                        ]
+                            )
+                      ]
+                        <> [ renderPreview tpl | isPreviewOpen ]
+                    )
+
+        formHeading :: Text
+        formHeading =
+            if isJust tm.tplEditingId
+                then tui.formHeadingEdit
+                else tui.formHeadingCreate
+
+        submitLabel :: Text
+        submitLabel
+            | tm.tplSaving         = tui.actionSavingTemplate
+            | isJust tm.tplEditingId = tui.actionSaveUpdate
+            | otherwise            = tui.actionSaveCreate
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms tui.modalTitle)
+            ]
+            [ H.div_
+                [ HP.class_ "tt-modal-scrim"
+                , HE.onClick (TemplateAct TplActCloseModal)
+                ]
+                []
+            , H.div_ [ HP.class_ "tt-modal-card tt-template-modal" ]
+                [ H.div_ [ HP.class_ "tt-modal-header-row" ]
+                    [ H.div_ [ HP.class_ "tt-template-modal-title-wrap" ]
+                        [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms tui.modalTitle) ]
+                        , H.span_ [ HP.class_ "tt-template-count-badge" ] [ text (ms countLabel) ]
+                        ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , textProp "data-modal-close" "true"
+                          , HE.onClick (TemplateAct TplActCloseModal)
+                          ] <> disabledAttr isMutatingTpl
+                        )
+                        [ text (ms msgs.shortcutsModalClose) ]
+                    ]
+                , H.p_ [ HP.class_ "tt-template-lead" ] [ text (ms tui.modalLead) ]
+                , if isOffline
+                    then H.div_ [ HP.class_ "tt-banner tt-banner-info tt-template-offline-banner", HP.role_ "status" ]
+                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms tui.offlineReadOnlyHint) ] ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                , H.div_ [ HP.class_ "tt-template-create-title-row" ]
+                    [ H.label_ [ HP.class_ "tt-field" ]
+                        [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.createTitleLabel) ]
+                        , H.input_
+                            [ HP.type_ "text"
+                            , HP.class_ "tt-input tt-template-create-title-input"
+                            , HP.value_ (ms tm.tplCreateTitleInput)
+                            , HP.placeholder_ (ms tui.createTitlePlaceholder)
+                            , HE.onInput (TemplateAct . TplActUpdateCreateTitle . toTextFromMiso)
+                            ]
+                        ]
+                    , H.p_ [ HP.class_ "tt-template-var-hint" ] [ text (ms tui.variableHint) ]
+                    ]
+                , if tm.tplLoading && null state.templates
+                    then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.loadingLabel) ]
+                    else if null state.templates
+                        then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.emptyListHint) ]
+                        else H.ul_ [ HP.class_ "tt-template-list" ] (map renderTemplateCard state.templates)
+                , H.div_ [ HP.class_ "tt-template-form-section" ]
+                    [ H.div_ [ HP.class_ "tt-template-form-header" ]
+                        [ H.h3_ [ HP.class_ "tt-template-form-heading" ] [ text (ms formHeading) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-template-fill-current-btn"
+                              , HE.onClick (TemplateAct TplActFillFromCurrentDoc)
+                              ] <> disabledAttr (isNothing state.selectedDocument || isOffline || isMutatingTpl)
+                            )
+                            [ text (ms tui.actionFillFromCurrentDoc) ]
+                        ]
+                    , case tm.tplFormError of
+                        Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                        Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-template-form-error", HP.role_ "alert" ]
+                            [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms err) ] ]
+                    , H.div_ [ HP.class_ "tt-template-form-grid" ]
+                        [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelName) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.class_ "tt-input tt-template-name-input"
+                                  , HP.value_ (ms tm.tplNameInput)
+                                  , HP.placeholder_ (ms tui.placeholderName)
+                                  , HE.onInput (TemplateAct . TplActUpdateName . toTextFromMiso)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                            ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelTitlePattern) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.class_ "tt-input tt-template-title-input"
+                                  , HP.value_ (ms tm.tplTitleInput)
+                                  , HP.placeholder_ (ms tui.placeholderTitlePattern)
+                                  , HE.onInput (TemplateAct . TplActUpdateTitlePattern . toTextFromMiso)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                            ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelFormat) ]
+                            , H.select_
+                                ( [ HP.class_ "tt-select tt-template-format-select"
+                                  , HP.value_ (ms (toText tm.tplFormatInput))
+                                  , HE.onChange (\ raw -> TemplateAct (TplActUpdateFormat (if fromMisoString raw == ("plain_text" :: Text) then FormatPlainText else FormatMarkdown)))
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                                [ H.option_ [ HP.value_ "markdown" ] [ text (ms (formatDocumentFormat msgs FormatMarkdown)) ]
+                                , H.option_ [ HP.value_ "plain_text" ] [ text (ms (formatDocumentFormat msgs FormatPlainText)) ]
+                                ]
+                            ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelFolder) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.class_ "tt-input tt-template-folder-input"
+                                  , HP.value_ (ms tm.tplFolderInput)
+                                  , HP.placeholder_ (ms tui.placeholderFolder)
+                                  , HE.onInput (TemplateAct . TplActUpdateFolder . toTextFromMiso)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                            ]
+                        , H.label_ [ HP.class_ "tt-field tt-template-field-full" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelTags) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.class_ "tt-input tt-template-tags-input"
+                                  , HP.value_ (ms tm.tplTagsInput)
+                                  , HP.placeholder_ (ms tui.placeholderTags)
+                                  , HE.onInput (TemplateAct . TplActUpdateTags . toTextFromMiso)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                            ]
+                        , H.label_ [ HP.class_ "tt-field tt-template-field-full" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelBodyPattern) ]
+                            , H.textarea_
+                                ( [ HP.class_ "tt-input tt-template-body-input"
+                                  , HP.rows_ "5"
+                                  , HP.value_ (ms tm.tplBodyInput)
+                                  , HP.placeholder_ (ms tui.placeholderBodyPattern)
+                                  , HE.onInput (TemplateAct . TplActUpdateBodyPattern . toTextFromMiso)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-template-form-actions" ]
+                        ( [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-template-submit-btn"
+                                  , HE.onClick (TemplateAct TplActSubmitForm)
+                                  ] <> disabledAttr (isOffline || isMutatingTpl)
+                                )
+                                [ text (ms submitLabel) ]
+                          ]
+                            <> [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary"
+                                      , HE.onClick (TemplateAct TplActStartCreate)
+                                      ] <> disabledAttr isMutatingTpl
+                                    )
+                                    [ text (ms tui.actionCancelEdit) ]
+                               | isJust tm.tplEditingId
+                               ]
+                        )
+                    ]
+                ]
+            ]

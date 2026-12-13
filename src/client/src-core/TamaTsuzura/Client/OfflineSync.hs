@@ -238,12 +238,14 @@ import           TamaTsuzura.Common.Preferences
     , maxSavedSearchesCount
     , maxScrollTopValue
     )
+import           TamaTsuzura.Common.Template   (DocumentTemplate(..))
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError
     , maxDocumentTitleLength
     , maxSearchQueryLength
     , maxTagsPerDocument
+    , maxTemplatesPerUser
     )
 import           TamaTsuzura.ExtensionApi      (CommandId(..), ExtensionId(..))
 #ifdef WASM
@@ -1156,6 +1158,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
     , savedRecentDocIds :: ![DocumentId]
       -- ^ 端末ローカルの最近開いた文書 ID 履歴 (MRU、最大 'maxRecentDocuments' 件、サーバ同期対象外)
+    , cachedTemplates   :: ![DocumentTemplate]
+      -- ^ オフライン新規作成用のローカルキャッシュ済み文書テンプレート一覧 (サーバ @/api/templates@ が正本、M54 設定同期対象外)
     , syncedDisplay     :: !(Maybe SyncedDisplaySettings)
       -- ^ ユーザー別の端末共通表示設定 (11 項目、M54 以前の旧レコードは 'Nothing')
     , prefsVersion      :: !Int
@@ -1176,6 +1180,7 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , writingGoals      = Map.empty
     , savedSearches     = []
     , savedRecentDocIds = []
+    , cachedTemplates   = []
     , syncedDisplay     = Nothing
     , prefsVersion      = 0
     , prefsDirty        = False
@@ -1240,6 +1245,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
             , savedRecentDocIds = []
+            , cachedTemplates   = []
             , syncedDisplay     = payload.display
             , prefsVersion      = max 0 ver
             , prefsDirty        = False
@@ -1371,6 +1377,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "writingGoals"      Aeson..= encodedGoals
         , "savedSearches"     Aeson..= sanitizeSavedSearches prefs.savedSearches
         , "recentDocIds"      Aeson..= map toText (sanitizeRecentDocIds prefs.savedRecentDocIds)
+        , "cachedTemplates"   Aeson..= take maxTemplatesPerUser prefs.cachedTemplates
         , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
@@ -1410,6 +1417,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , goalsRaw          :: !(Maybe Aeson.Value)
     , savedSearchesRaw  :: !(Maybe Aeson.Value)
     , recentDocIdsRaw   :: !(Maybe Aeson.Value)
+    , templatesRaw      :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
     , prefsVersionRaw   :: !Int
     , prefsDirtyRaw     :: !Bool
@@ -1426,6 +1434,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "writingGoals"
             <*> obj Aeson..:? "savedSearches"
             <*> obj Aeson..:? "recentDocIds"
+            <*> obj Aeson..:? "cachedTemplates"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
             <*> (max 0 <$> obj Aeson..:? "prefsVersion" Aeson..!= 0)
             <*> obj Aeson..:? "prefsDirty"        Aeson..!= False
@@ -1478,6 +1487,7 @@ decodeUserExtensionPrefsJson rawJson =
         , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
         , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
         , savedRecentDocIds = decodeRecentDocIdsValue rec.recentDocIdsRaw
+        , cachedTemplates   = decodeCachedTemplatesValue rec.templatesRaw
         , syncedDisplay     = rec.syncedDisplayRaw
         , prefsVersion      = rec.prefsVersionRaw
         , prefsDirty        = rec.prefsDirtyRaw
@@ -1510,6 +1520,16 @@ decodeUserExtensionPrefsJson rawJson =
         Just rawIds -> sanitizeRecentDocIds [ did | rawId <- rawIds, Right did <- [mkDocumentId rawId] ]
         Nothing     -> []
     decodeRecentDocIdsValue Nothing = []
+
+    decodeCachedTemplatesValue :: Maybe Aeson.Value -> [DocumentTemplate]
+    decodeCachedTemplatesValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
+        Just xs -> take maxTemplatesPerUser
+            [ tpl
+            | rawItem <- xs
+            , Just tpl <- [AesonTypes.parseMaybe parseJSON rawItem]
+            ]
+        Nothing -> []
+    decodeCachedTemplatesValue Nothing = []
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
     decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList

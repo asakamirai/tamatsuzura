@@ -14,6 +14,11 @@ module TamaTsuzura.Common.Validation
     , maxListLimit
     , defaultListLimit
     , maxBatchDocumentIds
+    , maxTemplateIdLength
+    , maxTemplateNameLength
+    , maxTemplateTitleLength
+    , maxTemplateBodyBytes
+    , maxTemplatesPerUser
     , maxUserIdLength
     , minUsernameLength
     , maxUsernameLength
@@ -85,6 +90,27 @@ defaultListLimit = 50
 -- 共有ホスティング CGI のタイムアウト・SQLite バインド上限・32-bit Wasm メモリ制約を保護する。
 maxBatchDocumentIds :: Int
 maxBatchDocumentIds = 200
+
+-- | 文書テンプレート ID の最大文字数。
+maxTemplateIdLength :: Int
+maxTemplateIdLength = 64
+
+-- | 文書テンプレート名の最大文字数。
+maxTemplateNameLength :: Int
+maxTemplateNameLength = 100
+
+-- | 文書テンプレートのタイトル雛形の最大文字数。
+maxTemplateTitleLength :: Int
+maxTemplateTitleLength = 255
+
+-- | 文書テンプレートの本文雛形の最大 UTF-8 バイト数 (64 KiB)。
+-- 100 件上限と組み合わせて CGI / 32-bit Wasm のメモリ使用量を安全に抑える。
+maxTemplateBodyBytes :: Int
+maxTemplateBodyBytes = 64 * 1024
+
+-- | 1 ユーザーあたりの文書テンプレート登録上限件数。
+maxTemplatesPerUser :: Int
+maxTemplatesPerUser = 100
 
 -- | ユーザー ID の最大文字数 (UUIDv4 36 文字や将来のプレフィックス付き ID を収容する上限)。
 maxUserIdLength :: Int
@@ -236,6 +262,24 @@ data ValidationError
       -- ^ フォルダを自身の配下 (子孫パス) へリネームしようとした (変更前, 変更後)
     | TagRenameSameName !Text
       -- ^ タグリネームの変更前と変更後が同一タグ名である
+    | EmptyTemplateId
+      -- ^ テンプレート ID が空文字列である
+    | TemplateIdTooLong !Int !Int
+      -- ^ テンプレート ID が上限文字数を超えている (実際値, 上限)
+    | InvalidTemplateIdChar !Text
+      -- ^ テンプレート ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外が含まれている
+    | EmptyTemplateName
+      -- ^ テンプレート名が空文字列または空白のみである
+    | TemplateNameTooLong !Int !Int
+      -- ^ テンプレート名が上限文字数を超えている (実際値, 上限)
+    | TemplateNameContainsControlChar
+      -- ^ テンプレート名に制御文字が含まれている
+    | TemplateTitleTooLong !Int !Int
+      -- ^ テンプレートのタイトル雛形が上限文字数を超えている (実際値, 上限)
+    | TemplateTitleContainsControlChar
+      -- ^ テンプレートのタイトル雛形に制御文字が含まれている
+    | TemplateBodyTooLarge !Int !Int
+      -- ^ テンプレートの本文雛形が上限バイト数を超えている (実際値, 上限)
     deriving (Eq)
 
 instance ToText ValidationError where
@@ -333,6 +377,24 @@ instance ToText ValidationError where
         "Cannot rename folder \"" <> src <> "\" into its own descendant \"" <> dst <> "\""
     toText (TagRenameSameName name) =
         "Tag rename source and destination are identical: " <> name
+    toText EmptyTemplateId =
+        "Template ID must not be empty"
+    toText (TemplateIdTooLong actual limit) =
+        "Template ID length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (InvalidTemplateIdChar raw) =
+        "Template ID contains invalid characters: " <> raw
+    toText EmptyTemplateName =
+        "Template name must not be empty"
+    toText (TemplateNameTooLong actual limit) =
+        "Template name length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText TemplateNameContainsControlChar =
+        "Template name must not contain control characters"
+    toText (TemplateTitleTooLong actual limit) =
+        "Template title pattern length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText TemplateTitleContainsControlChar =
+        "Template title pattern must not contain control characters"
+    toText (TemplateBodyTooLarge actual limit) =
+        "Template body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
 
 instance Show ValidationError where
     show = Txt.unpack . toText
@@ -388,7 +450,16 @@ validationErrorField TooManyBatchDocuments{}        = "document_ids"
 validationErrorField EmptyBatchTags                 = "tags"
 validationErrorField FolderRenameSamePath{}         = "to_folder"
 validationErrorField FolderRenameIntoDescendant{}   = "to_folder"
-validationErrorField TagRenameSameName{}            = "to_tag"
+validationErrorField TagRenameSameName{}              = "to_tag"
+validationErrorField EmptyTemplateId                  = "id"
+validationErrorField TemplateIdTooLong{}              = "id"
+validationErrorField InvalidTemplateIdChar{}          = "id"
+validationErrorField EmptyTemplateName                = "name"
+validationErrorField TemplateNameTooLong{}            = "name"
+validationErrorField TemplateNameContainsControlChar  = "name"
+validationErrorField TemplateTitleTooLong{}           = "title_template"
+validationErrorField TemplateTitleContainsControlChar = "title_template"
+validationErrorField TemplateBodyTooLarge{}           = "body_template"
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

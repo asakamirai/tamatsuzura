@@ -135,6 +135,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( OrganizeUiMessages(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
     , formatValidationError
@@ -170,7 +171,8 @@ import           TamaTsuzura.Client.Routing
     , HistoryMode(..)
     )
 import           TamaTsuzura.Common.Api
-    ( DeleteFolderRequest(..)
+    ( CreateDocumentRequest
+    , DeleteFolderRequest(..)
     , DocumentBatchAction(..)
     , DocumentBatchRequest(..)
     , DocumentBatchResponse(..)
@@ -275,6 +277,7 @@ import           TamaTsuzura.Client.State
     , BulkPanelMode(..)
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
+    , TemplateModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -320,6 +323,7 @@ import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
     , isShowingDocumentUrl
     , createLocalOfflineDocumentWithFolder
+    , createLocalOfflineDocumentFromRequest
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
     , resetEditorForDocumentLeave
@@ -1363,6 +1367,9 @@ handleDocumentCreated env seqNo eDoc =
         stBefore <- get
         let mPendingFolder :: Maybe FolderPath
             mPendingFolder = stBefore.bulkOrganize.pendingCreateFolder
+
+            mPendingTplReq :: Maybe CreateDocumentRequest
+            mPendingTplReq = stBefore.templateModal.tplPendingCreateReq
         case eDoc of
             Left err | isNetworkError err -> do
                 modify $ \ s -> s
@@ -1371,7 +1378,9 @@ handleDocumentCreated env seqNo eDoc =
                     , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                     , networkStatus                = NetworkOffline
                     }
-                createLocalOfflineDocumentWithFolder env mPendingFolder
+                case mPendingTplReq of
+                    Just tplReq -> createLocalOfflineDocumentFromRequest env tplReq
+                    Nothing     -> createLocalOfflineDocumentWithFolder env mPendingFolder
                 scheduleReconnectProbeIfOnline env
             _ -> do
                 let shouldReloadList :: Bool
@@ -1381,10 +1390,15 @@ handleDocumentCreated env seqNo eDoc =
                         base = (applyDocumentCreated env.messages eDoc s)
                             { pendingListReloadAfterCreate = False
                             , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
+                            , templateModal                = s.templateModal { tplPendingCreateReq = Nothing }
                             }
+                        withNotice :: ClientState
+                        withNotice = case (eDoc, mPendingTplReq) of
+                            (Right _, Just _) -> setAutoDismissNotice env.messages.templateUi.noticeDocCreatedFromTemplate base
+                            _                 -> base
                     in  case eDoc of
-                            Right _ | shouldReloadList -> base { filterState = defaultFilterState }
-                            _                          -> base
+                            Right _ | shouldReloadList -> withNotice { filterState = defaultFilterState }
+                            _                          -> withNotice
                 syncEditorFromCurrentState env False
                 case eDoc of
                     Right doc -> do
@@ -1409,6 +1423,12 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
         let fromTrash :: Bool
             fromTrash = stBefore.filterState.status == StatusTrashed
 
+            createdNotice :: Text
+            createdNotice =
+                if isJust stBefore.templateModal.tplPendingCreateReq
+                    then env.messages.templateUi.noticeDocCreatedOfflineTpl
+                    else env.messages.noticeCreatedOffline
+
             cachedRec :: CachedDocument
             cachedRec = CachedDocument
                 { ownerId  = pendingItem.ownerId
@@ -1417,11 +1437,12 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                 }
         modify $ \ s ->
             let base :: ClientState
-                base = setAutoDismissNotice env.messages.noticeCreatedOffline $ insertCachedDocWithLru cachedRec $
+                base = setAutoDismissNotice createdNotice $ insertCachedDocWithLru cachedRec $
                     (applyDocumentCreated env.messages (Right localDoc) s)
                         { pendingListReloadAfterCreate = False
                         , pendingDeepLinkDocId         = Nothing
                         , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
+                        , templateModal                = s.templateModal { tplPendingCreateReq = Nothing }
                         , filterState                  = if fromTrash then defaultFilterState else s.filterState
                         , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                         , pendingOfflineWrites         = s.pendingOfflineWrites + 1

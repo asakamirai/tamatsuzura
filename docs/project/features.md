@@ -18,6 +18,16 @@
     - 検索クエリ指定時は API（`search_matches`）およびオフライン検索双方で本文一致スニペット（`<mark class="tt-search-hit-mark">` ハイライト）・一致件数（上限 999）・1 始まり先頭一致行（`first_hit_line`）を返却し、結果行クリックで対象文書を開くと自動的にエディタ内検索へクエリを引き継いで先頭ヒット行へジャンプする。
     - 頻用する複合フィルタを名前付きで保存・1 クリック復元・削除できる保存済み検索（スマートビュー、最大 32 件、M54 `UserPreferencesPayload.saved_searches` 経由のマルチ端末同期＋IndexedDB 永続化・未保存時は M61 折りたたみ高さを消費しない）を備える。
     - プレビュー専用モード（`ModePreview`）でも純粋 Haskell（`TamaTsuzura.Client.Markdown.renderLocatedMarkdownBlocksWithSearch`）による `<mark>` ハイライト・一致件数表示・250 ブロック超自動展開スクロール・キーボード操作（`Ctrl+F` / `Enter` / `Shift+Enter` / `F3` / `Shift+F3` / `Escape`）・`ModeEdit` との検索語連続引き継ぎを提供する。
+  - **文書一括操作・フォルダ／タグ管理（M66 Phase 1）**:
+    - サーバ側へ CSRF 検証付き・単一 SQLite `BEGIN IMMEDIATE` トランザクションのバッチ API `POST /api/documents/batch`（最大 200 件・フォルダ移動・タグ追加／削除・ピン切替・ゴミ箱移動・復元・完全削除、既存のゴミ箱「すべて復元」「ゴミ箱を空にする」直列ループもバッチ API へ統一）およびフォルダ管理 API（`POST /api/folders/rename` による子孫パス一括書換、`POST /api/folders/delete` によるルート退避または配下ゴミ箱移動）・タグ管理 API（`GET /api/tags` での `tag_counts` 返却、`POST /api/tags/rename` 統合対応、`DELETE /api/tags/{tag}` およびスラッシュ含むタグ向け `DELETE /api/tags?tag=...` 一括削除）を提供する。
+    - サイドバーでは **複数選択** トグルによる一括操作バー、フォルダ階層ツリー行の `+`（そのフォルダ配下へ直接新規作成）および `…`（インライン管理パネル）、タグ絞込セレクトの件数表示と **タグ管理** パネル（リネーム／統合・二段階削除）を提供する（オフライン時はオンライン専用案内で安全抑止）。
+  - **ZIP／YAML Frontmatter 往復インポート・ドラッグ＆ドロップ・逐次複数ファイル取込（M66 Phase 2）**:
+    - 外部 npm 依存ゼロの軽量 ZIP デコーダ（`src/client/web/bridge/zip-reader.js`：パストラバーサル・暗号化・シンボリックリンク・ZIP bomb 圧縮比＆総量＆件数制限・重複範囲検出・macOS ゴミファイル除外）と純粋 Haskell パーサ（`TamaTsuzura.Client.BackupZip`）により、M52 のフォルダ階層＋YAML Frontmatter 付き ZIP と完全対称な ZIP インポート（事前プレビュー・`CreateAll`/`SkipDuplicate`・オンライン／オフライン復元・クォータ到達早期中断・キャンセル）を実現する。
+    - バックアップ／ZIP モーダル内の任意トグル（既定 OFF）により通常 `.md` インポート時にも YAML Frontmatter メタデータ復元を有効化でき、ワークスペース全体への `.md`/`.txt`/`.json`/`.zip` ドラッグ＆ドロップ（ドロップオーバーレイ・未保存確認ガード・混在保護）および複数ファイル 1 件ずつ逐次読込・送信（32-bit Wasm 省メモリ化・進捗バナー・キャンセル・クォータ早期停止）を提供する。
+  - **文書テンプレート機能（M66 Phase 3・SQLite スキーマ v12）**:
+    - SQLite v12 で `document_templates` テーブル（ユーザーあたり上限 100 件・本文上限 64 KiB・`users` 削除時 `ON DELETE CASCADE`）および REST API `GET/POST /api/templates`, `PUT/DELETE /api/templates/{id}`（CSRF 検証・所有者分離・64 KiB／100 件超過時は HTTP 413 `ErrPayloadTooLarge`）を提供する。
+    - 純粋モジュール `TamaTsuzura.Common.Template` によりローカルタイムゾーン反映の 1 パス変数展開（`{{date}}`・`{{datetime}}`・`{{time}}`・`{{year}}`・`{{month}}`・`{{day}}`・`{{title}}`、展開結果の二重展開抑止）を行い、ヘッダ（狭幅時は `≡` メニュー内）の **テンプレート** ボタンおよびコマンドパレット（モーダル起動＋個別テンプレート直接作成）から登録・編集・二段階削除・現在文書取り込み・ライブ変数展開プレビュー・テンプレート新規作成（未保存確認ガード付き）を行える。
+    - 取得済みテンプレートは既存 IndexedDB `user_ext_prefs.cachedTemplates`（スキーマ変更なし・端末ローカル専用で M54 設定同期対象外・ログアウト時全消去）へ自動キャッシュし、オフライン時は管理操作を読み取り専用抑止しつつキャッシュ済みテンプレートからのローカル新規作成を可能とする。
 - **本文データ**: UTF-8 テキストデータ（Markdown / プレーンテキスト、1 文書あたり最大 5 MiB を上限とする）。
 - **論理削除（ゴミ箱）**:
   - 削除操作は `deleted_at` を設定する論理削除とし、ゴミ箱一覧からの復元および完全削除をサポートする。
@@ -101,7 +111,7 @@
 
 ## 5. オフライン動作と同期 (Offline & Sync)
 - **ローカルバッファリングとユーザー分離（IndexedDB `DB_VERSION = 8`）**:
-  - IndexedDB に未保存ドラフト (`drafts`)、閲覧用文書キャッシュの軽量メタデータ (`cached_docs`: `ownerId`/`docId`/`cachedAt`/`lastAccessedAt`/`bodyBytes`/`summary`) と分離された本文ペイロード (`cached_doc_bodies`: `ownerId`/`docId`/`body`。M64 でメタ／本文を分離し一覧取得・LRU タイムスタンプ更新時の全件本文デシリアライズおよび数 MB 本文再書き込みを廃止、オフライン検索時はタイトル・本文に加えフォルダ名・タグ名の部分一致検索にも対応)、未同期の保存キュー (`pending_saves`)、競合退避 (`sync_conflicts`)、文書ごとの最終カーソル・スクロール位置 (`doc_cursor_positions`・上限 500 件 LRU 整理・デバウンス保存＋`pagehide`/`visibilitychange` 同期回収)、文書ごとの Markdown プレビュー状態 (`doc_view_modes`・上限 500 件 LRU 整理・サーバ DB 非保存・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応)、およびユーザー別拡張設定・カスタムショートカット設定・キーボードマクロスロット・文書別目標文字数 (`user_ext_prefs`・上限 500 件・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応) を保持する。文書単位ストアはいずれも複合主キー `["ownerId", "docId"]` で所有者分離し、全ユーザー別クエリに `IDBKeyRange` 範囲走査とフェイルクローズ検証および JS 側保留デバウンスマップの `ownerId` 一致を必須化する。
+  - IndexedDB に未保存ドラフト (`drafts`)、閲覧用文書キャッシュの軽量メタデータ (`cached_docs`: `ownerId`/`docId`/`cachedAt`/`lastAccessedAt`/`bodyBytes`/`summary`) と分離された本文ペイロード (`cached_doc_bodies`: `ownerId`/`docId`/`body`。M64 でメタ／本文を分離し一覧取得・LRU タイムスタンプ更新時の全件本文デシリアライズおよび数 MB 本文再書き込みを廃止、オフライン検索時はタイトル・本文に加えフォルダ名・タグ名の部分一致検索にも対応)、未同期の保存キュー (`pending_saves`)、競合退避 (`sync_conflicts`)、文書ごとの最終カーソル・スクロール位置 (`doc_cursor_positions`・上限 500 件 LRU 整理・デバウンス保存＋`pagehide`/`visibilitychange` 同期回収)、文書ごとの Markdown プレビュー状態 (`doc_view_modes`・上限 500 件 LRU 整理・サーバ DB 非保存・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応)、およびユーザー別拡張設定・カスタムショートカット設定・キーボードマクロスロット・文書別目標文字数・保存済み検索・文書 MRU 履歴・テンプレートオフラインキャッシュ (`user_ext_prefs`・目標文字数上限 500 件・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応) を保持する。文書単位ストアはいずれも複合主キー `["ownerId", "docId"]` で所有者分離し、全ユーザー別クエリに `IDBKeyRange` 範囲走査とフェイルクローズ検証および JS 側保留デバウンスマップの `ownerId` 一致を必須化する。
   - 文書再オープン・リロード・ディープリンク再訪・オフライン閲覧時に現在の本文長（UTF-16・サロゲートペア境界保護）へ安全クランプして復元し、PC 広幅・非タッチの編集可能時のみ自動フォーカス、モバイル狭幅／タッチ環境や読み取り専用・プレビュー・パネル／モーダル展開時はソフトキーボード誤起動を防ぐため非フォーカスとする。
   - 明示的ログアウト・全セッション失効・オフラインローカルログアウト時は対象ユーザーの保留デバウンスタイマーを同期取消したうえで全ローカルストアおよび所有者一致の `auth_profile` を完全消去し、401 セッション失効時は未保存ドラフトを保護しつつ `cached_docs` と `auth_profile` を即時消去する。オフライン認証キャッシュは `min(session_expires_at, cachedAt + 7d)` で期限検証し、期限超過時は自動復元を拒否する。
 - **マルチタブ認証整合と多層防御**:

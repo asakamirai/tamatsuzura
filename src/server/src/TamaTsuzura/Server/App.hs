@@ -118,6 +118,13 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail
     , RevisionListResponse
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate
+    , TemplateId
+    , TemplateListResponse
+    , UpsertTemplateRequest
+    , validateUpsertTemplateRequest
+    )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
     ( AuthApi
@@ -130,6 +137,8 @@ import           TamaTsuzura.Server.Api
     , DocumentsApi
     , FoldersApi
     , TagsApi
+    , TemplateByIdApi
+    , TemplatesApi
     , RawCookieHeader(..)
     , RawDocumentListQuery(..)
     , RawRevisionListQuery(..)
@@ -145,6 +154,7 @@ import           TamaTsuzura.Server.Api
     , parseFoldersStatusQuery
     , parseRevisionListQuery
     , parseRevisionNumberParam
+    , parseTemplateIdParam
     , tamaTsuzuraApiProxy
     )
 import           TamaTsuzura.Server.Auth.Cookie
@@ -241,6 +251,11 @@ maxCursorRequestBodyBytes = 64 * 1024
 -- 最大 200 件の UUID と最大 50 個の日本語タグ群を収容しつつ巨大ボディを遮断する。
 maxBatchRequestBodyBytes :: Int
 maxBatchRequestBodyBytes = 64 * 1024
+
+-- | 文書テンプレート作成・更新 (@POST /api/templates@, @PUT /api/templates/{id}@) に対する生リクエストボディ上限 (256 KiB)。
+-- テンプレート本文上限 (64 KiB UTF-8) に JSON エスケープ・メタデータの余裕を持たせつつ過大ボディを遮断する。
+maxTemplateRequestBodyBytes :: Int
+maxTemplateRequestBodyBytes = 256 * 1024
 
 -- | 成功時にもリセットされない Argon2id 実行スロットリング (固定窓) の上限設定。
 argon2UserBurstMaxRequests :: Int
@@ -574,6 +589,8 @@ limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req re
             (m, ["api", "documents"])                       | m == Http.methodPost -> defaultMaxBytes
             (m, ["api", "documents", "batch"])              | m == Http.methodPost -> min defaultMaxBytes maxBatchRequestBodyBytes
             (m, ["api", "documents", _])                    | m == Http.methodPut  -> defaultMaxBytes
+            (m, ["api", "templates"])                       | m == Http.methodPost -> min defaultMaxBytes maxTemplateRequestBodyBytes
+            (m, ["api", "templates", _])                    | m == Http.methodPut  -> min defaultMaxBytes maxTemplateRequestBodyBytes
             (m, ["api", "auth", "preferences"])             | m == Http.methodPut  -> min defaultMaxBytes maxPreferencesRequestBodyBytes
             (m, ["api", "auth", "preferences", "cursors"])  | m == Http.methodPut  -> min defaultMaxBytes maxCursorRequestBodyBytes
             _                                                                      -> smallMaxBytes
@@ -694,6 +711,7 @@ serverHandlers versionInfo authCfg storageRunner authUserIdRef =
         :<|> documentsHandlers storageRunner
         :<|> tagsHandlers storageRunner
         :<|> foldersHandlers storageRunner
+        :<|> templatesHandlers storageRunner
 
 authHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server AuthApi
 authHandlers authCfg storageRunner authUserIdRef =
@@ -732,6 +750,17 @@ foldersHandlers storageRunner =
     handleListFolders storageRunner
         :<|> handleRenameFolder storageRunner
         :<|> handleDeleteFolder storageRunner
+
+templatesHandlers :: StorageRunner -> Server TemplatesApi
+templatesHandlers storageRunner =
+    handleListTemplates storageRunner
+        :<|> handleCreateTemplate storageRunner
+        :<|> templateByIdHandlers storageRunner
+
+templateByIdHandlers :: StorageRunner -> Text -> Server TemplateByIdApi
+templateByIdHandlers storageRunner rawId =
+    handleUpdateTemplate storageRunner rawId
+        :<|> handleDeleteTemplate storageRunner rawId
 
 documentByIdHandlers :: StorageRunner -> Text -> Server DocumentByIdApi
 documentByIdHandlers storageRunner rawId =
@@ -1415,6 +1444,40 @@ handleDeleteFolder ::
 handleDeleteFolder storageRunner csrfSession req =
     runStorage storageRunner (\ handle -> Storage.deleteFolder handle csrfSession.authenticated.user.id req)
 
+handleListTemplates :: StorageRunner -> SessionAuthContext -> Handler TemplateListResponse
+handleListTemplates storageRunner sessionCtx =
+    runStorage storageRunner (\ handle -> Storage.listUserTemplates handle sessionCtx.authenticated.user.id)
+
+handleCreateTemplate ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> UpsertTemplateRequest
+    -> Handler DocumentTemplate
+handleCreateTemplate storageRunner csrfSession rawReq = do
+    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateUpsertTemplateRequest rawReq)
+    runStorage storageRunner (\ handle -> Storage.createUserTemplate handle csrfSession.authenticated.user.id req)
+
+handleUpdateTemplate ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> UpsertTemplateRequest
+    -> Handler DocumentTemplate
+handleUpdateTemplate storageRunner rawId csrfSession rawReq = do
+    tplId <- parseTemplateIdOrThrow rawId
+    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateUpsertTemplateRequest rawReq)
+    runStorage storageRunner (\ handle -> Storage.updateUserTemplate handle csrfSession.authenticated.user.id tplId req)
+
+handleDeleteTemplate ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> Handler NoContent
+handleDeleteTemplate storageRunner rawId csrfSession = do
+    tplId <- parseTemplateIdOrThrow rawId
+    runStorage storageRunner (\ handle -> Storage.deleteUserTemplate handle csrfSession.authenticated.user.id tplId)
+    pure NoContent
+
 extractPreviousSessionHash :: CookieName -> Maybe RawCookieHeader -> Maybe SessionTokenHash
 extractPreviousSessionHash _ Nothing = Nothing
 extractPreviousSessionHash targetCookieName (Just rawHdr) =
@@ -1444,6 +1507,10 @@ internalServerError = ApiError
 parseIdOrThrow :: Text -> Handler DocumentId
 parseIdOrThrow rawId =
     either (Servant.throwError . apiErrorToServerError) pure (parseDocumentIdParam rawId)
+
+parseTemplateIdOrThrow :: Text -> Handler TemplateId
+parseTemplateIdOrThrow rawId =
+    either (Servant.throwError . apiErrorToServerError) pure (parseTemplateIdParam rawId)
 
 parseRevisionOrThrow :: Text -> Handler RevisionNumber
 parseRevisionOrThrow rawRev =

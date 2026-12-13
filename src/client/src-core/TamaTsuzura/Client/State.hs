@@ -96,6 +96,10 @@ module TamaTsuzura.Client.State
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
+    , TemplateAction(..)
+    , TemplateModalState(..)
+    , emptyTemplateModalState
+    , resetTemplateModalState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -198,6 +202,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderFilter(..)
@@ -255,6 +260,7 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
+import           TamaTsuzura.Common.Template     (DocumentTemplate(..), TemplateId)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError
@@ -740,6 +746,8 @@ data PendingNavigation
       -- ^ ローカルファイルから新規文書をインポートする
     | NavDropImport !FilePickResult ![Text]
       -- ^ ドラッグ＆ドロップされたテキストファイルを未保存確認後に取り込む (選択結果, 未対応ファイル名一覧)
+    | NavCreateFromTemplate !DocumentTemplate !Text
+      -- ^ 未保存確認後に指定テンプレートと任意タイトル入力から新規文書を作成する (M66 Phase 3)
     | NavRecoverOrphanedDraft !DocumentId
       -- ^ 孤立ドラフトを新規文書として復元する
     | NavApplyConflictLocal !DocumentId
@@ -1988,6 +1996,10 @@ data ClientState = ClientState
       -- ^ サイドバー詳細フィルタ内の保存済み検索作成入力欄が開いているか
     , savedSearchNameInput         :: !Text
       -- ^ 保存済み検索の名前入力欄の現在値
+    , templates                    :: ![DocumentTemplate]
+      -- ^ ユーザーの文書テンプレート一覧 (サーバ正本＋IndexedDB オフラインキャッシュ, M66 Phase 3)
+    , templateModal                :: !TemplateModalState
+      -- ^ 文書テンプレート選択・作成・編集モーダルの UI 状態 (M66 Phase 3)
     } deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -2197,6 +2209,8 @@ initialClientStateWithBase initBasePath exts =
             , savedSearches                = []
             , savedSearchFormOpen          = False
             , savedSearchNameInput         = ""
+            , templates                    = []
+            , templateModal                = emptyTemplateModalState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2354,6 +2368,120 @@ data TagSuggestionItem = TagSuggestionItem
       -- ^ 現在の入力値に既に含まれているか
     } deriving (Eq)
 
+-- | 文書テンプレートモーダルおよびパレット操作の集約アクション型 (M66 Phase 3)。
+data TemplateAction
+    = TplActOpenModal
+      -- ^ テンプレートモーダルを開く
+    | TplActCloseModal
+      -- ^ テンプレートモーダルを閉じる
+    | TplActReload
+      -- ^ サーバからテンプレート一覧を再取得する
+    | TplActUpdateCreateTitle !Text
+      -- ^ 新規文書作成時の任意タイトル入力 (@{{title}}@ 変数用) を更新する
+    | TplActTogglePreview !TemplateId
+      -- ^ 指定テンプレートの変数展開プレビュー表示を切り替える
+    | TplActRequestCreateDoc !TemplateId
+      -- ^ 指定テンプレートから新規文書作成を要求する (未保存確認対応・オンライン／オフライン両対応)
+    | TplActStartCreate
+      -- ^ テンプレート編集モードを解除し新規登録フォームへ戻す
+    | TplActStartEdit !TemplateId
+      -- ^ 指定テンプレートを編集フォームへ読み込む
+    | TplActFillFromCurrentDoc
+      -- ^ 現在開いている文書のタイトル・本文・形式・フォルダ・タグをフォームへ取り込む
+    | TplActUpdateName !Text
+      -- ^ フォーム: テンプレート名を更新する
+    | TplActUpdateTitlePattern !Text
+      -- ^ フォーム: タイトル雛形を更新する
+    | TplActUpdateBodyPattern !Text
+      -- ^ フォーム: 本文雛形を更新する
+    | TplActUpdateFormat !DocumentFormat
+      -- ^ フォーム: 記法フォーマットを更新する
+    | TplActUpdateFolder !Text
+      -- ^ フォーム: 既定フォルダを更新する
+    | TplActUpdateTags !Text
+      -- ^ フォーム: 既定タグを更新する
+    | TplActSubmitForm
+      -- ^ フォームの内容を検証してテンプレートを登録または更新する
+    | TplActRequestDelete !TemplateId
+      -- ^ 指定テンプレートの削除 2 段階確認を開始する
+    | TplActCancelDelete
+      -- ^ テンプレート削除の確認状態を解除する
+    | TplActConfirmDelete !TemplateId
+      -- ^ 指定テンプレートの削除を確定実行する
+    deriving (Eq)
+
+-- | 文書テンプレートモーダルの UI 状態 (M66 Phase 3)。
+data TemplateModalState = TemplateModalState
+    { tplModalOpen        :: !Bool
+      -- ^ テンプレートモーダルが開いているか
+    , tplServerLoaded     :: !Bool
+      -- ^ 現認証セッションで @GET /api/templates@ を 1 回以上正常取得済みか (IndexedDB 遅延到着による上書き防止)
+    , tplLoading          :: !Bool
+      -- ^ テンプレート一覧取得中か
+    , tplSaving           :: !Bool
+      -- ^ テンプレート登録・更新 API 送信中か
+    , tplDeletingId       :: !(Maybe TemplateId)
+      -- ^ 削除 API 送信中のテンプレート ID
+    , tplConfirmDeleteId  :: !(Maybe TemplateId)
+      -- ^ 削除 2 段階確認中のテンプレート ID
+    , tplEditingId        :: !(Maybe TemplateId)
+      -- ^ 編集中のテンプレート ID ('Nothing' で新規登録モード)
+    , tplPreviewId        :: !(Maybe TemplateId)
+      -- ^ 変数展開プレビューを開いているテンプレート ID
+    , tplPreviewNow       :: !(Maybe UTCTime)
+      -- ^ プレビュー描画用の基準 UTC 時刻
+    , tplCreateTitleInput :: !Text
+      -- ^ 新規作成時の任意タイトル入力値 (@{{title}}@ 変数へ展開)
+    , tplNameInput        :: !Text
+      -- ^ フォーム: テンプレート名
+    , tplTitleInput       :: !Text
+      -- ^ フォーム: タイトル雛形
+    , tplBodyInput        :: !Text
+      -- ^ フォーム: 本文雛形
+    , tplFormatInput      :: !DocumentFormat
+      -- ^ フォーム: 記法フォーマット
+    , tplFolderInput      :: !Text
+      -- ^ フォーム: 既定フォルダパス
+    , tplTagsInput        :: !Text
+      -- ^ フォーム: 既定タグ (カンマ区切り)
+    , tplFormError        :: !(Maybe Text)
+      -- ^ フォーム検証または API 失敗エラー文言
+    , tplRequestSeq       :: !Int
+      -- ^ テンプレート一覧取得の世代番号
+    , tplPendingCreateReq :: !(Maybe CreateDocumentRequest)
+      -- ^ テンプレートからのオンライン作成失敗時オフラインフォールバック用リクエスト保持
+    } deriving (Eq)
+
+-- | 初期状態の 'TemplateModalState'。
+emptyTemplateModalState :: TemplateModalState
+emptyTemplateModalState = TemplateModalState
+    { tplModalOpen        = False
+    , tplServerLoaded     = False
+    , tplLoading          = False
+    , tplSaving           = False
+    , tplDeletingId       = Nothing
+    , tplConfirmDeleteId  = Nothing
+    , tplEditingId        = Nothing
+    , tplPreviewId        = Nothing
+    , tplPreviewNow       = Nothing
+    , tplCreateTitleInput = ""
+    , tplNameInput        = ""
+    , tplTitleInput       = ""
+    , tplBodyInput        = ""
+    , tplFormatInput      = defaultDocumentFormat
+    , tplFolderInput      = ""
+    , tplTagsInput        = ""
+    , tplFormError        = Nothing
+    , tplRequestSeq       = 0
+    , tplPendingCreateReq = Nothing
+    }
+
+-- | 認証切替・ログアウト時に世代番号を進めて 'TemplateModalState' を安全初期化する。
+resetTemplateModalState :: TemplateModalState -> TemplateModalState
+resetTemplateModalState tm = emptyTemplateModalState
+    { tplRequestSeq = tm.tplRequestSeq + 1
+    }
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show NoticePersistence
@@ -2394,5 +2522,7 @@ deriving instance Show TagSuggestionItem
 deriving instance Show BulkPanelMode
 deriving instance Show BulkOrganizeAction
 deriving instance Show BulkOrganizeState
+deriving instance Show TemplateAction
+deriving instance Show TemplateModalState
 #endif
 

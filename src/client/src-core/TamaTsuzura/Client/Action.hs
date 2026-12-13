@@ -63,6 +63,7 @@ import           TamaTsuzura.Client.I18n
     , DiffUiMessages(..)
     , MacroUiMessages(..)
     , PaletteUiMessages(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
     , localizeCommandDescription
     , localizeCommandLabel
@@ -121,7 +122,8 @@ import           TamaTsuzura.Client.Shortcuts
     , ShortcutPlatform(..)
     )
 import           TamaTsuzura.Common.Api
-    ( DocumentBatchAction(..)
+    ( CreateDocumentRequest(..)
+    , DocumentBatchAction(..)
     , DocumentBatchResponse(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
@@ -165,6 +167,11 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail(..)
     , RevisionListResponse(..)
     )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , TemplateId
+    , TemplateListResponse(..)
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -191,6 +198,8 @@ import           TamaTsuzura.Client.State
     , BackupZipModalState(..)
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
+    , TemplateAction(..)
+    , TemplateModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -995,6 +1004,18 @@ data ClientAction
       -- ^ ショートカット定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
     | ShortcutsJsonFilePicked !Int !FilePickResult
       -- ^ ショートカット定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
+    | TemplateAct !TemplateAction
+      -- ^ 文書テンプレート管理・新規作成モーダルの UI 操作 (M66 Phase 3)
+    | TemplatePreviewTimeLoaded !Int !UTCTime
+      -- ^ テンプレートモーダル展開プレビュー用の現在 UTC 時刻取得完了 (認証セッション世代番号, 現在時刻)
+    | TemplatesLoaded !Int !Int !(Either ApiClientError TemplateListResponse)
+      -- ^ @GET /api/templates@ の結果受信 (認証セッション世代番号, テンプレート取得世代番号, 結果)
+    | TemplateSaved !Int !Bool !(Either ApiClientError DocumentTemplate)
+      -- ^ @POST /api/templates@ または @PUT /api/templates/{id}@ の結果受信 (認証世代, 更新か, 結果)
+    | TemplateDeleted !Int !TemplateId !(Either ApiClientError ())
+      -- ^ @DELETE /api/templates/{id}@ の結果受信 (認証世代, 削除対象テンプレート ID, 結果)
+    | TemplateDocReadyToCreate !Int !CreateDocumentRequest
+      -- ^ 変数展開済みのテンプレート新規文書リクエスト準備完了 (認証世代, 作成リクエスト)
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -1059,6 +1080,7 @@ isAppCommandDisabled state appCmdId =
     in  case appCmdId of
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
             AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
+            AppCmdOpenTemplateModal     -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.templateModal.tplModalOpen)
             AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
             AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || (hasBlockingModalOpen state && not state.diffBeforeSave.diffModalOpen)
             AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.isBulkTrashMutating || isSyncingSelected
@@ -1189,6 +1211,8 @@ buildPaletteCommands msgs state =
                 ["quick", "switch", "open", "doc", "file", "クイック", "切替"] (Just ScQuickSwitcher)
             , mkApp AppCmdNewDocument PalCatDocument pUi.catDocument pUi.cmdNewDocument pUi.cmdNewDocumentDesc
                 ["new", "create", "doc", "新規", "作成"] Nothing
+            , mkApp AppCmdOpenTemplateModal PalCatDocument pUi.catDocument msgs.templateUi.cmdOpenTemplateModal msgs.templateUi.cmdOpenTemplateModalDesc
+                ["template", "new", "create", "snippet", "テンプレート", "雛形", "新規"] Nothing
             , mkApp AppCmdSaveDocument PalCatDocument pUi.catDocument pUi.cmdSaveDocument pUi.cmdSaveDocumentDesc
                 ["save", "保存"] (Just ScSave)
             , mkApp AppCmdOpenDiffBeforeSave PalCatDocument pUi.catDocument msgs.diffUi.cmdOpenDiffBeforeSave msgs.diffUi.cmdOpenDiffBeforeSaveDesc
@@ -1329,6 +1353,40 @@ buildPaletteCommands msgs state =
                 }
             ]
 
+        templateEntries :: [QuickCommandCandidate ClientAction]
+        templateEntries =
+            let isTemplateCreateDisabled :: Bool
+                isTemplateCreateDisabled =
+                    isNothing (currentUserProfile state)
+                        || state.isCreatingDocument
+                        || state.isImportingDocument
+                        || isJust state.duplicatingDocId
+                        || state.bulkOrganize.isMutating
+                        || state.isBulkTrashMutating
+            in  [ QuickCommandCandidate
+                    { key          = PalKeyTemplateCreate tpl.tplId
+                    , category     = PalCatDocument
+                    , categoryName = pUi.catDocument
+                    , label        = msgs.templateUi.cmdCreateFromTemplatePrefix <> toText tpl.tplName
+                    , description  =
+                        let ttlPat :: Text
+                            ttlPat = toText tpl.tplTitleTemplate
+                        in  if Txt.null ttlPat
+                                then msgs.templateUi.modalLead
+                                else ttlPat
+                    , keywords     =
+                        [ "template", "new", "create", "テンプレート", "雛形"
+                        , toText tpl.tplName
+                        , toText tpl.tplTitleTemplate
+                        ] <> maybe [] (\ fp -> [toText fp]) tpl.tplFolder
+                    , shortcutId   = Nothing
+                    , isDisabled   = isTemplateCreateDisabled
+                    , isRecent     = False
+                    , action       = TemplateAct (TplActRequestCreateDoc tpl.tplId)
+                    }
+                | tpl <- state.templates
+                ]
+
         macroSlotDisplayTitle :: MacroSlot -> Text
         macroSlotDisplayTitle slot
             | not (Txt.null (Txt.strip slot.name)) = slot.name
@@ -1366,7 +1424,7 @@ buildPaletteCommands msgs state =
         in  rankQuickCommandCandidates
                 effectiveCmdQuery
                 state.recentCmdKeys
-                (appEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
+                (appEntries <> templateEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
 
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool
@@ -1394,6 +1452,8 @@ requiresPendingBodyFlush action = case action of
     RequestOpenSearchResult{}            -> True
     RequestCreateDocument                -> True
     RequestCreateDocumentInFolder{}      -> True
+    TemplateAct TplActFillFromCurrentDoc -> True
+    TemplateAct TplActRequestCreateDoc{} -> True
     DuplicateDocument{}                  -> True
     RequestStatusFilter{}                -> True
     ReturnToList                         -> True
@@ -1565,6 +1625,11 @@ mayAffectPreview action = case action of
     ToggleImportParseFrontmatter          -> False
     FileDropped{}                         -> False
     DropImportConfirmed{}                 -> False
+    TemplateAct{}                         -> False
+    TemplatePreviewTimeLoaded{}           -> False
+    TemplatesLoaded{}                     -> False
+    TemplateSaved{}                       -> False
+    TemplateDeleted{}                     -> False
     ToggleMergeCleanRegion{}              -> False
     JumpToNextUnresolvedConflict          -> False
     ExpandPreviewBlocks{}                 -> False
@@ -1773,6 +1838,11 @@ mayAffectWritingStats action = case action of
     FlushSplitPreview{}                            -> False
     FlushWritingStats{}                            -> False
     BulkOrganizeAct{}                              -> False
+    TemplateAct{}                                  -> False
+    TemplatePreviewTimeLoaded{}                    -> False
+    TemplatesLoaded{}                              -> False
+    TemplateSaved{}                                -> False
+    TemplateDeleted{}                              -> False
     _                                              -> True
 
 -- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
@@ -1820,6 +1890,8 @@ shouldCloseOverflowMenus action = case action of
     RequestLogout          -> True
     RequestCreateDocument  -> True
     RequestCreateDocumentInFolder{} -> True
+    TemplateAct TplActOpenModal     -> True
+    TemplateAct TplActRequestCreateDoc{} -> True
     BulkOrganizeAct{}      -> True
     RequestOpenDocument{}  -> True
     RequestOpenSearchResult{} -> True
@@ -2092,5 +2164,11 @@ mayChangeSelectedDocument action = case action of
     ConfirmRebuildAppCache                    -> False
     AppCacheRebuildCompleted{}                -> False
     BulkOrganizeAct{}                         -> False
+    TemplateAct TplActRequestCreateDoc{}      -> True
+    TemplateAct{}                             -> False
+    TemplatePreviewTimeLoaded{}               -> False
+    TemplatesLoaded{}                         -> False
+    TemplateSaved{}                           -> False
+    TemplateDeleted{}                         -> False
     _                                         -> True
 

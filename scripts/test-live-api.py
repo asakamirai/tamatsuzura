@@ -1686,6 +1686,292 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M65 FTS5 search, extended filters, snippets & saved searches API (MT-81..MT-83)", test_m65_fts5_search_and_saved_searches)
 
+    # 4.9 M66 Batch operations, folder/tag management & document templates API (MT-84, MT-86)
+    def test_m66_batch_folders_tags_and_templates() -> str:
+        run_tag = f"m66{secrets.token_hex(4)}"
+        orig_folder = f"m66/{run_tag}/orig"
+        moved_folder = f"m66/{run_tag}/moved"
+        ren_prefix = f"m66/{run_tag}_ren"
+        trash_folder = f"m66/{run_tag}_trash"
+        tag_orig = f"m66-orig-{run_tag}"
+        tag_added = f"m66-add-{run_tag}"
+        tag_renamed = f"m66-ren-{run_tag}"
+        tag_slash = f"m66/{run_tag}/c++"
+        created_m66_docs: List[str] = []
+        created_m66_templates: List[str] = []
+
+        try:
+            # 1. Create 2 test documents
+            for idx in (1, 2):
+                resp = alice.request(
+                    "POST",
+                    "/api/documents",
+                    json_body={
+                        "title": f"M66 Batch Doc {idx} {run_tag}",
+                        "body": f"M66 batch body {idx}",
+                        "format": "markdown",
+                        "folder": orig_folder,
+                        "tags": [tag_orig],
+                    },
+                    include_csrf=True,
+                )
+                expect_status(resp, 201, f"create M66 doc {idx}")
+                created_m66_docs.append(resp.json()["id"])
+
+            d1_id, d2_id = created_m66_docs
+
+            # 2. POST /api/documents/batch CSRF + actions
+            no_csrf_batch = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id], "action": "set_pinned", "is_pinned": True},
+                include_csrf=False,
+            )
+            expect_status(no_csrf_batch, 403, "POST /api/documents/batch without CSRF")
+
+            mv = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "set_folder", "folder": moved_folder},
+                include_csrf=True,
+            )
+            expect_status(mv, 200, "batch set_folder")
+            expect(mv.json().get("affected_count") == 2, f"expected 2 moved, got {mv.json()}")
+
+            add_t = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "add_tags", "tags": [tag_added, tag_slash]},
+                include_csrf=True,
+            )
+            expect_status(add_t, 200, "batch add_tags")
+            expect(add_t.json().get("affected_count") == 2, f"expected 2 tags added, got {add_t.json()}")
+
+            rem_t = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "remove_tags", "tags": [tag_orig]},
+                include_csrf=True,
+            )
+            expect_status(rem_t, 200, "batch remove_tags")
+            expect(rem_t.json().get("affected_count") == 2, f"expected 2 tags removed, got {rem_t.json()}")
+
+            pin_b = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "set_pinned", "is_pinned": True},
+                include_csrf=True,
+            )
+            expect_status(pin_b, 200, "batch set_pinned true")
+            expect(pin_b.json().get("affected_count") == 2, f"expected 2 pinned, got {pin_b.json()}")
+
+            sd_b = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "soft_delete"},
+                include_csrf=True,
+            )
+            expect_status(sd_b, 200, "batch soft_delete")
+            expect(sd_b.json().get("affected_count") == 2, f"expected 2 soft deleted, got {sd_b.json()}")
+
+            rs_b = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "restore"},
+                include_csrf=True,
+            )
+            expect_status(rs_b, 200, "batch restore")
+            expect(rs_b.json().get("affected_count") == 2, f"expected 2 restored, got {rs_b.json()}")
+
+            # 3. Folder rename (descendant prefix rewrite) & folder delete (move_to_root / trash_documents)
+            f_ren = alice.request(
+                "POST",
+                "/api/folders/rename",
+                json_body={"from_folder": f"m66/{run_tag}", "to_folder": ren_prefix},
+                include_csrf=True,
+            )
+            expect_status(f_ren, 200, "POST /api/folders/rename")
+            expect(f_ren.json().get("affected_count") == 2, f"expected 2 folder-renamed, got {f_ren.json()}")
+            g_d1 = alice.request("GET", f"/api/documents/{d1_id}")
+            expect_status(g_d1, 200, "GET d1 after folder rename")
+            expect(
+                g_d1.json().get("folder") == f"{ren_prefix}/moved",
+                f"expected rewritten descendant folder, got {g_d1.json().get('folder')}",
+            )
+
+            f_del_root = alice.request(
+                "POST",
+                "/api/folders/delete",
+                json_body={"folder": f"{ren_prefix}/moved", "mode": "move_to_root"},
+                include_csrf=True,
+            )
+            expect_status(f_del_root, 200, "POST /api/folders/delete move_to_root")
+            expect(f_del_root.json().get("affected_count") == 2, f"expected 2 moved to root, got {f_del_root.json()}")
+            g_d1_root = alice.request("GET", f"/api/documents/{d1_id}")
+            expect_status(g_d1_root, 200, "GET d1 after move_to_root")
+            expect(g_d1_root.json().get("folder") is None, f"expected None folder, got {g_d1_root.json().get('folder')}")
+
+            mv2 = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d2_id], "action": "set_folder", "folder": trash_folder},
+                include_csrf=True,
+            )
+            expect_status(mv2, 200, "move d2 to trash_folder")
+            f_del_trash = alice.request(
+                "POST",
+                "/api/folders/delete",
+                json_body={"folder": trash_folder, "mode": "trash_documents"},
+                include_csrf=True,
+            )
+            expect_status(f_del_trash, 200, "POST /api/folders/delete trash_documents")
+            expect(f_del_trash.json().get("affected_count") == 1, f"expected 1 trashed by folder delete, got {f_del_trash.json()}")
+
+            # 4. Tag counts, tag rename & tag delete (path & slash-tag query fallback)
+            tags_resp = alice.request("GET", "/api/tags?status=active")
+            expect_status(tags_resp, 200, "GET /api/tags?status=active")
+            tag_counts_map = {e["tag"]: e["count"] for e in tags_resp.json().get("tag_counts", [])}
+            expect(tag_counts_map.get(tag_added, 0) >= 1, f"expected tag_counts for {tag_added}, got {tag_counts_map}")
+            expect(tag_counts_map.get(tag_slash, 0) >= 1, f"expected tag_counts for {tag_slash}, got {tag_counts_map}")
+
+            t_ren = alice.request(
+                "POST",
+                "/api/tags/rename",
+                json_body={"from_tag": tag_added, "to_tag": tag_renamed},
+                include_csrf=True,
+            )
+            expect_status(t_ren, 200, "POST /api/tags/rename")
+            expect(t_ren.json().get("affected_count", 0) >= 1, f"expected tag rename affected >= 1, got {t_ren.json()}")
+            g_d1_tag = alice.request("GET", f"/api/documents/{d1_id}")
+            expect_status(g_d1_tag, 200, "GET d1 after tag rename")
+            d1_tags = g_d1_tag.json().get("tags", [])
+            expect(tag_renamed in d1_tags and tag_added not in d1_tags, f"unexpected d1 tags after rename: {d1_tags}")
+
+            t_del_path = alice.request("DELETE", f"/api/tags/{urllib.parse.quote(tag_renamed, safe='')}", include_csrf=True)
+            expect_status(t_del_path, 200, "DELETE /api/tags/{tag}")
+            expect(t_del_path.json().get("affected_count", 0) >= 1, f"expected path tag delete affected >= 1, got {t_del_path.json()}")
+
+            t_del_query = alice.request(
+                "DELETE",
+                "/api/tags?" + urllib.parse.urlencode({"tag": tag_slash}),
+                include_csrf=True,
+            )
+            expect_status(t_del_query, 200, "DELETE /api/tags?tag=... (slash tag)")
+            expect(t_del_query.json().get("affected_count", 0) >= 1, f"expected slash tag delete affected >= 1, got {t_del_query.json()}")
+
+            # Batch permanent delete (soft delete d1 first since d2 is already trashed)
+            sd_d1 = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id], "action": "soft_delete"},
+                include_csrf=True,
+            )
+            expect_status(sd_d1, 200, "batch soft_delete d1 before permanent_delete")
+            pd_b = alice.request(
+                "POST",
+                "/api/documents/batch",
+                json_body={"document_ids": [d1_id, d2_id], "action": "permanent_delete"},
+                include_csrf=True,
+            )
+            expect_status(pd_b, 200, "batch permanent_delete")
+            expect(pd_b.json().get("affected_count") == 2, f"expected 2 permanently deleted, got {pd_b.json()}")
+            created_m66_docs.clear()
+            expect_status(alice.request("GET", f"/api/documents/{d1_id}"), 404, "GET d1 after batch permanent_delete")
+
+            # 5. Document templates CRUD, auth/CSRF, 413 >64KiB & owner isolation
+            anon_tpl = ctx.new_client().request("GET", "/api/templates")
+            expect_status(anon_tpl, 401, "unauthenticated GET /api/templates")
+
+            no_csrf_tpl = alice.request(
+                "POST",
+                "/api/templates",
+                json_body={"name": "NoCSRF", "title_template": "", "body_template": "", "format": "markdown", "tags": []},
+                include_csrf=False,
+            )
+            expect_status(no_csrf_tpl, 403, "POST /api/templates without CSRF")
+
+            tpl_create = alice.request(
+                "POST",
+                "/api/templates",
+                json_body={
+                    "name": f"M66日報 {run_tag}",
+                    "title_template": "日報 {{date}} {{title}}",
+                    "body_template": "# {{title}}\n作成日時: {{datetime}}\n",
+                    "format": "markdown",
+                    "folder": f"m66/{run_tag}/tpl",
+                    "tags": [f"tpl-{run_tag}"],
+                },
+                include_csrf=True,
+            )
+            expect_status(tpl_create, 201, "POST /api/templates")
+            tpl_obj = tpl_create.json()
+            tpl_id = tpl_obj["id"]
+            created_m66_templates.append(tpl_id)
+            expect(tpl_obj.get("name") == f"M66日報 {run_tag}", f"unexpected template name: {tpl_obj}")
+
+            tpl_list = alice.request("GET", "/api/templates")
+            expect_status(tpl_list, 200, "GET /api/templates")
+            listed_ids = [t["id"] for t in tpl_list.json().get("templates", [])]
+            expect(tpl_id in listed_ids, f"created template {tpl_id} missing in GET /api/templates")
+
+            tpl_upd = alice.request(
+                "PUT",
+                f"/api/templates/{tpl_id}",
+                json_body={
+                    "name": f"M66日報改 {run_tag}",
+                    "title_template": "改訂 {{date}} {{title}}",
+                    "body_template": "更新済み {{datetime}}",
+                    "format": "plain_text",
+                    "folder": None,
+                    "tags": [],
+                },
+                include_csrf=True,
+            )
+            expect_status(tpl_upd, 200, "PUT /api/templates/{id}")
+            expect(tpl_upd.json().get("format") == "plain_text", f"expected plain_text after update, got {tpl_upd.json()}")
+
+            tpl_oversize = alice.request(
+                "POST",
+                "/api/templates",
+                json_body={
+                    "name": "OversizeTpl",
+                    "title_template": "",
+                    "body_template": "a" * (65 * 1024),
+                    "format": "markdown",
+                    "tags": [],
+                },
+                include_csrf=True,
+            )
+            expect_status(tpl_oversize, 413, "POST /api/templates >64KiB body_template must return 413")
+
+            if not using_existing_account:
+                bob_upd = bob.request(
+                    "PUT",
+                    f"/api/templates/{tpl_id}",
+                    json_body={"name": "Hijack", "title_template": "", "body_template": "", "format": "markdown", "tags": []},
+                    include_csrf=True,
+                )
+                expect_status(bob_upd, 404, "Bob PUT Alice template must return 404")
+                bob_del = bob.request("DELETE", f"/api/templates/{tpl_id}", include_csrf=True)
+                expect_status(bob_del, 404, "Bob DELETE Alice template must return 404")
+
+            tpl_del = alice.request("DELETE", f"/api/templates/{tpl_id}", include_csrf=True)
+            expect_status(tpl_del, 204, "DELETE /api/templates/{id}")
+            created_m66_templates.remove(tpl_id)
+            expect_status(alice.request("DELETE", f"/api/templates/{tpl_id}", include_csrf=True), 404, "repeat DELETE template 404")
+
+            return "batch(7 actions), folder rename/delete, tag counts/rename/slash-delete, templates CRUD/413/isolation ok"
+        finally:
+            for tid in list(created_m66_templates):
+                try:
+                    alice.request("DELETE", f"/api/templates/{tid}", include_csrf=True)
+                except Exception:
+                    pass
+            for did in list(created_m66_docs):
+                cleanup_doc_best_effort(alice, did)
+
+    run_step(ctx, "M66 batch operations, folder/tag management & document templates API (MT-84, MT-86)", test_m66_batch_folders_tags_and_templates)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
