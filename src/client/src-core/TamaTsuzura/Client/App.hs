@@ -719,6 +719,8 @@ updateClientCore env action = case action of
         UpdateDisplay.handleSetRememberDocViewMode env a1
     SetMarkdownGfmBreaks a1 ->
         UpdateDisplay.handleSetMarkdownGfmBreaks env a1
+    SetVerticalParagraphIndent a1 ->
+        UpdateDisplay.handleSetVerticalParagraphIndent env a1
     ToggleZenMode ->
         UpdateDisplay.handleToggleZenMode
     ExitZenMode ->
@@ -749,6 +751,14 @@ updateClientCore env action = case action of
         UpdateDisplay.handleToggleListFormat env a1
     ToggleBlockquote ->
         UpdateDisplay.handleToggleBlockquote env
+    ToggleTaskDone ->
+        UpdateDisplay.handleToggleTaskDone env
+    InsertMarkdownTable ->
+        UpdateDisplay.handleInsertMarkdownTable env
+    ApplyTableEdit a1 ->
+        UpdateDisplay.handleApplyTableEdit env a1
+    RenumberOrderedList ->
+        UpdateDisplay.handleRenumberOrderedList env
     InsertLinkSnippet ->
         UpdateDisplay.handleInsertLinkSnippet env
     ToggleShortcutsModal ->

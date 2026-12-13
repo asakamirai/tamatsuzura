@@ -104,7 +104,7 @@ data ShortcutCategory
       -- ^ キーボードマクロ録画・再生・管理
     deriving (Eq, Ord, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカット (37 操作) の型安全な識別子。
+-- | サポート対象となる全標準ショートカット (38 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
@@ -150,6 +150,8 @@ data ShortcutId
       -- ^ 箇条書きリスト
     | ScChecklist
       -- ^ チェックリスト
+    | ScToggleTaskDone
+      -- ^ タスクリスト完了状態の切替 (@[ ]@ ↔ @[x]@)
     | ScBlockquote
       -- ^ 引用
     | ScIndentMore
@@ -208,6 +210,7 @@ shortcutIdToKey scId = case scId of
     ScOrderedList       -> "ordered_list"
     ScBulletList        -> "bullet_list"
     ScChecklist         -> "checklist"
+    ScToggleTaskDone    -> "toggle_task_done"
     ScBlockquote        -> "blockquote"
     ScIndentMore        -> "indent_more"
     ScIndentLess        -> "indent_less"
@@ -275,11 +278,11 @@ data KeyChord = KeyChord
       -- ^ 主キー識別子
     } deriving (Eq, Ord)
 
--- | カスタマイズ対象（標準 37 操作 + 拡張コマンド）。
+-- | カスタマイズ対象（標準 38 操作 + 拡張コマンド）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
 data ShortcutTarget
     = TargetBuiltin !ShortcutId
-      -- ^ 標準ショートカット 37 操作
+      -- ^ 標準ショートカット 38 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
     deriving (Eq, Ord)
@@ -496,6 +499,7 @@ defaultKeyChords platform scId = case scId of
     ScOrderedList       -> [mkModShift (KeyDigit 7)]
     ScBulletList        -> [mkModShift (KeyDigit 8)]
     ScChecklist         -> [mkModShift (KeyDigit 9)]
+    ScToggleTaskDone    -> [mkModAlt (KeyDigit 9)]
     ScBlockquote        -> [mkModShift (KeySymbol SymPeriod)]
     ScIndentMore        -> [mkMod (KeySymbol SymBracketRight)]
     ScIndentLess        -> [mkMod (KeySymbol SymBracketLeft)]
@@ -863,6 +867,7 @@ shortcutLabel msgs scId = case scId of
     ScOrderedList       -> msgs.shortcutLabelOrderedList
     ScBulletList        -> msgs.shortcutLabelBulletList
     ScChecklist         -> msgs.shortcutLabelChecklist
+    ScToggleTaskDone    -> msgs.shortcutLabelToggleTaskDone
     ScBlockquote        -> msgs.shortcutLabelBlockquote
     ScIndentMore        -> msgs.shortcutLabelIndentMore
     ScIndentLess        -> msgs.shortcutLabelIndentLess
@@ -990,8 +995,9 @@ shortcutCatalogWithCustom msgs platform customMap =
         , mkEntry ShortcutCatBlock ScHeading6    msgs.shortcutLabelHeading6    Nothing
         , mkEntry ShortcutCatBlock ScOrderedList msgs.shortcutLabelOrderedList Nothing
         , mkEntry ShortcutCatBlock ScBulletList  msgs.shortcutLabelBulletList  Nothing
-        , mkEntry ShortcutCatBlock ScChecklist   msgs.shortcutLabelChecklist   Nothing
-        , mkEntry ShortcutCatBlock ScBlockquote  msgs.shortcutLabelBlockquote  Nothing
+        , mkEntry ShortcutCatBlock ScChecklist      msgs.shortcutLabelChecklist      Nothing
+        , mkEntry ShortcutCatBlock ScToggleTaskDone msgs.shortcutLabelToggleTaskDone Nothing
+        , mkEntry ShortcutCatBlock ScBlockquote     msgs.shortcutLabelBlockquote     Nothing
         , mkEntry ShortcutCatBlock ScIndentMore  msgs.shortcutLabelIndentMore  (Just msgs.shortcutNoteIndentFallback)
         , mkEntry ShortcutCatBlock ScIndentLess  msgs.shortcutLabelIndentLess  (Just msgs.shortcutNoteIndentFallback)
         ]

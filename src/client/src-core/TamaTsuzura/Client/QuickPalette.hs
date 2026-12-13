@@ -197,6 +197,20 @@ data AppCommandId
       -- ^ 見出し・コードブロックをすべて折りたたむ
     | AppCmdUnfoldAll
       -- ^ 折りたたみをすべて展開する
+    | AppCmdToggleTaskDone
+      -- ^ 選択中のタスクリスト完了状態 (@[ ]@ ↔ @[x]@) を切り替え (M67 Phase 2)
+    | AppCmdInsertTable
+      -- ^ Markdown テーブル雛形を挿入 (M67 Phase 2)
+    | AppCmdTableAddRow
+      -- ^ テーブルの下に行を追加 (M67 Phase 2)
+    | AppCmdTableDeleteRow
+      -- ^ テーブルの現在行を削除 (M67 Phase 2)
+    | AppCmdTableAddColumn
+      -- ^ テーブルの右に列を追加 (M67 Phase 2)
+    | AppCmdTableDeleteColumn
+      -- ^ テーブルの現在列を削除 (M67 Phase 2)
+    | AppCmdRenumberOrderedList
+      -- ^ 番号付きリストを連番に振り直す (M67 Phase 2)
     | AppCmdModeEdit
       -- ^ 表示モード: 編集
     | AppCmdModeSplit

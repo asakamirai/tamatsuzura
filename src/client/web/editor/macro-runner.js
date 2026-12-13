@@ -11,6 +11,7 @@ import {
   computeToggleBlockquote,
   computeToggleInlineFormat,
   computeToggleListFormat,
+  computeToggleTaskCompletion,
 } from "../markdown-edit.js";
 import {
   MAX_MACRO_DOC_BYTES,
@@ -373,6 +374,16 @@ export const macroRunnerMethods = {
       const sliceTo = workState.doc.lineAt(to).to;
       const slice = workState.sliceDoc(sliceFrom, sliceTo);
       res = computeToggleBlockquote(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        sliceFrom
+      );
+    } else if (action.kind === "toggleTaskDone") {
+      const sliceFrom = workState.doc.lineAt(from).from;
+      const sliceTo = workState.doc.lineAt(to).to;
+      const slice = workState.sliceDoc(sliceFrom, sliceTo);
+      res = computeToggleTaskCompletion(
         slice,
         sel.anchor - sliceFrom,
         sel.head - sliceFrom,

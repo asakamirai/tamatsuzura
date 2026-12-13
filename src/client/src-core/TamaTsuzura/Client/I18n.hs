@@ -744,6 +744,8 @@ data UiMessages = UiMessages
       -- ^ 引用 入力補助ボタン
     , mdHelperLink               :: !Text
       -- ^ リンク 入力補助ボタン
+    , mdHelperTable              :: !Text
+      -- ^ テーブル 入力補助ボタン
     , mdHelperRuby               :: !Text
       -- ^ ルビ 入力補助ボタン
     , mdHelperBouten             :: !Text
@@ -1184,6 +1186,8 @@ data UiMessages = UiMessages
       -- ^ ショートカット名: 箇条書きリスト
     , shortcutLabelChecklist         :: !Text
       -- ^ ショートカット名: チェックリスト
+    , shortcutLabelToggleTaskDone    :: !Text
+      -- ^ ショートカット名: タスク完了状態の切替 ([ ] <-> [x])
     , shortcutLabelBlockquote        :: !Text
       -- ^ ショートカット名: 引用
     , shortcutLabelIndentMore        :: !Text
@@ -1711,6 +1715,14 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ Markdown 単一改行設定: 標準（ソフトブレイク＋CJK スペース抑止）ラベル
     , displayMarkdownGfmBreaksOn     :: !Text
       -- ^ Markdown 単一改行設定: 改行を反映（GFM breaks）ラベル
+    , displayVerticalIndentLabel     :: !Text
+      -- ^ 表示設定バーの縦書き段落字下げオプションラベル
+    , displayVerticalIndentHint      :: !Text
+      -- ^ 縦書き段落字下げオプションのツールチップ補足説明
+    , displayVerticalIndentOff       :: !Text
+      -- ^ 縦書き段落字下げ: 無効ラベル
+    , displayVerticalIndentOn        :: !Text
+      -- ^ 縦書き段落字下げ: 1字下げ有効ラベル
     , previewTaskMarkDoneAria        :: !Text
       -- ^ プレビュー上の未完了タスクリストチェックボックスの aria-label
     , previewTaskMarkUndoneAria      :: !Text
@@ -1874,6 +1886,34 @@ data PaletteUiMessages = PaletteUiMessages
       -- ^ コマンド: 折りたたみをすべて展開する
     , cmdUnfoldAllDesc                :: !Text
       -- ^ 説明: すべて展開
+    , cmdToggleTaskDone               :: !Text
+      -- ^ コマンド: タスク完了状態を切り替え ([ ] <-> [x])
+    , cmdToggleTaskDoneDesc           :: !Text
+      -- ^ 説明: タスク完了状態の切替
+    , cmdInsertTable                  :: !Text
+      -- ^ コマンド: Markdown テーブルを挿入
+    , cmdInsertTableDesc              :: !Text
+      -- ^ 説明: Markdown テーブル挿入
+    , cmdTableAddRow                  :: !Text
+      -- ^ コマンド: テーブルの下に行を追加
+    , cmdTableAddRowDesc              :: !Text
+      -- ^ 説明: テーブル下に行追加
+    , cmdTableDeleteRow               :: !Text
+      -- ^ コマンド: テーブルの現在行を削除
+    , cmdTableDeleteRowDesc           :: !Text
+      -- ^ 説明: テーブル現在行削除
+    , cmdTableAddColumn               :: !Text
+      -- ^ コマンド: テーブルの右に列を追加
+    , cmdTableAddColumnDesc           :: !Text
+      -- ^ 説明: テーブル右に列追加
+    , cmdTableDeleteColumn            :: !Text
+      -- ^ コマンド: テーブルの現在列を削除
+    , cmdTableDeleteColumnDesc        :: !Text
+      -- ^ 説明: テーブル現在列削除
+    , cmdRenumberOrderedList          :: !Text
+      -- ^ コマンド: 番号付きリストを連番に振り直す
+    , cmdRenumberOrderedListDesc      :: !Text
+      -- ^ 説明: 番号付きリスト連番振り直し
     , cmdModeEdit                     :: !Text
       -- ^ コマンド: 表示モードを編集へ切替
     , cmdModeEditDesc                 :: !Text
@@ -3015,6 +3055,7 @@ jaMessages = UiMessages
     , mdHelperCode               = "`code`"
     , mdHelperQuote              = "> 引用"
     , mdHelperLink               = "リンク"
+    , mdHelperTable              = "表"
     , mdHelperRuby               = "ルビ"
     , mdHelperBouten             = "傍点"
     , mdHelperIndent             = "⇥ 字下げ"
@@ -3235,6 +3276,7 @@ jaMessages = UiMessages
     , shortcutLabelOrderedList       = "番号付きリスト"
     , shortcutLabelBulletList        = "箇条書きリスト"
     , shortcutLabelChecklist         = "チェックリスト"
+    , shortcutLabelToggleTaskDone    = "タスク完了切替"
     , shortcutLabelBlockquote        = "引用"
     , shortcutLabelIndentMore        = "字下げ (インデント増)"
     , shortcutLabelIndentLess        = "字上げ (インデント減)"
@@ -3484,6 +3526,10 @@ jaMessages = UiMessages
         , displayMarkdownGfmBreaksHint   = "Markdown 段落内の単一改行をそのまま改行として描画するか設定します（標準時は日本語文字間の不要スペースを抑止）"
         , displayMarkdownGfmBreaksOff    = "標準"
         , displayMarkdownGfmBreaksOn     = "改行を反映"
+        , displayVerticalIndentLabel     = "縦書き字下げ"
+        , displayVerticalIndentHint      = "縦書きプレビュー時に各段落の先頭を 1 字下げ表示します（「『（ 等や全角空白始まりの段落は自動除外）"
+        , displayVerticalIndentOff       = "オフ"
+        , displayVerticalIndentOn        = "1字下げ"
         , previewTaskMarkDoneAria        = "タスクを完了にする"
         , previewTaskMarkUndoneAria      = "タスクを未完了に戻す"
         , actionVerticalPreview          = "縦書き"
@@ -3565,6 +3611,20 @@ jaMessages = UiMessages
         , cmdFoldAllDesc                  = "Markdown 見出しセクションとコードブロックを一括折りたたみする"
         , cmdUnfoldAll                    = "折りたたみをすべて展開する"
         , cmdUnfoldAllDesc                = "エディタ内の折りたたみをすべて展開する"
+        , cmdToggleTaskDone               = "タスク完了状態を切り替え ([ ] ↔ [x])"
+        , cmdToggleTaskDoneDesc           = "選択中のタスクリスト項目の完了状態を切り替える"
+        , cmdInsertTable                  = "Markdown テーブルを挿入"
+        , cmdInsertTableDesc              = "3 列 × 2 行の GFM テーブル雛形をカーソル位置へ挿入する"
+        , cmdTableAddRow                  = "テーブル: 下に行を追加"
+        , cmdTableAddRowDesc              = "現在カーソルがある Markdown テーブル行の下へ空行を追加する"
+        , cmdTableDeleteRow               = "テーブル: 現在の行を削除"
+        , cmdTableDeleteRowDesc           = "現在カーソルがある Markdown テーブルのデータ行を削除する"
+        , cmdTableAddColumn               = "テーブル: 右に列を追加"
+        , cmdTableAddColumnDesc           = "現在カーソルがある Markdown テーブル列の右へ新しい列を追加する"
+        , cmdTableDeleteColumn            = "テーブル: 現在の列を削除"
+        , cmdTableDeleteColumnDesc        = "現在カーソルがある Markdown テーブル列を削除する"
+        , cmdRenumberOrderedList          = "番号付きリストを連番に振り直す"
+        , cmdRenumberOrderedListDesc      = "カーソル位置の番号付きリストを 1 から順に自動で振り直す"
         , cmdModeEdit                     = "表示モード: 編集"
         , cmdModeEditDesc                 = "エディタ単独の編集表示へ切り替える"
         , cmdModeSplit                    = "表示モード: 分割"

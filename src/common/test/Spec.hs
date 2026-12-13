@@ -323,7 +323,7 @@ import           TamaTsuzura.Common.Validation
     , validationErrorField
     )
 import           Test.Hspec                    (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
-import           Test.QuickCheck               (Gen, arbitrary, chooseInt, elements, forAll, listOf, listOf1, property, vectorOf)
+import           Test.QuickCheck               (Gen, arbitrary, chooseInt, counterexample, elements, forAll, listOf, listOf1, property, vectorOf, withMaxSuccess)
 
 main :: IO ()
 main = hspec spec
@@ -2436,6 +2436,87 @@ spec = do
             normalizeRubyText halfPipeOpts flushedBraceReset
                 `shouldBe` ("{" <> Txt.replicate 210 "a" <> "}" <> Txt.replicate 80 "b" <> "|漢《かん》")
 
+        it "handles bouten idempotency edge cases (nested {a|b}, adjacent backticks, fence creation, and boundary tokens)" $ do
+            let allOpts :: [RubyConvertOptions]
+                allOpts =
+                    [ RubyConvertOptions st bm convBs
+                    | st     <- [minBound .. maxBound]
+                    , bm     <- [minBound .. maxBound]
+                    , convBs <- [False, True]
+                    ]
+                assertIdempotent :: Text -> IO ()
+                assertIdempotent sampleTxt =
+                    mapM_
+                        (\ opts ->
+                            let once = normalizeRubyText opts sampleTxt
+                            in  normalizeRubyText opts once `shouldBe` once
+                        )
+                        allOpts
+
+            -- 1. Nested brace ruby inside bouten under BoutenStrip / BoutenToAozoraNote
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenStrip }) "《《{a|b}》》"
+                `shouldBe` "｜a《b》"
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenToAozoraNote }) "《《{a|b}》》"
+                `shouldBe` "｜a《b》［＃「｜a《b》」に傍点］"
+            normalizeRubyText (RubyConvertOptions RubyMarkdownBrace BoutenStrip False) "《《{a|b}》》"
+                `shouldBe` "{a|b}"
+
+            -- 2. Backtick inside bouten adjacent to inline code span must preserve code span & stay idempotent
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenStrip }) "《《`》》`｜漢《かん》`"
+                `shouldBe` "《《`》》`｜漢《かん》`"
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenToRubyDots }) "《《`》》`｜漢《かん》`"
+                `shouldBe` "《《`》》`｜漢《かん》`"
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenToAozoraNote }) "《《`{a|b}》》"
+                `shouldBe` "《《`{a|b}》》"
+
+            -- 3. Bouten expansion must never synthesize a new fenced code block delimiter
+            let tildeFenceHazard :: Text
+                tildeFenceHazard = "《《~~~》》\n~~~\n｜漢《かん》"
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenStrip }) tildeFenceHazard
+                `shouldBe` tildeFenceHazard
+
+            -- 4. Range-limited normalization tracks converged UTF-16 selection accurately
+            let rangeSrc :: Text
+                rangeSrc = "前《《{a|b}》》後{c|d}"
+                (rangeOut, mNextRange) =
+                    normalizeRubyTextInUtf16Range
+                        (defaultRubyConvertOptions { boutenMode = BoutenStrip })
+                        (Just (1, 10))
+                        rangeSrc
+            rangeOut `shouldBe` "前｜a《b》後{c|d}"
+            mNextRange `shouldBe` Just (1, 6)
+
+            -- 5. Strict idempotency across all 32 option combinations for all adversarial edge cases
+            mapM_ assertIdempotent
+                [ "《《{a|b}》》"
+                , "《《{漢|かん}》》"
+                , "《《漢《かん》》》"
+                , "《《《《強調》》》》"
+                , "《《`》》`｜漢《かん》`"
+                , "《《`》》a`｜漢《かん》`"
+                , "《《```》》\n```\n｜漢《かん》"
+                , tildeFenceHazard
+                , "《《|》》a《b》"
+                , "《《｜a》》《b》"
+                , "《《漢》》《かん》"
+                , "《《{a》》|b}"
+                , "{a《《|b}》》"
+                , "{a《《|》》b}"
+                , "《《\\》》《"
+                , "《《\\》》｜漢《かん》"
+                , "《《\\》》《《強調》》"
+                , "\\《《《漢|a《b》"
+                , "{｜漢《かん》|｜漢《かん》|}漢《かん》"
+                , "|《《a》》《b》"
+                , "漢《漢《かん》`》|a《b》`"
+                , "|a`b`{漢|かん}"
+                , "{a|漢《かん》|b}"
+                , "{x{漢|かん}|y}"
+                , "{a|x{漢|かん}y}"
+                , "{a`b|`c|漢《かん》}"
+                , "{|漢《かん》|x}"
+                ]
+
         it "satisfies strict idempotency for normalizeRubyText across all RubyStyle, BoutenConvertMode, and backslash-escape combinations (QuickCheck)" $
             forAll (listOf (elements ("漢字々あa 1｜|《》{}\\_`*\n" :: [Char]))) $ \ rawChars ->
                 let txt :: Text
@@ -2448,6 +2529,40 @@ spec = do
                         , convBs <- [False, True]
                         ]
                 in  all (\ opts -> let once = normalizeRubyText opts txt in normalizeRubyText opts once == once) allOpts
+
+        it "satisfies strict idempotency on adversarial structured bouten/ruby/code-span/fence fragments (QuickCheck)" $
+            withMaxSuccess 1000 $
+                forAll
+                    (listOf (elements
+                        [ "《《", "》》", "{a|b}", "{漢|かん}", "｜漢《かん》", "|a《b》", "漢《かん》"
+                        , "`", "``", "```", "~~~", "\\", "｜", "|", "{", "}", "《", "》", "漢", "a", " ", "\n"
+                        ]))
+                    $ \ frags ->
+                        let txt :: Text
+                            txt = Txt.concat frags
+                            allOpts :: [RubyConvertOptions]
+                            allOpts =
+                                [ RubyConvertOptions st bm convBs
+                                | st     <- [minBound .. maxBound]
+                                , bm     <- [minBound .. maxBound]
+                                , convBs <- [False, True]
+                                ]
+                            findFailure :: Maybe (RubyConvertOptions, Text, Text)
+                            findFailure = foldr step Nothing allOpts
+                              where
+                                step :: RubyConvertOptions -> Maybe (RubyConvertOptions, Text, Text) -> Maybe (RubyConvertOptions, Text, Text)
+                                step opts acc =
+                                    let once :: Text
+                                        once = normalizeRubyText opts txt
+                                        twice :: Text
+                                        twice = normalizeRubyText opts once
+                                    in  if twice == once then acc else Just (opts, once, twice)
+                        in  case findFailure of
+                                Nothing -> property True
+                                Just (opts, once, twice) ->
+                                    counterexample
+                                        ("opts=" <> show opts <> "\ntxt=" <> show txt <> "\nonce=" <> show once <> "\ntwice=" <> show twice)
+                                        False
 
     describe "TamaTsuzura.Common.InlineDiff (M53 char/word inline diff & Side-by-Side)" $ do
         it "tokenizes Japanese per character, ASCII words as units, and snake_case/ruby delimiters cleanly" $ do

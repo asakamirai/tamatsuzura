@@ -116,6 +116,8 @@ data MacroMarkdownAction
       -- ^ リスト種別 (@"bullet"@ / @"ordered"@ / @"checklist"@)
     | MacroToggleBlockquote
       -- ^ 引用トグル
+    | MacroToggleTaskDone
+      -- ^ タスクリスト完了状態 (@[ ]@ ↔ @[x]@) トグル
     | MacroInsertLink
       -- ^ スマートリンク挿入
     | MacroInsertRuby !Text !Text !Text
@@ -141,6 +143,9 @@ instance ToJSON MacroMarkdownAction where
         ]
     toJSON MacroToggleBlockquote = Aeson.object
         [ "kind" Aeson..= ("toggleBlockquote" :: Text)
+        ]
+    toJSON MacroToggleTaskDone = Aeson.object
+        [ "kind" Aeson..= ("toggleTaskDone" :: Text)
         ]
     toJSON MacroInsertLink = Aeson.object
         [ "kind" Aeson..= ("insertLink" :: Text)
@@ -184,6 +189,8 @@ instance FromJSON MacroMarkdownAction where
                     else fail "Unsupported list format"
             "toggleBlockquote" ->
                 pure MacroToggleBlockquote
+            "toggleTaskDone" ->
+                pure MacroToggleTaskDone
             "insertLink" ->
                 pure MacroInsertLink
             "insertRuby" -> do
@@ -658,6 +665,7 @@ summarizeMacroStep step = case step of
         MacroHeading lvl           -> "md:heading-" <> Txt.pack (show lvl)
         MacroListFormat fmt        -> "md:list-" <> fmt
         MacroToggleBlockquote      -> "md:blockquote"
+        MacroToggleTaskDone        -> "md:toggle-task-done"
         MacroInsertLink            -> "md:link"
         MacroInsertRuby{}          -> "md:ruby"
         MacroInsertSnippet{}       -> "md:snippet"

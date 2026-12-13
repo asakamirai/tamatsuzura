@@ -36,6 +36,7 @@ const MAC_OPTION_KEY_FALLBACK = {
   "\u02db": "X", // ˛ (Option+Shift+X)
   "\u00b5": "M", // µ (Option+M)
   "\u00c2": "M", // Â (Option+Shift+M)
+  "\u00aa": "9", // ª (Option+9)
 };
 
 export function isAltGraphPressed(event) {
@@ -242,6 +243,7 @@ export function buildDefaultShortcutBindings(isMacPlatform) {
     { chord: "Mod+Shift+7", target: "builtin:ordered_list", markdownOnly: false },
     { chord: "Mod+Shift+8", target: "builtin:bullet_list", markdownOnly: false },
     { chord: "Mod+Shift+9", target: "builtin:checklist", markdownOnly: false },
+    { chord: "Mod+Alt+9", target: "builtin:toggle_task_done", markdownOnly: false },
     { chord: "Mod+Shift+.", target: "builtin:blockquote", markdownOnly: false },
     { chord: "Mod+]", target: "builtin:indent_more", markdownOnly: false },
     { chord: "Mod+[", target: "builtin:indent_less", markdownOnly: false },

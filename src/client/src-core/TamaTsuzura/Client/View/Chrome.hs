@@ -389,6 +389,14 @@ viewDisplaySettingsBar msgs state =
                             , gfmBreaksBtn True  toolsUi.displayMarkdownGfmBreaksOn
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-vertical-indent-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayVerticalIndentLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayVerticalIndentHint) ]
+                            [ text (ms toolsUi.displayVerticalIndentLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
+                            , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
+                            ]
+                        ]
                     ]
                         <> ( if isJust (currentUserProfile state)
                                 then
@@ -646,6 +654,21 @@ viewDisplaySettingsBar msgs state =
                 , HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetMarkdownGfmBreaks enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    verticalIndentBtn :: Bool -> Text -> View () () ClientState ClientAction
+    verticalIndentBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.verticalParagraphIndent == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.title_ (ms toolsUi.displayVerticalIndentHint)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetVerticalParagraphIndent enabled)
                 ]
                 [ text (ms labelTxt) ]
 

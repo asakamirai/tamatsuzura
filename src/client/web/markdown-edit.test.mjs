@@ -9,6 +9,7 @@ import {
   computeToggleBlockquote,
   computeToggleInlineFormat,
   computeToggleListFormat,
+  computeToggleTaskCompletion,
   mapRangesAfterLinePrefixChanges,
 } from "./markdown-edit.js";
 
@@ -553,5 +554,35 @@ describe("M63 Phase 1: multi-cursor line block edits and range mapping", () => {
       { anchor: 9, head: 11 },
       { anchor: 6, head: 2 },
     ]);
+  });
+
+  it("toggles task completion ([ ] <-> [x]) independently of checklist creation and across multi-cursor lines", () => {
+    const unchecked = "- [ ] タスク1";
+    const checked = applyEditResult(unchecked, computeToggleTaskCompletion(unchecked, 6, 6));
+    assert.equal(checked.text, "- [x] タスク1");
+    const back = applyEditResult(checked.text, computeToggleTaskCompletion(checked.text, 6, 6));
+    assert.equal(back.text, "- [ ] タスク1");
+
+    // Uppercase [X] unchecks cleanly; plain lines return null
+    const upper = "  > - [X] 完了済み";
+    assert.equal(applyEditResult(upper, computeToggleTaskCompletion(upper, 0, upper.length)).text, "  > - [ ] 完了済み");
+    assert.equal(computeToggleTaskCompletion("通常の段落", 0, 3), null);
+
+    // Mixed selection checks remaining unchecked items without touching non-task lines
+    const mixed = "- [x] 済\n通常行\n- [ ] 未";
+    const mixedChecked = applyEditResult(mixed, computeToggleTaskCompletion(mixed, 0, mixed.length));
+    assert.equal(mixedChecked.text, "- [x] 済\n通常行\n- [x] 未");
+    const mixedUnchecked = applyEditResult(mixedChecked.text, computeToggleTaskCompletion(mixedChecked.text, 0, mixedChecked.text.length));
+    assert.equal(mixedUnchecked.text, "- [ ] 済\n通常行\n- [ ] 未");
+
+    // Multi-cursor line-list helper supports toggleTaskDone
+    const multiChanges = computeLineBlockEditForLineList(
+      [
+        { lineNumber: 1, from: 0, text: "- [ ] A" },
+        { lineNumber: 3, from: 9, text: "- [x] B" },
+      ],
+      { kind: "toggleTaskDone" },
+    );
+    assert.equal(applyEditResult("- [ ] A\n\n- [x] B", { changes: multiChanges, selection: null }).text, "- [x] A\n\n- [x] B");
   });
 });

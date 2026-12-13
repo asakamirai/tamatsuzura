@@ -105,6 +105,42 @@
   margin-left: 1px;
 }
 
+/* M67 Phase 2: CodeMirror ruby & bouten syntax highlighting and inline warnings */
+.tt-cm-ruby-delim,
+.tt-cm-bouten-delim {
+  color: var(--tt-syn-meta);
+}
+
+.tt-cm-ruby-base {
+  color: var(--tt-syn-link);
+  border-bottom: 1px dotted var(--tt-syn-link);
+}
+
+.tt-cm-ruby-reading {
+  color: var(--tt-syn-keyword);
+}
+
+.tt-cm-bouten-body {
+  color: var(--tt-syn-literal);
+  text-decoration: underline dotted var(--tt-syn-literal);
+  text-underline-offset: 2px;
+}
+
+.tt-cm-ruby-long-base {
+  background-color: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border-bottom: 1.5px dashed var(--tt-warn-text);
+  border-radius: 2px;
+}
+
+.tt-cm-ruby-warn {
+  background-color: var(--tt-err-bg);
+  color: var(--tt-err-text);
+  text-decoration: underline wavy var(--tt-err-text);
+  text-underline-offset: 2px;
+  border-radius: 2px;
+}
+
 /* ============================================================================
  * M47 Phase 2: Live Outline Panel (Desktop Side Rail & Mobile Top Strip)
  * ============================================================================ */
@@ -716,6 +752,8 @@
   min-inline-size: 100%;
   word-break: normal;
   overflow-wrap: break-word;
+  line-break: strict;
+  text-align: justify;
   font-feature-settings: "vhal" 1, "pkna" 0;
 }
 
@@ -739,6 +777,7 @@
   border-left: 1px solid var(--tt-border);
   padding-left: 0.35rem;
   margin: 0 1.2em 0 0.55em;
+  text-align: start;
 }
 
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical h3,
@@ -746,10 +785,16 @@
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical h5,
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical h6 {
   margin: 0 1em 0 0.45em;
+  text-align: start;
 }
 
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical p {
   margin: 0 0.55em;
+  text-align: justify;
+}
+
+:root[data-preview-writing="vertical"][data-vertical-indent="true"] .tt-md-preview-vertical > p:not(.tt-md-p-noindent) {
+  text-indent: 1em;
 }
 
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-inline-code {

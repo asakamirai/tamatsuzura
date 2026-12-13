@@ -15,7 +15,7 @@ import {
   placeholder,
   rectangularSelection,
 } from "@codemirror/view";
-import { history, indentWithTab, redoDepth, undoDepth } from "@codemirror/commands";
+import { history, indentWithTab, isolateHistory, redoDepth, undoDepth } from "@codemirror/commands";
 import { bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import {
   SearchQuery,
@@ -39,6 +39,12 @@ import {
   mapKeyEventToEditorCommand,
 } from "./macro-engine.js";
 import {
+  computeSmartPasteTsvTable,
+  computeSmartPasteUrl,
+  isLineInsideMarkdownFence,
+  isOffsetInsideInlineCode,
+} from "./editor-assist.js";
+import {
   AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
   BODY_SYNC_DEBOUNCE_MS,
@@ -48,7 +54,9 @@ import {
   buildFoldingExt,
   buildInitialSelection,
   buildInvisiblesExt,
+  buildMarkdownAssistKeymap,
   buildMarkdownLanguageExt,
+  buildRubyBoutenHighlightExt,
   buildSearchQueryObject,
   clampUtf16Offset,
   computeEditorStats,
@@ -59,6 +67,7 @@ import {
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
+  getMarkdownFoldIndex,
   isImeComposing,
   isMacPlatform,
   macroReplayAnnotation,
@@ -119,6 +128,7 @@ class TamaTsuzuraEditorManager {
 
     this.languageCompartment = new Compartment();
     this.foldingCompartment = new Compartment();
+    this.rubyHighlightCompartment = new Compartment();
     this.invisiblesCompartment = new Compartment();
     this.lineNumbersCompartment = new Compartment();
     this.lineWrappingCompartment = new Compartment();
@@ -879,6 +889,58 @@ class TamaTsuzuraEditorManager {
         }
         return false;
       },
+      paste: (event, view) => {
+        if (
+          self.currentReadOnly ||
+          !self.isMarkdownFormatActive() ||
+          !view ||
+          !view.state ||
+          view.state.readOnly ||
+          view.composing ||
+          view.state.selection.ranges.length !== 1
+        ) {
+          return false;
+        }
+        const clip = event && event.clipboardData;
+        const pastedText = clip && typeof clip.getData === "function" ? clip.getData("text/plain") : "";
+        if (!pastedText) {
+          return false;
+        }
+        const sel = view.state.selection.main;
+        const doc = view.state.doc;
+        const startLine = doc.lineAt(sel.from);
+        const foldIndex = getMarkdownFoldIndex(doc);
+        if (
+          isLineInsideMarkdownFence(startLine.number, foldIndex) ||
+          isOffsetInsideInlineCode(startLine.text, sel.from - startLine.from)
+        ) {
+          return false;
+        }
+        let smartSpec = null;
+        if (!sel.empty) {
+          const selected = view.state.sliceDoc(sel.from, sel.to);
+          smartSpec = computeSmartPasteUrl(selected, pastedText, sel.from, sel.to);
+        }
+        if (!smartSpec) {
+          const textBeforeOnLine = startLine.text.slice(0, sel.from - startLine.from);
+          const needsLeadingNewline = textBeforeOnLine.trim().length > 0;
+          smartSpec = computeSmartPasteTsvTable(pastedText, sel.from, sel.to, {
+            needsLeadingNewline,
+          });
+        }
+        if (!smartSpec) {
+          return false;
+        }
+        event.preventDefault();
+        view.dispatch({
+          changes: smartSpec.changes,
+          selection: smartSpec.selection,
+          scrollIntoView: true,
+          annotations: isolateHistory.of("full"),
+        });
+        self.recordMacroStep({ type: "insertText", text: smartSpec.insert });
+        return true;
+      },
     });
 
     const langExt = buildMarkdownLanguageExt(format);
@@ -913,11 +975,13 @@ class TamaTsuzuraEditorManager {
       editorTheme,
       this.languageCompartment.of(langExt),
       this.foldingCompartment.of(buildFoldingExt(format)),
+      this.rubyHighlightCompartment.of(buildRubyBoutenHighlightExt(format)),
       this.invisiblesCompartment.of(buildInvisiblesExt(this.showInvisibles)),
       this.readOnlyCompartment.of(EditorState.readOnly.of(Boolean(readOnly))),
       this.editableCompartment.of(EditorView.editable.of(!readOnly)),
       this.placeholderCompartment.of(placeholderText ? placeholder(placeholderText) : []),
       guardKeymap,
+      buildMarkdownAssistKeymap(() => self.currentFormat),
       keymap.of([...filteredDefaultKeymap, ...filteredHistoryKeymap, ...filteredSearchKeymap, indentWithTab]),
       suppressNativeHistoryKeymap,
       compositionHandlers,
@@ -1315,6 +1379,9 @@ class TamaTsuzuraEditorManager {
       );
       effects.push(
         this.foldingCompartment.reconfigure(buildFoldingExt(payload.format))
+      );
+      effects.push(
+        this.rubyHighlightCompartment.reconfigure(buildRubyBoutenHighlightExt(payload.format))
       );
       this.currentFormat = payload.format;
     }

@@ -981,6 +981,8 @@ data DisplaySettings = DisplaySettings
       -- ^ 文書ごとのプレビュー状態 (編集・分割・閲覧) を端末ローカルに記憶するか (端末固有設定、既定 'True')
     , markdownGfmBreaks       :: !Bool
       -- ^ Markdown 段落内の単一改行を @\<br\>@ として描画するか (既定 'False' で CJK 文字間スペース抑止)
+    , verticalParagraphIndent :: !Bool
+      -- ^ 縦書きプレビュー時に各段落の先頭を 1 字下げ表示するか (端末ローカル設定、既定 'False')
     } deriving (Eq)
 
 -- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
@@ -1006,6 +1008,7 @@ defaultDisplaySettings = DisplaySettings
     , syncDisplaySettings     = True
     , rememberDocViewMode     = True
     , markdownGfmBreaks       = False
+    , verticalParagraphIndent = False
     }
 
 -- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
@@ -1081,6 +1084,7 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , syncDisplaySettings     = ds.syncDisplaySettings
     , rememberDocViewMode     = ds.rememberDocViewMode
     , markdownGfmBreaks       = ds.markdownGfmBreaks
+    , verticalParagraphIndent = ds.verticalParagraphIndent
     }
 
 -- | ログアウト・アカウント切替・401 失効時に、端末固有 8 項目を保持したまま
@@ -1111,6 +1115,7 @@ instance ToJSON DisplaySettings where
         , "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
         , "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
         , "markdownGfmBreaks"       Aeson..= ds.markdownGfmBreaks
+        , "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
         ]
 
 instance FromJSON DisplaySettings where
@@ -1136,6 +1141,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "syncDisplaySettings"     Aeson..!= True
             <*> obj Aeson..:? "rememberDocViewMode"     Aeson..!= True
             <*> obj Aeson..:? "markdownGfmBreaks"       Aeson..!= False
+            <*> obj Aeson..:? "verticalParagraphIndent" Aeson..!= False
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -2797,7 +2803,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -2805,7 +2811,7 @@ foreign import javascript unsafe
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false })"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

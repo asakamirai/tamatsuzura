@@ -9,6 +9,7 @@ import {
   computeSetHeadingLevel,
   computeToggleBlockquote,
   computeToggleListFormat,
+  computeToggleTaskCompletion,
   mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
 import { buildInvisiblesExt } from "./extensions.js";
@@ -327,6 +328,25 @@ export const commandDispatchMethods = {
           { kind: "toggleBlockquote" }
         );
         break;
+      case "toggleTaskDone":
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleTaskCompletion(slice, a, h, base),
+          { kind: "toggleTaskDone" }
+        );
+        break;
+      case "insertMarkdownTable":
+        this.applyInsertMarkdownTable();
+        break;
+      case "tableEdit":
+        if (typeof cmd.op === "string") {
+          this.applyTableEdit(cmd.op);
+        }
+        break;
+      case "renumberOrderedList":
+        if (this.renumberOrderedListAroundCursor(false) && this.view) {
+          this.view.focus();
+        }
+        break;
       case "insertLink":
         this.applyInsertLink();
         break;
@@ -340,6 +360,7 @@ export const commandDispatchMethods = {
       case "indentMore":
         if (this.view && !this.currentReadOnly) {
           indentMore(this.view);
+          this.renumberOrderedListAroundCursor(true);
           this.recordMacroStep({ type: "editorCmd", command: "indentMore" });
           this.view.focus();
         }
@@ -347,6 +368,7 @@ export const commandDispatchMethods = {
       case "indentLess":
         if (this.view && !this.currentReadOnly) {
           indentLess(this.view);
+          this.renumberOrderedListAroundCursor(true);
           this.recordMacroStep({ type: "editorCmd", command: "indentLess" });
           this.view.focus();
         }

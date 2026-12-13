@@ -2288,21 +2288,28 @@ consumeHtmlCommentBlockCount True line rest
                     in  nextN `seq` findAfterCommentEnd nextN ls
 
 parseParagraphInlinesWithEnv :: InlineParseEnv -> [Text] -> [MarkdownInline]
-parseParagraphInlinesWithEnv _ [] = []
-parseParagraphInlinesWithEnv pEnv [single] = parseInlinesWithEnv pEnv True (Txt.stripStart single)
-parseParagraphInlinesWithEnv pEnv (l : ls) =
-    let hasHardBreak :: Bool
-        hasHardBreak = Txt.isSuffixOf "  " l || Txt.isSuffixOf "\\" l
+parseParagraphInlinesWithEnv pEnv rawLines = case rawLines of
+    []       -> []
+    [single] -> parseInlinesWithEnv pEnv True (stripAsciiHorizontalStart single)
+    (l : ls) ->
+        let hasHardBreak :: Bool
+            hasHardBreak = Txt.isSuffixOf "  " l || Txt.isSuffixOf "\\" l
 
-        cleanedLine :: Text
-        cleanedLine
-            | Txt.isSuffixOf "  " l = Txt.stripEnd l
-            | Txt.isSuffixOf "\\" l = Txt.dropEnd 1 l
-            | otherwise             = Txt.stripEnd l
+            cleanedLine :: Text
+            cleanedLine
+                | Txt.isSuffixOf "  " l = stripAsciiHorizontalEnd l
+                | Txt.isSuffixOf "\\" l = Txt.dropEnd 1 l
+                | otherwise             = stripAsciiHorizontalEnd l
 
-        breakNode :: MarkdownInline
-        breakNode = if hasHardBreak then InlineHardBreak else InlineSoftBreak
-    in  parseInlinesWithEnv pEnv True (Txt.stripStart cleanedLine) <> [breakNode] <> parseParagraphInlinesWithEnv pEnv ls
+            breakNode :: MarkdownInline
+            breakNode = if hasHardBreak then InlineHardBreak else InlineSoftBreak
+        in  parseInlinesWithEnv pEnv True (stripAsciiHorizontalStart cleanedLine) <> [breakNode] <> parseParagraphInlinesWithEnv pEnv ls
+  where
+    stripAsciiHorizontalStart :: Text -> Text
+    stripAsciiHorizontalStart = Txt.dropWhile (\ ch -> ch == ' ' || ch == '\t')
+
+    stripAsciiHorizontalEnd :: Text -> Text
+    stripAsciiHorizontalEnd = Txt.dropWhileEnd (\ ch -> ch == ' ' || ch == '\t')
 
 -- | インラインスキャン中に終端まで未閉鎖と確定した記号および未閉鎖 '[' 位置を記録し、
 -- 最悪 O(N^2) の再スキャン（連続バッククォート・未閉鎖強調・大量の未閉鎖 '[' 等）を O(N) へ抑える状態。
@@ -3681,7 +3688,12 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdHeading level inlines)
     in  (viewNode, nextUsed, nextCnt)
 renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdParagraph inlines) =
     let (children, nextCnt) = renderInlinesWithSearch opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt inlines
-    in  (H.p_ extraAttrs children, used, nextCnt)
+        pAttrs :: [Attribute model action]
+        pAttrs =
+            if startsWithNoIndentMark inlines
+                then HP.class_ "tt-md-p-noindent" : extraAttrs
+                else extraAttrs
+    in  (H.p_ pAttrs children, used, nextCnt)
 renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
@@ -4126,7 +4138,12 @@ renderBlock _ _ extraAttrs (MdFrontmatter fields) =
 renderBlock opts tocHeadings extraAttrs (MdHeading level inlines) =
     fst (renderBlockWithSlugs opts tocHeadings extraAttrs Set.empty (MdHeading level inlines))
 renderBlock opts _ extraAttrs (MdParagraph inlines) =
-    H.p_ extraAttrs (renderInlineList opts.mpoUseTcy opts.mpoGfmBreaks False inlines)
+    let pAttrs :: [Attribute model action]
+        pAttrs =
+            if startsWithNoIndentMark inlines
+                then HP.class_ "tt-md-p-noindent" : extraAttrs
+                else extraAttrs
+    in  H.p_ pAttrs (renderInlineList opts.mpoUseTcy opts.mpoGfmBreaks False inlines)
 renderBlock opts _ extraAttrs (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
@@ -4404,10 +4421,46 @@ data HtmlWritingDirection
       -- ^ 縦書きレイアウト (@writing-mode: vertical-rl@・縦中横対応・日本語文芸向け)
     deriving (Eq, Ord, Enum, Bounded)
 
--- | 縦書き組版向けに、テキスト中の独立した 2 桁半角数字 (@00@〜@99@) および
--- 2 文字の感嘆符／疑問符 (@!!@, @!?, @?!@, @??@) を縦中横トークン (@True@) として O(n) 分割する。
--- 英字隣接 (@v12@, @12px@)・3 桁以上 (@2026@, @100@)・小数／桁区切り隣接 (@12.5@, @1,23@)・
--- 3 連以上の記号 (@!!!@) は誤って分割せず、@Txt.concat (map snd (splitTateChuYoko t)) == t@ を常に満たす。
+-- | 縦書き段落字下げオプション ON 時に自動字下げを除外すべき先頭記号（鍵括弧・全角空白・ダッシュ等）で
+-- 始まる段落か判定する (M67 Phase 2)。
+startsWithNoIndentMark :: [MarkdownInline] -> Bool
+startsWithNoIndentMark = maybe False isNoIndentChar . firstLeadingChar
+  where
+    firstLeadingChar :: [MarkdownInline] -> Maybe Char
+    firstLeadingChar [] = Nothing
+    firstLeadingChar (inl : rest) = case inl of
+        InlineText txt      -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons txt)
+        InlineRuby base _   -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons base)
+        InlineBouten body   -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons body)
+        InlineEmph xs       -> firstOrRest xs rest
+        InlineStrong xs     -> firstOrRest xs rest
+        InlineStrike xs     -> firstOrRest xs rest
+        InlineLink _ _ xs   -> firstOrRest xs rest
+        InlineCode txt      -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons txt)
+        InlineImage{}       -> Just '\xFFFC'
+        InlineFootnoteRef{} -> Nothing
+        InlineSoftBreak     -> firstLeadingChar rest
+        InlineHardBreak     -> firstLeadingChar rest
+
+    firstOrRest :: [MarkdownInline] -> [MarkdownInline] -> Maybe Char
+    firstOrRest xs rest = case firstLeadingChar xs of
+        Just c  -> Just c
+        Nothing -> firstLeadingChar rest
+
+    isNoIndentChar :: Char -> Bool
+    isNoIndentChar c =
+        c == '\x3000'
+            || c == '「' || c == '『' || c == '（' || c == '【'
+            || c == '〈' || c == '《' || c == '［' || c == '〔'
+            || c == '(' || c == '[' || c == '“' || c == '‘'
+            || c == '―' || c == '…' || c == '\xFFFC'
+
+-- | 縦書き組版向けに、テキスト中の独立した 1〜2 桁半角数字 (@0@〜@99@)、
+-- 半角 2 文字の感嘆符／疑問符 (@!!@, @!?, @?!@, @??@)、および
+-- 全角 2 文字の感嘆符／疑問符 (@！！@, @！？@, @？！@, @？？@) を縦中横トークン (@True@) として O(n) 分割する。
+-- 英字隣接 (@v1@, @1px@, @v12@, @12px@)・3 桁以上 (@2026@, @100@)・小数／桁区切り隣接 (@1.5@, @12.5@, @1,23@)・
+-- 3 連以上の記号 (@!!!@, @！！！@) や半角全角混在 (@!？@) は誤って分割せず、
+-- @Txt.concat (map snd (splitTateChuYoko t)) == t@ を常に満たす。
 splitTateChuYoko :: Text -> [(Bool, Text)]
 splitTateChuYoko raw
     | Txt.null raw = []
@@ -4422,11 +4475,17 @@ splitTateChuYoko raw
     isAsciiAlphaNum :: Char -> Bool
     isAsciiAlphaNum c = isAsciiDigit c || isAsciiAlpha c
 
-    isBangQuest :: Char -> Bool
-    isBangQuest c = c == '!' || c == '?'
+    isAsciiBangQuest :: Char -> Bool
+    isAsciiBangQuest c = c == '!' || c == '?'
+
+    isFullwidthBangQuest :: Char -> Bool
+    isFullwidthBangQuest c = c == '！' || c == '？'
+
+    isAnyBangQuest :: Char -> Bool
+    isAnyBangQuest c = isAsciiBangQuest c || isFullwidthBangQuest c
 
     isTrigger :: Char -> Bool
-    isTrigger c = isAsciiDigit c || isBangQuest c
+    isTrigger c = isAsciiDigit c || isAnyBangQuest c
 
     isNumSep :: Char -> Bool
     isNumSep c = c == '.' || c == ','
@@ -4451,6 +4510,8 @@ splitTateChuYoko raw
                     Just (ch, _)
                         | isAsciiDigit ch ->
                             let (digits, afterDigits) = Txt.span isAsciiDigit rest
+                                digitLen :: Int
+                                digitLen = Txt.length digits
                                 prevBlocked :: Bool
                                 prevBlocked = case p1 of
                                     Just c
@@ -4464,15 +4525,27 @@ splitTateChuYoko raw
                                         | isNumSep n1     -> maybe False (isAsciiDigit . fst) (Txt.uncons afterN1)
                                     _ -> False
                                 isTcy :: Bool
-                                isTcy = Txt.length digits == 2 && not prevBlocked && not nextBlocked
+                                isTcy = (digitLen == 1 || digitLen == 2) && not prevBlocked && not nextBlocked
                                 (np2, np1) = lastTwoChars p2 p1 digits
                             in  go np2 np1 ((isTcy, digits) : acc1) afterDigits
-                        | otherwise ->
-                            let (marks, afterMarks) = Txt.span isBangQuest rest
+                        | isAsciiBangQuest ch ->
+                            let (marks, afterMarks) = Txt.span isAsciiBangQuest rest
                                 prevBlocked :: Bool
-                                prevBlocked = maybe False isBangQuest p1
+                                prevBlocked = maybe False isAnyBangQuest p1
+                                nextBlocked :: Bool
+                                nextBlocked = maybe False (isAnyBangQuest . fst) (Txt.uncons afterMarks)
                                 isTcy :: Bool
-                                isTcy = Txt.length marks == 2 && not prevBlocked
+                                isTcy = Txt.length marks == 2 && not prevBlocked && not nextBlocked
+                                (np2, np1) = lastTwoChars p2 p1 marks
+                            in  go np2 np1 ((isTcy, marks) : acc1) afterMarks
+                        | otherwise ->
+                            let (marks, afterMarks) = Txt.span isFullwidthBangQuest rest
+                                prevBlocked :: Bool
+                                prevBlocked = maybe False isAnyBangQuest p1
+                                nextBlocked :: Bool
+                                nextBlocked = maybe False (isAnyBangQuest . fst) (Txt.uncons afterMarks)
+                                isTcy :: Bool
+                                isTcy = Txt.length marks == 2 && not prevBlocked && not nextBlocked
                                 (np2, np1) = lastTwoChars p2 p1 marks
                             in  go np2 np1 ((isTcy, marks) : acc1) afterMarks
 
@@ -4783,9 +4856,10 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
                        ]
             HtmlWritingVertical ->
                 [ "html { writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; text-orientation: mixed; height: 100%; }\n"
-                , "body { margin: 0; padding: 2rem 2.25rem; box-sizing: border-box; height: 100dvh; line-height: 2.0; font-size: 17px; font-family: \"Hiragino Mincho ProN\", \"BIZ UDPMincho\", \"Yu Mincho\", \"Noto Serif JP\", Georgia, serif; color: #1f2937; background: #ffffff; overflow-x: auto; overflow-y: hidden; }\n"
+                , "body { margin: 0; padding: 2rem 2.25rem; box-sizing: border-box; height: 100dvh; line-height: 2.0; line-break: strict; font-size: 17px; font-family: \"Hiragino Mincho ProN\", \"BIZ UDPMincho\", \"Yu Mincho\", \"Noto Serif JP\", Georgia, serif; color: #1f2937; background: #ffffff; overflow-x: auto; overflow-y: hidden; }\n"
                 , ".tt-md-preview-vertical { max-height: 38rem; margin-block: 0; margin-inline: auto; }\n"
-                , "h1, h2, h3, h4, h5, h6 { line-height: 1.5; margin: 0 1.4em 0 0.7em; }\n"
+                , ".tt-print-doc-title { display: none; }\n"
+                , "h1, h2, h3, h4, h5, h6 { line-height: 1.5; margin: 0 1.4em 0 0.7em; text-align: start; }\n"
                 , "h1 { border-left: 1px solid #cbd5e1; padding-left: 0.4em; }\n"
                 , "p { margin: 0 0.9em; text-align: justify; }\n"
                 , "ul, ol { padding-left: 0; padding-top: 1.5rem; margin: 0 0.55em; }\n"
@@ -4816,8 +4890,42 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
                        , ".tt-md-callout-caution { border-top-color: #dc2626; }\n"
                        , ".tt-md-footnotes { margin: 0 1.5rem 0 0; }\n"
                        , "@media (prefers-color-scheme: dark) { :root { " <> standaloneTaskDarkVars <> " } body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } h1 { border-color: #374151; } pre, code { background: #1f2937; color: #e5e7eb; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } hr { border-color: #374151; } .tt-md-frontmatter, .tt-md-toc { background: #1f2937; border-color: #374151; } .tt-md-frontmatter-key { color: #9ca3af; } .tt-md-callout { background: #1e293b; border-top-color: #60a5fa; } .tt-md-callout-tip { background: #14261d; border-top-color: #4ade80; } .tt-md-callout-important { background: #261a36; border-top-color: #c084fc; } .tt-md-callout-warning { background: #2c2112; border-top-color: #fbbf24; } .tt-md-callout-caution { background: #2d1619; border-top-color: #f87171; } }\n"
-                       , "@media print { :root { color-scheme: light; " <> standaloneTaskPrintVars <> " } html, body { height: auto; overflow: visible; padding: 0; color: #000000; background: #ffffff; } .tt-md-preview-vertical { max-height: none; } a { color: #000000; text-decoration: underline; } h1 { border-color: #cbd5e1; } blockquote { color: #1f2937; border-color: #9ca3af; } .tt-md-table-wrap, .tt-md-frontmatter, .tt-md-toc { max-width: none; max-height: none; overflow: visible; } .tt-md-frontmatter, .tt-md-toc, .tt-md-callout { background: #ffffff; color: #000000; border-color: #9ca3af; } th, td { border-color: #d1d5db; } hr { border-color: #cbd5e1; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; max-width: none; max-height: none; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img, .tt-md-callout, .tt-md-frontmatter { break-inside: avoid; page-break-inside: avoid; } }\n"
+                       , "@media print { :root { color-scheme: light; " <> standaloneTaskPrintVars <> " } html, body { height: auto; overflow: visible; padding: 0; color: #000000; background: #ffffff; } .tt-md-preview-vertical { max-height: none; } .tt-print-doc-title { display: block; font-size: 1.35em; font-weight: 700; line-height: 1.5; margin: 0 0 0 1.2em; padding-left: 0.45em; border-left: 2px solid #94a3b8; color: #000000; break-after: avoid; page-break-after: avoid; } a { color: #000000; text-decoration: underline; } h1 { border-color: #cbd5e1; } blockquote { color: #1f2937; border-color: #9ca3af; } .tt-md-table-wrap, .tt-md-frontmatter, .tt-md-toc { max-width: none; max-height: none; overflow: visible; } .tt-md-frontmatter, .tt-md-toc, .tt-md-callout { background: #ffffff; color: #000000; border-color: #9ca3af; } th, td { border-color: #d1d5db; } hr { border-color: #cbd5e1; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; max-width: none; max-height: none; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img, .tt-md-callout, .tt-md-frontmatter { break-inside: avoid; page-break-inside: avoid; } }\n"
                        ]
+
+        printTitleHeader :: [Text]
+        printTitleHeader = case writingDir of
+            HtmlWritingHorizontal -> []
+            HtmlWritingVertical   -> [ "<header class=\"tt-print-doc-title\">", safeTitle, "</header>\n" ]
+
+        verticalWheelScript :: [Text]
+        verticalWheelScript = case writingDir of
+            HtmlWritingHorizontal -> []
+            HtmlWritingVertical ->
+                [ "<script>\n"
+                , "(function(){\n"
+                , "  var sc = document.scrollingElement || document.documentElement;\n"
+                , "  document.addEventListener(\"wheel\", function(e){\n"
+                , "    if (e.defaultPrevented || e.ctrlKey || e.metaKey) return;\n"
+                , "    var dy = e.deltaY, dx = e.deltaX || 0;\n"
+                , "    if (!dy || Math.abs(dy) <= Math.abs(dx)) return;\n"
+                , "    var el = e.target && e.target.closest ? e.target : (e.target && e.target.parentElement);\n"
+                , "    while (el && el !== document.body && el !== document.documentElement) {\n"
+                , "      if (el.matches && el.matches(\"pre, .tt-md-table-wrap, .tt-md-frontmatter, .tt-md-toc\")) {\n"
+                , "        var ov = (el.scrollHeight || 0) - (el.clientHeight || 0);\n"
+                , "        if (ov > 1 && ((dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1) || (dy < 0 && el.scrollTop > 1))) return;\n"
+                , "      }\n"
+                , "      el = el.parentElement;\n"
+                , "    }\n"
+                , "    var px = e.deltaMode === 1 ? dy * 32 : e.deltaMode === 2 ? dy * Math.max(240, window.innerHeight * 0.85) : dy;\n"
+                , "    var target = (document.body.scrollWidth > document.body.clientWidth + 1) ? document.body : sc;\n"
+                , "    var before = target.scrollLeft;\n"
+                , "    target.scrollLeft = before - px;\n"
+                , "    if (target.scrollLeft !== before) e.preventDefault();\n"
+                , "  }, { passive: false });\n"
+                , "})();\n"
+                , "</script>\n"
+                ]
     in  Txt.concat
             ( [ "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
               , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
@@ -4826,10 +4934,13 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
               , ":root { color-scheme: light dark; --tt-task-checked-bg: #15803d; --tt-task-checked-border: #15803d; --tt-task-checked-mark: #ffffff; --tt-task-unchecked-bg: #ffffff; --tt-task-unchecked-border: #64748b; --tt-task-checked-text: #64748b; --tt-syn-keyword: #6d28d9; --tt-syn-type: #0369a1; --tt-syn-string: #15803d; --tt-syn-literal: #b45309; --tt-syn-comment: #64748b; --tt-syn-meta: #475569; --tt-syn-diff-add: #15803d; --tt-syn-diff-del: #b91c1c; }\n"
               ]
                 <> layoutCss
-                <> [ "</style>\n</head>\n<body>\n<main class=\"", mainClass, "\">\n"
-                   , bodyHtml
-                   , "</main>\n</body>\n</html>\n"
+                <> [ "</style>\n</head>\n<body>\n<main class=\"", mainClass, "\">\n" ]
+                <> printTitleHeader
+                <> [ bodyHtml
+                   , "</main>\n"
                    ]
+                <> verticalWheelScript
+                <> [ "</body>\n</html>\n" ]
             )
 
 renderHtmlRuby :: Bool -> Text -> Text -> Text

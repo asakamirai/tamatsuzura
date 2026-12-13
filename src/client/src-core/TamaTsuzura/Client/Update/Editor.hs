@@ -107,6 +107,7 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchParams(..)
     , EditorStats(..)
     , PendingEditorBody(..)
+    , TableEditOp(..)
     , computeTextStats
     , parseWritingGoalInput
     , sanitizeWritingGoal
@@ -1228,6 +1229,27 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdUnfoldAll -> do
                         modify (\ s -> s { mobilePane = PaneEditor })
                         dispatch.runAction UnfoldAllEditor
+                    AppCmdToggleTaskDone -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction ToggleTaskDone
+                    AppCmdInsertTable -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction InsertMarkdownTable
+                    AppCmdTableAddRow -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction (ApplyTableEdit TableAddRowBelow)
+                    AppCmdTableDeleteRow -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction (ApplyTableEdit TableDeleteRow)
+                    AppCmdTableAddColumn -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction (ApplyTableEdit TableAddColumnRight)
+                    AppCmdTableDeleteColumn -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction (ApplyTableEdit TableDeleteColumn)
+                    AppCmdRenumberOrderedList -> do
+                        modify (\ s -> s { mobilePane = PaneEditor })
+                        dispatch.runAction RenumberOrderedList
                     AppCmdModeEdit -> do
                         modify (\ s -> s { mobilePane = PaneEditor })
                         dispatch.runAction (SetEditorViewMode ModeEdit)

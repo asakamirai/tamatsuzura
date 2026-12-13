@@ -352,47 +352,99 @@ canFormatRubyInStyle style base reading = case style of
 formatRubyToken :: RubyStyle -> Maybe Char -> Text -> Text -> Maybe Text
 formatRubyToken style = formatRubyTokenWith style False
 
--- | 行内走査中に追跡する未閉鎖デリミタ状態（パイプ @｜@/@|@ および波括弧 @{@）。
+-- | 行内走査中に追跡する未閉鎖波括弧 (@{@) の状態。
+-- 'matchBraceRubyAt' の最大長制限 ('maxRubyBaseLength' / 'maxRubyReadingLength') に一致する文字数を追跡し、
+-- 超過後は自動的に 'BraceClosed' へ戻すことで 64 文字超の長文先行 @{@ の後続ルビを不要に抑止しない。
+data OpenBraceState
+    = BraceClosed
+      -- ^ 未閉鎖 @{@ なし
+    | BraceInBase !Int
+      -- ^ @{@ を開いて未だ @|@ が出ていない状態と親文字部の経過文字数 (@0..maxRubyBaseLength@)
+    | BraceInReading !Int
+      -- ^ @{...@|@ の読み部にある状態と読み部の経過文字数 (@0..maxRubyReadingLength@)
+    deriving (Eq, Show)
+
+isBraceInBase :: OpenBraceState -> Bool
+isBraceInBase (BraceInBase _) = True
+isBraceInBase _               = False
+
+isBraceInReading :: OpenBraceState -> Bool
+isBraceInReading (BraceInReading _) = True
+isBraceInReading _                  = False
+
+-- | 行内走査中に追跡する未閉鎖デリミタ状態（パイプ @｜@/@|@・波括弧 @{@・山括弧 @《@/@《《@）。
 data OpenDelimiterState = OpenDelimiterState
     { openPipe  :: !Bool
       -- ^ 先行する未閉鎖 @｜@/@|@ が存在するか
-    , openBrace :: !Bool
-      -- ^ 先行する未閉鎖 @{@ が存在するか
+    , openBrace :: !OpenBraceState
+      -- ^ 先行する未閉鎖 @{@ の状態
+    , openAngle :: !Bool
+      -- ^ 先行する未閉鎖 @《@ または @《《@ が存在するか
     } deriving (Eq, Show)
 
 noOpenDelimiters :: OpenDelimiterState
-noOpenDelimiters = OpenDelimiterState { openPipe = False, openBrace = False }
+noOpenDelimiters = OpenDelimiterState
+    { openPipe  = False
+    , openBrace = BraceClosed
+    , openAngle = False
+    }
 
 -- | 先行する未閉鎖パイプ (@hasOpenPipe@) も考慮してルビを整形する内部ヘルパ。
 -- @hasOpenPipe == True@ のときに @RubyAozoraAuto@ で @｜@ を省略すると、先行の未閉鎖 @｜@/@|@ と
 -- 結合して意味破壊およびべき等性違反を起こすため、明示 @｜@ を強制する。
 formatRubyTokenWith :: RubyStyle -> Bool -> Maybe Char -> Text -> Text -> Maybe Text
 formatRubyTokenWith style hasOpenPipe =
-    formatRubyTokenWithContext style OpenDelimiterState { openPipe = hasOpenPipe, openBrace = False }
+    formatRubyTokenWithContext style OpenDelimiterState
+        { openPipe  = hasOpenPipe
+        , openBrace = BraceClosed
+        , openAngle = False
+        } False False
 
 -- | 先行する未閉鎖デリミタ ('OpenDelimiterState') を考慮してルビを整形する内部ヘルパ。
--- @openBrace == True@ のときに @RubyHalfPipeAozora@ で半角 @|@ を出力すると、先行する未閉鎖 @{@ と
--- 結合して @{...@|...}@ 記法へ誤変化する（べき等性違反）ため元記法を維持する。
-formatRubyTokenWithContext :: RubyStyle -> OpenDelimiterState -> Maybe Char -> Text -> Text -> Maybe Text
-formatRubyTokenWithContext style delims mPrevChar base reading
+-- 未閉鎖 @{@ の内側では、半角 @|@ の新規挿入 (@RubyHalfPipeAozora@ + @BraceInBase@) や、
+-- 既存の @{...@|...}@ / 半角 @|@ 開始ルビから @{@/@}@/@|@ を消滅させる変換、および @｜@ 省略による短縮を抑止する。
+-- また未閉鎖 @《@/@《《@ の内側 (@openAngle == True@) で @RubyMarkdownBrace@ へ変換すると
+-- 内側の @《@/@》@ が消滅して外側の未閉鎖 @《...》@ / @《《...》》@ が誤成立するため元記法を維持する。
+formatRubyTokenWithContext ::
+       RubyStyle
+    -> OpenDelimiterState
+    -> Bool
+    -> Bool
+    -> Maybe Char
+    -> Text
+    -> Text
+    -> Maybe Text
+formatRubyTokenWithContext style delims origStartsWithHalfPipe origStartsWithBrace mPrevChar base reading
     | not (canFormatRubyInStyle style base reading) = Nothing
     | otherwise = case style of
         RubyAozoraAuto
-            | not delims.openPipe && Txt.all isRubyKanjiChar base && not (prevBlocksAutoOmit mPrevChar) ->
+            | delims.openBrace /= BraceClosed && (origStartsWithHalfPipe || origStartsWithBrace) ->
+                Nothing
+            | not delims.openPipe
+                && delims.openBrace == BraceClosed
+                && Txt.all isRubyKanjiChar base
+                && not (prevBlocksAutoOmit mPrevChar) ->
                 Just (base <> "《" <> reading <> "》")
             | mPrevChar == Just '\\' ->
                 Nothing
             | otherwise ->
                 Just ("｜" <> base <> "《" <> reading <> "》")
         RubyAozoraExplicit
-            | mPrevChar == Just '\\' -> Nothing
-            | otherwise              -> Just ("｜" <> base <> "《" <> reading <> "》")
+            | mPrevChar == Just '\\'
+                || (delims.openBrace /= BraceClosed && (origStartsWithHalfPipe || origStartsWithBrace)) ->
+                Nothing
+            | otherwise ->
+                Just ("｜" <> base <> "《" <> reading <> "》")
         RubyHalfPipeAozora
-            | mPrevChar == Just '\\' || delims.openBrace -> Nothing
-            | otherwise                                  -> Just ("|" <> base <> "《" <> reading <> "》")
+            | mPrevChar == Just '\\'
+                || isBraceInBase delims.openBrace
+                || (isBraceInReading delims.openBrace && origStartsWithBrace) ->
+                Nothing
+            | otherwise ->
+                Just ("|" <> base <> "《" <> reading <> "》")
         RubyMarkdownBrace
-            | mPrevChar == Just '\\' -> Nothing
-            | otherwise              -> Just ("{" <> base <> "|" <> reading <> "}")
+            | mPrevChar == Just '\\' || delims.openAngle -> Nothing
+            | otherwise                                  -> Just ("{" <> base <> "|" <> reading <> "}")
   where
     prevBlocksAutoOmit :: Maybe Char -> Bool
     prevBlocksAutoOmit Nothing   = False
@@ -408,12 +460,15 @@ formatBoutenToken rubyStyle' mode = formatBoutenTokenWith rubyStyle' mode False
 -- | 先行する未閉鎖パイプ (@initialOpenPipe@) も考慮して傍点本文を指定スタイルへ整形する。
 formatBoutenTokenWith :: RubyStyle -> BoutenConvertMode -> Bool -> Maybe Char -> Text -> Text
 formatBoutenTokenWith rubyStyle' mode initialOpenPipe mPrevChar body =
-    fst (formatBoutenTokenWithState rubyStyle' mode OpenDelimiterState { openPipe = initialOpenPipe, openBrace = False } mPrevChar body)
+    fst (formatBoutenTokenWithState rubyStyle' mode OpenDelimiterState { openPipe = initialOpenPipe, openBrace = BraceClosed, openAngle = False } mPrevChar body)
 
 -- | 先行する未閉鎖デリミタ ('OpenDelimiterState') を考慮して傍点本文を指定スタイルへ整形し、
 -- トークン認識済みの更新後 'OpenDelimiterState' を併せて返す内部ヘルパ。
--- @RubyHalfPipeAozora@ + @openBrace == True@ の場合は傍点を脱落させず全角 @｜@ (@RubyAozoraExplicit@) へ
+-- @RubyHalfPipeAozora@ + @openBrace == BraceInBase@ の場合は傍点を脱落させず全角 @｜@ (@RubyAozoraExplicit@) へ
 -- フォールバックすることで、強調保持と未閉鎖 @{@ 衝突回避・べき等性を両立する。
+-- また傍点本文にバッククォート (@`@) が含まれる場合は、展開により隣接インラインコードや
+-- コードフェンスの境界が破壊される（および 'BoutenToAozoraNote' でバッククォート対が新規生成される）のを
+-- 防ぐため元トークン (@《《...》》@) をそのまま維持する。
 formatBoutenTokenWithState ::
        RubyStyle
     -> BoutenConvertMode
@@ -421,14 +476,26 @@ formatBoutenTokenWithState ::
     -> Maybe Char
     -> Text
     -> (Text, OpenDelimiterState)
-formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body = case mode of
+formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body
+    | mode /= BoutenKeepKakuyomu && Txt.any (== '`') body =
+        let orig :: Text
+            orig = "《《" <> body <> "》》"
+        in  ( orig
+            , OpenDelimiterState
+                { openPipe  = False
+                , openBrace = advanceOpenBraceThroughChars initDelims.openBrace orig
+                , openAngle = False
+                }
+            )
+    | otherwise = case mode of
     BoutenKeepKakuyomu ->
         let out :: Text
             out = "《《" <> body <> "》》"
         in  ( out
             , OpenDelimiterState
                 { openPipe  = False
-                , openBrace = initDelims.openBrace && not (Txt.any isForbiddenBraceBaseChar out)
+                , openBrace = advanceOpenBraceThroughChars initDelims.openBrace out
+                , openAngle = False
                 }
             )
     BoutenToAozoraNote ->
@@ -442,6 +509,7 @@ formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body = case mode
             startDelims = OpenDelimiterState
                 { openPipe  = initDelims.openPipe || mPrevChar == Just '｜' || mPrevChar == Just '|'
                 , openBrace = initDelims.openBrace
+                , openAngle = initDelims.openAngle
                 }
             (revChunks, _, finalDelims) = Txt.foldl' step ([], mPrevChar, startDelims) body
         in  (Txt.concat (reverse revChunks), finalDelims)
@@ -451,7 +519,7 @@ formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body = case mode
         | Char.isSpace ch =
             let nextDelims :: OpenDelimiterState
                 nextDelims = delims
-                    { openBrace = delims.openBrace && not (isForbiddenBraceBaseChar ch)
+                    { openBrace = advanceOpenBraceChar delims.openBrace ch
                     }
             in  (Txt.singleton ch : acc, Just ch, nextDelims)
         | otherwise =
@@ -459,14 +527,15 @@ formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body = case mode
                 single = Txt.singleton ch
                 effectiveStyle :: RubyStyle
                 effectiveStyle
-                    | rubyStyle' == RubyHalfPipeAozora && delims.openBrace = RubyAozoraExplicit
-                    | otherwise                                            = rubyStyle'
-            in  case formatRubyTokenWithContext effectiveStyle delims prevCh single "・" of
+                    | rubyStyle' == RubyHalfPipeAozora && isBraceInBase delims.openBrace = RubyAozoraExplicit
+                    | otherwise                                                          = rubyStyle'
+            in  case formatRubyTokenWithContext effectiveStyle delims False False prevCh single "・" of
                     Just formatted ->
                         let nextDelims :: OpenDelimiterState
                             nextDelims = OpenDelimiterState
                                 { openPipe  = False
-                                , openBrace = delims.openBrace && not (Txt.any isForbiddenBraceBaseChar formatted)
+                                , openBrace = advanceOpenBraceThroughChars delims.openBrace formatted
+                                , openAngle = delims.openAngle && not (Txt.any isForbiddenBoutenChar formatted)
                                 }
                         in  (formatted : acc, fmap snd (Txt.unsnoc formatted), nextDelims)
                     Nothing ->
@@ -474,10 +543,47 @@ formatBoutenTokenWithState rubyStyle' mode initDelims mPrevChar body = case mode
                             nextDelims = updateOpenDelimsForChar delims ch
                         in  (single : acc, Just ch, nextDelims)
 
+advanceOpenBraceChar :: OpenBraceState -> Char -> OpenBraceState
+advanceOpenBraceChar cur ch = case cur of
+    BraceClosed
+        | ch == '{' -> BraceInBase 0
+        | otherwise -> BraceClosed
+    BraceInBase n
+        | ch == '{'                    -> BraceInBase 0
+        | ch == '|'                    -> BraceInReading 0
+        | isForbiddenBraceBaseChar ch  -> BraceClosed
+        | n >= maxRubyBaseLength       -> BraceClosed
+        | otherwise                    -> BraceInBase (n + 1)
+    BraceInReading n
+        | ch == '{'                       -> BraceInBase 0
+        | isForbiddenBraceReadingChar ch  -> BraceClosed
+        | n >= maxRubyReadingLength       -> BraceClosed
+        | otherwise                       -> BraceInReading (n + 1)
+
+-- | 既に開いている先行 @{@ の状態 ('OpenBraceState') を、原子トークン（インラインコード・ルビ・エスケープ等）の
+-- 各文字に沿って進める。原子トークン内部の @{@ は新規の未閉鎖 @{@ としては開かない（'BraceClosed' のまま維持）が、
+-- 既に 'BraceInBase' の状態で @|@ を通過した場合は 'BraceInReading' へ遷移し、禁止文字または上限超過で 'BraceClosed' に閉じる。
+advanceOpenBraceThroughChars :: OpenBraceState -> Text -> OpenBraceState
+advanceOpenBraceThroughChars = Txt.foldl' step
+  where
+    step :: OpenBraceState -> Char -> OpenBraceState
+    step cur ch = case cur of
+        BraceClosed -> BraceClosed
+        BraceInBase n
+            | ch == '|'                   -> BraceInReading 0
+            | isForbiddenBraceBaseChar ch -> BraceClosed
+            | n >= maxRubyBaseLength      -> BraceClosed
+            | otherwise                   -> BraceInBase (n + 1)
+        BraceInReading n
+            | isForbiddenBraceReadingChar ch -> BraceClosed
+            | n >= maxRubyReadingLength      -> BraceClosed
+            | otherwise                      -> BraceInReading (n + 1)
+
 updateOpenDelimsForChar :: OpenDelimiterState -> Char -> OpenDelimiterState
 updateOpenDelimsForChar cur ch = OpenDelimiterState
     { openPipe  = ch == '｜' || ch == '|' || (not (isForbiddenAozoraBaseChar ch) && cur.openPipe)
-    , openBrace = ch == '{' || (not (isForbiddenBraceBaseChar ch) && cur.openBrace)
+    , openBrace = advanceOpenBraceChar cur.openBrace ch
+    , openAngle = cur.openAngle && not (isForbiddenBoutenChar ch)
     }
 
 updateOpenDelimsForText :: OpenDelimiterState -> Text -> OpenDelimiterState
@@ -499,7 +605,19 @@ normalizeRubyTextInUtf16Range ::
     -> (Text, Maybe (Int, Int))
 normalizeRubyTextInUtf16Range opts =
     transformRubyDocument
-        (\ delims mPrev orig base reading -> fromMaybe orig (formatRubyTokenWithContext opts.rubyStyle delims mPrev base reading))
+        True
+        (\ delims mPrev orig base reading ->
+            fromMaybe
+                orig
+                (formatRubyTokenWithContext
+                    opts.rubyStyle
+                    delims
+                    (Txt.isPrefixOf "|" orig)
+                    (Txt.isPrefixOf "{" orig)
+                    mPrev
+                    base
+                    reading)
+        )
         (\ delims mPrev _orig body -> formatBoutenTokenWithState opts.rubyStyle opts.boutenMode delims mPrev body)
         opts.convertBackslashAngle
 
@@ -517,6 +635,7 @@ stripRubyTextInUtf16Range ::
     -> (Text, Maybe (Int, Int))
 stripRubyTextInUtf16Range stripBouten =
     transformRubyDocument
+        False
         (\ _delims _mPrev _orig base _reading -> base)
         (\ delims _mPrev orig body ->
             if stripBouten
@@ -525,7 +644,8 @@ stripRubyTextInUtf16Range stripBouten =
                     ( orig
                     , OpenDelimiterState
                         { openPipe  = False
-                        , openBrace = delims.openBrace && not (Txt.any isForbiddenBraceBaseChar orig)
+                        , openBrace = advanceOpenBraceThroughChars delims.openBrace orig
+                        , openAngle = False
                         }
                     )
         )
@@ -540,14 +660,18 @@ data CodeFenceState = CodeFenceState
 
 -- | 本文全体のフェンス状態・インラインコード・直前文字・未閉鎖デリミタ・UTF-16 オフセットを追跡しながら
 -- ルビ／傍点トークンを安全に変換する共通エンジン。
+-- @convergeBouten == True@（正規化変換時）は、傍点展開によって内包ルビ記法 (@《《{a|b}》》@ 等) や
+-- 境界結合記法が露出した行に限り有界再走査して厳密べき等性を保証し、さらに傍点展開により非フェンス行が
+-- コードフェンス開始行 (@~~~@ 等) へ変化するケースでは当該行の傍点展開を抑止してコードブロック境界を保護する。
 transformRubyDocument ::
-       (OpenDelimiterState -> Maybe Char -> Text -> Text -> Text -> Text)
+       Bool
+    -> (OpenDelimiterState -> Maybe Char -> Text -> Text -> Text -> Text)
     -> (OpenDelimiterState -> Maybe Char -> Text -> Text -> (Text, OpenDelimiterState))
     -> Bool
     -> Maybe (Int, Int)
     -> Text
     -> (Text, Maybe (Int, Int))
-transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
+transformRubyDocument convergeBouten onRuby onBouten convertBackslashAngle mRawRange rawInput =
     let (linesList, hadTrailingNewline) = splitLinesKeepingTrailing normalized
         (outLines, deltaU16) = processLines Nothing 0 0 [] linesList
         resultText :: Text
@@ -599,16 +723,48 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                             let (newLine, !lineDelta) = processLine lineStartU16 line
                             in  processLines Nothing nextLineStartU16 (deltaAcc + lineDelta) (newLine : acc) restLines
 
-    inTargetRange :: Int -> Int -> Bool
-    inTargetRange tokStart tokEnd = case mRange of
+    inTargetRangeWith :: Maybe (Int, Int) -> Int -> Int -> Bool
+    inTargetRangeWith mCurRange tokStart tokEnd = case mCurRange of
         Nothing     -> True
         Just (s, e) -> tokStart >= s && tokEnd <= e
 
     processLine :: Int -> Text -> (Text, Int)
     processLine baseU16 line =
-        let (revChunks, !finalDelta) = goLine False False False noOpenDelimiters baseU16 "" Nothing 0 [] line
-        in  (Txt.concat (reverse revChunks), finalDelta)
+        let (line1, !delta1, hadBouten1) = processLineOnce True mRange baseU16 line
+        in  if not convergeBouten || not hadBouten1
+                then (line1, delta1)
+                else
+                    let range1 :: Maybe (Int, Int)
+                        range1 = fmap (\ (s, e) -> (s, e + delta1)) mRange
+
+                        (convergedLine, !convergedDelta) = convergePasses (3 :: Int) range1 line1 delta1
+                    in  case parseOpeningCodeFence convergedLine of
+                            Just _ ->
+                                let (safeLine, !safeDelta, _) = processLineOnce False mRange baseU16 line
+                                in  (safeLine, safeDelta)
+                            Nothing ->
+                                (convergedLine, convergedDelta)
       where
+        convergePasses :: Int -> Maybe (Int, Int) -> Text -> Int -> (Text, Int)
+        convergePasses !remaining curRange curLine !deltaAcc
+            | remaining <= 0 = (curLine, deltaAcc)
+            | otherwise =
+                let (nextLine, !stepDelta, _) = processLineOnce True curRange baseU16 curLine
+                in  if nextLine == curLine
+                        then (curLine, deltaAcc)
+                        else
+                            let nextRange :: Maybe (Int, Int)
+                                nextRange = fmap (\ (s, e) -> (s, e + stepDelta)) curRange
+                            in  convergePasses (remaining - 1) nextRange nextLine (deltaAcc + stepDelta)
+
+    processLineOnce :: Bool -> Maybe (Int, Int) -> Int -> Text -> (Text, Int, Bool)
+    processLineOnce allowBouten curRange baseU16 line =
+        let (revChunks, !finalDelta, !hadBouten) = goLine False False False noOpenDelimiters baseU16 "" Nothing 0 False [] line
+        in  (Txt.concat (reverse revChunks), finalDelta, hadBouten)
+      where
+        inTargetRange :: Int -> Int -> Bool
+        inTargetRange = inTargetRangeWith curRange
+
         -- pendingPlain: 直前の連続した生プレーンテキスト (Rule 5 漢字自動親文字の対象)
         -- lastOutChar: 直前に出力確定した文字 (pendingPlain とは別に管理し、flush 時に更新)
         flushPending :: Text -> Maybe Char -> [Text] -> (Maybe Char, [Text])
@@ -624,8 +780,9 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
 
         delimsAfterAtomicRuby :: OpenDelimiterState -> Text -> OpenDelimiterState
         delimsAfterAtomicRuby prevDelims outTok = OpenDelimiterState
-            { openPipe  = False
-            , openBrace = prevDelims.openBrace && not (Txt.any isForbiddenBraceBaseChar outTok)
+            { openPipe  = prevDelims.openPipe && not (Txt.any isForbiddenAozoraBaseChar outTok)
+            , openBrace = advanceOpenBraceThroughChars prevDelims.openBrace outTok
+            , openAngle = prevDelims.openAngle && not (Txt.any isForbiddenBoutenChar outTok)
             }
 
         goLine ::
@@ -637,18 +794,19 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
             -> Text
             -> Maybe Char
             -> Int
+            -> Bool
             -> [Text]
             -> Text
-            -> ([Text], Int)
-        goLine _ _ _ _ !_ pending mLast !delta acc remTxt
+            -> ([Text], Int, Bool)
+        goLine _ _ _ _ !_ pending mLast !delta !hadBouten acc remTxt
             | Txt.null remTxt =
                 let (_, acc1) = flushPending pending mLast acc
-                in  (acc1, delta)
-        goLine noBouten noAngle noBrace delims !u16Pos pending mLast !delta acc remTxt =
+                in  (acc1, delta, hadBouten)
+        goLine noBouten noAngle noBrace delims !u16Pos pending mLast !delta !hadBouten acc remTxt =
             case Txt.uncons remTxt of
                 Nothing ->
                     let (_, acc1) = flushPending pending mLast acc
-                    in  (acc1, delta)
+                    in  (acc1, delta, hadBouten)
                 Just ('\\', afterSlash) ->
                     let (_, acc1) = flushPending pending mLast acc
                         delims1 :: OpenDelimiterState
@@ -656,15 +814,28 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                     in  case Txt.uncons afterSlash of
                             Just (escCh, afterEsc)
                                 | isEscapableInlineChar escCh ->
-                                    let origTok :: Text
-                                        origTok = Txt.pack ['\\', escCh]
+                                    let doubleAngleFollows :: Bool
+                                        doubleAngleFollows = escCh == '《' && Txt.isPrefixOf "《" afterEsc
+                                        origTok :: Text
+                                        origTok =
+                                            if convertBackslashAngle && doubleAngleFollows
+                                                then "\\《《"
+                                                else Txt.pack ['\\', escCh]
+                                        remAfterTok :: Text
+                                        remAfterTok =
+                                            if convertBackslashAngle && doubleAngleFollows
+                                                then Txt.drop 1 afterEsc
+                                                else afterEsc
                                         tokU16 :: Int
                                         tokU16 = utf16Length origTok
                                         convertedAngle :: Bool
                                         convertedAngle =
                                             convertBackslashAngle && escCh == '《' && inTargetRange u16Pos (u16Pos + tokU16)
                                         outTok :: Text
-                                        outTok = if convertedAngle then "｜《" else origTok
+                                        outTok
+                                            | convertedAngle && doubleAngleFollows = "｜《《"
+                                            | convertedAngle                       = "｜《"
+                                            | otherwise                            = origTok
                                         stepDelta :: Int
                                         stepDelta = utf16Length outTok - tokU16
                                         -- 自己完結したエスケープ対 "\\" の直後は単独ライブ '\' ではないため Nothing に戻す
@@ -672,14 +843,17 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                         nextLast = if escCh == '\\' then Nothing else fmap snd (Txt.unsnoc outTok)
                                         nextDelims :: OpenDelimiterState
                                         nextDelims = OpenDelimiterState
-                                            { openPipe  = not convertedAngle && delims1.openPipe
-                                            , openBrace = delims1.openBrace && not (isForbiddenBraceBaseChar escCh)
+                                            { openPipe  = delims1.openPipe && not (Txt.any isForbiddenAozoraBaseChar outTok)
+                                            , openBrace = advanceOpenBraceThroughChars delims1.openBrace outTok
+                                            , openAngle = delims1.openAngle && not (Txt.any isForbiddenBoutenChar outTok)
                                             }
-                                    in  goLine noBouten noAngle noBrace nextDelims (u16Pos + tokU16) "" nextLast (delta + stepDelta) (outTok : acc1) afterEsc
+                                    in  goLine noBouten noAngle noBrace nextDelims (u16Pos + tokU16) "" nextLast (delta + stepDelta) hadBouten (outTok : acc1) remAfterTok
                             _ ->
-                                goLine noBouten noAngle noBrace delims1 (u16Pos + 1) "" (Just '\\') delta ("\\" : acc1) afterSlash
+                                goLine noBouten noAngle noBrace delims1 (u16Pos + 1) "" (Just '\\') delta hadBouten ("\\" : acc1) afterSlash
                 Just ('`', _) ->
                     let (_, acc1) = flushPending pending mLast acc
+                        delims1 :: OpenDelimiterState
+                        delims1 = updateOpenDelimsForText delims pending
                         (ticks, afterTicks) = Txt.span (== '`') remTxt
                         tickLen :: Int
                         tickLen = Txt.length ticks
@@ -689,46 +863,71 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                     spanTxt = ticks <> rawCodeSpan
                                     spanU16 :: Int
                                     spanU16 = utf16Length spanTxt
-                                in  goLine noBouten noAngle noBrace noOpenDelimiters (u16Pos + spanU16) "" (fmap snd (Txt.unsnoc spanTxt)) delta (spanTxt : acc1) afterCode
+                                    nextDelims :: OpenDelimiterState
+                                    nextDelims = OpenDelimiterState
+                                        { openPipe  = delims1.openPipe && not (Txt.any isForbiddenAozoraBaseChar spanTxt)
+                                        , openBrace = advanceOpenBraceThroughChars delims1.openBrace spanTxt
+                                        , openAngle = delims1.openAngle && not (Txt.any isForbiddenBoutenChar spanTxt)
+                                        }
+                                in  goLine noBouten noAngle noBrace nextDelims (u16Pos + spanU16) "" (fmap snd (Txt.unsnoc spanTxt)) delta hadBouten (spanTxt : acc1) afterCode
                             Nothing ->
                                 let ticksU16 :: Int
                                     ticksU16 = utf16Length ticks
-                                in  goLine noBouten noAngle noBrace noOpenDelimiters (u16Pos + ticksU16) "" (Just '`') delta (ticks : acc1) afterTicks
+                                    nextDelims :: OpenDelimiterState
+                                    nextDelims = OpenDelimiterState
+                                        { openPipe  = delims1.openPipe
+                                        , openBrace = advanceOpenBraceThroughChars delims1.openBrace ticks
+                                        , openAngle = delims1.openAngle
+                                        }
+                                in  goLine noBouten noAngle noBrace nextDelims (u16Pos + ticksU16) "" (Just '`') delta hadBouten (ticks : acc1) afterTicks
                 Just ('《', _)
                     | Txt.isPrefixOf "《《" remTxt ->
                         let (mLast1, acc1) = flushPending pending mLast acc
                             delims1 :: OpenDelimiterState
                             delims1 = updateOpenDelimsForText delims pending
                             delimsAngleBroken :: OpenDelimiterState
-                            delimsAngleBroken = delims1 { openPipe = False }
+                            delimsAngleBroken = delims1
+                                { openPipe  = False
+                                , openAngle = True
+                                }
                         in  if noBouten
-                                then goLine True noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta ("《《" : acc1) (Txt.drop 2 remTxt)
+                                then goLine True noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta hadBouten ("《《" : acc1) (Txt.drop 2 remTxt)
                                 else case matchBoutenAt remTxt of
                                     MatchFound body afterClose ->
                                         let origTok :: Text
                                             origTok = "《《" <> body <> "》》"
                                             tokU16 :: Int
                                             tokU16 = utf16Length origTok
+                                            tokEndU16 :: Int
+                                            tokEndU16 = u16Pos + tokU16
+                                            nestedInUnclosedAngle :: Bool
+                                            nestedInUnclosedAngle =
+                                                convergeBouten && delims1.openAngle
                                             (outTok, nextDelims) =
-                                                if inTargetRange u16Pos (u16Pos + tokU16)
+                                                if allowBouten && not nestedInUnclosedAngle && inTargetRange u16Pos tokEndU16
                                                     then onBouten delims1 mLast1 origTok body
                                                     else (origTok, delimsAfterAtomicRuby delims1 origTok)
                                             stepDelta :: Int
                                             stepDelta = utf16Length outTok - tokU16
                                             nextLast :: Maybe Char
                                             nextLast = maybe mLast1 (Just . snd) (Txt.unsnoc outTok)
-                                        in  goLine noBouten noAngle noBrace nextDelims (u16Pos + tokU16) "" nextLast (delta + stepDelta) (outTok : acc1) afterClose
+                                            nextHadBouten :: Bool
+                                            nextHadBouten = hadBouten || (outTok /= origTok)
+                                        in  goLine noBouten noAngle noBrace nextDelims tokEndU16 "" nextLast (delta + stepDelta) nextHadBouten (outTok : acc1) afterClose
                                     MatchRejected ->
-                                        goLine noBouten noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta ("《《" : acc1) (Txt.drop 2 remTxt)
+                                        goLine noBouten noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta hadBouten ("《《" : acc1) (Txt.drop 2 remTxt)
                                     MatchUnclosedEof ->
-                                        goLine True noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta ("《《" : acc1) (Txt.drop 2 remTxt)
+                                        goLine True noAngle noBrace delimsAngleBroken (u16Pos + 2) "" (Just '《') delta hadBouten ("《《" : acc1) (Txt.drop 2 remTxt)
                     | otherwise ->
                         if noAngle
                             then
                                 let (_, acc1) = flushPending pending mLast acc
                                     delims1 :: OpenDelimiterState
-                                    delims1 = (updateOpenDelimsForText delims pending) { openPipe = False }
-                                in  goLine noBouten True noBrace delims1 (u16Pos + 1) "" (Just '《') delta ("《" : acc1) (Txt.drop 1 remTxt)
+                                    delims1 = (updateOpenDelimsForText delims pending)
+                                        { openPipe  = False
+                                        , openAngle = True
+                                        }
+                                in  goLine noBouten True noBrace delims1 (u16Pos + 1) "" (Just '《') delta hadBouten ("《" : acc1) (Txt.drop 1 remTxt)
                             else case matchKanjiShorthandRubyAt pending remTxt of
                                 MatchFound (prefixBeforeKanji, kanjiBase, reading) afterClose ->
                                     let (mLast1, acc1) = flushPending prefixBeforeKanji mLast acc
@@ -757,28 +956,35 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                         nextLast = maybe mLast1 (Just . snd) (Txt.unsnoc outTok)
                                         nextDelims :: OpenDelimiterState
                                         nextDelims = delimsAfterAtomicRuby delims1 outTok
-                                    in  goLine noBouten noAngle noBrace nextDelims tokEndU16 "" nextLast (delta + stepDelta) (outTok : acc1) afterClose
+                                    in  goLine noBouten noAngle noBrace nextDelims tokEndU16 "" nextLast (delta + stepDelta) hadBouten (outTok : acc1) afterClose
                                 MatchRejected ->
                                     let (_, acc1) = flushPending pending mLast acc
                                         delims1 :: OpenDelimiterState
-                                        delims1 = (updateOpenDelimsForText delims pending) { openPipe = False }
-                                    in  goLine noBouten noAngle noBrace delims1 (u16Pos + 1) "" (Just '《') delta ("《" : acc1) (Txt.drop 1 remTxt)
+                                        delims1 = (updateOpenDelimsForText delims pending)
+                                            { openPipe  = False
+                                            , openAngle = True
+                                            }
+                                    in  goLine noBouten noAngle noBrace delims1 (u16Pos + 1) "" (Just '《') delta hadBouten ("《" : acc1) (Txt.drop 1 remTxt)
                                 MatchUnclosedEof ->
                                     let (_, acc1) = flushPending pending mLast acc
                                         delims1 :: OpenDelimiterState
-                                        delims1 = (updateOpenDelimsForText delims pending) { openPipe = False }
-                                    in  goLine noBouten True noBrace delims1 (u16Pos + 1) "" (Just '《') delta ("《" : acc1) (Txt.drop 1 remTxt)
+                                        delims1 = (updateOpenDelimsForText delims pending)
+                                            { openPipe  = False
+                                            , openAngle = True
+                                            }
+                                    in  goLine noBouten True noBrace delims1 (u16Pos + 1) "" (Just '《') delta hadBouten ("《" : acc1) (Txt.drop 1 remTxt)
                 Just (opener, restAfterOpener)
                     | opener == '｜' || opener == '|' ->
                         let (mLast1, acc1) = flushPending pending mLast acc
                             delims1 :: OpenDelimiterState
                             delims1 = updateOpenDelimsForText delims pending
-                            openBraceAfterOpener :: Bool
-                            openBraceAfterOpener = delims1.openBrace && opener /= '|'
+                            openBraceAfterOpener :: OpenBraceState
+                            openBraceAfterOpener = advanceOpenBraceChar delims1.openBrace opener
                             delimsAfterPipeOpener :: OpenDelimiterState
                             delimsAfterPipeOpener = OpenDelimiterState
                                 { openPipe  = True
                                 , openBrace = openBraceAfterOpener
+                                , openAngle = delims1.openAngle
                                 }
                         in  case matchAozoraEscapeAt remTxt of
                                 Just (literalAngle, afterEsc) ->
@@ -790,11 +996,12 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                         delimsAfterEsc = OpenDelimiterState
                                             { openPipe  = False
                                             , openBrace = openBraceAfterOpener
+                                            , openAngle = False
                                             }
-                                    in  goLine noBouten noAngle noBrace delimsAfterEsc (u16Pos + escU16) "" (Just '《') delta (origEsc : acc1) afterEsc
+                                    in  goLine noBouten noAngle noBrace delimsAfterEsc (u16Pos + escU16) "" (Just '《') delta hadBouten (origEsc : acc1) afterEsc
                                 Nothing
                                     | noAngle ->
-                                        goLine noBouten True noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta (Txt.singleton opener : acc1) restAfterOpener
+                                        goLine noBouten True noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta hadBouten (Txt.singleton opener : acc1) restAfterOpener
                                     | otherwise ->
                                         case matchExplicitAozoraRubyAt remTxt of
                                             MatchFound (base, reading) afterClose ->
@@ -802,9 +1009,11 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                                     origTok = Txt.cons opener (base <> "《" <> reading <> "》")
                                                     tokU16 :: Int
                                                     tokU16 = utf16Length origTok
+                                                    tokEndU16 :: Int
+                                                    tokEndU16 = u16Pos + tokU16
                                                     outTok :: Text
                                                     outTok =
-                                                        if inTargetRange u16Pos (u16Pos + tokU16)
+                                                        if inTargetRange u16Pos tokEndU16
                                                             then onRuby delims1 mLast1 origTok base reading
                                                             else origTok
                                                     stepDelta :: Int
@@ -813,28 +1022,30 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                                     nextLast = maybe mLast1 (Just . snd) (Txt.unsnoc outTok)
                                                     nextDelims :: OpenDelimiterState
                                                     nextDelims = delimsAfterAtomicRuby delims1 outTok
-                                                in  goLine noBouten noAngle noBrace nextDelims (u16Pos + tokU16) "" nextLast (delta + stepDelta) (outTok : acc1) afterClose
+                                                in  goLine noBouten noAngle noBrace nextDelims tokEndU16 "" nextLast (delta + stepDelta) hadBouten (outTok : acc1) afterClose
                                             MatchRejected ->
-                                                goLine noBouten noAngle noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta (Txt.singleton opener : acc1) restAfterOpener
+                                                goLine noBouten noAngle noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta hadBouten (Txt.singleton opener : acc1) restAfterOpener
                                             MatchUnclosedEof ->
-                                                goLine noBouten True noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta (Txt.singleton opener : acc1) restAfterOpener
+                                                goLine noBouten True noBrace delimsAfterPipeOpener (u16Pos + 1) "" (Just opener) delta hadBouten (Txt.singleton opener : acc1) restAfterOpener
                 Just ('{', restAfterBrace) ->
                     let (mLast1, acc1) = flushPending pending mLast acc
                         delims1 :: OpenDelimiterState
                         delims1 = updateOpenDelimsForText delims pending
                         delimsAfterOpenBrace :: OpenDelimiterState
-                        delimsAfterOpenBrace = delims1 { openBrace = True }
+                        delimsAfterOpenBrace = delims1 { openBrace = BraceInBase 0 }
                     in  if noBrace
-                            then goLine noBouten noAngle True delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta ("{" : acc1) restAfterBrace
+                            then goLine noBouten noAngle True delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta hadBouten ("{" : acc1) restAfterBrace
                             else case matchBraceRubyAt remTxt of
                                 MatchFound (base, reading) afterClose ->
                                     let origTok :: Text
                                         origTok = "{" <> base <> "|" <> reading <> "}"
                                         tokU16 :: Int
                                         tokU16 = utf16Length origTok
+                                        tokEndU16 :: Int
+                                        tokEndU16 = u16Pos + tokU16
                                         outTok :: Text
                                         outTok =
-                                            if inTargetRange u16Pos (u16Pos + tokU16)
+                                            if inTargetRange u16Pos tokEndU16
                                                 then onRuby delims1 mLast1 origTok base reading
                                                 else origTok
                                         stepDelta :: Int
@@ -843,11 +1054,11 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                         nextLast = maybe mLast1 (Just . snd) (Txt.unsnoc outTok)
                                         nextDelims :: OpenDelimiterState
                                         nextDelims = delimsAfterAtomicRuby delims1 outTok
-                                    in  goLine noBouten noAngle noBrace nextDelims (u16Pos + tokU16) "" nextLast (delta + stepDelta) (outTok : acc1) afterClose
+                                    in  goLine noBouten noAngle noBrace nextDelims tokEndU16 "" nextLast (delta + stepDelta) hadBouten (outTok : acc1) afterClose
                                 MatchRejected ->
-                                    goLine noBouten noAngle noBrace delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta ("{" : acc1) restAfterBrace
+                                    goLine noBouten noAngle noBrace delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta hadBouten ("{" : acc1) restAfterBrace
                                 MatchUnclosedEof ->
-                                    goLine noBouten noAngle True delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta ("{" : acc1) restAfterBrace
+                                    goLine noBouten noAngle True delimsAfterOpenBrace (u16Pos + 1) "" (Just '{') delta hadBouten ("{" : acc1) restAfterBrace
                 Just (ch, rest) ->
                     let (plain, nextRem) = Txt.break isScanSpecial rest
                         chunk :: Text
@@ -870,9 +1081,9 @@ transformRubyDocument onRuby onBouten convertBackslashAngle mRawRange rawInput =
                                     mLastNext = currentPrevChar flushHead mLast
                                     nextDelims :: OpenDelimiterState
                                     nextDelims = updateOpenDelimsForText delims flushHead
-                                in  goLine noBouten noAngle noBrace nextDelims (u16Pos + chunkU16) keepTail mLastNext delta (flushHead : acc) nextRem
+                                in  goLine noBouten noAngle noBrace nextDelims (u16Pos + chunkU16) keepTail mLastNext delta hadBouten (flushHead : acc) nextRem
                             else
-                                goLine noBouten noAngle noBrace delims (u16Pos + chunkU16) nextPending mLast delta acc nextRem
+                                goLine noBouten noAngle noBrace delims (u16Pos + chunkU16) nextPending mLast delta hadBouten acc nextRem
 
     isScanSpecial :: Char -> Bool
     isScanSpecial c =

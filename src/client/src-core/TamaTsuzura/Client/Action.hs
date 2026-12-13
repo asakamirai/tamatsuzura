@@ -45,6 +45,7 @@ import           TamaTsuzura.Client.EditorBridge
     , InlineFormatKind(..)
     , ListFormatKind(..)
     , PendingEditorBody(..)
+    , TableEditOp(..)
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
@@ -278,6 +279,8 @@ data ClientAction
       -- ^ 文書ごとの表示モード記憶 (端末ローカル設定) の ON/OFF 切替
     | SetMarkdownGfmBreaks !Bool
       -- ^ Markdown 段落内単一改行の @\<br\>@ 反映 (GFM breaks) の ON/OFF 切替 (M67 Phase 1)
+    | SetVerticalParagraphIndent !Bool
+      -- ^ 縦書きプレビュー時の段落先頭 1 字下げオプションの ON/OFF 切替 (M67 Phase 2)
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -308,6 +311,14 @@ data ClientAction
       -- ^ 選択行のリスト書式 (箇条書き・番号付き・チェックリスト) を切替・トグル解除する
     | ToggleBlockquote
       -- ^ 選択行の引用 (@> @) をトグル適用・解除する
+    | ToggleTaskDone
+      -- ^ 選択行のタスクリスト完了状態 (@[ ]@ ↔ @[x]@) をトグルする (M67 Phase 2)
+    | InsertMarkdownTable
+      -- ^ カーソル位置へ GFM Markdown テーブル雛形 (3 列 × 2 行) を挿入する (M67 Phase 2)
+    | ApplyTableEdit !TableEditOp
+      -- ^ カーソル位置の GFM Markdown テーブルに対して行・列編集を実行する (M67 Phase 2)
+    | RenumberOrderedList
+      -- ^ カーソル位置の番号付きリストを 1 から順に自動リナンバリングする (M67 Phase 2)
     | InsertLinkSnippet
       -- ^ 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
     | ToggleShortcutsModal
@@ -1104,6 +1115,13 @@ isAppCommandDisabled state appCmdId =
             AppCmdToggleOutline         -> not isMarkdown || sidePanelOpen
             AppCmdFoldAll               -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
             AppCmdUnfoldAll             -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdToggleTaskDone        -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdInsertTable           -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdTableAddRow           -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdTableDeleteRow        -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdTableAddColumn        -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdTableDeleteColumn     -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdRenumberOrderedList   -> not isMarkdown || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
             AppCmdModeEdit              -> not hasDoc || sidePanelOpen
             AppCmdModeSplit             -> not hasDoc || state.isNarrowViewport || sidePanelOpen
             AppCmdModePreview           -> not hasDoc || sidePanelOpen
@@ -1253,6 +1271,20 @@ buildPaletteCommands msgs state =
                 ["fold", "collapse", "折畳", "折りたたむ"] Nothing
             , mkApp AppCmdUnfoldAll PalCatEditor pUi.catEditor pUi.cmdUnfoldAll pUi.cmdUnfoldAllDesc
                 ["unfold", "expand", "展開"] Nothing
+            , mkApp AppCmdToggleTaskDone PalCatEditor pUi.catEditor pUi.cmdToggleTaskDone pUi.cmdToggleTaskDoneDesc
+                ["task", "todo", "check", "done", "toggle", "タスク", "完了", "チェック"] (Just ScToggleTaskDone)
+            , mkApp AppCmdInsertTable PalCatEditor pUi.catEditor pUi.cmdInsertTable pUi.cmdInsertTableDesc
+                ["table", "markdown", "insert", "gfm", "表", "テーブル", "挿入"] Nothing
+            , mkApp AppCmdTableAddRow PalCatEditor pUi.catEditor pUi.cmdTableAddRow pUi.cmdTableAddRowDesc
+                ["table", "row", "add", "insert", "表", "テーブル", "行", "追加"] Nothing
+            , mkApp AppCmdTableDeleteRow PalCatEditor pUi.catEditor pUi.cmdTableDeleteRow pUi.cmdTableDeleteRowDesc
+                ["table", "row", "delete", "remove", "表", "テーブル", "行", "削除"] Nothing
+            , mkApp AppCmdTableAddColumn PalCatEditor pUi.catEditor pUi.cmdTableAddColumn pUi.cmdTableAddColumnDesc
+                ["table", "column", "col", "add", "insert", "表", "テーブル", "列", "追加"] Nothing
+            , mkApp AppCmdTableDeleteColumn PalCatEditor pUi.catEditor pUi.cmdTableDeleteColumn pUi.cmdTableDeleteColumnDesc
+                ["table", "column", "col", "delete", "remove", "表", "テーブル", "列", "削除"] Nothing
+            , mkApp AppCmdRenumberOrderedList PalCatEditor pUi.catEditor pUi.cmdRenumberOrderedList pUi.cmdRenumberOrderedListDesc
+                ["ordered", "list", "renumber", "number", "番号", "リスト", "連番"] Nothing
             , mkApp AppCmdModeEdit PalCatView pUi.catView pUi.cmdModeEdit pUi.cmdModeEditDesc
                 ["edit", "mode", "編集"] Nothing
             , mkApp AppCmdModeSplit PalCatView pUi.catView pUi.cmdModeSplit pUi.cmdModeSplitDesc
@@ -1541,6 +1573,7 @@ mayAffectPreview action = case action of
     SetPreviewWritingDirection{}          -> False
     SetRememberDocViewMode{}              -> False
     SetMarkdownGfmBreaks{}                -> False
+    SetVerticalParagraphIndent{}          -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
@@ -1572,6 +1605,10 @@ mayAffectPreview action = case action of
     SetHeadingLevel{}                     -> False
     ToggleListFormat{}                    -> False
     ToggleBlockquote                      -> False
+    ToggleTaskDone                        -> False
+    InsertMarkdownTable                   -> False
+    ApplyTableEdit{}                      -> False
+    RenumberOrderedList                   -> False
     InsertLinkSnippet                     -> False
     CopyPreviewCode{}                     -> False
     PreviewCodeCopied{}                   -> False
@@ -1748,6 +1785,7 @@ mayAffectWritingStats action = case action of
     SetPreviewWritingDirection{}                   -> False
     SetRememberDocViewMode{}                       -> False
     SetMarkdownGfmBreaks{}                         -> False
+    SetVerticalParagraphIndent{}                   -> False
     DocViewModesLoaded{}                           -> False
     ToggleDisplayAdvancedSettings                  -> False
     ToggleDocRowMenu{}                             -> False
@@ -1913,6 +1951,10 @@ shouldCloseOverflowMenus action = case action of
     SetHeadingLevel{}      -> True
     ToggleListFormat{}     -> True
     ToggleBlockquote       -> True
+    ToggleTaskDone         -> True
+    InsertMarkdownTable    -> True
+    ApplyTableEdit{}       -> True
+    RenumberOrderedList    -> True
     InsertLinkSnippet      -> True
     ApplyRubySnippet{}     -> True
     RequestStatusFilter{}  -> True
@@ -2033,6 +2075,7 @@ mayChangeSelectedDocument action = case action of
     SetPreviewWritingDirection{}              -> False
     SetRememberDocViewMode{}                  -> False
     SetMarkdownGfmBreaks{}                    -> False
+    SetVerticalParagraphIndent{}              -> False
     DocViewModesLoaded{}                      -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
@@ -2060,6 +2103,10 @@ mayChangeSelectedDocument action = case action of
     SetHeadingLevel{}                         -> False
     ToggleListFormat{}                        -> False
     ToggleBlockquote                          -> False
+    ToggleTaskDone                            -> False
+    InsertMarkdownTable                       -> False
+    ApplyTableEdit{}                          -> False
+    RenumberOrderedList                       -> False
     InsertLinkSnippet                         -> False
     OpenExportModal                           -> False
     CloseExportModal                          -> False

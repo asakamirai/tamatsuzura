@@ -30,6 +30,8 @@ module TamaTsuzura.Client.EditorBridge
     , listFormatKindToText
     , HeadingLevel(..)
     , headingLevelToInt
+    , TableEditOp(..)
+    , tableEditOpToText
     , ShortcutSyncPayload(..)
     , EditorCommand(..)
     , EditorEvent(..)
@@ -468,6 +470,25 @@ data ShortcutSyncPayload = ShortcutSyncPayload
       -- ^ カスタムショートカットを反映した最新の本文プレースホルダー文言
     } deriving (Eq)
 
+-- | Markdown テーブルの行・列編集操作種別 (M67 Phase 2)。
+data TableEditOp
+    = TableAddRowBelow
+      -- ^ 現在行の下へ空行を追加
+    | TableDeleteRow
+      -- ^ 現在のボディ行を削除
+    | TableAddColumnRight
+      -- ^ 現在列の右へ新しい列を追加
+    | TableDeleteColumn
+      -- ^ 現在列を削除
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 'TableEditOp' を JS ブリッジ JSON コマンド用の文字列へ変換する。
+tableEditOpToText :: TableEditOp -> Text
+tableEditOpToText TableAddRowBelow    = "addRowBelow"
+tableEditOpToText TableDeleteRow      = "deleteRow"
+tableEditOpToText TableAddColumnRight = "addColumnRight"
+tableEditOpToText TableDeleteColumn   = "deleteColumn"
+
 -- | Haskell (Miso) から CodeMirror 6 ブリッジへ送信するコマンド。
 data EditorCommand
     = CmdSyncDocument !EditorSyncPayload
@@ -514,6 +535,14 @@ data EditorCommand
       -- ^ 選択行のリスト書式 (箇条書き・番号付き連番・チェックリスト) をインデント保持で切替・トグル解除する
     | CmdToggleBlockquote
       -- ^ 選択行の引用 (@> @) をトグル適用・解除する
+    | CmdToggleTaskDone
+      -- ^ 選択行のタスクリスト完了状態 (@[ ]@ ↔ @[x]@) をトグルする
+    | CmdInsertMarkdownTable
+      -- ^ カーソル位置へ GFM Markdown テーブル雛形 (3 列 × 2 行) を挿入する
+    | CmdTableEdit !TableEditOp
+      -- ^ カーソル位置の GFM Markdown テーブルに対して行・列編集を実行する
+    | CmdRenumberOrderedList
+      -- ^ カーソル位置の番号付きリストを 1 から順に自動リナンバリングする
     | CmdInsertLink
       -- ^ 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
     | CmdInsertRubySnippet !Text !Text !Text
@@ -646,6 +675,19 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdToggleBlockquote = Aeson.object
         [ "type" Aeson..= ("toggleBlockquote" :: Text)
+        ]
+    toJSON CmdToggleTaskDone = Aeson.object
+        [ "type" Aeson..= ("toggleTaskDone" :: Text)
+        ]
+    toJSON CmdInsertMarkdownTable = Aeson.object
+        [ "type" Aeson..= ("insertMarkdownTable" :: Text)
+        ]
+    toJSON (CmdTableEdit op) = Aeson.object
+        [ "type" Aeson..= ("tableEdit" :: Text)
+        , "op"   Aeson..= tableEditOpToText op
+        ]
+    toJSON CmdRenumberOrderedList = Aeson.object
+        [ "type" Aeson..= ("renumberOrderedList" :: Text)
         ]
     toJSON CmdInsertLink = Aeson.object
         [ "type" Aeson..= ("insertLink" :: Text)
@@ -821,6 +863,7 @@ deriving instance Show EditorSearchStatus
 deriving instance Show InlineFormatKind
 deriving instance Show ListFormatKind
 deriving instance Show HeadingLevel
+deriving instance Show TableEditOp
 deriving instance Show ShortcutSyncPayload
 deriving instance Show EditorCommand
 deriving instance Show PendingEditorBody

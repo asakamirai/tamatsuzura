@@ -171,6 +171,8 @@ export function normalizeMacroMarkdownAction(raw) {
       return null;
     case "toggleBlockquote":
       return { kind: "toggleBlockquote" };
+    case "toggleTaskDone":
+      return { kind: "toggleTaskDone" };
     case "insertLink":
       return { kind: "insertLink" };
     case "insertRuby":

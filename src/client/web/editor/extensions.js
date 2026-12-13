@@ -2,7 +2,7 @@
 
 import { Annotation, EditorSelection, Prec } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
-import { defaultKeymap, historyKeymap, redo, undo } from "@codemirror/commands";
+import { defaultKeymap, historyKeymap, indentLess, indentMore, redo, undo } from "@codemirror/commands";
 import {
   HighlightStyle,
   LanguageDescription,
@@ -13,9 +13,17 @@ import {
   foldService,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { insertNewlineContinueMarkup, markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { SearchQuery, searchKeymap } from "@codemirror/search";
 import { buildCodeLanguageDescriptions } from "../code-languages.js";
+import {
+  MAX_RUBY_DECORATIONS,
+  collectRubyBoutenDecorationsForLine,
+  computeOrderedListRenumberChanges,
+  computeTableTabNavigation,
+  isLineInsideMarkdownFence,
+  parseOrderedListItem,
+} from "../editor-assist.js";
 import {
   AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
@@ -268,6 +276,229 @@ const invisiblesViewPlugin = ViewPlugin.fromClass(
 
 function buildInvisiblesExt(enabled) {
   return enabled ? invisiblesViewPlugin : [];
+}
+
+const rubyMarkDelim = Decoration.mark({ class: "tt-cm-ruby-delim" });
+const rubyMarkBase = Decoration.mark({ class: "tt-cm-ruby-base" });
+const rubyMarkReading = Decoration.mark({ class: "tt-cm-ruby-reading" });
+const boutenMarkDelim = Decoration.mark({ class: "tt-cm-bouten-delim" });
+const boutenMarkBody = Decoration.mark({ class: "tt-cm-bouten-body" });
+const rubyWarnMarkCache = new Map();
+
+function getRubyWarnDecoration(kind, title) {
+  const cls = kind === "rubyBaseLong" ? "tt-cm-ruby-base tt-cm-ruby-long-base" : "tt-cm-ruby-warn";
+  const key = `${cls}\u0000${title || ""}`;
+  let dec = rubyWarnMarkCache.get(key);
+  if (!dec) {
+    dec = Decoration.mark({
+      class: cls,
+      attributes: title ? { title } : undefined,
+    });
+    rubyWarnMarkCache.set(key, dec);
+  }
+  return dec;
+}
+
+function buildRubyBoutenDecorations(view, isMarkdown) {
+  const doc = view.state.doc;
+  const foldIndex = isMarkdown ? getMarkdownFoldIndex(doc) : null;
+  const ranges = [];
+  let budget = MAX_RUBY_DECORATIONS;
+  const visitedLines = new Set();
+
+  for (const visible of view.visibleRanges) {
+    if (budget <= 0) {
+      break;
+    }
+    let pos = visible.from;
+    while (pos <= visible.to && budget > 0) {
+      const line = doc.lineAt(pos);
+      if (!visitedLines.has(line.number)) {
+        visitedLines.add(line.number);
+        if (!isMarkdown || !isLineInsideMarkdownFence(line.number, foldIndex)) {
+          const res = collectRubyBoutenDecorationsForLine(line.text, line.from, {
+            isMarkdown,
+            maxItems: budget,
+          });
+          budget = res.remainingBudget;
+          for (const item of res.items) {
+            let dec = null;
+            if (item.kind === "rubyDelim") {
+              dec = rubyMarkDelim;
+            } else if (item.kind === "rubyBase") {
+              dec = rubyMarkBase;
+            } else if (item.kind === "rubyReading") {
+              dec = rubyMarkReading;
+            } else if (item.kind === "boutenDelim") {
+              dec = boutenMarkDelim;
+            } else if (item.kind === "boutenBody") {
+              dec = boutenMarkBody;
+            } else if (item.kind === "rubyBaseLong" || item.kind === "warn") {
+              dec = getRubyWarnDecoration(item.kind, item.title);
+            }
+            if (dec) {
+              ranges.push(dec.range(item.from, item.to));
+            }
+          }
+        }
+      }
+      if (line.to >= visible.to || line.number >= doc.lines) {
+        break;
+      }
+      pos = line.to + 1;
+    }
+  }
+  return Decoration.set(ranges, true);
+}
+
+function createRubyBoutenPlugin(isMarkdown) {
+  return ViewPlugin.fromClass(
+    class {
+      constructor(view) {
+        this.decorations = buildRubyBoutenDecorations(view, isMarkdown);
+      }
+      update(update) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = buildRubyBoutenDecorations(update.view, isMarkdown);
+        }
+      }
+    },
+    {
+      decorations: (plugin) => plugin.decorations,
+    }
+  );
+}
+
+const rubyBoutenMarkdownPlugin = createRubyBoutenPlugin(true);
+const rubyBoutenPlainTextPlugin = createRubyBoutenPlugin(false);
+
+function buildRubyBoutenHighlightExt(format) {
+  return format === "markdown" ? rubyBoutenMarkdownPlugin : rubyBoutenPlainTextPlugin;
+}
+
+function applyOrderedListRenumberAfterEdit(view, anchorLineNumber) {
+  const doc = view.state.doc;
+  const clampedLine = Math.max(1, Math.min(doc.lines, anchorLineNumber));
+  const foldIndex = getMarkdownFoldIndex(doc);
+  const changes = computeOrderedListRenumberChanges(doc, clampedLine, {
+    foldIndex,
+    preserveTopStart: true,
+  });
+  if (changes.length > 0) {
+    view.dispatch({ changes });
+  }
+}
+
+function buildMarkdownAssistKeymap(getFormat) {
+  return Prec.high(
+    keymap.of([
+      {
+        key: "Tab",
+        run: (view) => {
+          if (
+            view.state.readOnly ||
+            view.composing ||
+            getFormat() !== "markdown" ||
+            view.state.selection.ranges.length !== 1
+          ) {
+            return false;
+          }
+          const sel = view.state.selection.main;
+          const doc = view.state.doc;
+          const startLine = doc.lineAt(sel.from);
+          const endLine = doc.lineAt(sel.to);
+          const foldIndex = getMarkdownFoldIndex(doc);
+          if (startLine.number === endLine.number) {
+            const tableRes = computeTableTabNavigation(doc, sel.head, false, foldIndex);
+            if (tableRes) {
+              view.dispatch({
+                changes: tableRes.changes,
+                selection: tableRes.selection,
+                scrollIntoView: true,
+              });
+              return true;
+            }
+          }
+          if (!isLineInsideMarkdownFence(startLine.number, foldIndex) && parseOrderedListItem(startLine.text) !== null) {
+            if (indentMore(view)) {
+              applyOrderedListRenumberAfterEdit(view, view.state.doc.lineAt(view.state.selection.main.head).number);
+              return true;
+            }
+          }
+          return false;
+        },
+      },
+      {
+        key: "Shift-Tab",
+        run: (view) => {
+          if (
+            view.state.readOnly ||
+            view.composing ||
+            getFormat() !== "markdown" ||
+            view.state.selection.ranges.length !== 1
+          ) {
+            return false;
+          }
+          const sel = view.state.selection.main;
+          const doc = view.state.doc;
+          const startLine = doc.lineAt(sel.from);
+          const endLine = doc.lineAt(sel.to);
+          const foldIndex = getMarkdownFoldIndex(doc);
+          if (startLine.number === endLine.number) {
+            const tableRes = computeTableTabNavigation(doc, sel.head, true, foldIndex);
+            if (tableRes) {
+              view.dispatch({
+                changes: tableRes.changes,
+                selection: tableRes.selection,
+                scrollIntoView: true,
+              });
+              return true;
+            }
+          }
+          if (!isLineInsideMarkdownFence(startLine.number, foldIndex) && parseOrderedListItem(startLine.text) !== null) {
+            if (indentLess(view)) {
+              applyOrderedListRenumberAfterEdit(view, view.state.doc.lineAt(view.state.selection.main.head).number);
+              return true;
+            }
+          }
+          return false;
+        },
+      },
+      {
+        key: "Enter",
+        run: (view) => {
+          if (
+            view.state.readOnly ||
+            view.composing ||
+            getFormat() !== "markdown" ||
+            view.state.selection.ranges.length !== 1
+          ) {
+            return false;
+          }
+          const sel = view.state.selection.main;
+          if (!sel.empty) {
+            return false;
+          }
+          const doc = view.state.doc;
+          const curLine = doc.lineAt(sel.head);
+          const foldIndex = getMarkdownFoldIndex(doc);
+          if (isLineInsideMarkdownFence(curLine.number, foldIndex)) {
+            return false;
+          }
+          if (parseOrderedListItem(curLine.text) === null) {
+            return false;
+          }
+          const handled = insertNewlineContinueMarkup(view);
+          if (!handled) {
+            return false;
+          }
+          const nextLineNum = view.state.doc.lineAt(view.state.selection.main.head).number;
+          applyOrderedListRenumberAfterEdit(view, nextLineNum);
+          return true;
+        },
+      },
+    ])
+  );
 }
 
 function countCodePointsInDoc(doc) {
@@ -661,7 +892,9 @@ export {
   buildFoldingExt,
   buildInitialSelection,
   buildInvisiblesExt,
+  buildMarkdownAssistKeymap,
   buildMarkdownLanguageExt,
+  buildRubyBoutenHighlightExt,
   buildSearchQueryObject,
   clampUtf16Offset,
   computeEditorStats,
@@ -673,6 +906,7 @@ export {
   filteredHistoryKeymap,
   filteredSearchKeymap,
   findMatchIndexBinarySearch,
+  getMarkdownFoldIndex,
   isImeComposing,
   isMacPlatform,
   isNativeInputTarget,

@@ -2719,6 +2719,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         syncDisplaySettings: false,
         rememberDocViewMode: false,
         markdownGfmBreaks: true,
+        verticalParagraphIndent: true,
       }));
 
       // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 9 device-local fields
@@ -2743,6 +2744,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       assert.equal(scrubbed.syncDisplaySettings, false);
       assert.equal(scrubbed.rememberDocViewMode, false);
       assert.equal(scrubbed.markdownGfmBreaks, true);
+      assert.equal(scrubbed.verticalParagraphIndent, true);
 
       const persisted = JSON.parse(mockStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY));
       assert.equal(persisted.theme, "light");
@@ -2875,6 +2877,9 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     assert.equal(normalizeDisplaySettings(null).markdownGfmBreaks, false);
     assert.equal(normalizeDisplaySettings({ markdownGfmBreaks: true }).markdownGfmBreaks, true);
     assert.equal(normalizeDisplaySettings({ markdownGfmBreaks: "true" }).markdownGfmBreaks, false);
+    assert.equal(normalizeDisplaySettings(null).verticalParagraphIndent, false);
+    assert.equal(normalizeDisplaySettings({ verticalParagraphIndent: true }).verticalParagraphIndent, true);
+    assert.equal(normalizeDisplaySettings({ verticalParagraphIndent: "true" }).verticalParagraphIndent, false);
     assert.equal(MAX_DOC_VIEW_MODES_COUNT, 500);
 
     const prevIndexedDb = globalThis.indexedDB;

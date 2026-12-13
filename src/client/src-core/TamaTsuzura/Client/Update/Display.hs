@@ -36,6 +36,7 @@ module TamaTsuzura.Client.Update.Display
     , handleSetPreviewWritingDirection
     , handleSetRememberDocViewMode
     , handleSetMarkdownGfmBreaks
+    , handleSetVerticalParagraphIndent
     , handleToggleZenMode
     , handleExitZenMode
     , handleFoldAllEditor
@@ -51,6 +52,10 @@ module TamaTsuzura.Client.Update.Display
     , handleSetHeadingLevel
     , handleToggleListFormat
     , handleToggleBlockquote
+    , handleToggleTaskDone
+    , handleInsertMarkdownTable
+    , handleApplyTableEdit
+    , handleRenumberOrderedList
     , handleInsertLinkSnippet
     , handleToggleShortcutsModal
     , handleCloseShortcutsModal
@@ -96,6 +101,7 @@ import           TamaTsuzura.Client.EditorBridge
     , HeadingLevel(..)
     , InlineFormatKind(..)
     , ListFormatKind(..)
+    , TableEditOp(..)
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
@@ -507,6 +513,11 @@ handleSetMarkdownGfmBreaks :: ClientEnv -> Bool -> Effect () () ClientState Clie
 handleSetMarkdownGfmBreaks env enabled =
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { markdownGfmBreaks = enabled })
 
+-- | 'SetVerticalParagraphIndent' アクションを処理する: 縦書きプレビューの段落 1 字下げ切替 (端末ローカル専用)
+handleSetVerticalParagraphIndent :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetVerticalParagraphIndent env enabled =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { verticalParagraphIndent = enabled })
+
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: Effect () () ClientState ClientAction
 handleToggleZenMode = do
@@ -674,6 +685,34 @@ handleToggleBlockquote env = do
     st <- get
     when (canRunMarkdownHelper st) $
         io_ (env.sendEditorCmd CmdToggleBlockquote)
+
+-- | 'ToggleTaskDone' アクションを処理する: 選択行のタスクリスト完了状態 (@[ ]@ ↔ @[x]@) をトグルする
+handleToggleTaskDone :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleTaskDone env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdToggleTaskDone)
+
+-- | 'InsertMarkdownTable' アクションを処理する: カーソル位置へ GFM Markdown テーブル雛形を挿入する
+handleInsertMarkdownTable :: ClientEnv -> Effect () () ClientState ClientAction
+handleInsertMarkdownTable env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdInsertMarkdownTable)
+
+-- | 'ApplyTableEdit' アクションを処理する: カーソル位置の Markdown テーブルに対して行・列操作を実行する
+handleApplyTableEdit :: ClientEnv -> TableEditOp -> Effect () () ClientState ClientAction
+handleApplyTableEdit env op = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd (CmdTableEdit op))
+
+-- | 'RenumberOrderedList' アクションを処理する: カーソル位置の番号付きリストを連番へ振り直す
+handleRenumberOrderedList :: ClientEnv -> Effect () () ClientState ClientAction
+handleRenumberOrderedList env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdRenumberOrderedList)
 
 -- | 'InsertLinkSnippet' アクションを処理する: 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
 handleInsertLinkSnippet :: ClientEnv -> Effect () () ClientState ClientAction

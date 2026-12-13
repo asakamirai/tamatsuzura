@@ -532,6 +532,45 @@ export function computeToggleListFormat(sliceText, relFrom, relTo, kind, baseOff
 }
 
 /**
+ * Toggle completion state ([ ] <-> [x]) on existing Markdown task list lines across
+ * the selection, independent of checklist syntax creation (ScChecklist).
+ * Non-task lines in the selection are left untouched; if all selected task lines are
+ * checked, they are unchecked, otherwise unchecked task lines are checked.
+ */
+export function computeToggleTaskCompletion(sliceText, relFrom, relTo, baseOffset = 0) {
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const lines = splitSliceLines(sliceText);
+  const { startIdx, endIdx } = getTargetLineRange(lines, from, to);
+
+  const taskRe = /^([ \t]*(?:>[ \t]?)*[-*+][ \t]+\[)([ xX])(\](?:[ \t]+|$))/;
+  const matched = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const line = lines[i];
+    const m = taskRe.exec(line.text);
+    if (m) {
+      matched.push({
+        checkPos: line.start + m[1].length,
+        isChecked: m[2] === "x" || m[2] === "X",
+      });
+    }
+  }
+  if (matched.length === 0) {
+    return null;
+  }
+  const allChecked = matched.every((item) => item.isChecked);
+  const nextChar = allChecked ? " " : "x";
+  const edits = [];
+  for (const item of matched) {
+    const curChecked = item.isChecked;
+    if ((allChecked && curChecked) || (!allChecked && !curChecked)) {
+      edits.push({ from: item.checkPos, to: item.checkPos + 1, insert: nextChar });
+    }
+  }
+  return finalizeLineEdits(edits, relFrom, relTo, baseOffset);
+}
+
+/**
  * Toggle Markdown blockquote prefix ("> ") across selected lines while preserving indentation.
  */
 export function computeToggleBlockquote(sliceText, relFrom, relTo, baseOffset = 0) {
@@ -776,6 +815,32 @@ export function computeLineBlockEditForLineList(targetLines, modeSpec) {
       const replacement = allQuoted ? "" : "> ";
       if (item.marker !== replacement) {
         changes.push({ from: editFrom, to: editTo, insert: replacement });
+      }
+    }
+    return changes;
+  }
+
+  if (modeSpec.kind === "toggleTaskDone") {
+    const taskRe = /^([ \t]*(?:>[ \t]?)*[-*+][ \t]+\[)([ xX])(\](?:[ \t]+|$))/;
+    const matched = [];
+    for (const line of targetLines) {
+      const m = taskRe.exec(line.text);
+      if (m) {
+        matched.push({
+          checkPos: line.from + m[1].length,
+          isChecked: m[2] === "x" || m[2] === "X",
+        });
+      }
+    }
+    if (matched.length === 0) {
+      return [];
+    }
+    const allChecked = matched.every((item) => item.isChecked);
+    const nextChar = allChecked ? " " : "x";
+    const changes = [];
+    for (const item of matched) {
+      if ((allChecked && item.isChecked) || (!allChecked && !item.isChecked)) {
+        changes.push({ from: item.checkPos, to: item.checkPos + 1, insert: nextChar });
       }
     }
     return changes;

@@ -1327,6 +1327,7 @@ viewMarkdownHelperBar msgs platform customShortcuts =
         , helperBtn msgs.mdHelperCode    ScInlineCode (ToggleInlineFormat InlineFmtCode)
         , helperBtn msgs.mdHelperQuote   ScBlockquote ToggleBlockquote
         , helperBtn msgs.mdHelperLink    ScLink       InsertLinkSnippet
+        , plainHelperBtn msgs.mdHelperTable msgs.paletteUi.cmdInsertTable InsertMarkdownTable
         , helperBtn msgs.mdHelperRuby    ScRuby       (ApplyRubySnippet "｜" "《" "》")
         , helperBtn msgs.mdHelperBouten  ScBouten     (ToggleInlineFormat InlineFmtBouten)
         , helperBtn msgs.mdHelperIndent  ScIndentMore EditorIndentMore
@@ -1339,6 +1340,17 @@ viewMarkdownHelperBar msgs platform customShortcuts =
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
             , HP.title_ (ms (formatTitleWithCustomShortcut platform customShortcuts labelTxt scId))
+            , textProp "data-keep-editor-focus" "true"
+            , HE.onClick act
+            ]
+            [ text (ms labelTxt) ]
+
+    plainHelperBtn :: Text -> Text -> ClientAction -> View () () ClientState ClientAction
+    plainHelperBtn labelTxt titleTxt act =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , HP.title_ (ms titleTxt)
             , textProp "data-keep-editor-focus" "true"
             , HE.onClick act
             ]

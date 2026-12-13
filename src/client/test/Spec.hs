@@ -332,6 +332,7 @@ import           TamaTsuzura.Client.EditorBridge
     , ListFormatKind(..)
     , PendingEditorBody(..)
     , ShortcutSyncPayload(..)
+    , TableEditOp(..)
     , WritingStats(..)
     , computeGoalProgressPercent
     , computeTextStats
@@ -16239,17 +16240,19 @@ spec = do
             plainSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
 
     describe "M49 Phase 1: Vertical preview writing direction, tate-chu-yoko, and vertical standalone HTML export" $ do
-        it "splits 2-digit numbers and 2-char !/? pairs for tate-chu-yoko without splitting 3+ runs, letters, decimals, or losing characters" $ do
+        it "splits 1-2 digit numbers and 2-char halfwidth/fullwidth !/? pairs for tate-chu-yoko without splitting 3+ runs, letters, decimals, or losing characters" $ do
             splitTateChuYoko "第12章は！？本当に99点!!"
                 `shouldBe`
                     [ (False, "第")
                     , (True,  "12")
-                    , (False, "章は！？本当に")
+                    , (False, "章は")
+                    , (True,  "！？")
+                    , (False, "本当に")
                     , (True,  "99")
                     , (False, "点")
                     , (True,  "!!")
                     ]
-            splitTateChuYoko "ASCII!?と?!と??は縦中横、!!!や2026やv12や12pxや12.5や1,23は対象外"
+            splitTateChuYoko "ASCII!?と?!と??と！！と？？と？！は縦中横、!!!や！！！や!？や2026やv12やv1や1pxや12pxや12.5や1,23は対象外"
                 `shouldBe`
                     [ (False, "ASCII")
                     , (True,  "!?")
@@ -16257,30 +16260,50 @@ spec = do
                     , (True,  "?!")
                     , (False, "と")
                     , (True,  "??")
-                    , (False, "は縦中横、!!!や2026やv12や12pxや12.5や1,23は対象外")
+                    , (False, "と")
+                    , (True,  "！！")
+                    , (False, "と")
+                    , (True,  "？？")
+                    , (False, "と")
+                    , (True,  "？！")
+                    , (False, "は縦中横、!!!や！！！や!？や2026やv12やv1や1pxや12pxや12.5や1,23は対象外")
                     ]
-            splitTateChuYoko "1" `shouldBe` [(False, "1")]
+            splitTateChuYoko "1" `shouldBe` [(True, "1")]
+            splitTateChuYoko "第1章9月5日"
+                `shouldBe`
+                    [ (False, "第")
+                    , (True,  "1")
+                    , (False, "章")
+                    , (True,  "9")
+                    , (False, "月")
+                    , (True,  "5")
+                    , (False, "日")
+                    ]
             splitTateChuYoko "00" `shouldBe` [(True, "00")]
             splitTateChuYoko "" `shouldBe` []
             -- Additional decimal, thousands-separator, and punctuation-run edge cases
-            splitTateChuYoko "1.23と1,000と12,345と!?!!は対象外"
-                `shouldBe` [(False, "1.23と1,000と12,345と!?!!は対象外")]
+            splitTateChuYoko "1.23と1,000と12,345と!?!!と！！？は対象外"
+                `shouldBe` [(False, "1.23と1,000と12,345と!?!!と！！？は対象外")]
             -- Linear O(n) stress check with thousands of non-TCY triggers (regression guard against O(K^2) coalescePlain)
             let bigInput :: Text
-                bigInput = Txt.replicate 3000 "1 2026 ! "
+                bigInput = Txt.replicate 3000 "2026 ! 1.5 "
             Txt.concat (map snd (splitTateChuYoko bigInput)) `shouldBe` bigInput
             splitTateChuYoko bigInput `shouldBe` [(False, bigInput)]
 
         it "preserves exact original text on concatenation for arbitrary inputs (QuickCheck)" $
             property $ forAll
-                (listOf (elements ("あいう1234567890!?.,abAB \n" :: String)))
+                (listOf (elements ("あいう1234567890!?！？.,abAB \n" :: String)))
                 (\ rawStr ->
                     let txt :: Text
                         txt = Txt.pack rawStr
                         parts :: [(Bool, Text)]
                         parts = splitTateChuYoko txt
+                        isValidTcySeg :: Text -> Bool
+                        isValidTcySeg seg =
+                            Txt.length seg == 2
+                                || (Txt.length seg == 1 && Txt.all Char.isDigit seg)
                     in  Txt.concat (map snd parts) == txt
-                        && all (\ (isTcy, seg) -> not (Txt.null seg) && (not isTcy || Txt.length seg == 2)) parts
+                        && all (\ (isTcy, seg) -> not (Txt.null seg) && (not isTcy || isValidTcySeg seg)) parts
                 )
 
         it "emits .tt-md-tcy only in vertical preview and skips inline code, code blocks, GFM tables, and ruby readings" $ do
@@ -16333,9 +16356,12 @@ spec = do
 
             horizMdHtml `shouldNotSatisfy` Txt.isInfixOf "writing-mode: vertical-rl"
             horizMdHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-tcy"
+            horizMdHtml `shouldNotSatisfy` Txt.isInfixOf "<script"
 
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "<!DOCTYPE html>"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "line-break: strict;"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<header class=\"tt-print-doc-title\">銀河紀行</header>"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "text-combine-upright: all;"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "-webkit-text-combine: horizontal;"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
@@ -16349,9 +16375,11 @@ spec = do
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media (prefers-color-scheme: dark)"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media print"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "blockquote { color: #1f2937; border-color: #9ca3af; }"
-            vertMdHtml `shouldNotSatisfy` Txt.isInfixOf "<script"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "addEventListener(\"wheel\""
+            vertMdHtml `shouldNotSatisfy` Txt.isInfixOf "<script src="
 
             vertPlainHtml `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<header class=\"tt-print-doc-title\">覚え書き</header>"
             vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
             vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">24</span>"
             vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">!?</span>"
@@ -16370,9 +16398,10 @@ spec = do
                 xssVertMd = renderStandaloneHtmlDocumentWithLayout "<script>12</script>" HtmlBoutenCss HtmlWritingVertical (parseMarkdown "<script>12</script> & 34")
                 xssVertPlain :: Text
                 xssVertPlain = renderPlainTextAsHtmlDocumentWithLayout "XSS" HtmlBoutenCss HtmlWritingVertical "<script>12</script> & 34"
-            xssVertMd `shouldNotSatisfy` Txt.isInfixOf "<script>"
+            xssVertMd `shouldNotSatisfy` Txt.isInfixOf "<script>12"
+            xssVertMd `shouldSatisfy` Txt.isInfixOf "<header class=\"tt-print-doc-title\">&lt;script&gt;12&lt;/script&gt;</header>"
             xssVertMd `shouldSatisfy` Txt.isInfixOf "&lt;script&gt;<span class=\"tt-md-tcy\">12</span>&lt;/script&gt; &amp; <span class=\"tt-md-tcy\">34</span>"
-            xssVertPlain `shouldNotSatisfy` Txt.isInfixOf "<script>"
+            xssVertPlain `shouldNotSatisfy` Txt.isInfixOf "<script>12"
             xssVertPlain `shouldSatisfy` Txt.isInfixOf "&lt;script&gt;<span class=\"tt-md-tcy\">12</span>&lt;/script&gt; &amp; <span class=\"tt-md-tcy\">34</span>"
 
             -- Bouten styles (RubyDots / Strip) & FormatPlainText vertical HTML via FileTransfer.buildConvertedExportSpec
@@ -16722,7 +16751,8 @@ spec = do
                 findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScQuickSwitcher) modP `shouldBe` []
                 let allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
                 ScQuickSwitcher `shouldSatisfy` (`elem` allIds)
-                length allIds `shouldBe` 37
+                ScToggleTaskDone `shouldSatisfy` (`elem` allIds)
+                length allIds `shouldBe` 38
 
             -- App.hs closes overflow menus and avoids unnecessary preview/stats/selectedDoc work on EvtOpenQuickSwitcher
             (env, _, _, _, _, _) <- mkFullMockClientEnv
@@ -21145,9 +21175,11 @@ spec = do
                 vertHtml :: Text
                 vertHtml = renderStandaloneHtmlDocumentWithLayout "縦タスク確認" HtmlBoutenCss HtmlWritingVertical blocks
             -- Markup structure and CSS in both horizontal and vertical exports
+            horizHtml `shouldSatisfy`
+                Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">親タスク完了 <code>code</code></span><p>親タスク2段落目</p>"
+            vertHtml `shouldSatisfy`
+                Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">親タスク完了 <code>code</code></span><p>親タスク<span class=\"tt-md-tcy\">2</span>段落目</p>"
             forM_ [horizHtml, vertHtml] $ \ htmlDoc -> do
-                htmlDoc `shouldSatisfy`
-                    Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">親タスク完了 <code>code</code></span><p>親タスク2段落目</p>"
                 htmlDoc `shouldSatisfy`
                     Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-unchecked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-unchecked\" disabled><span class=\"tt-md-task-text\">子タスク未完了</span>"
                 htmlDoc `shouldSatisfy`
@@ -25647,6 +25679,126 @@ spec = do
             findCmdDisabled AppCmdModePreview `shouldBe` Just False
             findCmdDisabled AppCmdToggleVerticalPreview `shouldBe` Just False
             findCmdDisabled AppCmdToggleOutline `shouldBe` Just True
+
+    describe "M67 Phase 2: Vertical paragraph indent, ScToggleTaskDone, table/list commands, and helper bar" $ do
+        it "marks dialogue and fullwidth-space paragraphs with tt-md-p-noindent while leaving prose paragraphs indentable" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "通常の地の文段落です。"
+                    , ""
+                    , "「会話文は字下げしない」"
+                    , ""
+                    , "　すでに全角空白で字下げ済みの段落。"
+                    , ""
+                    , "｜漢字《かんじ》で始まる地の文。"
+                    ]
+                htmlOut :: Text
+                htmlOut = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing True (parseMarkdownLocated md))))
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"1\" data-source-line-end=\"1\">通常の地の文段落です。</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"3\" data-source-line-end=\"3\">「会話文は字下げしない」</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"5\" data-source-line-end=\"5\">　すでに全角空白で字下げ済みの段落。</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"7\" data-source-line-end=\"7\"><ruby"
+
+        it "integrates ScToggleTaskDone (Mod+Alt+9) conflict-free alongside ScChecklist and encodes table/task/list commands & macros" $ do
+            shortcutIdToKey ScToggleTaskDone `shouldBe` "toggle_task_done"
+            shortcutIdFromKey "toggle_task_done" `shouldBe` Just ScToggleTaskDone
+            shortcutPrimaryKey PlatformStandard ScToggleTaskDone `shouldBe` "Ctrl+Alt+9"
+            shortcutPrimaryKey PlatformMac ScToggleTaskDone `shouldBe` "⌘⌥9"
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScToggleTaskDone
+                chords `shouldBe` [KeyChord True True False (KeyDigit 9)]
+                forM_ chords $ \ ch -> do
+                    validateKeyChord plat ch `shouldBe` Right ()
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScToggleTaskDone) ch `shouldBe` []
+            encodeEditorCommandJson CmdToggleTaskDone `shouldBe` "{\"type\":\"toggleTaskDone\"}"
+            encodeEditorCommandJson CmdInsertMarkdownTable `shouldBe` "{\"type\":\"insertMarkdownTable\"}"
+            encodeEditorCommandJson (CmdTableEdit TableAddRowBelow) `shouldBe` "{\"op\":\"addRowBelow\",\"type\":\"tableEdit\"}"
+            encodeEditorCommandJson (CmdTableEdit TableDeleteColumn) `shouldBe` "{\"op\":\"deleteColumn\",\"type\":\"tableEdit\"}"
+            encodeEditorCommandJson CmdRenumberOrderedList `shouldBe` "{\"type\":\"renumberOrderedList\"}"
+            Aeson.eitherDecode (Aeson.encode (MacroMarkdownCmd MacroToggleTaskDone))
+                `shouldBe` Right (MacroMarkdownCmd MacroToggleTaskDone)
+            summarizeMacroStep (MacroMarkdownCmd MacroToggleTaskDone) `shouldBe` "md:toggle-task-done"
+
+        it "persists verticalParagraphIndent device-locally and dispatches table/task/list actions via MVU and command palette" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds ->
+                            modifyIORef' savedDsRef (\ xs -> xs <> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            baseDoc <- mkSampleDocument "doc-m67-p2" "M67 Phase 2 テスト"
+            let mdDoc :: Document
+                mdDoc = withDocBody (DocumentBody "- [ ] タスク\n1. 項目") baseDoc
+                stEdit :: ClientState
+                stEdit = authBase
+                    { selectedDocument = Just mdDoc
+                    , draft            = draftFromDocument mdDoc
+                    , editorViewMode   = ModeEdit
+                    }
+            -- 1. SetVerticalParagraphIndent persists device-local setting and roundtrips JSON
+            (stIndentOn, _) <- runActionQueue env [SetVerticalParagraphIndent True] stEdit
+            stIndentOn.displaySettings.verticalParagraphIndent `shouldBe` True
+            savedDs <- readIORef savedDsRef
+            map (.verticalParagraphIndent) savedDs `shouldBe` [True]
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson stIndentOn.displaySettings) `shouldBe` stIndentOn.displaySettings
+            (decodeDisplaySettingsJson "{}").verticalParagraphIndent `shouldBe` False
+
+            -- 2. Helper bar renders Table button and MVU dispatches task/table/list commands
+            let editHtml :: Text
+                editHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stIndentOn (viewClient jaMessages stIndentOn)))
+            editHtml `shouldSatisfy` Txt.isInfixOf ">表</button>"
+
+            (_, _) <- runActionQueue env
+                [ ToggleTaskDone
+                , InsertMarkdownTable
+                , ApplyTableEdit TableAddRowBelow
+                , ApplyTableEdit TableDeleteRow
+                , ApplyTableEdit TableAddColumnRight
+                , ApplyTableEdit TableDeleteColumn
+                , RenumberOrderedList
+                ]
+                stIndentOn
+            sentCmds <- readIORef cmdRef
+            sentCmds `shouldBe`
+                [ CmdToggleTaskDone
+                , CmdInsertMarkdownTable
+                , CmdTableEdit TableAddRowBelow
+                , CmdTableEdit TableDeleteRow
+                , CmdTableEdit TableAddColumnRight
+                , CmdTableEdit TableDeleteColumn
+                , CmdRenumberOrderedList
+                ]
+
+            -- 3. Palette commands enabled in editable Markdown and disabled in PlainText or ModePreview
+            let mdCmds :: [QuickCommandCandidate ClientAction]
+                mdCmds = buildPaletteCommands jaMessages stIndentOn
+                plainCmds :: [QuickCommandCandidate ClientAction]
+                plainCmds = buildPaletteCommands jaMessages (stIndentOn { draft = withDraftFormat FormatPlainText stIndentOn.draft })
+                isDisabledIn :: [QuickCommandCandidate ClientAction] -> AppCommandId -> Maybe Bool
+                isDisabledIn cs cid = case filter (\ c -> c.key == PalKeyApp cid) cs of
+                    (c : _) -> Just c.isDisabled
+                    []      -> Nothing
+            forM_
+                [ AppCmdToggleTaskDone
+                , AppCmdInsertTable
+                , AppCmdTableAddRow
+                , AppCmdTableDeleteRow
+                , AppCmdTableAddColumn
+                , AppCmdTableDeleteColumn
+                , AppCmdRenumberOrderedList
+                ]
+                $ \ cid -> do
+                    isDisabledIn mdCmds cid `shouldBe` Just False
+                    isDisabledIn plainCmds cid `shouldBe` Just True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

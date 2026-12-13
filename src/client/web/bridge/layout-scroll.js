@@ -472,6 +472,7 @@ function normalizeDisplaySettings(raw) {
   const syncDisplaySettings = !(raw && raw.syncDisplaySettings === false);
   const rememberDocViewMode = !(raw && raw.rememberDocViewMode === false);
   const markdownGfmBreaks = Boolean(raw && raw.markdownGfmBreaks === true);
+  const verticalParagraphIndent = Boolean(raw && raw.verticalParagraphIndent === true);
   return {
     theme,
     fontSize,
@@ -493,6 +494,7 @@ function normalizeDisplaySettings(raw) {
     syncDisplaySettings,
     rememberDocViewMode,
     markdownGfmBreaks,
+    verticalParagraphIndent,
   };
 }
 
@@ -516,6 +518,7 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.sidebarCollapsed = normalized.sidebarCollapsed ? "true" : "false";
   document.documentElement.dataset.scrollSync = normalized.scrollSyncEnabled ? "true" : "false";
   document.documentElement.dataset.previewWriting = normalized.previewWritingDirection;
+  document.documentElement.dataset.verticalIndent = normalized.verticalParagraphIndent ? "true" : "false";
   if (document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
     document.documentElement.style.setProperty("--tt-split-ratio", String(normalized.splitRatioPercent));
   }
@@ -1079,6 +1082,7 @@ function scrubSyncedDisplaySettingsToGuest() {
     syncDisplaySettings: current.syncDisplaySettings,
     rememberDocViewMode: current.rememberDocViewMode,
     markdownGfmBreaks: current.markdownGfmBreaks,
+    verticalParagraphIndent: current.verticalParagraphIndent,
   });
   applyDisplaySettingsToDom(scrubbed);
   try {

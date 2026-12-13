@@ -12,8 +12,17 @@ import {
   computeToggleBlockquote,
   computeToggleInlineFormat,
   computeToggleListFormat,
+  computeToggleTaskCompletion,
   mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
+import {
+  computeInsertMarkdownTable,
+  computeOrderedListRenumberChanges,
+  computeTableAddColumnRight,
+  computeTableAddRowBelow,
+  computeTableDeleteColumn,
+  computeTableDeleteRow,
+} from "../editor-assist.js";
 import {
   buildDispatchMap,
   isFastPathPlainKey,
@@ -21,7 +30,7 @@ import {
   normalizeKeyEvent,
   parseExtensionTarget,
 } from "../shortcut-keymap.js";
-import { isImeComposing, isMacPlatform, isNativeInputTarget } from "./extensions.js";
+import { getMarkdownFoldIndex, isImeComposing, isMacPlatform, isNativeInputTarget } from "./extensions.js";
 
 export const shortcutMethods = {
   isEditorEditableForShortcuts() {
@@ -138,7 +147,9 @@ export const shortcutMethods = {
             ? { kind: "list", format: macroAction.format }
             : macroAction && macroAction.kind === "toggleBlockquote"
               ? { kind: "blockquote" }
-              : null;
+              : macroAction && macroAction.kind === "toggleTaskDone"
+                ? { kind: "toggleTaskDone" }
+                : null;
       if (!modeSpec) {
         return false;
       }
@@ -247,6 +258,79 @@ export const shortcutMethods = {
     this.recordMacroStep({
       type: "markdownCmd",
       action: { kind: "insertRuby", opener, readOpen, readClose },
+    });
+    this.view.focus();
+    return true;
+  },
+
+  renumberOrderedListAroundCursor(preserveTopStart = true) {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const doc = this.view.state.doc;
+    const headLine = doc.lineAt(this.view.state.selection.main.head).number;
+    const changes = computeOrderedListRenumberChanges(doc, headLine, {
+      foldIndex: getMarkdownFoldIndex(doc),
+      preserveTopStart,
+    });
+    if (changes.length === 0) {
+      return false;
+    }
+    this.view.dispatch({ changes });
+    return true;
+  },
+
+  applyInsertMarkdownTable() {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const sel = this.view.state.selection.main;
+    const res = computeInsertMarkdownTable(this.view.state.doc, sel.from, sel.to, 3, 2);
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
+    });
+    this.view.focus();
+    return true;
+  },
+
+  applyTableEdit(op) {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const doc = this.view.state.doc;
+    const head = this.view.state.selection.main.head;
+    const foldIndex = getMarkdownFoldIndex(doc);
+    let res = null;
+    switch (op) {
+      case "addRowBelow":
+        res = computeTableAddRowBelow(doc, head, foldIndex);
+        break;
+      case "deleteRow":
+        res = computeTableDeleteRow(doc, head, foldIndex);
+        break;
+      case "addColumnRight":
+        res = computeTableAddColumnRight(doc, head, foldIndex);
+        break;
+      case "deleteColumn":
+        res = computeTableDeleteColumn(doc, head, foldIndex);
+        break;
+      default:
+        return false;
+    }
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
     });
     this.view.focus();
     return true;
@@ -684,6 +768,7 @@ export const shortcutMethods = {
       event.preventDefault();
       event.stopPropagation();
       indentMore(this.view);
+      this.renumberOrderedListAroundCursor(true);
       this.recordMacroStep({ type: "editorCmd", command: "indentMore" });
       return;
     }
@@ -691,6 +776,7 @@ export const shortcutMethods = {
       event.preventDefault();
       event.stopPropagation();
       indentLess(this.view);
+      this.renumberOrderedListAroundCursor(true);
       this.recordMacroStep({ type: "editorCmd", command: "indentLess" });
       return;
     }
@@ -794,6 +880,14 @@ export const shortcutMethods = {
         this.applyLineBlockEdit(
           (slice, a, h, base) => computeToggleListFormat(slice, a, h, "checklist", base),
           { kind: "listFormat", format: "checklist" }
+        );
+        break;
+      case "builtin:toggle_task_done":
+        event.preventDefault();
+        event.stopPropagation();
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleTaskCompletion(slice, a, h, base),
+          { kind: "toggleTaskDone" }
         );
         break;
       case "builtin:blockquote":
