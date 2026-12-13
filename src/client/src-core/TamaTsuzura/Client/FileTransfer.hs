@@ -31,6 +31,7 @@ module TamaTsuzura.Client.FileTransfer
     , resolveEffectiveBoutenMode
     , buildConvertedExportFileName
     , buildConvertedExportSpec
+    , buildConvertedExportSpecWithGfmBreaks
     , buildBulkExportFileName
     , encodeBulkExportHeader
     , encodeBulkExportDocJson
@@ -85,7 +86,7 @@ import           TamaTsuzura.Client.Markdown
     , parseMarkdown
     , renderBlocksAsNovelPlainText
     , renderPlainTextAsHtmlDocumentWithLayout
-    , renderStandaloneHtmlDocumentWithLayout
+    , renderStandaloneHtmlDocumentWithOptions
     )
 import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
@@ -448,17 +449,28 @@ buildConvertedExportSpec ::
     -> DocumentFormat
     -> ExportConversionOptions
     -> ExportSpec
-buildConvertedExportSpec titleInput body fmt opts = case opts.target of
+buildConvertedExportSpec = buildConvertedExportSpecWithGfmBreaks False
+
+-- | GFM 単一改行反映設定を指定して、形式変換エクスポートの 'ExportSpec' を構築する (M67 Phase 1)。
+buildConvertedExportSpecWithGfmBreaks ::
+       Bool
+    -> Text
+    -> DocumentBody
+    -> DocumentFormat
+    -> ExportConversionOptions
+    -> ExportSpec
+buildConvertedExportSpecWithGfmBreaks gfmBreaks titleInput body fmt opts = case opts.target of
     ExportOriginal ->
         buildExportSpec titleInput body fmt
     ExportHtml ->
         let htmlContent :: Text
             htmlContent = case fmt of
                 FormatMarkdown ->
-                    renderStandaloneHtmlDocumentWithLayout
+                    renderStandaloneHtmlDocumentWithOptions
                         titleInput
                         opts.htmlBoutenStyle
                         opts.htmlWritingDirection
+                        gfmBreaks
                         (parseMarkdown (toText body))
                 FormatPlainText ->
                     renderPlainTextAsHtmlDocumentWithLayout

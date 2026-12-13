@@ -301,6 +301,14 @@ import           TamaTsuzura.Client.BackupZip
     , sanitizeZipSegment
     , splitYamlFrontmatter
     )
+import           TamaTsuzura.Client.CodeHighlight
+    ( CodeTokenKind(..)
+    , HighlightLanguage(..)
+    , codeTokenClassName
+    , maxHighlightBytes
+    , parseHighlightLanguage
+    , tokenizeCodeBlock
+    )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
     , DraftStorageEvent(..)
@@ -597,11 +605,14 @@ import           TamaTsuzura.Client.Markdown
     , LocatedMarkdownBlock(..)
     , MarkdownBlock(..)
     , MarkdownInline(..)
+    , MarkdownPreviewOptions(..)
     , OutlineHeading(..)
     , PreviewSearchResult(..)
     , PreviewSearchSpec(..)
     , TableAlign(..)
+    , TaskToggleConfig(..)
     , activeOutlineHeadingIndex
+    , defaultMarkdownPreviewOptions
     , escapeHtmlText
     , evaluatePreviewSearch
     , extractOutlineHeadings
@@ -614,8 +625,10 @@ import           TamaTsuzura.Client.Markdown
     , parseInlines
     , parseMarkdown
     , parseMarkdownLocated
+    , parsePlainTextLocated
     , renderLocatedMarkdownBlocks
     , renderLocatedMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocksWithFullOptions
     , renderLocatedMarkdownBlocksWithOptions
     , renderLocatedMarkdownBlocksWithSearch
     , renderBlocksAsNovelPlainText
@@ -624,7 +637,9 @@ import           TamaTsuzura.Client.Markdown
     , renderPlainTextAsHtmlDocumentWithLayout
     , renderStandaloneHtmlDocument
     , renderStandaloneHtmlDocumentWithLayout
+    , renderStandaloneHtmlDocumentWithOptions
     , splitTateChuYoko
+    , toggleTaskListAtLine
     )
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
@@ -1738,16 +1753,18 @@ spec = do
             sSame.openingDocumentId `shouldBe` Nothing
             sSame.mobilePane `shouldBe` PaneEditor
 
-            -- Switching format to PlainText normalizes view mode back to ModeEdit and syncs editor
+            -- Switching format to PlainText preserves current ModePreview (M67 Phase 1) and syncs editor
             writeIORef cmdRef []
             (sPlain, _) <- runUpdateStep env (UpdateDraftFormat FormatPlainText) sSame
-            sPlain.editorViewMode `shouldBe` ModeEdit
+            sPlain.editorViewMode `shouldBe` ModePreview
+            sPlain.cachedPreviewFormat `shouldBe` FormatPlainText
             cmdsFmt <- readIORef cmdRef
             length cmdsFmt `shouldBe` 1
 
-            -- Search panel open, query update, next match, close
+            -- Switch back to ModeEdit to verify CodeMirror search panel commands
+            (sPlainEdit, _) <- runUpdateStep env (SetEditorViewMode ModeEdit) sPlain
             writeIORef cmdRef []
-            (sSearch1, _) <- runUpdateStep env (ToggleSearchPanel False) sPlain
+            (sSearch1, _) <- runUpdateStep env (ToggleSearchPanel False) sPlainEdit
             (sSearch2, _) <- runUpdateStep env (UpdateSearchQuery "abc") sSearch1
             (sSearch3, _) <- runUpdateStep env FindNextMatch sSearch2
             (sSearch4, _) <- runUpdateStep env CloseSearchPanel sSearch3
@@ -1890,12 +1907,12 @@ spec = do
             -- Bracket before link must stay literal text, and snake_case_name must not become <em>
             case parseInlines "See [note] and [link](https://example.com) with snake_case_name" of
                 [ InlineText "See [note] and "
-                  , InlineLink _ [InlineText "link"]
+                  , InlineLink _ Nothing [InlineText "link"]
                   , InlineText " with snake_case_name"
                   ] -> pure ()
                 other -> expectationFailure ("Unexpected bracket/underscore AST: " <> show other)
             case parseMarkdown "- [x] done\n- [ ] todo" of
-                [MdUnorderedList [ListItem (Just True) _ [], ListItem (Just False) _ []]] -> pure ()
+                [MdUnorderedList [ListItem (Just True) (Just 1) _ [], ListItem (Just False) (Just 2) _ []]] -> pure ()
                 other -> expectationFailure ("Unexpected task list AST: " <> show other)
             case parseMarkdown "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |" of
                 [MdTable [AlignLeft, AlignCenter, AlignRight] _ _] -> pure ()
@@ -1923,9 +1940,9 @@ spec = do
                     (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView threeSpaceMd)))
             parseMarkdown threeSpaceMd `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "aaaa"]
+                    [ ListItem Nothing Nothing [InlineText "aaaa"]
                         [ MdUnorderedList
-                            [ ListItem Nothing [InlineText "bbbb"] []
+                            [ ListItem Nothing Nothing [InlineText "bbbb"] []
                             ]
                         ]
                     ]
@@ -1944,19 +1961,19 @@ spec = do
                     ]
             parseMarkdown multiLevelMd `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "level1"]
+                    [ ListItem Nothing Nothing [InlineText "level1"]
                         [ MdUnorderedList
-                            [ ListItem Nothing [InlineText "level2a"]
+                            [ ListItem Nothing Nothing [InlineText "level2a"]
                                 [ MdUnorderedList
-                                    [ ListItem Nothing [InlineText "level3"] []
+                                    [ ListItem Nothing Nothing [InlineText "level3"] []
                                     ]
                                 ]
-                            , ListItem Nothing [InlineText "level2b"] []
+                            , ListItem Nothing Nothing [InlineText "level2b"] []
                             ]
                         ]
-                    , ListItem Nothing [InlineText "level1b"]
+                    , ListItem Nothing Nothing [InlineText "level1b"]
                         [ MdUnorderedList
-                            [ ListItem Nothing [InlineText "tabChild"] []
+                            [ ListItem Nothing Nothing [InlineText "tabChild"] []
                             ]
                         ]
                     ]
@@ -1975,19 +1992,19 @@ spec = do
                     (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView mixedAndTaskMd)))
             parseMarkdown mixedAndTaskMd `shouldBe`
                 [ MdOrderedList 1
-                    [ ListItem Nothing [InlineText "親項目"]
+                    [ ListItem Nothing Nothing [InlineText "親項目"]
                         [ MdUnorderedList
-                            [ ListItem (Just True) [InlineText "子タスク完了"]
+                            [ ListItem (Just True) (Just 2) [InlineText "子タスク完了"]
                                 [ MdUnorderedList
-                                    [ ListItem (Just False) [InlineText "孫タスク未完"] []
+                                    [ ListItem (Just False) (Just 3) [InlineText "孫タスク未完"] []
                                     ]
                                 ]
                             ]
                         , MdOrderedList 2
-                            [ ListItem Nothing [InlineText "子番号付き"] []
+                            [ ListItem Nothing Nothing [InlineText "子番号付き"] []
                             ]
                         ]
-                    , ListItem Nothing [InlineText "親項目2"] []
+                    , ListItem Nothing Nothing [InlineText "親項目2"] []
                     ]
                 ]
             mixedAndTaskHtml `shouldSatisfy`
@@ -2003,9 +2020,9 @@ spec = do
             parseMarkdown "> - q1\n>   - q2" `shouldBe`
                 [ MdBlockQuote
                     [ MdUnorderedList
-                        [ ListItem Nothing [InlineText "q1"]
+                        [ ListItem Nothing Nothing [InlineText "q1"]
                             [ MdUnorderedList
-                                [ ListItem Nothing [InlineText "q2"] []
+                                [ ListItem Nothing Nothing [InlineText "q2"] []
                                 ]
                             ]
                         ]
@@ -2016,8 +2033,8 @@ spec = do
             -- thematic break terminates the list instead of becoming a list item.
             parseMarkdown "- a\n - b\n---\n    - not-list" `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "a"] []
-                    , ListItem Nothing [InlineText "b"] []
+                    [ ListItem Nothing Nothing [InlineText "a"] []
+                    , ListItem Nothing Nothing [InlineText "b"] []
                     ]
                 , MdThematicBreak
                 , MdParagraph [InlineText "- not-list"]
@@ -2070,17 +2087,17 @@ spec = do
             renderedHtml `shouldSatisfy` (not . Txt.isInfixOf "javascript:")
             renderedHtml `shouldSatisfy` (not . Txt.isInfixOf "data:text/html")
             case parseMarkdown wikiMd of
-                [MdParagraph [InlineLink safeUrl [InlineText "Haskell"], InlineSoftBreak, InlineText "second"]] ->
+                [MdParagraph [InlineLink safeUrl Nothing [InlineText "Haskell"], InlineSoftBreak, InlineText "second"]] ->
                     toText safeUrl `shouldBe` "https://en.wikipedia.org/wiki/Haskell_(programming_language)"
                 other ->
                     expectationFailure ("Expected balanced-paren link and CRLF soft break, got: " <> show other)
 
         it "fixes M11 Markdown syntax edge cases: titled links, ***bold+italic***, table code pipes, multi-backtick spans, and list continuations" $ do
-            -- 1. Link / image with optional title and angle-bracket URL
+            -- 1. Link / image with optional title and angle-bracket URL (M67 Phase 1 preserves title attribute)
             case parseInlines "[docs](https://example.com/a \"Title\") and ![pic](<https://example.com/b%20c.png> 'Alt')" of
-                [ InlineLink linkUrl [InlineText "docs"]
+                [ InlineLink linkUrl (Just "Title") [InlineText "docs"]
                   , InlineText " and "
-                  , InlineImage imgUrl "pic"
+                  , InlineImage imgUrl (Just "Alt") "pic"
                   ] -> do
                     toText linkUrl `shouldBe` "https://example.com/a"
                     toText imgUrl `shouldBe` "https://example.com/b%20c.png"
@@ -2129,15 +2146,15 @@ spec = do
                     ]
             case parseMarkdown contListMd of
                 [MdUnorderedList
-                    [ ListItem Nothing
+                    [ ListItem Nothing Nothing
                         [InlineText "1行目", InlineSoftBreak, InlineText "2行目の継続"]
                         [MdUnorderedList
-                            [ ListItem Nothing
+                            [ ListItem Nothing Nothing
                                 [InlineText "子項目1行目", InlineSoftBreak, InlineText "子項目2行目"]
                                 []
                             ]
                         ]
-                    , ListItem Nothing [InlineText "次の項目"] []
+                    , ListItem Nothing Nothing [InlineText "次の項目"] []
                     ]] -> pure ()
                 other -> expectationFailure ("Unexpected list continuation AST: " <> show other)
 
@@ -8937,7 +8954,7 @@ spec = do
                 [InlineText "日本語の", InlineEmph [InlineText "強調"], InlineText "です"]
             parseInlines "snake_case_name" `shouldBe` [InlineText "snake_case_name"]
             case parseInlines "詳細はhttps://example.com/pathをご覧ください" of
-                [InlineText "詳細は", InlineLink u [InlineText "https://example.com/path"], InlineText "をご覧ください"] ->
+                [InlineText "詳細は", InlineLink u Nothing [InlineText "https://example.com/path"], InlineText "をご覧ください"] ->
                     toText u `shouldBe` "https://example.com/path"
                 other -> expectationFailure ("Unexpected Japanese bare URL parse: " <> show other)
             parseMarkdown "前文\n<!--\n複数行\nコメント\n-->\n後文" `shouldBe`
@@ -9454,9 +9471,9 @@ spec = do
                 looseUl = "- Item 1\n\n- Item 2\n\n- Item 3"
             parseMarkdown looseUl `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "Item 1"] []
-                    , ListItem Nothing [InlineText "Item 2"] []
-                    , ListItem Nothing [InlineText "Item 3"] []
+                    [ ListItem Nothing Nothing [InlineText "Item 1"] []
+                    , ListItem Nothing Nothing [InlineText "Item 2"] []
+                    , ListItem Nothing Nothing [InlineText "Item 3"] []
                     ]
                 ]
 
@@ -9464,8 +9481,8 @@ spec = do
                 looseOl = "1. First\n\n2. Second"
             parseMarkdown looseOl `shouldBe`
                 [ MdOrderedList 1
-                    [ ListItem Nothing [InlineText "First"] []
-                    , ListItem Nothing [InlineText "Second"] []
+                    [ ListItem Nothing Nothing [InlineText "First"] []
+                    , ListItem Nothing Nothing [InlineText "Second"] []
                     ]
                 ]
 
@@ -9473,8 +9490,8 @@ spec = do
                 multiParaList = "- First para\n\n  Second para\n\n- Next item"
             parseMarkdown multiParaList `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "First para"] [MdParagraph [InlineText "Second para"]]
-                    , ListItem Nothing [InlineText "Next item"] []
+                    [ ListItem Nothing Nothing [InlineText "First para"] [MdParagraph [InlineText "Second para"]]
+                    , ListItem Nothing Nothing [InlineText "Next item"] []
                     ]
                 ]
 
@@ -9483,11 +9500,11 @@ spec = do
                 nestedLoose = "- Parent\n\n  Child para\n\n  - Child 1\n\n  - Child 2"
             parseMarkdown nestedLoose `shouldBe`
                 [ MdUnorderedList
-                    [ ListItem Nothing [InlineText "Parent"]
+                    [ ListItem Nothing Nothing [InlineText "Parent"]
                         [ MdParagraph [InlineText "Child para"]
                         , MdUnorderedList
-                            [ ListItem Nothing [InlineText "Child 1"] []
-                            , ListItem Nothing [InlineText "Child 2"] []
+                            [ ListItem Nothing Nothing [InlineText "Child 1"] []
+                            , ListItem Nothing Nothing [InlineText "Child 2"] []
                             ]
                         ]
                     ]
@@ -11296,7 +11313,10 @@ spec = do
             nextEditorViewModeForToggle False FormatMarkdown ModePreview `shouldBe` ModeEdit
             nextEditorViewModeForToggle True FormatMarkdown ModeEdit `shouldBe` ModePreview
             nextEditorViewModeForToggle True FormatMarkdown ModePreview `shouldBe` ModeEdit
-            nextEditorViewModeForToggle False FormatPlainText ModeEdit `shouldBe` ModeEdit
+            nextEditorViewModeForToggle False FormatPlainText ModeEdit `shouldBe` ModeSplit
+            nextEditorViewModeForToggle False FormatPlainText ModeSplit `shouldBe` ModePreview
+            nextEditorViewModeForToggle False FormatPlainText ModePreview `shouldBe` ModeEdit
+            nextEditorViewModeForToggle True FormatPlainText ModeEdit `shouldBe` ModePreview
 
             (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
             authSt <- mkAuthenticatedState
@@ -11348,11 +11368,13 @@ spec = do
             (sr1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { selectedDocument = Just trashedDoc })
             sr1.editorViewMode `shouldBe` ModeSplit
 
-            -- Plain text, history panel, and extensions panel ignore EvtTogglePreview
+            -- Plain text cycles preview too (M67 Phase 1), while history panel and extensions panel ignore EvtTogglePreview
             let plainSt :: ClientState
                 plainSt = baseSt { draft = withDraftFormat FormatPlainText baseSt.draft }
             (sp1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) plainSt
-            sp1.editorViewMode `shouldBe` ModeEdit
+            sp1.editorViewMode `shouldBe` ModeSplit
+            (sp2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) sp1
+            sp2.editorViewMode `shouldBe` ModePreview
             (sh1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { revisionHistory = baseSt.revisionHistory { isHistoryOpen = True } })
             sh1.editorViewMode `shouldBe` ModeEdit
             (se1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { extensionsPanelOpen = True })
@@ -16205,7 +16227,7 @@ spec = do
             splitHtml `shouldSatisfy` Txt.isInfixOf "data-source-line=\"1\""
             splitHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayScrollSyncLabel
 
-            -- 3. ResetSplitRatio restores 50%; PlainText omits split resizer even if ModeSplit was previously set
+            -- 3. ResetSplitRatio restores 50%; PlainText also renders split resizer and scroll-sync toggle (M67 Phase 1)
             (stReset, _) <- runActionQueue env [ResetSplitRatio] stSplit
             stReset.displaySettings.splitRatioPercent `shouldBe` 50
             let stPlainSplit :: ClientState
@@ -16213,8 +16235,8 @@ spec = do
                 plainSplitHtml :: Text
                 plainSplitHtml = TxtEnc.decodeUtf8Lenient
                     (LazyBS.toStrict (toHtmlWith () () stPlainSplit (viewClient jaMessages stPlainSplit)))
-            plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
-            plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+            plainSplitHtml `shouldSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            plainSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
 
     describe "M49 Phase 1: Vertical preview writing direction, tate-chu-yoko, and vertical standalone HTML export" $ do
         it "splits 2-digit numbers and 2-char !/? pairs for tate-chu-yoko without splitting 3+ runs, letters, decimals, or losing characters" $ do
@@ -16322,7 +16344,7 @@ spec = do
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">発進</span>"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "<div class=\"tt-md-table-wrap\">\n<table>"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "<td>12</td>"
-            vertMdHtml `shouldSatisfy` Txt.isInfixOf "x = 99"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "x = <span class=\"tt-syn-literal\">99</span>"
             vertMdHtml `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">99</span>"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media (prefers-color-scheme: dark)"
             vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media print"
@@ -21610,8 +21632,10 @@ spec = do
             resolveDocumentViewMode defaultDisplaySettings True  vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, True)
             resolveDocumentViewMode defaultDisplaySettings True  vmMap doc2Id FormatMarkdown `shouldBe` (ModePreview, False)
             resolveDocumentViewMode defaultDisplaySettings False vmMap localId FormatMarkdown `shouldBe` (ModeEdit, False)
-            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatPlainText `shouldBe` (ModeSplit, False)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, True)
             resolveDocumentViewMode dsOff False vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode dsOff False vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, False)
 
         it "remembers preview modes per Markdown document via explicit switches, opens unremembered docs in ModeEdit, and never overwrites memory on plain-text or narrow fallbacks" $ do
             sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -21698,20 +21722,31 @@ spec = do
                     p.autoFocus `shouldBe` False
                 other -> expectationFailure ("Expected CmdClearSearch followed by CmdSyncDocument (autoFocus=False), got: " <> show other)
 
-            -- Plain-text format switch & visiting a plain-text document must NOT overwrite Doc A's remembered ModeSplit
+            -- Plain-text format switch preserves current ModeSplit and remembered memory (M67 Phase 1),
+            -- and PlainText documents independently remember their own preview mode
             writeIORef savedVmRef []
             (stAPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stARestored
-            stAPlain.editorViewMode `shouldBe` ModeEdit
+            stAPlain.editorViewMode `shouldBe` ModeSplit
+            stAPlain.cachedPreviewFormat `shouldBe` FormatPlainText
             Map.lookup docA.id stAPlain.docViewModes `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
             (stABackMd, _) <- runActionQueue env [UpdateDraftFormat FormatMarkdown] stAPlain
             stABackMd.editorViewMode `shouldBe` ModeSplit
+            stABackMd.cachedPreviewFormat `shouldBe` FormatMarkdown
             readIORef savedVmRef `shouldReturn` []
 
             (stP, _) <- runActionQueue env [RequestOpenDocument docP.id] stARestored
             stP.editorViewMode `shouldBe` ModeEdit
-            (stAAfterP, _) <- runActionQueue env [RequestOpenDocument docA.id] stP
+            (stPPrev, _) <- runActionQueue env [SetEditorViewMode ModePreview] stP
+            stPPrev.editorViewMode `shouldBe` ModePreview
+            Map.lookup docP.id stPPrev.docViewModes `shouldBe` Just ModePreview
+            writeIORef savedVmRef []
+            (stAAfterP, _) <- runActionQueue env [RequestOpenDocument docA.id] stPPrev
             stAAfterP.editorViewMode `shouldBe` ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+            (stPRestored, _) <- runActionQueue env [RequestOpenDocument docP.id] stAAfterP
+            stPRestored.editorViewMode `shouldBe` ModePreview
+            stPRestored.cachedPreviewFormat `shouldBe` FormatPlainText
             readIORef savedVmRef `shouldReturn` []
 
             -- Narrow viewport resize temporarily falls back ModeSplit -> ModeEdit without overwriting memory,
@@ -23570,7 +23605,7 @@ spec = do
             stPlainOpen.pendingSearchJump `shouldBe` Nothing
             stPlainOpen.searchPanel.isOpen `shouldBe` False
 
-            -- 3. Major #3: Format switch Markdown (ModePreview) -> PlainText (ModeEdit) re-applies CodeMirror search
+            -- 3. Format switch Markdown (ModePreview) -> PlainText keeps ModePreview & re-evaluates preview search (M67 Phase 1)
             writeIORef cmdRef []
             let stPrevSearch :: ClientState
                 stPrevSearch = authBase
@@ -23580,17 +23615,10 @@ spec = do
                     , searchPanel      = emptySearchPanelState { isOpen = True, query = "target", matchCount = 1, activeMatch = 1 }
                     }
             (stPlainFmt, _) <- runActionQueue envMock [UpdateDraftFormat FormatPlainText] stPrevSearch
-            stPlainFmt.editorViewMode `shouldBe` ModeEdit
+            stPlainFmt.editorViewMode `shouldBe` ModePreview
+            stPlainFmt.cachedPreviewFormat `shouldBe` FormatPlainText
             cmdsFmt <- readIORef cmdRef
-            cmdsFmt `shouldContain`
-                [ CmdApplySearch EditorSearchParams
-                    { query         = "target"
-                    , replacement   = ""
-                    , caseSensitive = False
-                    , wholeWord     = False
-                    , useRegex      = False
-                    }
-                ]
+            cmdsFmt `shouldContain` [CmdScrollActivePreviewMatch]
 
             -- Opening another doc in ModeEdit while ModePreview had search open re-applies CodeMirror search
             docOther <- mkSampleDocument "doc-m65p2-other" "別文書"
@@ -25235,6 +25263,390 @@ spec = do
             modalHtml `shouldSatisfy` Txt.isInfixOf "tt-template-modal"
             modalHtml `shouldSatisfy` Txt.isInfixOf "2026-11-20 日報 - プレビュー題"
             modalHtml `shouldSatisfy` Txt.isInfixOf "時刻: 2026-11-20 18:35"
+
+    describe "M67 Phase 1: PlainText preview, extended Markdown, interactive task toggle, and syntax highlighting" $ do
+        it "tokenizes all 13 CodeHighlight language families losslessly, enforces the 128 KiB cap, and satisfies QuickCheck roundtrip" $ do
+            parseHighlightLanguage (Just "ts") `shouldBe` Just LangJavaScript
+            parseHighlightLanguage (Just "ts title=demo.ts") `shouldBe` Just LangJavaScript
+            parseHighlightLanguage (Just "json") `shouldBe` Just LangJson
+            parseHighlightLanguage (Just "html") `shouldBe` Just LangHtml
+            parseHighlightLanguage (Just "css") `shouldBe` Just LangCss
+            parseHighlightLanguage (Just "py") `shouldBe` Just LangPython
+            parseHighlightLanguage (Just "hs") `shouldBe` Just LangHaskell
+            parseHighlightLanguage (Just "bash") `shouldBe` Just LangShell
+            parseHighlightLanguage (Just "sql") `shouldBe` Just LangSql
+            parseHighlightLanguage (Just "yml") `shouldBe` Just LangYaml
+            parseHighlightLanguage (Just "rs") `shouldBe` Just LangRust
+            parseHighlightLanguage (Just "golang") `shouldBe` Just LangGo
+            parseHighlightLanguage (Just "cpp") `shouldBe` Just LangCLike
+            parseHighlightLanguage (Just "patch") `shouldBe` Just LangDiff
+            parseHighlightLanguage (Just "unknown-lang") `shouldBe` Nothing
+            parseHighlightLanguage Nothing `shouldBe` Nothing
+
+            let hsToks = tokenizeCodeBlock (Just "haskell") "module Main where\n-- comment\nmain = putStrLn \"hi\""
+            Txt.concat (map snd hsToks) `shouldBe` "module Main where\n-- comment\nmain = putStrLn \"hi\""
+            map fst hsToks `shouldContain` [TokKeyword]
+            map fst hsToks `shouldContain` [TokType]
+            map fst hsToks `shouldContain` [TokComment]
+            map fst hsToks `shouldContain` [TokString]
+            codeTokenClassName TokKeyword `shouldBe` Just "tt-syn-keyword"
+            codeTokenClassName TokPlain `shouldBe` Nothing
+
+            let diffToks = tokenizeCodeBlock (Just "diff") "@@ -1,2 +1,2 @@\n-old\n+new\n ctx"
+            Txt.concat (map snd diffToks) `shouldBe` "@@ -1,2 +1,2 @@\n-old\n+new\n ctx"
+            map fst diffToks `shouldContain` [TokMeta]
+            map fst diffToks `shouldContain` [TokDiffDel]
+            map fst diffToks `shouldContain` [TokDiffAdd]
+
+            -- CSS url(https://...) is not mistaken for a // comment; Go raw backtick strings do not escape \" or \`
+            let cssToks = tokenizeCodeBlock (Just "css") "background: url(https://example.com/a.png);"
+            Txt.concat (map snd cssToks) `shouldBe` "background: url(https://example.com/a.png);"
+            map fst cssToks `shouldNotSatisfy` elem TokComment
+            let goToks = tokenizeCodeBlock (Just "go") "s := `raw\\` + \"ok\""
+            Txt.concat (map snd goToks) `shouldBe` "s := `raw\\` + \"ok\""
+            goToks `shouldContain` [(TokString, "`raw\\`")]
+            goToks `shouldContain` [(TokString, "\"ok\"")]
+
+            let hugeSrc :: Text
+                hugeSrc = Txt.replicate (maxHighlightBytes + 64) "a"
+            tokenizeCodeBlock (Just "js") hugeSrc `shouldBe` [(TokPlain, hugeSrc)]
+
+        it "reconstructs arbitrary strings losslessly from tokenizeCodeBlock across all languages (QuickCheck)" $
+            property $ \ (rawStr :: String) (langIdx :: Int) ->
+                let allLangs :: [Maybe Text]
+                    allLangs =
+                        [ Nothing, Just "js", Just "json", Just "html", Just "css"
+                        , Just "python", Just "haskell", Just "bash", Just "sql"
+                        , Just "yaml", Just "rust", Just "go", Just "c", Just "diff"
+                        ]
+                    chosen :: Maybe Text
+                    chosen = case drop (abs langIdx `mod` length allLangs) allLangs of
+                        (l : _) -> l
+                        []      -> Nothing
+                    srcTxt :: Text
+                    srcTxt = Txt.pack rawStr
+                in  Txt.concat (map snd (tokenizeCodeBlock chosen srcTxt)) == srcTxt
+
+        it "parses and renders YAML Frontmatter, CJK soft-break suppression, GFM breaks, footnotes, callouts, ref links, [TOC], link titles, and code highlighting" $ do
+            let richMd :: Text
+                richMd = Txt.unlines
+                    [ "---"
+                    , "title: \"テスト記事\""
+                    , "tags:"
+                    , "  - 小説"
+                    , "  - Haskell"
+                    , "---"
+                    , ""
+                    , "[TOC]"
+                    , ""
+                    , "# 第一章"
+                    , ""
+                    , "日本語の"
+                    , "文章と"
+                    , "English"
+                    , "words[^a]と[参照][ref1]および![図][img1]。"
+                    , ""
+                    , "> [!WARNING] 注意タイトル"
+                    , "> 本文の[リンク](https://example.com/a \"詳細説明\")です[^b]。"
+                    , ""
+                    , "```haskell"
+                    , "let x = 42 -- 答え"
+                    , "```"
+                    , ""
+                    , "[ref1]: https://example.com/ref \"参照タイトル\""
+                    , "[img1]: https://example.com/img.png \"画像タイトル\""
+                    , "[evil]: javascript:alert(1)"
+                    , "[^b]: 二番目の脚注"
+                    , "[^a]: 最初の脚注"
+                    , "  継続行です"
+                    , "[^unused]: 未使用の脚注"
+                    ]
+                blocks :: [LocatedMarkdownBlock]
+                blocks = parseMarkdownLocated richMd
+
+                misoHtml :: Text
+                misoHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions blocks)))
+
+                misoGfmHtml :: Text
+                misoGfmHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions (defaultMarkdownPreviewOptions { mpoGfmBreaks = True }) blocks)))
+
+                standaloneHtml :: Text
+                standaloneHtml = renderStandaloneHtmlDocumentWithOptions "テスト" HtmlBoutenCss HtmlWritingHorizontal False (map (.block) blocks)
+
+                standaloneGfmHtml :: Text
+                standaloneGfmHtml = renderStandaloneHtmlDocumentWithOptions "テスト" HtmlBoutenCss HtmlWritingHorizontal True (map (.block) blocks)
+
+            -- 1. YAML Frontmatter card & non-false-positive on thematic break
+            case blocks of
+                (LocatedMarkdownBlock 1 6 (MdFrontmatter fields) : _) ->
+                    fields `shouldBe` [("title", "テスト記事"), ("tags", "小説, Haskell")]
+                other -> expectationFailure ("Expected MdFrontmatter first, got: " <> show (take 2 other))
+            take 1 (parseMarkdown "---\n普通の段落\nKey: value\n---") `shouldBe` [MdThematicBreak]
+
+            -- 2. CJK soft-break suppression (no space between 日本語の & 文章と, space preserved between English & words)
+            misoHtml `shouldSatisfy` Txt.isInfixOf "日本語の文章と"
+            misoHtml `shouldNotSatisfy` Txt.isInfixOf "日本語の 文章と"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "English words"
+            standaloneHtml `shouldSatisfy` Txt.isInfixOf "日本語の文章と"
+            standaloneHtml `shouldSatisfy` Txt.isInfixOf "English words"
+            -- GFM breaks mode inserts <br> (Miso serializes void <br/>, standalone HTML emits <br>)
+            misoGfmHtml `shouldSatisfy` Txt.isInfixOf "日本語の<br/>"
+            standaloneGfmHtml `shouldSatisfy` Txt.isInfixOf "日本語の<br>"
+
+            -- 3. Footnotes ordered by first reference ([^a] -> 1, [^b] -> 2), unused omitted, backref present
+            misoHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-fnref-1\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-fn-1\">[1]</a>"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-fn-1\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-fn-2\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-fnref-1\""
+            misoHtml `shouldNotSatisfy` Txt.isInfixOf "未使用の脚注"
+            standaloneHtml `shouldSatisfy` Txt.isInfixOf "tt-md-footnotes"
+
+            -- 4. Callout, [TOC], reference links/images, title attribute, XSS safe rejection
+            misoHtml `shouldSatisfy` Txt.isInfixOf "tt-md-callout tt-md-callout-warning"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "注意タイトル"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-md-toc\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-第一章\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.com/ref\" title=\"参照タイトル\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "title=\"画像タイトル\""
+            misoHtml `shouldSatisfy` Txt.isInfixOf "title=\"詳細説明\""
+            parseMarkdown "[bad][evil]\n\n[evil]: javascript:alert(1)" `shouldBe` [MdParagraph [InlineText "[bad][evil]"]]
+
+            -- 5. Code block syntax highlighting in Miso preview, standalone HTML, and cross-token search overlay
+            misoHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-syn-keyword\">let</span>"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-syn-literal\">42</span>"
+            misoHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-syn-comment\">-- 答え</span>"
+            standaloneHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-syn-keyword\">let</span>"
+
+            let searchSpec :: PreviewSearchSpec
+                searchSpec = PreviewSearchSpec
+                    { psQuery         = "let x"
+                    , psCaseSensitive = False
+                    , psWholeWord     = False
+                    , psActiveMatch   = 1
+                    }
+                searchRes :: PreviewSearchResult
+                searchRes = evaluatePreviewSearch searchSpec blocks
+                searchHtml :: Text
+                searchHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions (defaultMarkdownPreviewOptions { mpoSearchSpec = Just searchSpec }) blocks)))
+            searchRes.psMatchCount `shouldBe` 1
+            Txt.count "<mark " searchHtml `shouldBe` 1
+            searchHtml `shouldSatisfy` Txt.isInfixOf "data-preview-match-active=\"true\""
+            searchHtml `shouldSatisfy` Txt.isInfixOf "class=\"tt-syn-keyword\">let</span>"
+
+            -- 6. Novel plain text omits Frontmatter and [TOC]
+            let novelTxt :: Text
+                novelTxt = renderBlocksAsNovelPlainText RubyAozoraAuto BoutenToRubyDots (map (.block) blocks)
+            novelTxt `shouldNotSatisfy` Txt.isInfixOf "テスト記事"
+            novelTxt `shouldSatisfy` Txt.isInfixOf "第一章"
+
+            -- 7. Multi-line footnotes with task items NEVER receive interactive taskSourceLine; duplicate citations emit unique ref IDs
+            let multiFnMd :: Text
+                multiFnMd = Txt.unlines
+                    [ "本文[^1]と再参照[^1]"
+                    , ""
+                    , "[^1]: 脚注先頭"
+                    , "  - [ ] 脚注内タスク1"
+                    , "  - [x] 脚注内タスク2"
+                    ]
+                multiFnBlocks :: [LocatedMarkdownBlock]
+                multiFnBlocks = parseMarkdownLocated multiFnMd
+                multiFnHtml :: Text
+                multiFnHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () ()
+                        (renderLocatedMarkdownBlocksWithFullOptions
+                            (defaultMarkdownPreviewOptions
+                                { mpoTaskToggle = Just (TaskToggleConfig (const "toggle") TogglePreviewTaskCheckbox)
+                                })
+                            multiFnBlocks)))
+            multiFnHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-fnref-1\""
+            multiFnHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-fnref-1-2\""
+            multiFnHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-task-box-interactive"
+            multiFnHtml `shouldSatisfy` Txt.isInfixOf "disabled"
+
+        it "parses PlainText with ruby/bouten only, toggles task checkboxes directly with Undo preservation, and persists markdownGfmBreaks" $ do
+            -- 1. parsePlainTextLocated ignores Markdown syntax while rendering ruby/bouten & source lines
+            let plainBody :: Text
+                plainBody = "# 見出しではない\n｜漢字《かんじ》と《《傍点》》\n\n二段落目"
+                plainBlocks :: [LocatedMarkdownBlock]
+                plainBlocks = parsePlainTextLocated plainBody
+            plainBlocks `shouldBe`
+                [ LocatedMarkdownBlock 1 2 (MdParagraph
+                    [ InlineText "# 見出しではない"
+                    , InlineHardBreak
+                    , InlineRuby "漢字" "かんじ"
+                    , InlineText "と"
+                    , InlineBouten "傍点"
+                    ])
+                , LocatedMarkdownBlock 4 4 (MdParagraph [InlineText "二段落目"])
+                ]
+
+            -- 2. toggleTaskListAtLine preserves line endings, indentation, blockquotes, and rejects non-tasks
+            toggleTaskListAtLine 1 "- [ ] todo\r\n- [x] done" `shouldBe` Just "- [x] todo\r\n- [x] done"
+            toggleTaskListAtLine 2 "- [ ] todo\r\n  1. [X] done" `shouldBe` Just "- [ ] todo\r\n  1. [ ] done"
+            toggleTaskListAtLine 1 "> - [ ] quoted" `shouldBe` Just "> - [x] quoted"
+            toggleTaskListAtLine 1 "- [ ]\ttabbed" `shouldBe` Just "- [x]\ttabbed"
+            case parseMarkdown "- [ ]\ttabbed" of
+                [MdUnorderedList [ListItem (Just False) (Just 1) [InlineText "tabbed"] []]] -> pure ()
+                other -> expectationFailure ("Expected tabbed task list item, got: " <> show other)
+            toggleTaskListAtLine 1 "- regular item" `shouldBe` Nothing
+            toggleTaskListAtLine 0 "- [ ] zero" `shouldBe` Nothing
+
+            -- 3. MVU TogglePreviewTaskCheckbox toggles draft body, syncs CodeMirror with resetHistory=False, and guards read-only
+            doc <- mkSampleDocument "doc-m67-task" "タスク文書"
+            let taskDoc :: Document
+                taskDoc = withDocBody (DocumentBody "- [ ] 項目1\n- [x] 項目2") doc
+            authBase <- mkAuthenticatedState
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (\ xs -> xs <> [ds])
+                        }
+                    }
+            (stSplitTask, _) <- runActionQueue env
+                [ SetEditorViewMode ModeSplit ]
+                authBase
+                    { selectedDocument = Just taskDoc
+                    , draft            = draftFromDocument taskDoc
+                    }
+            let editablePreviewHtml :: Text
+                editablePreviewHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stSplitTask (viewClient jaMessages stSplitTask)))
+            editablePreviewHtml `shouldSatisfy` Txt.isInfixOf "tt-md-task-box-interactive"
+            editablePreviewHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.previewTaskMarkDoneAria
+
+            writeIORef cmdRef []
+            (stToggled, _) <- runActionQueue env [TogglePreviewTaskCheckbox 1] stSplitTask
+            toText stToggled.draft.body `shouldBe` "- [x] 項目1\n- [x] 項目2"
+            stToggled.draftBodyDirty `shouldBe` True
+            stToggled.editorSyncVersion `shouldBe` (stSplitTask.editorSyncVersion + 1)
+            cmdsToggle <- readIORef cmdRef
+            case cmdsToggle of
+                [CmdSyncDocument payload] -> do
+                    payload.body `shouldBe` "- [x] 項目1\n- [x] 項目2"
+                    payload.resetHistory `shouldBe` False
+                other -> expectationFailure ("Expected single CmdSyncDocument with resetHistory=False, got: " <> show other)
+
+            -- Trashed (read-only) document disables interactive task toggle in view and ignores action
+            let trashedTaskDoc :: Document
+                trashedTaskDoc = withDocDeletedAt (Just sampleUtcTime) taskDoc
+                stTrashedTask :: ClientState
+                stTrashedTask = stSplitTask { selectedDocument = Just trashedTaskDoc }
+                trashedHtml :: Text
+                trashedHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stTrashedTask (viewClient jaMessages stTrashedTask)))
+            trashedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-task-box-interactive"
+            (stTrashedAfter, _) <- runActionQueue env [TogglePreviewTaskCheckbox 1] stTrashedTask
+            toText stTrashedAfter.draft.body `shouldBe` "- [ ] 項目1\n- [x] 項目2"
+
+            -- Pending debounced editor body MUST be flushed before TogglePreviewTaskCheckbox runs (no lost keystrokes)
+            let pendingEditBody :: PendingEditorBody
+                pendingEditBody = PendingEditorBody
+                    { body        = "追加した見出し\n- [ ] 項目1\n- [x] 項目2"
+                    , stats       = computeTextStats "追加した見出し\n- [ ] 項目1\n- [x] 項目2"
+                    , docId       = Just (toText taskDoc.id)
+                    , syncVersion = Just stSplitTask.editorSyncVersion
+                    }
+                flushTaskEnv :: ClientEnv
+                flushTaskEnv = env { consumePendingBody = pure (Just pendingEditBody) }
+            (stFlushedToggle, _) <- runActionQueue flushTaskEnv
+                [ TogglePreviewTaskCheckbox 2 ]
+                (stSplitTask { hasPendingEditorBody = True })
+            stFlushedToggle.hasPendingEditorBody `shouldBe` False
+            toText stFlushedToggle.draft.body `shouldBe` "追加した見出し\n- [x] 項目1\n- [x] 項目2"
+
+            -- 4. SetMarkdownGfmBreaks persists device-local DisplaySettings, roundtrips JSON, and flows into ExportHtml
+            exportsRef <- newIORef ([] :: [ExportSpec])
+            let exportEnv :: ClientEnv
+                exportEnv = env
+                    { fileTransfer = env.fileTransfer
+                        { exportFile = \ sp -> do
+                            modifyIORef' exportsRef (\ xs -> xs <> [sp])
+                            pure (Right ())
+                        }
+                    }
+            (stGfmOn, _) <- runActionQueue exportEnv [SetMarkdownGfmBreaks True] stSplitTask
+            stGfmOn.displaySettings.markdownGfmBreaks `shouldBe` True
+            savedDs <- readIORef savedDsRef
+            map (.markdownGfmBreaks) savedDs `shouldBe` [True]
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson stGfmOn.displaySettings) `shouldBe` stGfmOn.displaySettings
+            (decodeDisplaySettingsJson "{}").markdownGfmBreaks `shouldBe` False
+
+            let stExportGfm :: ClientState
+                stExportGfm = stGfmOn
+                    { draft         = withDraftBody (DocumentBody "一行目\n二行目") stGfmOn.draft
+                    , exportOptions = stGfmOn.exportOptions { target = ExportHtml }
+                    }
+            (_, _) <- runActionQueue exportEnv [ExecuteConvertedExport] stExportGfm
+            exportedSpecs <- readIORef exportsRef
+            case exportedSpecs of
+                [sp] -> sp.content `shouldSatisfy` Txt.isInfixOf "一行目<br>\n二行目"
+                other -> expectationFailure ("Expected 1 exported HTML spec, got: " <> show (length other))
+
+            -- 5. UpdateDraftFormat Markdown <-> PlainText in ModeSplit & ModePreview updates cachedPreviewFormat,
+            -- preserves docViewModes, and updates preview search matches cleanly
+            let stFmtSearch :: ClientState
+                stFmtSearch = stSplitTask
+                    { draft          = withDraftBody (DocumentBody "# タイトル\n本文語") stSplitTask.draft
+                    , editorViewMode = ModePreview
+                    , docViewModes   = Map.singleton taskDoc.id ModePreview
+                    , searchPanel    = mkTestSearchPanel "#" 0 0 Nothing
+                    }
+            (stSwitchedPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stFmtSearch
+            stSwitchedPlain.editorViewMode `shouldBe` ModePreview
+            stSwitchedPlain.cachedPreviewFormat `shouldBe` FormatPlainText
+            Map.lookup taskDoc.id stSwitchedPlain.docViewModes `shouldBe` Just ModePreview
+            stSwitchedPlain.searchPanel.matchCount `shouldBe` 1
+            (stSwitchedBackMd, _) <- runActionQueue env [UpdateDraftFormat FormatMarkdown] stSwitchedPlain
+            stSwitchedBackMd.editorViewMode `shouldBe` ModePreview
+            stSwitchedBackMd.cachedPreviewFormat `shouldBe` FormatMarkdown
+            stSwitchedBackMd.searchPanel.matchCount `shouldBe` 0
+
+            -- 5. PlainText vertical preview renders mode switch, vertical button, ruby, and TCY
+            let plainDoc :: Document
+                plainDoc = Document
+                    { id        = taskDoc.id
+                    , title     = taskDoc.title
+                    , body      = DocumentBody "第12章\n｜漢字《かんじ》と《《強調》》"
+                    , format    = FormatPlainText
+                    , folder    = taskDoc.folder
+                    , tags      = taskDoc.tags
+                    , isPinned  = False
+                    , revision  = taskDoc.revision
+                    , createdAt = taskDoc.createdAt
+                    , updatedAt = taskDoc.updatedAt
+                    , deletedAt = Nothing
+                    }
+            (stPlainVert, _) <- runActionQueue env
+                [ SetEditorViewMode ModePreview ]
+                authBase
+                    { selectedDocument = Just plainDoc
+                    , draft            = draftFromDocument plainDoc
+                    , displaySettings  = defaultDisplaySettings { previewWritingDirection = WritingVertical }
+                    }
+            let plainVertHtml :: Text
+                plainVertHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stPlainVert (viewClient jaMessages stPlainVert)))
+                plainPalCmds :: [QuickCommandCandidate ClientAction]
+                plainPalCmds = buildPaletteCommands jaMessages stPlainVert
+                findCmdDisabled :: AppCommandId -> Maybe Bool
+                findCmdDisabled targetId =
+                    case filter (\ c -> c.key == PalKeyApp targetId) plainPalCmds of
+                        (c : _) -> Just c.isDisabled
+                        []      -> Nothing
+            plainVertHtml `shouldSatisfy` Txt.isInfixOf "tt-mode-switch"
+            plainVertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+            plainVertHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            plainVertHtml `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">漢字"
+            plainVertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-bouten"
+            findCmdDisabled AppCmdModePreview `shouldBe` Just False
+            findCmdDisabled AppCmdToggleVerticalPreview `shouldBe` Just False
+            findCmdDisabled AppCmdToggleOutline `shouldBe` Just True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

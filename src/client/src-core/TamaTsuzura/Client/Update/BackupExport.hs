@@ -128,7 +128,7 @@ import           TamaTsuzura.Client.FileTransfer
     , FileTransferClient(..)
     , ImportedFile(..)
     , ZipEntryReadResult(..)
-    , buildConvertedExportSpec
+    , buildConvertedExportSpecWithGfmBreaks
     , buildExportSpec
     , filePickToBackupOrZipPick
     , prepareImportedDocumentRequestWithFrontmatter
@@ -152,6 +152,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , NetworkStatus(..)
     , OfflineDocumentFilter(..)
+    , DisplaySettings(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , TabSyncEvent(..)
@@ -2106,7 +2107,7 @@ handleExecuteConvertedExport env = do
         Nothing -> pure ()
         Just _  -> do
             let spec :: ExportSpec
-                spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
             modify (\ s -> s { exportModalOpen = False })
             io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
 
@@ -2118,7 +2119,7 @@ handleCopyConvertedExport env = do
         Nothing -> pure ()
         Just _  -> do
             let spec :: ExportSpec
-                spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
             modify (\ s -> s { exportModalOpen = False })
             io (ConvertedExportCopied st.authSessionSeq <$> env.fileTransfer.copyText spec.content)
 

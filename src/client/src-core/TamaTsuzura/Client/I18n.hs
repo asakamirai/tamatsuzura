@@ -1703,6 +1703,18 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 文書別表示モード記憶: 有効（記憶する）ラベル
     , displayRememberViewModeOff     :: !Text
       -- ^ 文書別表示モード記憶: 無効（常に編集で開く）ラベル
+    , displayMarkdownGfmBreaksLabel  :: !Text
+      -- ^ 表示設定バーの Markdown 単一改行設定グループラベル
+    , displayMarkdownGfmBreaksHint   :: !Text
+      -- ^ Markdown 単一改行設定のツールチップ補足説明
+    , displayMarkdownGfmBreaksOff    :: !Text
+      -- ^ Markdown 単一改行設定: 標準（ソフトブレイク＋CJK スペース抑止）ラベル
+    , displayMarkdownGfmBreaksOn     :: !Text
+      -- ^ Markdown 単一改行設定: 改行を反映（GFM breaks）ラベル
+    , previewTaskMarkDoneAria        :: !Text
+      -- ^ プレビュー上の未完了タスクリストチェックボックスの aria-label
+    , previewTaskMarkUndoneAria      :: !Text
+      -- ^ プレビュー上の完了済みタスクリストチェックボックスの aria-label
     , actionVerticalPreview          :: !Text
       -- ^ ツールバーの縦書きプレビュー切替ボタン通常ラベル
     , actionVerticalPreviewCompact   :: !Text
@@ -3465,9 +3477,15 @@ jaMessages = UiMessages
         , displayWritingHorizontal       = "横書き"
         , displayWritingVertical         = "縦書き"
         , displayRememberViewModeLabel   = "表示モード記憶"
-        , displayRememberViewModeHint    = "Markdown 文書ごとに前回の表示モード（編集・分割・閲覧）をこの端末内のみに記憶します（サーバには保存されません）"
+        , displayRememberViewModeHint    = "文書ごとに前回の表示モード（編集・分割・閲覧）をこの端末内のみに記憶します（サーバには保存されません）"
         , displayRememberViewModeOn      = "記憶する"
         , displayRememberViewModeOff     = "常に編集"
+        , displayMarkdownGfmBreaksLabel  = "Markdown 改行"
+        , displayMarkdownGfmBreaksHint   = "Markdown 段落内の単一改行をそのまま改行として描画するか設定します（標準時は日本語文字間の不要スペースを抑止）"
+        , displayMarkdownGfmBreaksOff    = "標準"
+        , displayMarkdownGfmBreaksOn     = "改行を反映"
+        , previewTaskMarkDoneAria        = "タスクを完了にする"
+        , previewTaskMarkUndoneAria      = "タスクを未完了に戻す"
         , actionVerticalPreview          = "縦書き"
         , actionVerticalPreviewCompact   = "縦書"
         , actionVerticalPreviewAria      = "縦書きプレビュー切替"

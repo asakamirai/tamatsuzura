@@ -203,7 +203,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
-    , DocumentFormat(..)
+    , DocumentFormat
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
@@ -315,7 +315,6 @@ import           TamaTsuzura.Client.State.Helpers
     , setFilterStatus
     , setFilterIncludeSubfolders
     , normalizeViewMode
-    , resolveDocumentViewMode
     , syncPreviewSearchStatus
     , clearSelectedDocumentState
     )
@@ -1171,7 +1170,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                     , staleDraftPrompt   = Nothing
                                                                     , editorStats        = computeTextStats (toText restoredDraft.body)
                                                                     , editorViewMode          = normalizeViewMode restoredDraft.format s.editorViewMode
-                                                                    , splitFallbackSuppressed = restoredDraft.format == FormatMarkdown && s.splitFallbackSuppressed
+                                                                    , splitFallbackSuppressed = s.splitFallbackSuppressed
                                                                     , editorSyncVersion       = s.editorSyncVersion + 1
                                                                     , canUndo            = False
                                                                     , canRedo            = False
@@ -1202,7 +1201,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             then computeTextStats (toText doc.body)
                                                                             else s.editorStats
                                                                     , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
-                                                                    , splitFallbackSuppressed = doc.format == FormatMarkdown && s.splitFallbackSuppressed
+                                                                    , splitFallbackSuppressed = s.splitFallbackSuppressed
                                                                     , editorSyncVersion       =
                                                                         if bodyChanged || editorConfigChanged
                                                                             then s.editorSyncVersion + 1
@@ -1598,58 +1597,26 @@ handleUpdateDraftTitle env txt = do
     syncLocalDraftMetaForCurrentState env
 
 -- | 'UpdateDraftFormat' アクションを処理する: 文書フォーマット切替
--- プレーンテキストへの切替による 'ModeEdit' 正規化では記憶済み 'docViewModes' を上書きせず、
--- Markdown へ戻した際に記憶済みモード (存在する場合) を再適用する。
+-- M67 Phase 1 より Markdown・プレーンテキスト双方でプレビュー／分割表示が有効なため、
+-- フォーマット切替時も現在の表示モード・分割フォールバック状態・記憶済み 'docViewModes' を維持する。
 handleUpdateDraftFormat :: ClientEnv -> DocumentFormat -> Effect () () ClientState ClientAction
 handleUpdateDraftFormat env nextFmt = do
     stBefore <- get
-    let isNarrow :: Bool
-        isNarrow = stBefore.isNarrowViewport || stBefore.isCompactViewport
-
-        (nextMode, nextSplitSuppressed) = case (stBefore.draft.format, nextFmt, stBefore.selectedDocument) of
-            (_, FormatPlainText, _) ->
-                (ModeEdit, False)
-            (FormatPlainText, FormatMarkdown, Just doc) ->
-                resolveDocumentViewMode stBefore.displaySettings isNarrow stBefore.docViewModes doc.id FormatMarkdown
-            _ ->
-                (normalizeViewMode nextFmt stBefore.editorViewMode, stBefore.splitFallbackSuppressed)
-
-        enteredPreviewWithSearch :: Bool
-        enteredPreviewWithSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
-
-        leftPreviewWithSearch :: Bool
-        leftPreviewWithSearch =
-            stBefore.editorViewMode == ModePreview
-                && nextMode /= ModePreview
-                && stBefore.searchPanel.isOpen
+    let shouldReSyncPreviewSearch :: Bool
+        shouldReSyncPreviewSearch =
+            stBefore.editorViewMode == ModePreview && stBefore.searchPanel.isOpen
     modify $ \ st ->
         let updated :: ClientState
             updated = clearAutoDismissNotice $ syncMetaDirtyFlag st
-                { draft                   = setDraftFormat nextFmt st.draft
-                , editorViewMode          = nextMode
-                , splitFallbackSuppressed = nextSplitSuppressed
-                , searchPanel             = if enteredPreviewWithSearch then st.searchPanel { showReplace = False } else st.searchPanel
+                { draft = setDraftFormat nextFmt st.draft
                 }
-        in  if enteredPreviewWithSearch
+        in  if shouldReSyncPreviewSearch
                 then syncPreviewSearchStatus Nothing updated
                 else updated
-    when enteredPreviewWithSearch $ do
-        io_ (env.sendEditorCmd CmdClearSearch)
-        unless (Txt.null stBefore.searchPanel.query) $
-            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
     syncLocalDraftMetaForCurrentState env
     syncEditorFromCurrentState env False
-    when leftPreviewWithSearch $ do
-        stNow <- get
-        let sp :: SearchPanelState
-            sp = stNow.searchPanel
-        io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
-            { query         = sp.query
-            , replacement   = sp.replacement
-            , caseSensitive = sp.caseSensitive
-            , wholeWord     = sp.wholeWord
-            , useRegex      = sp.useRegex
-            }
+    when (shouldReSyncPreviewSearch && not (Txt.null stBefore.searchPanel.query)) $
+        io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
 
 -- | 'UpdateDraftFolder' アクションを処理する: フォルダ入力変更
 handleUpdateDraftFolder :: ClientEnv -> Text -> Effect () () ClientState ClientAction
@@ -1728,7 +1695,7 @@ handleSetEditorViewMode env mode = do
                 && stBefore.searchPanel.isOpen
 
         shouldPersist :: Bool
-        shouldPersist = stBefore.draft.format == FormatMarkdown && not isSplitBlockedOnNarrow
+        shouldPersist = not isSplitBlockedOnNarrow
     modify $ \ st ->
         let updated :: ClientState
             updated = st

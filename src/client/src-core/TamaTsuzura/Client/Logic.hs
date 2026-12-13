@@ -736,7 +736,7 @@ applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
                                 , editorSyncVersion  = baseState.editorSyncVersion + 1
                                 , editorStats        = computeTextStats (toText sd.body)
                                 , editorViewMode          = normalizeViewMode sd.format baseState.editorViewMode
-                                , splitFallbackSuppressed = sd.format == FormatMarkdown && baseState.splitFallbackSuppressed
+                                , splitFallbackSuppressed = baseState.splitFallbackSuppressed
                                 , draftSyncState          = DraftSyncSaved sd.savedAt
                                 , restoredDraftDocId = Just doc.id
                                 , staleDraftPrompt   = Nothing
@@ -1728,7 +1728,7 @@ applyRevisionRestored msgs targetId result state
                     , editorSyncVersion    = if isSameSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
                     , editorStats          = if isSameSelected then computeTextStats (toText doc.body) else state.editorStats
                     , editorViewMode          = if isSameSelected then normalizeViewMode doc.format state.editorViewMode else state.editorViewMode
-                    , splitFallbackSuppressed = if isSameSelected then doc.format == FormatMarkdown && state.splitFallbackSuppressed else state.splitFallbackSuppressed
+                    , splitFallbackSuppressed = state.splitFallbackSuppressed
                     , canUndo                 = not isSameSelected && state.canUndo
                     , canRedo              = not isSameSelected && state.canRedo
                     , revisionHistory      = nextRevisionHistory

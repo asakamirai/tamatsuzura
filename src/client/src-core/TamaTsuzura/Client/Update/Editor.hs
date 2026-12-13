@@ -46,6 +46,7 @@ module TamaTsuzura.Client.Update.Editor
     , handleRunExtensionCommand
     , handleCopyPreviewCode
     , handlePreviewCodeCopied
+    , handleTogglePreviewTaskCheckbox
     , handleToggleStatsPopover
     , handleCloseStatsPopover
     , handleUpdateWritingGoalInput
@@ -106,6 +107,7 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchParams(..)
     , EditorStats(..)
     , PendingEditorBody(..)
+    , computeTextStats
     , parseWritingGoalInput
     , sanitizeWritingGoal
     )
@@ -149,6 +151,7 @@ import           TamaTsuzura.Client.Macro
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
     , OutlineHeading(..)
+    , toggleTaskListAtLine
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
@@ -222,6 +225,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
+    , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
@@ -287,6 +291,9 @@ import           TamaTsuzura.Client.State.Helpers
     , quickSwitcherSearchDebounceMs
     , setStatusNotice
     , setAutoDismissNotice
+    , clearAutoDismissNotice
+    , syncBodyDirtyFlag
+    , setDraftBody
     , nextEditorViewModeForToggle
     , currentDocWritingGoal
     , syncPreviewCache
@@ -311,6 +318,7 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorShortcuts
     , syncLocalDraftForCurrentState
     , triggerSaveCurrentDocument
+    , syncEditorFromCurrentState
     , syncEditorWithSelection
     , persistExplicitDocViewMode
     , withAuthedApi
@@ -447,7 +455,6 @@ handleEditorEventReceived dispatch env evt = case evt of
         st <- get
         when (isJust st.selectedDocument
                 && isEditorPaneVisible st
-                && st.draft.format == FormatMarkdown
                 && not st.revisionHistory.isHistoryOpen
                 && not st.extensionsPanelOpen) $ do
             let isNarrow :: Bool
@@ -1028,8 +1035,8 @@ handleJumpToLineNumber env rawLine = do
             targetLine :: Int
             targetLine = max 1 (min totalLines rawLine)
 
-            isMarkdownPreviewVisible :: Bool
-            isMarkdownPreviewVisible = st.editorViewMode /= ModeEdit && st.draft.format == FormatMarkdown
+            isPreviewVisible :: Bool
+            isPreviewVisible = st.editorViewMode /= ModeEdit
 
             shouldFocusEditor :: Bool
             shouldFocusEditor =
@@ -1048,7 +1055,7 @@ handleJumpToLineNumber env rawLine = do
                     , extensionsPanelOpen = False
                     , editorStats         = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
                     }
-            in  if isMarkdownPreviewVisible
+            in  if isPreviewVisible
                     then
                         let synced :: ClientState
                             synced = syncPreviewCache base
@@ -1605,6 +1612,36 @@ handlePreviewCodeCopied env (Right ()) =
 handlePreviewCodeCopied env (Left errTxt) =
     modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
 
+-- | 'TogglePreviewTaskCheckbox' アクションを処理する: プレビュー上のタスクリストチェックボックスをクリックし、
+-- 元 Markdown の該当 1 始まりソース行の @[ ]@ / @[x]@ を直接トグルする (M67 Phase 1)。
+-- 読み取り専用（ゴミ箱内）・非 Markdown・保存／変更中・サブパネル展開中は安全に無視し、
+-- エディタへは @resetHistory = False@ で同期することで Undo 履歴を保持する。
+handleTogglePreviewTaskCheckbox :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleTogglePreviewTaskCheckbox env sourceLine = do
+    st <- get
+    case st.selectedDocument of
+        Just doc
+            | not (isTrashed doc)
+                && st.draft.format == FormatMarkdown
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc
+                && not st.revisionHistory.isHistoryOpen
+                && not st.extensionsPanelOpen ->
+                case toggleTaskListAtLine sourceLine (toText st.draft.body) of
+                    Nothing -> pure ()
+                    Just nextBody -> do
+                        modify $ \ s -> clearAutoDismissNotice $ syncBodyDirtyFlag s
+                            { draft              = setDraftBody (DocumentBody nextBody) s.draft
+                            , editorSyncVersion  = s.editorSyncVersion + 1
+                            , editorStats        = computeTextStats nextBody
+                            , previewDebounceSeq = s.previewDebounceSeq + 1
+                            , lastError          = Nothing
+                            }
+                        syncLocalDraftForCurrentState env
+                        syncEditorFromCurrentState env False
+        _ -> pure ()
+
 -- | 'ToggleStatsPopover' アクションを処理する: ステータスバーの執筆統計詳細ポップオーバーを開閉する
 handleToggleStatsPopover :: Effect () () ClientState ClientAction
 handleToggleStatsPopover = do
@@ -1709,12 +1746,12 @@ handlePrintCurrentDocument env = do
     when (isJust st.selectedDocument) $ do
         let isLongEditMode :: Bool
             isLongEditMode =
-                (st.editorViewMode == ModeEdit || st.draft.format /= FormatMarkdown)
+                st.editorViewMode == ModeEdit
                     && st.editorStats.lineCount > 200
 
             shouldExpandAll :: Bool
             shouldExpandAll =
-                st.draft.format == FormatMarkdown && st.editorViewMode /= ModeEdit
+                st.editorViewMode /= ModeEdit
         modify $ \ s ->
             let baseState :: ClientState
                 baseState = s

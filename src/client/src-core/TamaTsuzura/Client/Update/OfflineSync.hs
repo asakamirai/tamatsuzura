@@ -153,7 +153,6 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
-    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , Tag
@@ -347,7 +346,7 @@ handleApplyStaleDraft env = do
                     , editorSyncVersion  = s.editorSyncVersion + 1
                     , editorStats        = computeTextStats (toText restoredDraft.body)
                     , editorViewMode          = normalizeViewMode restoredDraft.format s.editorViewMode
-                    , splitFallbackSuppressed = restoredDraft.format == FormatMarkdown && s.splitFallbackSuppressed
+                    , splitFallbackSuppressed = s.splitFallbackSuppressed
                     , canUndo                 = False
                     , canRedo            = False
                     , commandPaletteOpen  = False
@@ -389,7 +388,7 @@ handleDiscardCurrentDraft env = do
                             , editorSyncVersion  = s.editorSyncVersion + 1
                             , editorStats        = computeTextStats (toText serverDraft.body)
                             , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
-                            , splitFallbackSuppressed = serverDraft.format == FormatMarkdown && s.splitFallbackSuppressed
+                            , splitFallbackSuppressed = s.splitFallbackSuppressed
                             , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
                             , canUndo            = False
                             , canRedo            = False
@@ -563,11 +562,10 @@ handleDocViewModesLoaded env seqNo uid eModes = do
             mDelayedMode :: Maybe (EditorViewMode, Bool)
             mDelayedMode = case st.selectedDocument of
                 Just doc
-                    | st.draft.format == FormatMarkdown
-                        && st.displaySettings.rememberDocViewMode
+                    | st.displaySettings.rememberDocViewMode
                         && not (Set.member doc.id st.viewModeTouchedDocIds)
                         && Map.member doc.id mergedMap ->
-                        Just (resolveDocumentViewMode st.displaySettings isNarrow mergedMap doc.id FormatMarkdown)
+                        Just (resolveDocumentViewMode st.displaySettings isNarrow mergedMap doc.id st.draft.format)
                 _ -> Nothing
 
             enteredPreviewWithSearch :: Bool
@@ -1162,7 +1160,7 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                 , draft             = draftFromDocument doc
                                 , editorStats       = computeTextStats (toText doc.body)
                                 , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
-                                , splitFallbackSuppressed = doc.format == FormatMarkdown && s.splitFallbackSuppressed
+                                , splitFallbackSuppressed = s.splitFallbackSuppressed
                                 , editorSyncVersion       = if bodyUnchanged && not editorConfigChanged then s.editorSyncVersion else s.editorSyncVersion + 1
                                 , canUndo           = bodyUnchanged && s.canUndo
                                 , canRedo           = bodyUnchanged && s.canRedo
@@ -2134,7 +2132,7 @@ handleConflictMergeSaved env seqNo docId eDoc =
                             resolveDocumentViewMode stBefore.displaySettings isNarrow stBefore.docViewModes doc.id doc.format
                         | shouldOpenOrSync =
                             ( normalizeViewMode doc.format stBefore.editorViewMode
-                            , doc.format == FormatMarkdown && stBefore.splitFallbackSuppressed
+                            , stBefore.splitFallbackSuppressed
                             )
                         | otherwise =
                             (stBefore.editorViewMode, stBefore.splitFallbackSuppressed)

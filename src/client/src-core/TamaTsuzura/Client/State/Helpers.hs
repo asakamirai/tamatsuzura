@@ -163,6 +163,7 @@ import           TamaTsuzura.Client.Markdown
     , extractOutlineHeadingsFast
     , firstPreviewMatchForLine
     , parseMarkdownLocated
+    , parsePlainTextLocated
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
@@ -1478,16 +1479,15 @@ statusNoticeMessage :: ClientState -> Maybe Text
 statusNoticeMessage state = (.message) <$> state.statusNotice
 
 -- | 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) 押下時の次モードを算出する。
--- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回し、
--- プレーンテキスト文書では常に @ModeEdit@ を維持する。
+-- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回する
+-- (M67 Phase 1 より Markdown / プレーンテキスト両形式で利用可能)。
 nextEditorViewModeForToggle :: Bool -> DocumentFormat -> EditorViewMode -> EditorViewMode
-nextEditorViewModeForToggle _        FormatPlainText _           = ModeEdit
-nextEditorViewModeForToggle True     FormatMarkdown  ModeEdit    = ModePreview
-nextEditorViewModeForToggle True     FormatMarkdown  ModeSplit   = ModePreview
-nextEditorViewModeForToggle True     FormatMarkdown  ModePreview = ModeEdit
-nextEditorViewModeForToggle False    FormatMarkdown  ModeEdit    = ModeSplit
-nextEditorViewModeForToggle False    FormatMarkdown  ModeSplit   = ModePreview
-nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
+nextEditorViewModeForToggle True  _ ModeEdit    = ModePreview
+nextEditorViewModeForToggle True  _ ModeSplit   = ModePreview
+nextEditorViewModeForToggle True  _ ModePreview = ModeEdit
+nextEditorViewModeForToggle False _ ModeEdit    = ModeSplit
+nextEditorViewModeForToggle False _ ModeSplit   = ModePreview
+nextEditorViewModeForToggle False _ ModePreview = ModeEdit
 
 -- | サイドバー検索入力の自動再検索デバウンス待機時間 (ミリ秒)。
 listSearchDebounceMs :: Int
@@ -1547,8 +1547,9 @@ invalidateOutlineCache state
             , cachedOutlineHeadings = []
             }
 
--- | プレビュー表示中またはライブアウトライン表示中かつ本文が変更された場合のみ、
--- ソース行番号付き Markdown AST ('parseMarkdownLocated') を 1 回だけパースしてキャッシュ更新する。
+-- | プレビュー表示中またはライブアウトライン表示中かつ本文・形式が変更された場合のみ、
+-- ソース行番号付きプレビュー AST ('parseMarkdownLocated' / 'parsePlainTextLocated') を
+-- 1 回だけパースしてキャッシュ更新する。
 -- 文書未選択時は旧文書の AST・見出し一覧を解放してメモリ残留を防ぐ。
 syncPreviewCache :: ClientState -> ClientState
 syncPreviewCache state
@@ -1562,6 +1563,7 @@ syncPreviewCache state
             then state
             else state
                 { hasCachedPreview      = False
+                , cachedPreviewFormat   = FormatMarkdown
                 , cachedPreviewSource   = ""
                 , cachedPreviewBlocks   = []
                 , hasCachedOutline      = False
@@ -1569,19 +1571,31 @@ syncPreviewCache state
                 , cachedOutlineHeadings = []
                 }
     | state.draft.format /= FormatMarkdown =
-        if not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings
-            then state
-            else state
-                { hasCachedOutline      = False
-                , cachedOutlineSource   = ""
-                , cachedOutlineHeadings = []
-                }
+        let clearedOutline :: ClientState
+            clearedOutline =
+                if not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings
+                    then state
+                    else state
+                        { hasCachedOutline      = False
+                        , cachedOutlineSource   = ""
+                        , cachedOutlineHeadings = []
+                        }
+        in  if previewStale
+                then clearedOutline
+                    { hasCachedPreview    = True
+                    , cachedPreviewFormat = state.draft.format
+                    , cachedPreviewSource = rawBody
+                    , cachedPreviewBlocks = parsePlainTextLocated rawBody
+                    }
+                else clearedOutline
     | not previewStale && not outlineStale =
         state
     | not previewStale && outlineStale =
         let headings :: [OutlineHeading]
             headings
-                | state.hasCachedPreview && state.cachedPreviewSource == rawBody =
+                | state.hasCachedPreview
+                    && state.cachedPreviewFormat == FormatMarkdown
+                    && state.cachedPreviewSource == rawBody =
                     extractOutlineHeadings state.cachedPreviewBlocks
                 | otherwise =
                     extractOutlineHeadingsFast rawBody
@@ -1597,6 +1611,7 @@ syncPreviewCache state
             withPreview :: ClientState
             withPreview = state
                 { hasCachedPreview    = True
+                , cachedPreviewFormat = FormatMarkdown
                 , cachedPreviewSource = rawBody
                 , cachedPreviewBlocks = located
                 }
@@ -1619,7 +1634,10 @@ syncPreviewCache state
 
     previewStale :: Bool
     previewStale =
-        needsPreview && not (state.hasCachedPreview && state.cachedPreviewSource == rawBody)
+        needsPreview
+            && not (state.hasCachedPreview
+                        && state.cachedPreviewFormat == state.draft.format
+                        && state.cachedPreviewSource == rawBody)
 
     outlineStale :: Bool
     outlineStale =
@@ -2400,15 +2418,14 @@ setSearchStatus st sp = SearchPanelState
     , regexError    = st.regexError
     }
 
--- | 文書フォーマットに応じて表示モードを正規化する（プレーンテキスト時は常に 'ModeEdit'）。
+-- | 文書フォーマットに応じて表示モードを正規化する (M67 Phase 1 より両形式で全モード有効)。
 normalizeViewMode :: DocumentFormat -> EditorViewMode -> EditorViewMode
-normalizeViewMode FormatPlainText _    = ModeEdit
-normalizeViewMode FormatMarkdown  mode = mode
+normalizeViewMode _ mode = mode
 
 -- | 文書オープン時に適用する表示モードと、狭幅による 'ModeSplit' 一時フォールバック有無を決定する。
--- @rememberDocViewMode@ が有効な Markdown 文書では当該文書の端末ローカル記憶値を復元し、
+-- @rememberDocViewMode@ が有効な場合は Markdown / プレーンテキスト双方で当該文書の端末ローカル記憶値を復元し、
 -- 狭幅ビューポート時の 'ModeSplit' は記憶値を破壊せず表示上のみ 'ModeEdit' へフォールバックする
--- (第 2 要素 'True')。未記憶文書・プレーンテキスト文書・記憶 OFF 時は常に @(ModeEdit, False)@ を返す。
+-- (第 2 要素 'True')。未記憶文書・記憶 OFF 時は常に @(ModeEdit, False)@ を返す。
 resolveDocumentViewMode ::
        DisplaySettings
     -> Bool
@@ -2416,8 +2433,7 @@ resolveDocumentViewMode ::
     -> DocumentId
     -> DocumentFormat
     -> (EditorViewMode, Bool)
-resolveDocumentViewMode ds isNarrow viewModeMap docId fmt
-    | fmt /= FormatMarkdown      = (ModeEdit, False)
+resolveDocumentViewMode ds isNarrow viewModeMap docId _fmt
     | not ds.rememberDocViewMode = (ModeEdit, False)
     | otherwise = case Map.lookup docId viewModeMap of
         Just ModeSplit | isNarrow -> (ModeEdit, True)

@@ -275,7 +275,9 @@ data ClientAction
     | SetPreviewWritingDirection !PreviewWritingDirection
       -- ^ Markdown プレビューの書字方向 (横書き / 縦書き) の変更
     | SetRememberDocViewMode !Bool
-      -- ^ Markdown 文書ごとの表示モード記憶 (端末ローカル設定) の ON/OFF 切替
+      -- ^ 文書ごとの表示モード記憶 (端末ローカル設定) の ON/OFF 切替
+    | SetMarkdownGfmBreaks !Bool
+      -- ^ Markdown 段落内単一改行の @\<br\>@ 反映 (GFM breaks) の ON/OFF 切替 (M67 Phase 1)
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -704,6 +706,8 @@ data ClientAction
       -- ^ Markdown プレビュー内コードブロックの本文をクリップボードへコピーする
     | PreviewCodeCopied !(Either Text ())
       -- ^ プレビューコードブロックのクリップボードコピー結果
+    | TogglePreviewTaskCheckbox !Int
+      -- ^ プレビュー上のタスクリストチェックボックスをクリックし、元 Markdown の指定 1 始まり行の @[ ]@ / @[x]@ を直接トグルする (M67 Phase 1)
     | OpenExportModal
       -- ^ 形式変換エクスポートモーダルを開く
     | CloseExportModal
@@ -1100,10 +1104,10 @@ isAppCommandDisabled state appCmdId =
             AppCmdToggleOutline         -> not isMarkdown || sidePanelOpen
             AppCmdFoldAll               -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
             AppCmdUnfoldAll             -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
-            AppCmdModeEdit              -> not isMarkdown || sidePanelOpen
-            AppCmdModeSplit             -> not isMarkdown || state.isNarrowViewport || sidePanelOpen
-            AppCmdModePreview           -> not isMarkdown || sidePanelOpen
-            AppCmdToggleVerticalPreview -> not isMarkdown || sidePanelOpen
+            AppCmdModeEdit              -> not hasDoc || sidePanelOpen
+            AppCmdModeSplit             -> not hasDoc || state.isNarrowViewport || sidePanelOpen
+            AppCmdModePreview           -> not hasDoc || sidePanelOpen
+            AppCmdToggleVerticalPreview -> not hasDoc || sidePanelOpen
             AppCmdToggleZenMode         -> not hasDoc || sidePanelOpen
             AppCmdToggleDesktopSidebar  -> not isAuthed || state.isNarrowViewport
             AppCmdCycleTheme            -> not isAuthed
@@ -1446,6 +1450,7 @@ requiresPendingBodyFlush action = case action of
     ExecuteConvertedExport               -> True
     CopyConvertedExport                  -> True
     RunExtensionCommand{}                -> True
+    TogglePreviewTaskCheckbox{}          -> True
     UpdateDraftFormat{}                  -> True
     ConfirmSaveAndNavigate               -> True
     RequestOpenDocument{}                -> True
@@ -1535,6 +1540,7 @@ mayAffectPreview action = case action of
     SetScrollSyncEnabled{}                -> False
     SetPreviewWritingDirection{}          -> False
     SetRememberDocViewMode{}              -> False
+    SetMarkdownGfmBreaks{}                -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
@@ -1569,6 +1575,7 @@ mayAffectPreview action = case action of
     InsertLinkSnippet                     -> False
     CopyPreviewCode{}                     -> False
     PreviewCodeCopied{}                   -> False
+    TogglePreviewTaskCheckbox{}           -> True
     ToggleStatsPopover                    -> False
     CloseStatsPopover                     -> False
     UpdateWritingGoalInput{}              -> False
@@ -1740,6 +1747,7 @@ mayAffectWritingStats action = case action of
     SetScrollSyncEnabled{}                         -> False
     SetPreviewWritingDirection{}                   -> False
     SetRememberDocViewMode{}                       -> False
+    SetMarkdownGfmBreaks{}                         -> False
     DocViewModesLoaded{}                           -> False
     ToggleDisplayAdvancedSettings                  -> False
     ToggleDocRowMenu{}                             -> False
@@ -1776,6 +1784,7 @@ mayAffectWritingStats action = case action of
     SyncRetryTimerFired{}                          -> False
     SyncReconnectProbed{}                          -> False
     PreviewCodeCopied{}                            -> False
+    TogglePreviewTaskCheckbox{}                    -> True
     OpenExportModal                                -> False
     CloseExportModal                               -> False
     PrintCurrentDocument                           -> False
@@ -2023,6 +2032,7 @@ mayChangeSelectedDocument action = case action of
     SetScrollSyncEnabled{}                    -> False
     SetPreviewWritingDirection{}              -> False
     SetRememberDocViewMode{}                  -> False
+    SetMarkdownGfmBreaks{}                    -> False
     DocViewModesLoaded{}                      -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
@@ -2093,6 +2103,7 @@ mayChangeSelectedDocument action = case action of
     ExpandDiffBeforeSave{}                    -> False
     CopyPreviewCode{}                         -> False
     PreviewCodeCopied{}                       -> False
+    TogglePreviewTaskCheckbox{}               -> True
     ToggleStatsPopover                        -> False
     CloseStatsPopover                         -> False
     UpdateWritingGoalInput{}                  -> False

@@ -1716,10 +1716,12 @@ data ClientState = ClientState
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview             :: !Bool
       -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
+    , cachedPreviewFormat          :: !DocumentFormat
+      -- ^ メモ化済みプレビュー AST の文書形式 (Markdown / PlainText 切替時のキャッシュ再構築判定用)
     , cachedPreviewSource          :: !Text
-      -- ^ メモ化済み Markdown プレビューの元本文テキスト
+      -- ^ メモ化済みプレビューの元本文テキスト
     , cachedPreviewBlocks          :: ![LocatedMarkdownBlock]
-      -- ^ メモ化済みソース行範囲付き Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
+      -- ^ メモ化済みソース行範囲付きプレビュー AST (プレビュー表示中かつ本文・形式変更時のみ再パース)
     , previewRenderLimit           :: !Int
       -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
     , outlinePanelOpen             :: !Bool
@@ -2069,6 +2071,7 @@ initialClientStateWithBase initBasePath exts =
             , lastSyncedDocumentTitle      = Nothing
             , previewDebounceSeq           = 0
             , hasCachedPreview             = False
+            , cachedPreviewFormat          = FormatMarkdown
             , cachedPreviewSource          = ""
             , cachedPreviewBlocks          = []
             , previewRenderLimit           = defaultPreviewRenderLimit

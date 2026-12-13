@@ -328,7 +328,7 @@ function isInsideScrollableHorizontalIsland(el, previewPane, deltaY) {
   while (node && node !== previewPane) {
     if (
       typeof node.matches === "function" &&
-      node.matches(".tt-md-pre, .tt-md-code-block, .tt-md-table-wrap, .tt-md-ext-img-wrap")
+      node.matches(".tt-md-pre, .tt-md-code-block, .tt-md-table-wrap, .tt-md-ext-img-wrap, .tt-md-frontmatter, .tt-md-toc")
     ) {
       const overflowY = (node.scrollHeight || 0) - (node.clientHeight || 0);
       if (overflowY > 1) {
@@ -471,6 +471,7 @@ function normalizeDisplaySettings(raw) {
       : "horizontal";
   const syncDisplaySettings = !(raw && raw.syncDisplaySettings === false);
   const rememberDocViewMode = !(raw && raw.rememberDocViewMode === false);
+  const markdownGfmBreaks = Boolean(raw && raw.markdownGfmBreaks === true);
   return {
     theme,
     fontSize,
@@ -491,6 +492,7 @@ function normalizeDisplaySettings(raw) {
     previewWritingDirection,
     syncDisplaySettings,
     rememberDocViewMode,
+    markdownGfmBreaks,
   };
 }
 
@@ -1076,6 +1078,7 @@ function scrubSyncedDisplaySettingsToGuest() {
     splitRatioPercent: current.splitRatioPercent,
     syncDisplaySettings: current.syncDisplaySettings,
     rememberDocViewMode: current.rememberDocViewMode,
+    markdownGfmBreaks: current.markdownGfmBreaks,
   });
   applyDisplaySettingsToDom(scrubbed);
   try {

@@ -381,6 +381,14 @@ viewDisplaySettingsBar msgs state =
                             , rememberViewModeBtn False toolsUi.displayRememberViewModeOff
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-gfm-breaks-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayMarkdownGfmBreaksLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint) ]
+                            [ text (ms toolsUi.displayMarkdownGfmBreaksLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ gfmBreaksBtn False toolsUi.displayMarkdownGfmBreaksOff
+                            , gfmBreaksBtn True  toolsUi.displayMarkdownGfmBreaksOn
+                            ]
+                        ]
                     ]
                         <> ( if isJust (currentUserProfile state)
                                 then
@@ -623,6 +631,21 @@ viewDisplaySettingsBar msgs state =
                 , HP.title_ (ms toolsUi.displayRememberViewModeHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetRememberDocViewMode enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    gfmBreaksBtn :: Bool -> Text -> View () () ClientState ClientAction
+    gfmBreaksBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.markdownGfmBreaks == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetMarkdownGfmBreaks enabled)
                 ]
                 [ text (ms labelTxt) ]
 

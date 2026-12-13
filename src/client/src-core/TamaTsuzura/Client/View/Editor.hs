@@ -74,12 +74,17 @@ import           TamaTsuzura.Client.Macro        (MacroSlot(..), getActiveMacroS
 import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , LocatedMarkdownBlock
+    , MarkdownPreviewOptions(..)
     , OutlineHeading(..)
     , PreviewSearchSpec(..)
+    , TaskToggleConfig(..)
     , activeOutlineHeadingIndex
+    , defaultMarkdownPreviewOptions
+    , extractOutlineHeadings
     , extractOutlineHeadingsFast
     , parseMarkdownLocated
-    , renderLocatedMarkdownBlocksWithSearch
+    , parsePlainTextLocated
+    , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
@@ -832,44 +837,42 @@ viewEditorToolbar msgs state doc
                     ]
 
     viewModeButtons :: [View () () ClientState ClientAction]
-    viewModeButtons = case state.draft.format of
-        FormatPlainText -> []
-        FormatMarkdown  ->
-            [ H.div_
-                [ HP.class_ "tt-mode-switch"
-                , HP.role_ "tablist"
-                , HP.aria_ "label" (ms msgs.editorToolsUi.tablistEditorModeAria)
-                ]
-                [ modeBtn ModeEdit    msgs.modeEditLabel    Nothing                      ""
-                , modeBtn ModeSplit   msgs.modeSplitLabel   Nothing                      " tt-desktop-only"
-                , modeBtn ModePreview msgs.modePreviewLabel (Just msgs.modePreviewCompact) ""
-                ]
+    viewModeButtons =
+        [ H.div_
+            [ HP.class_ "tt-mode-switch"
+            , HP.role_ "tablist"
+            , HP.aria_ "label" (ms msgs.editorToolsUi.tablistEditorModeAria)
             ]
-                <> [ H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms verticalToggleClass)
-                        , HP.aria_ "label" (ms msgs.editorToolsUi.actionVerticalPreviewAria)
-                        , HP.title_ (ms msgs.editorToolsUi.actionVerticalPreviewAria)
-                        , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
-                        , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick (SetPreviewWritingDirection nextWritingDir)
-                        ]
-                        (viewAdaptiveLabel msgs.editorToolsUi.actionVerticalPreview msgs.editorToolsUi.actionVerticalPreviewCompact)
-                   | state.editorViewMode /= ModeEdit
-                   ]
-                <> [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ (ms scrollSyncToggleClass)
-                          , HP.aria_ "label" (ms scrollSyncLabel)
-                          , HP.title_ (ms scrollSyncLabel)
-                          , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
-                          , textProp "data-keep-editor-focus" "true"
-                          , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
-                          ] <> disabledAttr isVerticalPreview
-                        )
-                        [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
-                   | state.editorViewMode == ModeSplit
-                   ]
+            [ modeBtn ModeEdit    msgs.modeEditLabel    Nothing                      ""
+            , modeBtn ModeSplit   msgs.modeSplitLabel   Nothing                      " tt-desktop-only"
+            , modeBtn ModePreview msgs.modePreviewLabel (Just msgs.modePreviewCompact) ""
+            ]
+        ]
+            <> [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (ms verticalToggleClass)
+                    , HP.aria_ "label" (ms msgs.editorToolsUi.actionVerticalPreviewAria)
+                    , HP.title_ (ms msgs.editorToolsUi.actionVerticalPreviewAria)
+                    , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
+                    , textProp "data-keep-editor-focus" "true"
+                    , HE.onClick (SetPreviewWritingDirection nextWritingDir)
+                    ]
+                    (viewAdaptiveLabel msgs.editorToolsUi.actionVerticalPreview msgs.editorToolsUi.actionVerticalPreviewCompact)
+               | state.editorViewMode /= ModeEdit
+               ]
+            <> [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms scrollSyncToggleClass)
+                      , HP.aria_ "label" (ms scrollSyncLabel)
+                      , HP.title_ (ms scrollSyncLabel)
+                      , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
+                      , textProp "data-keep-editor-focus" "true"
+                      , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
+                      ] <> disabledAttr isVerticalPreview
+                    )
+                    [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
+               | state.editorViewMode == ModeSplit
+               ]
       where
         isVerticalPreview :: Bool
         isVerticalPreview =
@@ -1377,7 +1380,7 @@ viewEditorWorkspace msgs state =
 
     splitResizerSlot :: View () () ClientState ClientAction
     splitResizerSlot
-        | state.draft.format == FormatMarkdown && state.editorViewMode == ModeSplit =
+        | state.editorViewMode == ModeSplit =
             let ratioTxt :: Text
                 ratioTxt = Txt.pack (show state.displaySettings.splitRatioPercent)
             in  H.div_
@@ -1410,24 +1413,34 @@ viewEditorWorkspace msgs state =
 
     shouldRenderPreview :: Bool
     shouldRenderPreview =
-        state.draft.format == FormatMarkdown && state.editorViewMode /= ModeEdit
+        state.editorViewMode /= ModeEdit
+
+    parsePreviewForFormat :: DocumentFormat -> Text -> [LocatedMarkdownBlock]
+    parsePreviewForFormat FormatMarkdown  = parseMarkdownLocated
+    parsePreviewForFormat FormatPlainText = parsePlainTextLocated
 
     viewMarkdownContent :: View () () ClientState ClientAction
     viewMarkdownContent =
         let rawBody :: Text
             rawBody = toText state.draft.body
 
+            curFmt :: DocumentFormat
+            curFmt = state.draft.format
+
             blocks :: [LocatedMarkdownBlock]
             blocks = case state.editorViewMode of
                 -- 分割モード中はデバウンス更新を尊重し、キャッシュ済み AST をそのまま描画する。
-                -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) のみフォールバックする。
+                -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) や
+                -- フォーマット切替直後のみフォールバックする。
                 ModeSplit
-                    | not state.hasCachedPreview
-                        && not (Txt.null rawBody) -> parseMarkdownLocated rawBody
+                    | (not state.hasCachedPreview || state.cachedPreviewFormat /= curFmt)
+                        && not (Txt.null rawBody) -> parsePreviewForFormat curFmt rawBody
                     | otherwise                   -> state.cachedPreviewBlocks
                 _
-                    | state.cachedPreviewSource == rawBody -> state.cachedPreviewBlocks
-                    | otherwise                            -> parseMarkdownLocated rawBody
+                    | state.hasCachedPreview
+                        && state.cachedPreviewFormat == curFmt
+                        && state.cachedPreviewSource == rawBody -> state.cachedPreviewBlocks
+                    | otherwise -> parsePreviewForFormat curFmt rawBody
         in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
                 else
@@ -1455,8 +1468,34 @@ viewEditorWorkspace msgs state =
                                     , psActiveMatch   = state.searchPanel.activeMatch
                                     }
                             | otherwise = Nothing
+                        canToggleTask :: Bool
+                        canToggleTask =
+                            curFmt == FormatMarkdown
+                                && maybe False (not . isTrashed) state.selectedDocument
+                                && isNothing state.savingDocument
+                                && isNothing state.mutatingDocumentId
+                                && isNothing state.restoringRevisionDoc
+                                && not state.revisionHistory.isHistoryOpen
+                                && not state.extensionsPanelOpen
+                        taskToggleCfg :: TaskToggleConfig ClientAction
+                        taskToggleCfg = TaskToggleConfig
+                            { toggleTaskAriaLabel = \ isDone ->
+                                if isDone
+                                    then msgs.editorToolsUi.previewTaskMarkUndoneAria
+                                    else msgs.editorToolsUi.previewTaskMarkDoneAria
+                            , onToggleTask = TogglePreviewTaskCheckbox
+                            }
+                        previewOpts :: MarkdownPreviewOptions ClientAction
+                        previewOpts = defaultMarkdownPreviewOptions
+                            { mpoCodeCopy    = Just codeCopyCfg
+                            , mpoUseTcy      = isVerticalPreview
+                            , mpoGfmBreaks   = state.displaySettings.markdownGfmBreaks
+                            , mpoSearchSpec  = mPreviewSearch
+                            , mpoTaskToggle  = if canToggleTask then Just taskToggleCfg else Nothing
+                            , mpoAllHeadings = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+                            }
                     in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
-                            ( renderLocatedMarkdownBlocksWithSearch (Just codeCopyCfg) isVerticalPreview mPreviewSearch visibleBlocks
+                            ( renderLocatedMarkdownBlocksWithFullOptions previewOpts visibleBlocks
                             : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
                                     [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
                                     , H.div_ [ HP.class_ "tt-truncate-actions" ]

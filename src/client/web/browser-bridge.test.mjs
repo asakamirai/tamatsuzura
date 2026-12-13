@@ -2597,6 +2597,16 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     // Non-overflowing island never traps vertical preview wheel
     const shortIsland = makeIsland({ scrollHeight: 120, clientHeight: 150, scrollTop: 0 });
     assert.equal(isInsideScrollableHorizontalIsland(makeChild(shortIsland), previewPane, 60), false);
+    // M67 Phase 1: tall frontmatter and TOC cards also act as scrollable horizontal islands
+    const makeNamedIsland = (cls) => ({
+      matches: (sel) => sel.includes(cls),
+      scrollHeight: 360,
+      clientHeight: 160,
+      scrollTop: 40,
+      parentElement: previewPane,
+    });
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(makeNamedIsland(".tt-md-frontmatter")), previewPane, 60), true);
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(makeNamedIsland(".tt-md-toc")), previewPane, -60), true);
 
     // 6. scrollPreviewToAnchorById passes inline: "start" when vertical writing is active
     let lastScrollArg = null;
@@ -2708,9 +2718,10 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         splitRatioPercent: 68,
         syncDisplaySettings: false,
         rememberDocViewMode: false,
+        markdownGfmBreaks: true,
       }));
 
-      // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 8 device-local fields
+      // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 9 device-local fields
       const scrubbed = scrubSyncedDisplaySettingsToGuest();
       assert.equal(scrubbed.theme, "light");
       assert.equal(scrubbed.fontSize, "medium");
@@ -2731,6 +2742,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       assert.equal(scrubbed.splitRatioPercent, 68);
       assert.equal(scrubbed.syncDisplaySettings, false);
       assert.equal(scrubbed.rememberDocViewMode, false);
+      assert.equal(scrubbed.markdownGfmBreaks, true);
 
       const persisted = JSON.parse(mockStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY));
       assert.equal(persisted.theme, "light");
@@ -2860,6 +2872,9 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     assert.equal(normalizeDisplaySettings(null).rememberDocViewMode, true);
     assert.equal(normalizeDisplaySettings({ rememberDocViewMode: false }).rememberDocViewMode, false);
     assert.equal(normalizeDisplaySettings({ rememberDocViewMode: "false" }).rememberDocViewMode, true);
+    assert.equal(normalizeDisplaySettings(null).markdownGfmBreaks, false);
+    assert.equal(normalizeDisplaySettings({ markdownGfmBreaks: true }).markdownGfmBreaks, true);
+    assert.equal(normalizeDisplaySettings({ markdownGfmBreaks: "true" }).markdownGfmBreaks, false);
     assert.equal(MAX_DOC_VIEW_MODES_COUNT, 500);
 
     const prevIndexedDb = globalThis.indexedDB;

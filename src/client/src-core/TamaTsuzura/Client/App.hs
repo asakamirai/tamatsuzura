@@ -536,8 +536,7 @@ updateClient env action = do
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
-                    | (stAfter.editorViewMode == ModeSplit || stAfter.outlinePanelOpen)
-                        && stAfter.draft.format == FormatMarkdown
+                    | (stAfter.editorViewMode == ModeSplit || (stAfter.outlinePanelOpen && stAfter.draft.format == FormatMarkdown))
                         && isJust stAfter.selectedDocument -> do
                         let nextSeq :: Int
                             nextSeq = stAfter.previewDebounceSeq + 1
@@ -718,6 +717,8 @@ updateClientCore env action = case action of
         UpdateDisplay.handleSetPreviewWritingDirection env a1
     SetRememberDocViewMode a1 ->
         UpdateDisplay.handleSetRememberDocViewMode env a1
+    SetMarkdownGfmBreaks a1 ->
+        UpdateDisplay.handleSetMarkdownGfmBreaks env a1
     ToggleZenMode ->
         UpdateDisplay.handleToggleZenMode
     ExitZenMode ->
@@ -1146,6 +1147,8 @@ updateClientCore env action = case action of
         UpdateEditor.handleCopyPreviewCode env a1
     PreviewCodeCopied a1 ->
         UpdateEditor.handlePreviewCodeCopied env a1
+    TogglePreviewTaskCheckbox a1 ->
+        UpdateEditor.handleTogglePreviewTaskCheckbox env a1
     OpenExportModal ->
         UpdateBackup.handleOpenExportModal
     CloseExportModal ->

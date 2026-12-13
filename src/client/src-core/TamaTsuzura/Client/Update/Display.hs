@@ -35,6 +35,7 @@ module TamaTsuzura.Client.Update.Display
     , handleSetScrollSyncEnabled
     , handleSetPreviewWritingDirection
     , handleSetRememberDocViewMode
+    , handleSetMarkdownGfmBreaks
     , handleToggleZenMode
     , handleExitZenMode
     , handleFoldAllEditor
@@ -349,7 +350,6 @@ handleViewportNarrowChanged isNarrow =
                 | not isNarrow
                     && st.splitFallbackSuppressed
                     && st.editorViewMode == ModeEdit
-                    && st.draft.format == FormatMarkdown
                     && isJust st.selectedDocument =
                     (ModeSplit, False)
                 | not isNarrow =
@@ -497,10 +497,15 @@ handleSetPreviewWritingDirection ::
 handleSetPreviewWritingDirection env dir =
     applySyncedDisplayUpdate env (\ ds -> ds { previewWritingDirection = dir }) Nothing
 
--- | 'SetRememberDocViewMode' アクションを処理する: 文書ごとの Markdown 表示モード記憶 ON/OFF の切替 (端末ローカル専用)
+-- | 'SetRememberDocViewMode' アクションを処理する: 文書ごとの表示モード記憶 ON/OFF の切替 (端末ローカル専用)
 handleSetRememberDocViewMode :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleSetRememberDocViewMode env enabled =
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { rememberDocViewMode = enabled })
+
+-- | 'SetMarkdownGfmBreaks' アクションを処理する: Markdown 段落内単一改行の @\<br\>@ 反映切替 (端末ローカル専用)
+handleSetMarkdownGfmBreaks :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetMarkdownGfmBreaks env enabled =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { markdownGfmBreaks = enabled })
 
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: Effect () () ClientState ClientAction

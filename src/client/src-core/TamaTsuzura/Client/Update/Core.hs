@@ -172,7 +172,6 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
-    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
@@ -1115,7 +1114,6 @@ applyConflictToEditor env baseDoc conflict = do
             nextMode =
                 if isSameDoc
                     && s.editorViewMode == ModeSplit
-                    && localDraft.format == FormatMarkdown
                     && not isNarrow
                     then ModeSplit
                     else ModeEdit

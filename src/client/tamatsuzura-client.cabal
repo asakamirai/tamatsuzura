@@ -26,6 +26,7 @@ library client-core
     TamaTsuzura.Client.Api
     TamaTsuzura.Client.App
     TamaTsuzura.Client.BackupZip
+    TamaTsuzura.Client.CodeHighlight
     TamaTsuzura.Client.DraftStorage
     TamaTsuzura.Client.EditorBridge
     TamaTsuzura.Client.Ffi
@@ -89,6 +90,7 @@ library
       TamaTsuzura.Client.Api
     , TamaTsuzura.Client.App
     , TamaTsuzura.Client.BackupZip
+    , TamaTsuzura.Client.CodeHighlight
     , TamaTsuzura.Client.DraftStorage
     , TamaTsuzura.Client.EditorBridge
     , TamaTsuzura.Client.Ffi

@@ -574,7 +574,7 @@ export const shortcutMethods = {
     }
 
     if (actionTarget === "builtin:toggle_preview") {
-      if (hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
+      if (hasVisibleEditorShell && !hasSidePanelOpen) {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();

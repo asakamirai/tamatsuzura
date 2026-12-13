@@ -301,3 +301,245 @@
     outline: 2px solid HighlightText;
   }
 }
+
+/* M67 Phase 1: Interactive Task Checkboxes, Code Highlighting & Extended Markdown Blocks */
+.tt-md-task-box-interactive {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tt-md-task-box-interactive:hover {
+  border-color: var(--tt-primary);
+  box-shadow: 0 0 0 2px var(--tt-primary-soft);
+}
+
+.tt-md-task-box-interactive:focus-visible {
+  outline: 2px solid var(--tt-focus-ring);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .tt-md-task-box-interactive::after {
+    content: "";
+    position: absolute;
+    inset: -0.45rem;
+  }
+}
+
+.tt-syn-keyword {
+  color: var(--tt-code-syn-keyword);
+  font-weight: 600;
+}
+
+.tt-syn-type {
+  color: var(--tt-code-syn-type);
+}
+
+.tt-syn-string {
+  color: var(--tt-code-syn-string);
+}
+
+.tt-syn-literal {
+  color: var(--tt-code-syn-literal);
+}
+
+.tt-syn-comment {
+  color: var(--tt-code-syn-comment);
+  font-style: italic;
+}
+
+.tt-syn-meta {
+  color: var(--tt-code-syn-meta);
+}
+
+.tt-syn-diff-add {
+  color: var(--tt-code-syn-diff-add);
+}
+
+.tt-syn-diff-del {
+  color: var(--tt-code-syn-diff-del);
+}
+
+.tt-md-pre .tt-preview-search-match {
+  color: var(--tt-on-light, #111827) var(--tt-on-dark, #f8fafc);
+}
+
+.tt-md-pre .tt-preview-search-match-active {
+  color: var(--tt-cm-search-selected-text);
+}
+
+.tt-preview-search-match span[class^="tt-syn-"],
+.tt-preview-search-match-active span[class^="tt-syn-"] {
+  color: inherit;
+}
+
+.tt-md-frontmatter {
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 0.95rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+  font-size: 0.88rem;
+}
+
+.tt-md-frontmatter-list {
+  margin: 0;
+  display: grid;
+  gap: 0.3rem;
+}
+
+.tt-md-frontmatter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+
+.tt-md-frontmatter-key {
+  font-weight: 600;
+  color: var(--tt-muted);
+  min-width: 5.5rem;
+}
+
+.tt-md-frontmatter-val {
+  margin: 0;
+  color: var(--tt-text);
+  word-break: break-word;
+}
+
+.tt-md-callout {
+  margin: 1rem 0;
+  padding: 0.65rem 0.95rem;
+  border-left: 4px solid var(--tt-callout-note-border);
+  border-radius: 6px;
+  background: var(--tt-callout-note-bg);
+}
+
+.tt-md-callout-title {
+  font-weight: 700;
+  margin-bottom: 0.35rem;
+  color: var(--tt-text);
+}
+
+.tt-md-callout-body > :first-child {
+  margin-top: 0;
+}
+
+.tt-md-callout-body > :last-child {
+  margin-bottom: 0;
+}
+
+.tt-md-callout-tip {
+  border-left-color: var(--tt-callout-tip-border);
+  background: var(--tt-callout-tip-bg);
+}
+
+.tt-md-callout-important {
+  border-left-color: var(--tt-callout-important-border);
+  background: var(--tt-callout-important-bg);
+}
+
+.tt-md-callout-warning {
+  border-left-color: var(--tt-callout-warning-border);
+  background: var(--tt-callout-warning-bg);
+}
+
+.tt-md-callout-caution {
+  border-left-color: var(--tt-callout-caution-border);
+  background: var(--tt-callout-caution-bg);
+}
+
+.tt-md-toc {
+  margin: 1rem 0;
+  padding: 0.7rem 0.95rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+  font-size: 0.92em;
+}
+
+.tt-md-toc-empty {
+  display: none;
+}
+
+.tt-md-toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.tt-md-toc-item {
+  margin: 0;
+}
+
+.tt-md-toc-level-2 {
+  padding-left: 1rem;
+}
+
+.tt-md-toc-level-3 {
+  padding-left: 2rem;
+}
+
+.tt-md-toc-level-4,
+.tt-md-toc-level-5,
+.tt-md-toc-level-6 {
+  padding-left: 3rem;
+}
+
+.tt-md-toc-link {
+  color: var(--tt-primary-text);
+  text-decoration: none;
+}
+
+.tt-md-toc-link:hover {
+  text-decoration: underline;
+}
+
+.tt-md-footnotes {
+  margin-top: 1.8rem;
+  font-size: 0.9em;
+  color: var(--tt-muted);
+}
+
+.tt-md-footnotes-sep {
+  border: none;
+  border-top: 1px solid var(--tt-border);
+  margin: 0 0 0.75rem;
+}
+
+.tt-md-footnotes-list {
+  margin: 0;
+  padding-left: 1.4rem;
+}
+
+.tt-md-footnote-item {
+  margin-bottom: 0.45rem;
+}
+
+.tt-md-footnote-item > p:first-child {
+  display: inline;
+  margin: 0;
+}
+
+.tt-md-fn-ref {
+  font-size: 0.78em;
+  line-height: 1;
+}
+
+.tt-md-fn-link,
+.tt-md-fn-backref {
+  color: var(--tt-primary-text);
+  text-decoration: none;
+}
+
+.tt-md-fn-backref {
+  margin-left: 0.35rem;
+}
+
+.tt-md-fn-link:hover,
+.tt-md-fn-backref:hover {
+  text-decoration: underline;
+}
