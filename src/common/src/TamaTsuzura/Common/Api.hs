@@ -110,6 +110,10 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Revision
+    ( RevisionNote
+    , SnapshotLabel
+    )
 import           TamaTsuzura.Common.Search     (SearchMatchInfo)
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
@@ -498,18 +502,22 @@ defaultDocumentListQuery = DocumentListQuery
 -- | 文書新規作成 API (@POST /api/documents@) のリクエスト DTO。
 -- モバイルからの即時メモ作成を容易にするため、JSON 受信時は全フィールド省略可能とし安全な既定値を補う。
 data CreateDocumentRequest = CreateDocumentRequest
-    { title    :: !DocumentTitle
+    { title         :: !DocumentTitle
       -- ^ 文書タイトル (省略時は空タイトル)
-    , body     :: !DocumentBody
+    , body          :: !DocumentBody
       -- ^ 文書本文 (省略時は空本文)
-    , format   :: !DocumentFormat
+    , format        :: !DocumentFormat
       -- ^ 文書フォーマット (省略時は 'FormatMarkdown')
-    , folder   :: !(Maybe FolderPath)
+    , folder        :: !(Maybe FolderPath)
       -- ^ 所属フォルダパス (省略時または @null@ はルート)
-    , tags     :: !TagSet
+    , tags          :: !TagSet
       -- ^ 付与タグ集合 (省略時は空集合)
-    , isPinned :: !Bool
+    , isPinned      :: !Bool
       -- ^ 作成時のピン留め状態 (省略時は 'False')
+    , revisionNote  :: !(Maybe RevisionNote)
+      -- ^ 初版 (r1) へ付与する任意メモ (省略時または @null@ は未設定)
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+      -- ^ 初版 (r1) へ付与する名前付きスナップショットラベル (省略時または @null@ は未設定)
     } deriving (Eq, Show)
 
 instance ToText CreateDocumentRequest where
@@ -518,23 +526,35 @@ instance ToText CreateDocumentRequest where
 -- | 空の Markdown 文書をルートに作成するための既定リクエスト。
 defaultCreateDocumentRequest :: CreateDocumentRequest
 defaultCreateDocumentRequest = CreateDocumentRequest
-    { title    = emptyDocumentTitle
-    , body     = emptyDocumentBody
-    , format   = defaultDocumentFormat
-    , folder   = Nothing
-    , tags     = emptyTagSet
-    , isPinned = False
+    { title         = emptyDocumentTitle
+    , body          = emptyDocumentBody
+    , format        = defaultDocumentFormat
+    , folder        = Nothing
+    , tags          = emptyTagSet
+    , isPinned      = False
+    , revisionNote  = Nothing
+    , snapshotLabel = Nothing
     }
 
 instance ToJSON CreateDocumentRequest where
-    toJSON req = Aeson.object
+    toJSON req = Aeson.object $
         [ "title"     Aeson..= req.title
         , "body"      Aeson..= req.body
         , "format"    Aeson..= req.format
         , "folder"    Aeson..= req.folder
         , "tags"      Aeson..= req.tags
         , "is_pinned" Aeson..= req.isPinned
-        ]
+        ] <> revisionNotePair <> snapshotLabelPair
+      where
+        revisionNotePair :: [Pair]
+        revisionNotePair = case req.revisionNote of
+            Nothing -> []
+            Just n  -> ["revision_note" Aeson..= n]
+
+        snapshotLabelPair :: [Pair]
+        snapshotLabelPair = case req.snapshotLabel of
+            Nothing -> []
+            Just l  -> ["snapshot_label" Aeson..= l]
 
 instance FromJSON CreateDocumentRequest where
     parseJSON = Aeson.withObject "CreateDocumentRequest" $ \ obj ->
@@ -545,6 +565,8 @@ instance FromJSON CreateDocumentRequest where
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:! "tags"      Aeson..!= emptyTagSet
             <*> obj Aeson..:! "is_pinned" Aeson..!= False
+            <*> obj Aeson..:? "revision_note"
+            <*> obj Aeson..:? "snapshot_label"
 
 -- | 新規作成リクエストの追加ドメイン制約 (本文バイト長上限) を検証する。
 validateCreateDocumentRequest :: CreateDocumentRequest -> Either ValidationError CreateDocumentRequest
@@ -576,6 +598,10 @@ data UpdateDocumentRequest = UpdateDocumentRequest
       -- ^ 楽観的排他制御用の期待リビジョン番号 (任意)
     , baseUpdatedAt :: !(Maybe UTCTime)
       -- ^ 楽観的排他制御用の期待更新日時 (任意、メタデータのみ更新の競合検出用)
+    , revisionNote  :: !(Maybe RevisionNote)
+      -- ^ 新規リビジョン作成時に付与する任意メモ (内容変化がない場合は無視される)
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+      -- ^ 新規リビジョン作成時に付与する名前付きスナップショットラベル (内容変化がない場合は無視される)
     } deriving (Eq, Show)
 
 instance ToText UpdateDocumentRequest where
@@ -588,7 +614,7 @@ instance ToJSON UpdateDocumentRequest where
         , "format" Aeson..= req.format
         , "folder" Aeson..= req.folder
         , "tags"   Aeson..= req.tags
-        ] <> isPinnedPair <> baseRevisionPair <> baseUpdatedAtPair
+        ] <> isPinnedPair <> baseRevisionPair <> baseUpdatedAtPair <> revisionNotePair <> snapshotLabelPair
       where
         isPinnedPair :: [Pair]
         isPinnedPair = case req.isPinned of
@@ -605,6 +631,16 @@ instance ToJSON UpdateDocumentRequest where
             Nothing -> []
             Just ts -> ["base_updated_at" Aeson..= ts]
 
+        revisionNotePair :: [Pair]
+        revisionNotePair = case req.revisionNote of
+            Nothing -> []
+            Just n  -> ["revision_note" Aeson..= n]
+
+        snapshotLabelPair :: [Pair]
+        snapshotLabelPair = case req.snapshotLabel of
+            Nothing -> []
+            Just l  -> ["snapshot_label" Aeson..= l]
+
 instance FromJSON UpdateDocumentRequest where
     parseJSON = Aeson.withObject "UpdateDocumentRequest" $ \ obj ->
         UpdateDocumentRequest
@@ -616,6 +652,8 @@ instance FromJSON UpdateDocumentRequest where
             <*> obj Aeson..:? "is_pinned"
             <*> obj Aeson..:? "base_revision"
             <*> obj Aeson..:? "base_updated_at"
+            <*> obj Aeson..:? "revision_note"
+            <*> obj Aeson..:? "snapshot_label"
 
 -- | 更新リクエストの追加ドメイン制約 (本文バイト長上限) を検証する。
 validateUpdateDocumentRequest :: UpdateDocumentRequest -> Either ValidationError UpdateDocumentRequest

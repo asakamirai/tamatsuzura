@@ -8,6 +8,12 @@ module TamaTsuzura.Common.Revision
     ( -- * リビジョン識別子・値型
       RevisionId
     , mkRevisionId
+    , RevisionNote
+    , mkRevisionNote
+    , mkOptionalRevisionNote
+    , SnapshotLabel
+    , mkSnapshotLabel
+    , mkOptionalSnapshotLabel
     , ContentHash
     , mkContentHash
     , revisionContentCanonicalText
@@ -19,6 +25,7 @@ module TamaTsuzura.Common.Revision
     , RevisionCompareResponse(..)
     , RestoreRevisionRequest(..)
     , defaultRestoreRevisionRequest
+    , UpdateRevisionMetadataRequest(..)
       -- re-export
     , RevisionNumber
     , mkRevisionNumber
@@ -51,6 +58,8 @@ import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , contentHashHexLength
     , maxRevisionIdLength
+    , maxRevisionNoteLength
+    , maxSnapshotLabelLength
     )
 
 -- | リビジョンを一意に識別する ID。
@@ -84,6 +93,80 @@ mkRevisionId raw
     isRevisionIdChar :: Char -> Bool
     isRevisionIdChar ch =
         (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
+
+-- | リビジョンへ付与する任意の短いメモ文字列 (前後空白除去後 1〜'maxRevisionNoteLength' 文字、制御文字禁止)。
+-- 未設定は @Maybe RevisionNote@ の 'Nothing' で表現する。
+newtype RevisionNote = RevisionNote Text
+    deriving (Eq, Ord, ToText)
+
+instance Show RevisionNote where
+    show = Txt.unpack . toText
+
+instance ToJSON RevisionNote where
+    toJSON = toJSON . toText
+
+instance FromJSON RevisionNote where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (mkRevisionNote raw)
+
+-- | 文字列を検証して 'RevisionNote' を構築するスマートコンストラクタ。
+mkRevisionNote :: Text -> Either ValidationError RevisionNote
+mkRevisionNote raw
+    | Txt.any Char.isControl raw       = Left RevisionNoteContainsControlChar
+    | Txt.null trimmed                 = Left EmptyRevisionNote
+    | len > maxRevisionNoteLength      = Left (RevisionNoteTooLong len maxRevisionNoteLength)
+    | otherwise                        = Right (RevisionNote trimmed)
+  where
+    trimmed :: Text
+    trimmed = Txt.strip raw
+
+    len :: Int
+    len = Txt.length trimmed
+
+-- | フォーム入力から任意の 'RevisionNote' を構築する。空白のみの場合は 'Nothing' を返す。
+mkOptionalRevisionNote :: Text -> Either ValidationError (Maybe RevisionNote)
+mkOptionalRevisionNote raw
+    | Txt.any Char.isControl raw = Left RevisionNoteContainsControlChar
+    | Txt.null (Txt.strip raw)   = Right Nothing
+    | otherwise                  = Just <$> mkRevisionNote raw
+
+-- | 名前付きスナップショット用の任意ラベル (前後空白除去後 1〜'maxSnapshotLabelLength' 文字、制御文字禁止)。
+-- 未設定は @Maybe SnapshotLabel@ の 'Nothing' で表現する。
+newtype SnapshotLabel = SnapshotLabel Text
+    deriving (Eq, Ord, ToText)
+
+instance Show SnapshotLabel where
+    show = Txt.unpack . toText
+
+instance ToJSON SnapshotLabel where
+    toJSON = toJSON . toText
+
+instance FromJSON SnapshotLabel where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (mkSnapshotLabel raw)
+
+-- | 文字列を検証して 'SnapshotLabel' を構築するスマートコンストラクタ。
+mkSnapshotLabel :: Text -> Either ValidationError SnapshotLabel
+mkSnapshotLabel raw
+    | Txt.any Char.isControl raw        = Left SnapshotLabelContainsControlChar
+    | Txt.null trimmed                  = Left EmptySnapshotLabel
+    | len > maxSnapshotLabelLength      = Left (SnapshotLabelTooLong len maxSnapshotLabelLength)
+    | otherwise                         = Right (SnapshotLabel trimmed)
+  where
+    trimmed :: Text
+    trimmed = Txt.strip raw
+
+    len :: Int
+    len = Txt.length trimmed
+
+-- | フォーム入力から任意の 'SnapshotLabel' を構築する。空白のみの場合は 'Nothing' を返す。
+mkOptionalSnapshotLabel :: Text -> Either ValidationError (Maybe SnapshotLabel)
+mkOptionalSnapshotLabel raw
+    | Txt.any Char.isControl raw = Left SnapshotLabelContainsControlChar
+    | Txt.null (Txt.strip raw)   = Right Nothing
+    | otherwise                  = Just <$> mkSnapshotLabel raw
 
 -- | リビジョン内容 (タイトル・フォーマット・本文) の SHA-256 ダイジェスト (64 文字の小文字 16 進表現)。
 -- 同一内容での不要なリビジョン重複生成の抑止および改ざん・再構成検証に用いる。
@@ -152,6 +235,14 @@ data RevisionSummary = RevisionSummary
       -- ^ タイトル・フォーマット・本文の正規化 SHA-256 ダイジェスト
     , createdAt        :: !UTCTime
       -- ^ リビジョン確定日時 (UTC)
+    , note             :: !(Maybe RevisionNote)
+      -- ^ このリビジョンに付与された任意メモ (未設定時は 'Nothing')
+    , snapshotLabel    :: !(Maybe SnapshotLabel)
+      -- ^ 名前付きスナップショットラベル (未設定時は 'Nothing')
+    , addedLines       :: !Int
+      -- ^ 親リビジョンからの追加行数 (0 以上)
+    , removedLines     :: !Int
+      -- ^ 親リビジョンからの削除行数 (0 以上)
     } deriving (Eq, Show)
 
 instance ToText RevisionSummary where
@@ -173,19 +264,42 @@ instance ToJSON RevisionSummary where
         , "format"             Aeson..= summary.format
         , "content_hash"       Aeson..= summary.contentHash
         , "created_at"         Aeson..= summary.createdAt
+        , "note"               Aeson..= summary.note
+        , "snapshot_label"     Aeson..= summary.snapshotLabel
+        , "added_lines"        Aeson..= summary.addedLines
+        , "removed_lines"      Aeson..= summary.removedLines
         ]
 
 instance FromJSON RevisionSummary where
-    parseJSON = Aeson.withObject "RevisionSummary" $ \ obj ->
-        RevisionSummary
-            <$> obj Aeson..: "id"
-            <*> obj Aeson..: "document_id"
-            <*> obj Aeson..: "revision"
-            <*> obj Aeson..: "parent_revision_id"
-            <*> obj Aeson..: "title"
-            <*> obj Aeson..: "format"
-            <*> obj Aeson..: "content_hash"
-            <*> obj Aeson..: "created_at"
+    parseJSON = Aeson.withObject "RevisionSummary" $ \ obj -> do
+        revId     <- obj Aeson..:  "id"
+        docId     <- obj Aeson..:  "document_id"
+        revNo     <- obj Aeson..:  "revision"
+        parentId  <- obj Aeson..:  "parent_revision_id"
+        titleVal  <- obj Aeson..:  "title"
+        fmtVal    <- obj Aeson..:  "format"
+        hashVal   <- obj Aeson..:  "content_hash"
+        created   <- obj Aeson..:  "created_at"
+        mNote     <- obj Aeson..:? "note"
+        mLabel    <- obj Aeson..:? "snapshot_label"
+        added     <- obj Aeson..:? "added_lines"   Aeson..!= 0
+        removed   <- obj Aeson..:? "removed_lines" Aeson..!= 0
+        if added < 0 || removed < 0
+            then fail "added_lines and removed_lines must be non-negative"
+            else pure RevisionSummary
+                { id               = revId
+                , documentId       = docId
+                , revision         = revNo
+                , parentRevisionId = parentId
+                , title            = titleVal
+                , format           = fmtVal
+                , contentHash      = hashVal
+                , createdAt        = created
+                , note             = mNote
+                , snapshotLabel    = mLabel
+                , addedLines       = added
+                , removedLines     = removed
+                }
 
 -- | 特定リビジョン取得 API (@GET /api/documents/{id}/revisions/{revision}@) で返却する詳細エンティティ。
 -- 再構成済みの本文スナップショットと親リビジョンからの unified diff の双方を含む。
@@ -210,6 +324,14 @@ data RevisionDetail = RevisionDetail
       -- ^ タイトル・フォーマット・本文の正規化 SHA-256 ダイジェスト
     , createdAt        :: !UTCTime
       -- ^ リビジョン確定日時 (UTC)
+    , note             :: !(Maybe RevisionNote)
+      -- ^ このリビジョンに付与された任意メモ (未設定時は 'Nothing')
+    , snapshotLabel    :: !(Maybe SnapshotLabel)
+      -- ^ 名前付きスナップショットラベル (未設定時は 'Nothing')
+    , addedLines       :: !Int
+      -- ^ 親リビジョンからの追加行数 (0 以上)
+    , removedLines     :: !Int
+      -- ^ 親リビジョンからの削除行数 (0 以上)
     } deriving (Eq, Show)
 
 instance ToText RevisionDetail where
@@ -227,21 +349,46 @@ instance ToJSON RevisionDetail where
         , "diff"               Aeson..= detail.diff
         , "content_hash"       Aeson..= detail.contentHash
         , "created_at"         Aeson..= detail.createdAt
+        , "note"               Aeson..= detail.note
+        , "snapshot_label"     Aeson..= detail.snapshotLabel
+        , "added_lines"        Aeson..= detail.addedLines
+        , "removed_lines"      Aeson..= detail.removedLines
         ]
 
 instance FromJSON RevisionDetail where
-    parseJSON = Aeson.withObject "RevisionDetail" $ \ obj ->
-        RevisionDetail
-            <$> obj Aeson..: "id"
-            <*> obj Aeson..: "document_id"
-            <*> obj Aeson..: "revision"
-            <*> obj Aeson..: "parent_revision_id"
-            <*> obj Aeson..: "title"
-            <*> obj Aeson..: "body"
-            <*> obj Aeson..: "format"
-            <*> obj Aeson..: "diff"
-            <*> obj Aeson..: "content_hash"
-            <*> obj Aeson..: "created_at"
+    parseJSON = Aeson.withObject "RevisionDetail" $ \ obj -> do
+        revId     <- obj Aeson..:  "id"
+        docId     <- obj Aeson..:  "document_id"
+        revNo     <- obj Aeson..:  "revision"
+        parentId  <- obj Aeson..:  "parent_revision_id"
+        titleVal  <- obj Aeson..:  "title"
+        bodyVal   <- obj Aeson..:  "body"
+        fmtVal    <- obj Aeson..:  "format"
+        diffVal   <- obj Aeson..:  "diff"
+        hashVal   <- obj Aeson..:  "content_hash"
+        created   <- obj Aeson..:  "created_at"
+        mNote     <- obj Aeson..:? "note"
+        mLabel    <- obj Aeson..:? "snapshot_label"
+        added     <- obj Aeson..:? "added_lines"   Aeson..!= 0
+        removed   <- obj Aeson..:? "removed_lines" Aeson..!= 0
+        if added < 0 || removed < 0
+            then fail "added_lines and removed_lines must be non-negative"
+            else pure RevisionDetail
+                { id               = revId
+                , documentId       = docId
+                , revision         = revNo
+                , parentRevisionId = parentId
+                , title            = titleVal
+                , body             = bodyVal
+                , format           = fmtVal
+                , diff             = diffVal
+                , contentHash      = hashVal
+                , createdAt        = created
+                , note             = mNote
+                , snapshotLabel    = mLabel
+                , addedLines       = added
+                , removedLines     = removed
+                }
 
 -- | 'RevisionDetail' から本文・差分を除いた 'RevisionSummary' を生成する。
 toRevisionSummary :: RevisionDetail -> RevisionSummary
@@ -254,6 +401,10 @@ toRevisionSummary detail = RevisionSummary
     , format           = detail.format
     , contentHash      = detail.contentHash
     , createdAt        = detail.createdAt
+    , note             = detail.note
+    , snapshotLabel    = detail.snapshotLabel
+    , addedLines       = detail.addedLines
+    , removedLines     = detail.removedLines
     }
 
 -- | リビジョン履歴一覧 API (@GET /api/documents/{id}/revisions@) のレスポンス DTO。
@@ -364,3 +515,33 @@ instance ToJSON RestoreRevisionRequest where
 instance FromJSON RestoreRevisionRequest where
     parseJSON = Aeson.withObject "RestoreRevisionRequest" $ \ obj ->
         RestoreRevisionRequest <$> obj Aeson..:? "base_revision"
+
+-- | 既存リビジョンのメモおよび名前付きスナップショットラベル更新 API
+-- (@PUT /api/documents/{id}/revisions/{revision}/metadata@) のリクエスト DTO。
+-- @null@ またはフィールド省略時は当該項目をクリアする。
+data UpdateRevisionMetadataRequest = UpdateRevisionMetadataRequest
+    { note          :: !(Maybe RevisionNote)
+      -- ^ 更新後のリビジョンメモ (@Nothing@ / @null@ で解除)
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+      -- ^ 更新後の名前付きスナップショットラベル (@Nothing@ / @null@ で解除)
+    } deriving (Eq, Show)
+
+instance ToText UpdateRevisionMetadataRequest where
+    toText req =
+        "UpdateRevisionMetadataRequest(note="
+            <> maybe "none" toText req.note
+            <> ", label="
+            <> maybe "none" toText req.snapshotLabel
+            <> ")"
+
+instance ToJSON UpdateRevisionMetadataRequest where
+    toJSON req = Aeson.object
+        [ "note"           Aeson..= req.note
+        , "snapshot_label" Aeson..= req.snapshotLabel
+        ]
+
+instance FromJSON UpdateRevisionMetadataRequest where
+    parseJSON = Aeson.withObject "UpdateRevisionMetadataRequest" $ \ obj ->
+        UpdateRevisionMetadataRequest
+            <$> obj Aeson..:? "note"
+            <*> obj Aeson..:? "snapshot_label"

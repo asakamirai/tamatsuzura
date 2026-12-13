@@ -169,6 +169,7 @@ import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
+    , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -791,10 +792,50 @@ data ClientAction
       -- ^ 保存前差分確認モーダルを閉じる
     | SetDiffBeforeSaveContext !DiffBeforeSaveContext
       -- ^ 保存前差分確認モーダルのコンテキスト行数オプションを変更して差分を再計算する
+    | SetDiffBeforeSaveNote !Text
+      -- ^ 保存前差分確認モーダルのリビジョンメモ入力欄を更新する (M68 Phase 1)
+    | SetDiffBeforeSaveLabel !Text
+      -- ^ 保存前差分確認モーダルのスナップショットラベル入力欄を更新する (M68 Phase 1)
     | ExpandDiffBeforeSave !Bool
       -- ^ 保存前差分確認モーダルの表示行数上限を拡張する ('True' で全表示)
     | SaveFromDiffBeforeSave
       -- ^ 保存前差分確認モーダルを閉じてそのまま現在のドラフトを保存する
+    | ToggleRevisionNamedOnly
+      -- ^ 履歴パネルの名前付きスナップショットのみフィルタを切り替える (M68 Phase 1)
+    | SetRevisionSearchInput !Text
+      -- ^ 履歴パネルのキーワード検索入力欄を更新する (M68 Phase 1)
+    | SubmitRevisionSearch
+      -- ^ 履歴パネルのキーワード検索を適用して一覧を再取得する (M68 Phase 1)
+    | ClearRevisionSearch
+      -- ^ 履歴パネルのキーワード検索・フィルタを解除して一覧を再取得する (M68 Phase 1)
+    | SetRevisionDetailContextLines !Int
+      -- ^ 単一リビジョン詳細 API (@context@) のコンテキスト行数を変更する (M68 Phase 1)
+    | SetRevisionDraftDiffContext !DiffBeforeSaveContext
+      -- ^ 履歴パネルの編集中ドラフト比較タブのコンテキスト行数を変更する (M68 Phase 1)
+    | RefreshRevisionDraftDiff
+      -- ^ 履歴パネルの編集中ドラフト比較タブを最新の編集内容から再計算する (M68 Phase 1)
+    | StartEditRevisionMeta !RevisionNumber
+      -- ^ 選択リビジョンのメモ・スナップショットラベル編集フォームを開く (M68 Phase 1)
+    | CancelEditRevisionMeta
+      -- ^ リビジョンメモ・スナップショットラベル編集フォームを閉じる (M68 Phase 1)
+    | SetEditRevisionNoteInput !Text
+      -- ^ リビジョンメモ編集入力欄を更新する (M68 Phase 1)
+    | SetEditRevisionLabelInput !Text
+      -- ^ スナップショットラベル編集入力欄を更新する (M68 Phase 1)
+    | SaveRevisionMeta
+      -- ^ 編集中のリビジョンメモ・スナップショットラベルを保存する (M68 Phase 1)
+    | RevisionMetaSaved !Int !DocumentId !RevisionNumber !(Either ApiClientError RevisionSummary)
+      -- ^ @PUT /api/documents/{id}/revisions/{revision}/metadata@ の結果受信 (M68 Phase 1)
+    | ForkFromRevision !RevisionNumber
+      -- ^ 選択中の過去リビジョンから別文書を新規作成（フォーク）する (M68 Phase 1)
+    | RevisionForked !Int !(Either ApiClientError Document)
+      -- ^ 過去版フォーク (@POST /api/documents@) の結果受信 (M68 Phase 1)
+    | CopyRevisionBody
+      -- ^ 選択中の過去リビジョン本文をクリップボードへコピーする (M68 Phase 1)
+    | RevisionBodyCopied !Int !(Either Text ())
+      -- ^ 過去リビジョン本文コピーの完了結果受信 (M68 Phase 1)
+    | ExportRevisionBody
+      -- ^ 選択中の過去リビジョン本文をローカルファイルとしてダウンロードする (M68 Phase 1)
     | CompareRevisions
       -- ^ 現在選択中の比較元・比較先リビジョンで比較 API を実行する
     | RevisionsCompared !Int !Int !DocumentId !(Either ApiClientError RevisionCompareResponse)
@@ -1495,6 +1536,9 @@ requiresPendingBodyFlush action = case action of
     OpenExportModal                      -> True
     OpenDiffBeforeSaveModal              -> True
     SaveFromDiffBeforeSave               -> True
+    SetRevisionDetailTab RevTabDraftDiff -> True
+    SetRevisionDraftDiffContext{}        -> True
+    RefreshRevisionDraftDiff             -> True
     ExecuteConvertedExport               -> True
     CopyConvertedExport                  -> True
     CopyConvertedRichHtml                -> True
@@ -1511,6 +1555,7 @@ requiresPendingBodyFlush action = case action of
     TemplateAct TplActFillFromCurrentDoc -> True
     TemplateAct TplActRequestCreateDoc{} -> True
     DuplicateDocument{}                  -> True
+    ForkFromRevision{}                   -> True
     RequestStatusFilter{}                -> True
     ReturnToList                         -> True
     RequestImportDocument                -> True
@@ -1771,7 +1816,26 @@ mayAffectPreview action = case action of
     OpenDiffBeforeSaveModal               -> False
     CloseDiffBeforeSaveModal              -> False
     SetDiffBeforeSaveContext{}            -> False
+    SetDiffBeforeSaveNote{}               -> False
+    SetDiffBeforeSaveLabel{}              -> False
     ExpandDiffBeforeSave{}                -> False
+    ToggleRevisionNamedOnly               -> False
+    SetRevisionSearchInput{}              -> False
+    SubmitRevisionSearch                  -> False
+    ClearRevisionSearch                   -> False
+    SetRevisionDetailContextLines{}       -> False
+    SetRevisionDraftDiffContext{}         -> False
+    RefreshRevisionDraftDiff              -> False
+    StartEditRevisionMeta{}               -> False
+    CancelEditRevisionMeta                -> False
+    SetEditRevisionNoteInput{}            -> False
+    SetEditRevisionLabelInput{}           -> False
+    SaveRevisionMeta                      -> False
+    RevisionMetaSaved{}                   -> False
+    ForkFromRevision{}                    -> False
+    CopyRevisionBody                      -> False
+    RevisionBodyCopied{}                  -> False
+    ExportRevisionBody                    -> False
     BulkOrganizeAct{}                     -> False
     _                                     -> True
 
@@ -1899,7 +1963,26 @@ mayAffectWritingStats action = case action of
     OpenDiffBeforeSaveModal                        -> False
     CloseDiffBeforeSaveModal                       -> False
     SetDiffBeforeSaveContext{}                     -> False
+    SetDiffBeforeSaveNote{}                        -> False
+    SetDiffBeforeSaveLabel{}                       -> False
     ExpandDiffBeforeSave{}                         -> False
+    ToggleRevisionNamedOnly                        -> False
+    SetRevisionSearchInput{}                       -> False
+    SubmitRevisionSearch                           -> False
+    ClearRevisionSearch                            -> False
+    SetRevisionDetailContextLines{}                -> False
+    SetRevisionDraftDiffContext{}                  -> False
+    RefreshRevisionDraftDiff                       -> False
+    StartEditRevisionMeta{}                        -> False
+    CancelEditRevisionMeta                         -> False
+    SetEditRevisionNoteInput{}                     -> False
+    SetEditRevisionLabelInput{}                    -> False
+    SaveRevisionMeta                               -> False
+    RevisionMetaSaved{}                            -> False
+    ForkFromRevision{}                             -> False
+    CopyRevisionBody                               -> False
+    RevisionBodyCopied{}                           -> False
+    ExportRevisionBody                             -> False
     ExportMacrosJson                               -> False
     MacrosJsonExported{}                           -> False
     RequestImportMacrosJson                        -> False
@@ -1955,6 +2038,7 @@ shouldCloseOverflowMenus action = case action of
     OpenExportModal          -> True
     OpenBackupZipModal       -> True
     OpenDiffBeforeSaveModal  -> True
+    ForkFromRevision{}       -> True
     SoftDeleteDocument{}     -> True
     TogglePinDocument{}      -> True
     DuplicateDocument{}      -> True
@@ -2178,7 +2262,26 @@ mayChangeSelectedDocument action = case action of
     OpenDiffBeforeSaveModal                   -> False
     CloseDiffBeforeSaveModal                  -> False
     SetDiffBeforeSaveContext{}                -> False
+    SetDiffBeforeSaveNote{}                   -> False
+    SetDiffBeforeSaveLabel{}                  -> False
     ExpandDiffBeforeSave{}                    -> False
+    ToggleRevisionNamedOnly                   -> False
+    SetRevisionSearchInput{}                  -> False
+    SubmitRevisionSearch                      -> False
+    ClearRevisionSearch                       -> False
+    SetRevisionDetailContextLines{}           -> False
+    SetRevisionDraftDiffContext{}             -> False
+    RefreshRevisionDraftDiff                  -> False
+    StartEditRevisionMeta{}                   -> False
+    CancelEditRevisionMeta                    -> False
+    SetEditRevisionNoteInput{}                -> False
+    SetEditRevisionLabelInput{}               -> False
+    SaveRevisionMeta                          -> False
+    RevisionMetaSaved{}                       -> False
+    ForkFromRevision{}                        -> False
+    CopyRevisionBody                          -> False
+    RevisionBodyCopied{}                      -> False
+    ExportRevisionBody                        -> False
     CopyPreviewCode{}                         -> False
     PreviewCodeCopied{}                       -> False
     TogglePreviewTaskCheckbox{}               -> True
@@ -2316,6 +2419,7 @@ mayAffectDocLinkCandidates act = case act of
     ConflictMergeSaved{}            -> True
     OrphanDraftRecovered{}          -> True
     RevisionRestored{}              -> True
+    RevisionForked{}                -> True
     PendingBodySynced next _        -> mayAffectDocLinkCandidates next
     _                               -> False
 

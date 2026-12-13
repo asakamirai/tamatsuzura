@@ -17,11 +17,16 @@ module TamaTsuzura.Server.Storage.Revision
     , appendRevisionInTx
     , reconstructRevisionSnapshotInTx
     , reconstructRevisionDetailInTx
-      -- * リビジョン履歴取得 (所有者分離)
+      -- * リビジョン履歴取得・メタデータ更新 (所有者分離)
+    , RevisionListFilter(..)
+    , defaultRevisionListFilter
     , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , getDocumentRevision
+    , getDocumentRevisionWithContext
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
+    , updateRevisionMetadata
     ) where
 
 import           Control.Exception                 (evaluate)
@@ -39,11 +44,12 @@ import qualified Data.Text.Foreign                 as TxtForeign
 import           Data.Time.Clock                   (UTCTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
-import           Database.SQLite.Simple            (Only(..))
+import           Database.SQLite.Simple            (NamedParam(..), Only(..))
 import qualified Database.SQLite.Simple            as SQLite
 import           TamaTsuzura.Common.Api
     ( ListLimit
     , ListOffset
+    , SearchQuery
     , listLimitValue
     , listOffsetValue
     )
@@ -51,10 +57,14 @@ import           TamaTsuzura.Common.Auth           (UserId)
 import           TamaTsuzura.Common.Diff
     ( UnifiedDiff(..)
     , applyUnifiedDiffReverse
+    , countParsedDiffLines
     , defaultContextLines
     , emptyUnifiedDiff
+    , generateDiff
     , generateUnifiedDiff
     , generateUnifiedDiffWithContext
+    , renderUnifiedDiff
+    , splitTextLines
     )
 import           TamaTsuzura.Common.Document
     ( DocumentBody(..)
@@ -76,28 +86,55 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail(..)
     , RevisionId
     , RevisionListResponse(..)
+    , RevisionNote
     , RevisionSummary(..)
+    , SnapshotLabel
+    , UpdateRevisionMetadataRequest(..)
     , mkContentHash
     , mkRevisionId
+    , mkRevisionNote
+    , mkSnapshotLabel
     , revisionContentCanonicalText
     )
+import           TamaTsuzura.Common.Search         (ParsedSearchQuery(..), SearchTerm(..), parseSearchQueryText)
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation     (maxDiffContextLines, minDiffContextLines)
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , catchSqliteErrors
+    , escapeLikePattern
     , formatSqliteUtcTime
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , runImmediateTx
     , withReadTransaction
     )
 import           TamaTsuzura.Server.Storage.Types  (StorageError(..))
 
-type RevisionSummaryRow = (Text, Text, Int, Maybe Text, Text, Text, Text, Text)
+type RevisionSummaryRow =
+    (Text, Text, Int, Maybe Text, Text, Text, Text, Text)
+        SQLite.:. (Maybe Text, Maybe Text, Int, Int)
 
-type RevisionDetailRow = (Text, Text, Int, Maybe Text, Text, Text, Text, Text, Text, Maybe Text)
+type RevisionDetailRow =
+    (Text, Text, Int, Maybe Text, Text, Text, Text, Text)
+        SQLite.:. (Text, Maybe Text, Maybe Text, Maybe Text, Int, Int)
 
 type CurrentDocMetaRow = (Text, Int)
+
+-- | リビジョン一覧取得 API (@GET /api/documents/{id}/revisions@) の絞り込み・検索条件 (M68 Phase 1)。
+data RevisionListFilter = RevisionListFilter
+    { namedOnly :: !Bool
+      -- ^ 名前付きスナップショット (@snapshot_label IS NOT NULL@) のみへ絞り込むか
+    , search    :: !(Maybe SearchQuery)
+      -- ^ タイトル・メモ・スナップショットラベル・リビジョン番号横断の検索クエリ
+    } deriving (Eq, Show)
+
+-- | 絞り込みなしの既定リビジョン一覧フィルタ。
+defaultRevisionListFilter :: RevisionListFilter
+defaultRevisionListFilter = RevisionListFilter
+    { namedOnly = False
+    , search    = Nothing
+    }
 
 -- | 追記型リビジョン履歴において定期スナップショット (@snapshot_body@) を保存する間隔。
 -- 過去版再構成時の差分逆適用回数を最大 @revisionCheckpointInterval - 1@ 回へ抑える。
@@ -117,16 +154,24 @@ maxRewindTotalDiffBytes = 32 * 1024 * 1024
 
 -- | SQLite 書き込みロック外で事前計算した次リビジョン挿入用データ。
 data PreparedRevision = PreparedRevision
-    { revId        :: !RevisionId
+    { revId         :: !RevisionId
       -- ^ 新規採番されたリビジョン ID
-    , nextRev      :: !RevisionNumber
+    , nextRev       :: !RevisionNumber
       -- ^ 次リビジョン番号
-    , bodyDiff     :: !UnifiedDiff
+    , bodyDiff      :: !UnifiedDiff
       -- ^ 事前計算済み unified diff
-    , contentHash  :: !ContentHash
+    , contentHash   :: !ContentHash
       -- ^ 事前計算済み SHA-256 コンテンツハッシュ
-    , snapshotBody :: !(Maybe Text)
+    , snapshotBody  :: !(Maybe Text)
       -- ^ チェックポイント対象リビジョンの場合は全文スナップショット
+    , note          :: !(Maybe RevisionNote)
+      -- ^ リビジョンへ付与する任意メモ
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+      -- ^ 名前付きスナップショットラベル
+    , addedLines    :: !Int
+      -- ^ 親リビジョンからの追加行数
+    , removedLines  :: !Int
+      -- ^ 親リビジョンからの削除行数
     } deriving (Eq, Show)
 
 -- | タイトル・フォーマット・本文の正規化表現から SHA-256 の 'ContentHash' を算出する。
@@ -162,9 +207,11 @@ insertInitialRevisionInTx ::
     -> DocumentTitle
     -> DocumentFormat
     -> DocumentBody
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
     -> UTCTime
     -> IO (Either StorageError RevisionId)
-insertInitialRevisionInTx conn docId title format body createdAt =
+insertInitialRevisionInTx conn docId title format body mNote mLabel createdAt =
     case computeRevisionContentHash title format body of
         Left err -> pure (Left err)
         Right contentHash -> do
@@ -172,22 +219,30 @@ insertInitialRevisionInTx conn docId title format body createdAt =
             case eRevId of
                 Left err -> pure (Left err)
                 Right revId -> do
+                    let addedCnt :: Int
+                        addedCnt = length (splitTextLines (toText body))
                     SQLite.execute
                         conn
                         "INSERT INTO document_revisions\
-                        \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
-                        \ VALUES (?, ?, ?, NULL, ?, ?, '', ?, ?, NULL)"
-                        ( toText revId
-                        , toText docId
-                        , revisionNumberValue initialRevisionNumber
-                        , toText title
-                        , toText format
-                        , toText contentHash
-                        , formatSqliteUtcTime createdAt
+                        \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body, note, snapshot_label, added_lines, removed_lines)\
+                        \ VALUES (?, ?, ?, NULL, ?, ?, '', ?, ?, NULL, ?, ?, ?, 0)"
+                        ( ( toText revId
+                          , toText docId
+                          , revisionNumberValue initialRevisionNumber
+                          , toText title
+                          , toText format
+                          , toText contentHash
+                          , formatSqliteUtcTime createdAt
+                          )
+                        SQLite.:.
+                          ( fmap toText mNote
+                          , fmap toText mLabel
+                          , addedCnt
+                          )
                         )
                     pure (Right revId)
 
--- | 書き込みトランザクション外で次リビジョンの unified diff・SHA-256 ハッシュ・チェックポイント有無を
+-- | 書き込みトランザクション外で次リビジョンの unified diff・SHA-256 ハッシュ・変更行数・チェックポイント有無を
 -- 正格評価して事前計算する。これにより SQLite 書き込みロックの保持時間を最小化する。
 prepareNextRevision ::
        RevisionNumber
@@ -195,8 +250,10 @@ prepareNextRevision ::
     -> DocumentTitle
     -> DocumentFormat
     -> DocumentBody
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
     -> IO (Either StorageError PreparedRevision)
-prepareNextRevision currentRev oldBody newTitle newFormat newBody =
+prepareNextRevision currentRev oldBody newTitle newFormat newBody mNote mLabel =
     case computeRevisionContentHash newTitle newFormat newBody of
         Left err -> pure (Left err)
         Right contentHash -> do
@@ -209,7 +266,9 @@ prepareNextRevision currentRev oldBody newTitle newFormat newBody =
 
                         rawNewBody :: Text
                         rawNewBody = toText newBody
-                    bodyDiff <- evaluate (generateUnifiedDiff (toText oldBody) rawNewBody)
+                    parsedDiff <- evaluate (generateDiff (toText oldBody) rawNewBody)
+                    let (addedCnt, removedCnt) = countParsedDiffLines parsedDiff
+                    bodyDiff <- evaluate (renderUnifiedDiff parsedDiff)
                     let diffBytes :: Int
                         diffBytes = TxtForeign.lengthWord8 (toText bodyDiff)
 
@@ -226,12 +285,18 @@ prepareNextRevision currentRev oldBody newTitle newFormat newBody =
                             | needsCheckpoint = Just rawNewBody
                             | otherwise       = Nothing
                     _ <- evaluate diffBytes
+                    _ <- evaluate addedCnt
+                    _ <- evaluate removedCnt
                     pure $ Right PreparedRevision
-                        { revId        = revId
-                        , nextRev      = nextRev
-                        , bodyDiff     = bodyDiff
-                        , contentHash  = contentHash
-                        , snapshotBody = snapBody
+                        { revId         = revId
+                        , nextRev       = nextRev
+                        , bodyDiff      = bodyDiff
+                        , contentHash   = contentHash
+                        , snapshotBody  = snapBody
+                        , note          = mNote
+                        , snapshotLabel = mLabel
+                        , addedLines    = addedCnt
+                        , removedLines  = removedCnt
                         }
 
 -- | 事前計算済み 'PreparedRevision' を書き込みトランザクション内で @document_revisions@ へ挿入する。
@@ -252,18 +317,25 @@ insertPreparedRevisionInTx conn docId parentRev newTitle newFormat createdAt pre
             SQLite.execute
                 conn
                 "INSERT INTO document_revisions\
-                \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
-                \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                ( toText prep.revId
-                , toText docId
-                , revisionNumberValue prep.nextRev
-                , toText parentRevId
-                , toText newTitle
-                , toText newFormat
-                , toText prep.bodyDiff
-                , toText prep.contentHash
-                , formatSqliteUtcTime createdAt
-                , prep.snapshotBody
+                \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body, note, snapshot_label, added_lines, removed_lines)\
+                \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ( ( toText prep.revId
+                  , toText docId
+                  , revisionNumberValue prep.nextRev
+                  , toText parentRevId
+                  , toText newTitle
+                  , toText newFormat
+                  , toText prep.bodyDiff
+                  , toText prep.contentHash
+                  )
+                SQLite.:.
+                  ( formatSqliteUtcTime createdAt
+                  , prep.snapshotBody
+                  , fmap toText prep.note
+                  , fmap toText prep.snapshotLabel
+                  , prep.addedLines
+                  , prep.removedLines
+                  )
                 )
             pure (Right (prep.revId, prep.nextRev))
 
@@ -276,10 +348,12 @@ appendRevisionInTx ::
     -> DocumentTitle
     -> DocumentFormat
     -> DocumentBody
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
     -> UTCTime
     -> IO (Either StorageError (RevisionId, RevisionNumber))
-appendRevisionInTx conn docId currentRev oldBody newTitle newFormat newBody createdAt = do
-    ePrep <- prepareNextRevision currentRev oldBody newTitle newFormat newBody
+appendRevisionInTx conn docId currentRev oldBody newTitle newFormat newBody mNote mLabel createdAt = do
+    ePrep <- prepareNextRevision currentRev oldBody newTitle newFormat newBody mNote mLabel
     case ePrep of
         Left err   -> pure (Left err)
         Right prep -> insertPreparedRevisionInTx conn docId currentRev newTitle newFormat createdAt prep
@@ -294,29 +368,50 @@ listDocumentRevisions ::
     -> ListLimit
     -> ListOffset
     -> IO (Either StorageError RevisionListResponse)
-listDocumentRevisions handle ownerId docId limit offset =
+listDocumentRevisions handle ownerId docId =
+    listDocumentRevisionsFiltered handle ownerId docId defaultRevisionListFilter
+
+-- | 名前付きスナップショット絞り込み (@named_only@) およびキーワード検索 (@q@) 付きで
+-- 指定ユーザー所有文書のリビジョン履歴サマリ一覧を降順取得する (M68 Phase 1)。
+listDocumentRevisionsFiltered ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionListFilter
+    -> ListLimit
+    -> ListOffset
+    -> IO (Either StorageError RevisionListResponse)
+listDocumentRevisionsFiltered handle ownerId docId flt limit offset =
     catchSqliteErrors $
         withReadTransaction handle.connection $ do
             owned <- documentOwnedByInTx handle.connection ownerId docId
             if not owned
                 then pure (Left (DocumentNotFound docId))
                 else do
-                    countRows <- SQLite.query
-                        handle.connection
-                        "SELECT COUNT(*) FROM document_revisions WHERE document_id = ?"
-                        (Only (toText docId))
-                        :: IO [Only Int]
+                    let (whereSql, filterParams) = buildRevisionListWhere docId flt
+                        countSql :: SQLite.Query
+                        countSql = SQLite.Query ("SELECT COUNT(*) FROM document_revisions" <> whereSql)
+
+                        selectSql :: SQLite.Query
+                        selectSql = SQLite.Query
+                            ( "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
+                              \ note, snapshot_label, added_lines, removed_lines\
+                              \ FROM document_revisions"
+                                <> whereSql
+                                <> " ORDER BY revision DESC\
+                                   \ LIMIT :limit OFFSET :offset"
+                            )
+
+                        selectParams :: [NamedParam]
+                        selectParams =
+                            filterParams
+                                <> [ ":limit"  := listLimitValue limit
+                                   , ":offset" := listOffsetValue offset
+                                   ]
+                    countRows <- SQLite.queryNamed handle.connection countSql filterParams :: IO [Only Int]
                     case countRows of
                         [Only totalCount] -> do
-                            rows <- SQLite.query
-                                handle.connection
-                                "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at\
-                                \ FROM document_revisions\
-                                \ WHERE document_id = ?\
-                                \ ORDER BY revision DESC\
-                                \ LIMIT ? OFFSET ?"
-                                (toText docId, listLimitValue limit, listOffsetValue offset)
-                                :: IO [RevisionSummaryRow]
+                            rows <- SQLite.queryNamed handle.connection selectSql selectParams :: IO [RevisionSummaryRow]
                             pure $ do
                                 summaries <- traverse decodeRevisionSummaryRow rows
                                 Right RevisionListResponse
@@ -325,8 +420,55 @@ listDocumentRevisions handle ownerId docId limit offset =
                                     }
                         _ ->
                             pure (Left (CorruptedData "Unexpected row count from SELECT COUNT(*) on document_revisions"))
+  where
+    buildRevisionListWhere :: DocumentId -> RevisionListFilter -> (Text, [NamedParam])
+    buildRevisionListWhere targetDocId revFlt =
+        let baseCond :: [Text]
+            baseCond = ["document_id = :doc_id"]
 
--- | 指定ユーザーが所有する文書の特定リビジョン詳細 (再構成済み本文と unified diff) を取得する。
+            baseParams :: [NamedParam]
+            baseParams = [":doc_id" := toText targetDocId]
+
+            namedCond :: [Text]
+            namedCond = ["snapshot_label IS NOT NULL" | revFlt.namedOnly]
+
+            (searchConds, searchParams) = case revFlt.search of
+                Nothing -> ([], [])
+                Just q  ->
+                    let parsed :: ParsedSearchQuery
+                        parsed = parseSearchQueryText (toText q)
+
+                        incClauses :: [(Text, NamedParam)]
+                        incClauses = zipWith (mkTermClause True "inc") [0 :: Int ..] parsed.includeTerms
+
+                        excClauses :: [(Text, NamedParam)]
+                        excClauses = zipWith (mkTermClause False "exc") [0 :: Int ..] parsed.excludeTerms
+
+                        allClauses :: [(Text, NamedParam)]
+                        allClauses = incClauses <> excClauses
+                    in  (map fst allClauses, map snd allClauses)
+
+            allConds :: [Text]
+            allConds = baseCond <> namedCond <> searchConds
+        in  (" WHERE " <> Txt.intercalate " AND " allConds, baseParams <> searchParams)
+
+    mkTermClause :: Bool -> Text -> Int -> SearchTerm -> (Text, NamedParam)
+    mkTermClause isInclude prefix idx term =
+        let paramName :: Text
+            paramName = ":" <> prefix <> "_" <> Txt.pack (show idx)
+
+            matchExpr :: Text
+            matchExpr =
+                "(lower(title) LIKE " <> paramName <> " ESCAPE '\\'\
+                \ OR lower(COALESCE(note, '')) LIKE " <> paramName <> " ESCAPE '\\'\
+                \ OR lower(COALESCE(snapshot_label, '')) LIKE " <> paramName <> " ESCAPE '\\'\
+                \ OR ('r' || CAST(revision AS TEXT)) LIKE " <> paramName <> " ESCAPE '\\')"
+
+            clause :: Text
+            clause = if isInclude then matchExpr else "NOT " <> matchExpr
+        in  (clause, paramName := escapeLikePattern term.normalizedText)
+
+-- | 指定ユーザーが所有する文書の特定リビジョン詳細 (再構成済み本文と既定コンテキストの unified diff) を取得する。
 -- 最新本文から対象リビジョンまで保存済み unified diff を逆適用して本文を再構成し、
 -- 保存済み 'ContentHash' と照合することで再構成の完全性を検証する。
 getDocumentRevision ::
@@ -336,13 +478,121 @@ getDocumentRevision ::
     -> RevisionNumber
     -> IO (Either StorageError RevisionDetail)
 getDocumentRevision handle ownerId docId targetRev =
-    catchSqliteErrors $
-        withReadTransaction handle.connection $ do
-            eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
-            case eMeta of
+    getDocumentRevisionWithContext handle ownerId docId targetRev defaultContextLines
+
+-- | 指定コンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@ にクランプ) で
+-- 特定リビジョン詳細を取得する (M68 Phase 1)。
+-- @context@ が既定値 ('defaultContextLines' = 3) または親リビジョンを持たない初版 ('initialRevisionNumber') のときは
+-- 親リビジョンを再構成せず保存済み @diff@ 列をそのまま返す高速パスを維持し、
+-- 2 版以降で別コンテキスト行数が明示された場合のみ対象版から 1 版だけ親へ巻き戻した上で
+-- トランザクション外で unified diff を再生成する。
+getDocumentRevisionWithContext ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionNumber
+    -> Int
+    -> IO (Either StorageError RevisionDetail)
+getDocumentRevisionWithContext handle ownerId docId targetRev rawContextLines
+    | clampedContext == defaultContextLines || targetRev == initialRevisionNumber =
+        catchSqliteErrors $
+            withReadTransaction handle.connection $ do
+                eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
+                case eMeta of
+                    Left err -> pure (Left err)
+                    Right (currentBody, currentRev) ->
+                        reconstructRevisionDetailInTx handle.connection docId currentBody currentRev targetRev
+    | otherwise =
+        catchSqliteErrors $ do
+            ePair <- withReadTransaction handle.connection $ do
+                eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
+                case eMeta of
+                    Left err -> pure (Left err)
+                    Right (currentBody, currentRev) -> do
+                        eTarget <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev targetRev
+                        case eTarget of
+                            Left err -> pure (Left err)
+                            Right (summary, targetBody, _) ->
+                                case mkRevisionNumber (revisionNumberValue targetRev - 1) of
+                                    Left _ ->
+                                        pure (Right (summary, DocumentBody "", targetBody))
+                                    Right prevRev -> do
+                                        ePrev <- reconstructRevisionSnapshotInTx
+                                            handle.connection
+                                            docId
+                                            targetBody
+                                            targetRev
+                                            prevRev
+                                        pure (fmap (\ (_, prevBody, _) -> (summary, prevBody, targetBody)) ePrev)
+            case ePair of
                 Left err -> pure (Left err)
-                Right (currentBody, currentRev) ->
-                    reconstructRevisionDetailInTx handle.connection docId currentBody currentRev targetRev
+                Right (summary, prevBody, targetBody) -> do
+                    customDiff <- evaluate (generateUnifiedDiffWithContext clampedContext (toText prevBody) (toText targetBody))
+                    _ <- evaluate (Txt.length (toText customDiff))
+                    pure $ Right RevisionDetail
+                        { id               = summary.id
+                        , documentId       = summary.documentId
+                        , revision         = summary.revision
+                        , parentRevisionId = summary.parentRevisionId
+                        , title            = summary.title
+                        , body             = targetBody
+                        , format           = summary.format
+                        , diff             = customDiff
+                        , contentHash      = summary.contentHash
+                        , createdAt        = summary.createdAt
+                        , note             = summary.note
+                        , snapshotLabel    = summary.snapshotLabel
+                        , addedLines       = summary.addedLines
+                        , removedLines     = summary.removedLines
+                        }
+  where
+    clampedContext :: Int
+    clampedContext = max minDiffContextLines (min maxDiffContextLines rawContextLines)
+
+-- | 既存リビジョンの任意メモ (@note@) および名前付きスナップショットラベル (@snapshot_label@) を更新する (M68 Phase 1)。
+-- 他ユーザーの文書は 'DocumentNotFound' (HTTP 404)、ゴミ箱内文書は 'DocumentInTrash' (HTTP 409)、
+-- 存在しないリビジョン番号は 'RevisionNotFound' (HTTP 404) を返す。
+updateRevisionMetadata ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionNumber
+    -> UpdateRevisionMetadataRequest
+    -> IO (Either StorageError RevisionSummary)
+updateRevisionMetadata handle ownerId docId targetRev req =
+    runImmediateTx handle $ do
+        docRows <- SQLite.query
+            handle.connection
+            "SELECT deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+            (toText docId, toText ownerId)
+            :: IO [Only (Maybe Text)]
+        case docRows of
+            [] -> pure (Left (DocumentNotFound docId))
+            [Only (Just _)] -> pure (Left (DocumentInTrash docId))
+            [Only Nothing] -> do
+                SQLite.execute
+                    handle.connection
+                    "UPDATE document_revisions\
+                    \ SET note = ?, snapshot_label = ?\
+                    \ WHERE document_id = ? AND revision = ?"
+                    ( fmap toText req.note
+                    , fmap toText req.snapshotLabel
+                    , toText docId
+                    , revisionNumberValue targetRev
+                    )
+                rows <- SQLite.query
+                    handle.connection
+                    "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
+                    \ note, snapshot_label, added_lines, removed_lines\
+                    \ FROM document_revisions\
+                    \ WHERE document_id = ? AND revision = ?"
+                    (toText docId, revisionNumberValue targetRev)
+                    :: IO [RevisionSummaryRow]
+                pure $ case rows of
+                    []    -> Left (RevisionNotFound docId targetRev)
+                    [row] -> decodeRevisionSummaryRow row
+                    _     -> Left (CorruptedData ("Duplicate revision " <> toText targetRev <> " for document: " <> toText docId))
+            _ -> pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
 
 -- | 所有者本人の文書について、既定コンテキスト行数 ('defaultContextLines') で
 -- 任意の 2 リビジョン (@fromRev@ から @toRev@) を比較する。
@@ -441,7 +691,8 @@ reconstructRevisionSnapshotInTx ::
 reconstructRevisionSnapshotInTx conn docId currentBody currentRev targetRev = do
     rows <- SQLite.query
         conn
-        "SELECT id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body\
+        "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
+        \ diff, snapshot_body, note, snapshot_label, added_lines, removed_lines\
         \ FROM document_revisions\
         \ WHERE document_id = ? AND revision = ?"
         (toText docId, revisionNumberValue targetRev)
@@ -517,6 +768,10 @@ reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
                 , diff             = effectiveDiff
                 , contentHash      = summary.contentHash
                 , createdAt        = summary.createdAt
+                , note             = summary.note
+                , snapshotLabel    = summary.snapshotLabel
+                , addedLines       = summary.addedLines
+                , removedLines     = summary.removedLines
                 }
 
 -- | 対象リビジョン以上の最近傍チェックポイント (@snapshot_body IS NOT NULL@) が存在すれば
@@ -672,7 +927,7 @@ rewindBodyToRevisionInTx conn docId currentBody currentRev targetRev
                 pure (Left (CorruptedData ("Duplicate revision r" <> Txt.pack (show expectedRev) <> " for document: " <> toText docId)))
 
 decodeRevisionSummaryRow :: RevisionSummaryRow -> Either StorageError RevisionSummary
-decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) = do
+decodeRevisionSummaryRow ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) SQLite.:. (mRawNote, mRawLabel, rawAdded, rawRemoved)) = do
     revId     <- mapValidationToCorrupted "revision_id" (mkRevisionId rawId)
     docId     <- mapValidationToCorrupted "document_id" (mkDocumentId rawDocId)
     rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber rawRev)
@@ -681,18 +936,27 @@ decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFo
     format    <- mapValidationToCorrupted "format" (parseDocumentFormat rawFormat)
     hashVal   <- mapValidationToCorrupted "content_hash" (mkContentHash rawHash)
     createdAt <- parseSqliteUtcTime rawCreatedAt
-    Right RevisionSummary
-        { id               = revId
-        , documentId       = docId
-        , revision         = rev
-        , parentRevisionId = mParentId
-        , title            = title
-        , format           = format
-        , contentHash      = hashVal
-        , createdAt        = createdAt
-        }
+    mNote     <- traverse (mapValidationToCorrupted "note" . mkRevisionNote) mRawNote
+    mLabel    <- traverse (mapValidationToCorrupted "snapshot_label" . mkSnapshotLabel) mRawLabel
+    if rawAdded < 0 || rawRemoved < 0
+        then Left (CorruptedData "Negative added_lines or removed_lines in document_revisions")
+        else Right RevisionSummary
+            { id               = revId
+            , documentId       = docId
+            , revision         = rev
+            , parentRevisionId = mParentId
+            , title            = title
+            , format           = format
+            , contentHash      = hashVal
+            , createdAt        = createdAt
+            , note             = mNote
+            , snapshotLabel    = mLabel
+            , addedLines       = rawAdded
+            , removedLines     = rawRemoved
+            }
 
 decodeRevisionRowBase :: RevisionDetailRow -> Either StorageError (RevisionSummary, UnifiedDiff, Maybe Text)
-decodeRevisionRowBase (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawDiff, rawHash, rawCreatedAt, mSnapshotBody) = do
-    summary <- decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt)
+decodeRevisionRowBase ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) SQLite.:. (rawDiff, mSnapshotBody, mRawNote, mRawLabel, rawAdded, rawRemoved)) = do
+    summary <- decodeRevisionSummaryRow
+        ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) SQLite.:. (mRawNote, mRawLabel, rawAdded, rawRemoved))
     Right (summary, UnifiedDiff rawDiff, mSnapshotBody)

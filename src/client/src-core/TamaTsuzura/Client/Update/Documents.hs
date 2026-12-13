@@ -347,9 +347,9 @@ import           TamaTsuzura.Client.Update.Core
     , syncLocalDraftMetaForCurrentState
     , triggerSaveCurrentDocument
     , cacheDocumentLocally
-    , queueOfflineDraftSave
+    , queueOfflineDraftSaveWithRevisionMeta
     , scheduleReconnectProbeIfOnline
-    , stashSaveConflictFromDraft
+    , stashSaveConflictFromDraftWithMeta
     , syncEditorFromCurrentState
     , syncEditorForOpen
     , applyPendingSearchJumpIfMatched
@@ -1915,6 +1915,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                 nextS = s
                                     { savingDocument           = Nothing
                                     , savingBaseDocument       = Nothing
+                                    , savingRevisionNote       = Nothing
+                                    , savingSnapshotLabel      = Nothing
                                     , documentSummaries        = nextSummaries
                                     , totalDocuments           = nextTotal
                                     , selectedDocument         = if isSameSelected then Just doc else s.selectedDocument
@@ -2104,11 +2106,13 @@ handleDocumentSaved env seqNo docId eDoc =
             Left err
                 | isNetworkError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     modify $ \ s -> s
-                        { savingDocument     = Nothing
-                        , savingBaseDocument = Nothing
-                        , networkStatus      = NetworkOffline
+                        { savingDocument      = Nothing
+                        , savingBaseDocument  = Nothing
+                        , savingRevisionNote  = Nothing
+                        , savingSnapshotLabel = Nothing
+                        , networkStatus       = NetworkOffline
                         }
-                    queueOfflineDraftSave env docId stBefore.savingBaseDocument sentDraft
+                    queueOfflineDraftSaveWithRevisionMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel
                     scheduleReconnectProbeIfOnline env
                 | isConflictError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
@@ -2116,12 +2120,12 @@ handleDocumentSaved env seqNo docId eDoc =
                             if isDocumentInTrashError err
                                 then (ConflictInTrash, env.messages.errSyncInTrashReason)
                                 else (ConflictRevisionMismatch, env.messages.errSyncConflictReason)
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
-                    stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft conflictKind reasonText
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
+                    stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel conflictKind reasonText
                 | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
-                    stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft ConflictServerNotFound env.messages.errSyncNotFoundReason
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
+                    stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel ConflictServerNotFound env.messages.errSyncNotFoundReason
                 | otherwise -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
                     modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
@@ -2586,6 +2590,8 @@ persistOfflinePinToggle env uid doc nextPinned = do
                 , baseMetadata  = baseMeta
                 , isLocalCreate = prev.isLocalCreate
                 , queuedAt      = prev.queuedAt
+                , revisionNote  = prev.revisionNote
+                , snapshotLabel = prev.snapshotLabel
                 }
             Nothing -> PendingSyncSave
                 { docId         = doc.id
@@ -2601,6 +2607,8 @@ persistOfflinePinToggle env uid doc nextPinned = do
                 , baseMetadata  = baseMeta
                 , isLocalCreate = isLocalDocumentId doc.id
                 , queuedAt      = doc.updatedAt
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
 
         cachedRec :: CachedDocument

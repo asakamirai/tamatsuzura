@@ -46,11 +46,16 @@ module TamaTsuzura.Server.Storage
     , listFolders
       -- * 文書間リンク・バックリンク照会 (M67 Phase 3, 所有者分離)
     , listDocumentBacklinks
-      -- * リビジョン履歴取得・復元 (所有者分離)
+      -- * リビジョン履歴取得・メタデータ更新・復元 (所有者分離)
+    , RevisionListFilter(..)
+    , defaultRevisionListFilter
     , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , getDocumentRevision
+    , getDocumentRevisionWithContext
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
+    , updateRevisionMetadata
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
       -- * ユーザー設定・カーソル位置同期 (所有者分離)
@@ -201,15 +206,20 @@ import           TamaTsuzura.Server.Storage.Preferences
     )
 import           TamaTsuzura.Server.Storage.Revision
     ( PreparedRevision(..)
+    , RevisionListFilter(..)
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
     , computeRevisionContentHash
+    , defaultRevisionListFilter
     , getDocumentRevision
+    , getDocumentRevisionWithContext
     , insertInitialRevisionInTx
     , insertPreparedRevisionInTx
     , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , prepareNextRevision
     , reconstructRevisionSnapshotInTx
+    , updateRevisionMetadata
     )
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
@@ -571,6 +581,8 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                     newDoc.title
                                                     newDoc.format
                                                     newDoc.body
+                                                    validatedReq.revisionNote
+                                                    validatedReq.snapshotLabel
                                                     timestamp
                                                 case eRev of
                                                     Left err -> pure (Left err)
@@ -846,6 +858,8 @@ updateDocumentAt handle ownerId docId now req =
                     validatedReq.title
                     validatedReq.format
                     validatedReq.body
+                    validatedReq.revisionNote
+                    validatedReq.snapshotLabel
                 else pure (Right (False, Nothing))
 
     commitDocumentUpdateInTx ::
@@ -1166,6 +1180,8 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                 targetSummary.title
                                 targetSummary.format
                                 targetBody
+                                Nothing
+                                Nothing
                             case ePrep of
                                 Left err -> pure (Left err)
                                 Right prep ->
@@ -1221,6 +1237,8 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                                     targetSummary.title
                                                     targetSummary.format
                                                     targetBody
+                                                    Nothing
+                                                    Nothing
                                                 case ePrep of
                                                     Left err -> pure (Left err)
                                                     Right prep ->

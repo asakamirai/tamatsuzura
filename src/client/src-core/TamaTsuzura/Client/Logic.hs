@@ -31,6 +31,7 @@ module TamaTsuzura.Client.Logic
     , applyDocumentPermanentlyDeleted
     , applyRevisionListLoaded
     , applyRevisionDetailLoaded
+    , applyRevisionMetaSaved
     , applyRevisionCompareLoaded
     , applyRevisionRestored
     , applyEditorEvent
@@ -65,7 +66,8 @@ import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
     )
 import           TamaTsuzura.Client.I18n
-    ( MacroUiMessages(..)
+    ( DiffUiMessages(..)
+    , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
@@ -164,6 +166,7 @@ import           TamaTsuzura.Client.State
     , emptyEditorDraft
     , DraftReconcileResult(..)
     , SearchPanelState(..)
+    , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
     , closeDiffBeforeSaveState
@@ -189,6 +192,7 @@ import           TamaTsuzura.Client.State.Helpers
     , clearDirtyFlags
     , setAutoDismissNotice
     , clearAutoDismissNotice
+    , computeRevisionDraftDiff
     , invalidateOutlineCache
     , setDraftBody
     , setSearchStatus
@@ -1236,9 +1240,11 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                     nextStalePrompt =
                         if isSameSelected then Nothing else state.staleDraftPrompt
                 in  (if isSameSelected then syncDirtyFlagsKeepPending else id) state
-                        { savingDocument     = Nothing
-                        , savingBaseDocument = Nothing
-                        , documentSummaries  = nextSummaries
+                        { savingDocument      = Nothing
+                        , savingBaseDocument  = Nothing
+                        , savingRevisionNote  = Nothing
+                        , savingSnapshotLabel = Nothing
+                        , documentSummaries   = nextSummaries
                         , selectedDocument   = if isSameSelected then Just doc else state.selectedDocument
                         , draft              = nextDraft
                         , storedDrafts       = nextStoredDrafts
@@ -1256,9 +1262,11 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                         & setAutoDismissNotice msgs.noticeSaved
             Left err ->
                 state
-                    { savingDocument     = Nothing
-                    , savingBaseDocument = Nothing
-                    , lastError          = Just (formatApiClientError msgs err)
+                    { savingDocument      = Nothing
+                    , savingBaseDocument  = Nothing
+                    , savingRevisionNote  = Nothing
+                    , savingSnapshotLabel = Nothing
+                    , lastError           = Just (formatApiClientError msgs err)
                     }
     _ -> state
 
@@ -1357,6 +1365,8 @@ applyDocumentPinned msgs targetId result state = case result of
                     , baseMetadata  = fmap (\ bm -> BaseMetadataSnapshot bm.folder bm.tags (Just nextPin)) ps.baseMetadata
                     , isLocalCreate = ps.isLocalCreate
                     , queuedAt      = ps.queuedAt
+                    , revisionNote  = ps.revisionNote
+                    , snapshotLabel = ps.snapshotLabel
                     }
                 )
                 targetId
@@ -1624,15 +1634,25 @@ applyRevisionDetailLoaded msgs reqSeq docId revNo result state
     | state.revisionHistory.selectedRevision /= Just revNo = state
     | otherwise = case result of
         Right detail ->
-            state
-                { revisionHistory = state.revisionHistory
-                    { isLoadingDetail  = False
-                    , revisionDetail   = Just detail
-                    , bodyDisplayLimit = defaultRevBodyDisplayLimit
-                    , diffLineLimit    = defaultDiffLineLimit
+            let rh :: RevisionHistoryState
+                rh = state.revisionHistory
+
+                (draftParsed, draftAdd, draftRem) =
+                    if rh.activeTab == RevTabDraftDiff
+                        then computeRevisionDraftDiff rh.draftDiffContext detail.body state.draft
+                        else (rh.draftDiffParsed, rh.draftDiffAdded, rh.draftDiffRemoved)
+            in  state
+                    { revisionHistory = rh
+                        { isLoadingDetail  = False
+                        , revisionDetail   = Just detail
+                        , draftDiffParsed  = draftParsed
+                        , draftDiffAdded   = draftAdd
+                        , draftDiffRemoved = draftRem
+                        , bodyDisplayLimit = defaultRevBodyDisplayLimit
+                        , diffLineLimit    = defaultDiffLineLimit
+                        }
+                    , lastError = Nothing
                     }
-                , lastError = Nothing
-                }
         Left err ->
             state
                 { revisionHistory = state.revisionHistory
@@ -1641,6 +1661,85 @@ applyRevisionDetailLoaded msgs reqSeq docId revNo result state
                     }
                 , lastError = Just (formatApiClientError msgs err)
                 }
+
+-- | 既存リビジョンメタデータ更新 (@PUT /api/documents/{id}/revisions/{revision}/metadata@) の応答を状態へ反映する (M68 Phase 1)。
+applyRevisionMetaSaved ::
+       UiMessages
+    -> DocumentId
+    -> RevisionNumber
+    -> Either ApiClientError RevisionSummary
+    -> ClientState
+    -> ClientState
+applyRevisionMetaSaved msgs docId revNo result state
+    | not state.revisionHistory.isHistoryOpen        = state
+    | state.revisionHistory.documentId /= Just docId = state
+    | otherwise = case result of
+        Right updatedSummary ->
+            let rh :: RevisionHistoryState
+                rh = state.revisionHistory
+
+                replaceOrFilter :: RevisionSummary -> [RevisionSummary]
+                replaceOrFilter item
+                    | item.revision /= revNo = [item]
+                    | rh.namedOnly && isNothing updatedSummary.snapshotLabel = []
+                    | otherwise = [updatedSummary]
+
+                nextRevisions :: [RevisionSummary]
+                nextRevisions = concatMap replaceOrFilter rh.revisions
+
+                removedFromNamed :: Bool
+                removedFromNamed =
+                    rh.namedOnly
+                        && isNothing updatedSummary.snapshotLabel
+                        && any (\ item -> item.revision == revNo) rh.revisions
+
+                nextTotal :: Int
+                nextTotal
+                    | removedFromNamed = max 0 (rh.totalRevisions - 1)
+                    | otherwise        = rh.totalRevisions
+
+                nextDetail :: Maybe RevisionDetail
+                nextDetail = case rh.revisionDetail of
+                    Just detail
+                        | detail.documentId == docId && detail.revision == revNo ->
+                            Just RevisionDetail
+                                { id               = detail.id
+                                , documentId       = detail.documentId
+                                , revision         = detail.revision
+                                , parentRevisionId = detail.parentRevisionId
+                                , title            = detail.title
+                                , body             = detail.body
+                                , format           = detail.format
+                                , diff             = detail.diff
+                                , contentHash      = detail.contentHash
+                                , createdAt        = detail.createdAt
+                                , note             = updatedSummary.note
+                                , snapshotLabel    = updatedSummary.snapshotLabel
+                                , addedLines       = detail.addedLines
+                                , removedLines     = detail.removedLines
+                                }
+                    other -> other
+            in  setAutoDismissNotice msgs.diffUi.noticeRevisionMetaSaved state
+                    { revisionHistory = rh
+                        { revisions      = nextRevisions
+                        , totalRevisions = nextTotal
+                        , revisionDetail = nextDetail
+                        , editingMetaRev = Nothing
+                        , editMetaError  = Nothing
+                        , isSavingMeta   = False
+                        }
+                    , lastError = Nothing
+                    }
+        Left err ->
+            let errMsg :: Text
+                errMsg = formatApiClientError msgs err
+            in  state
+                    { revisionHistory = state.revisionHistory
+                        { isSavingMeta  = False
+                        , editMetaError = Just errMsg
+                        }
+                    , lastError = Just errMsg
+                    }
 
 -- | 任意 2 リビジョン比較 (@GET /api/documents/{id}/revisions/compare@) の応答を状態へ純粋に反映する。
 -- パネルが閉じられている場合・比較世代番号・対象文書 ID が一致しない陳腐応答は無視する。
@@ -1709,6 +1808,11 @@ applyRevisionRestored msgs targetId result state
                     { confirmRestoreRev = Nothing
                     , selectedRevision  = if isSameSelected then Just doc.revision else state.revisionHistory.selectedRevision
                     , revisionDetail    = if isSameSelected then Nothing else state.revisionHistory.revisionDetail
+                    , editingMetaRev    = Nothing
+                    , editNoteInput     = ""
+                    , editLabelInput    = ""
+                    , editMetaError     = Nothing
+                    , isSavingMeta      = False
                     }
             in  (if isSameSelected then clearDirtyFlags else id) state
                     { restoringRevisionDoc = Nothing

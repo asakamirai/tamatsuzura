@@ -25,6 +25,8 @@ module TamaTsuzura.Common.Diff
     , generateUnifiedDiffWithContext
     , renderUnifiedDiff
     , parseUnifiedDiff
+    , countParsedDiffLines
+    , countUnifiedDiffLines
       -- * 差分適用・反転
     , applyParsedDiff
     , applyUnifiedDiff
@@ -268,6 +270,25 @@ renderUnifiedDiff parsed
         in  if dl.hasNewline
                 then baseLine
                 else baseLine <> noNewlineMarker <> "\n"
+
+-- | 構造化 'ParsedDiff' に含まれる追加行数と削除行数の合計 @(added, removed)@ を集計する。
+countParsedDiffLines :: ParsedDiff -> (Int, Int)
+countParsedDiffLines parsed = foldl' stepHunk (0, 0) parsed.hunks
+  where
+    stepHunk :: (Int, Int) -> DiffHunk -> (Int, Int)
+    stepHunk !acc hunk = foldl' stepLine acc hunk.lines
+
+    stepLine :: (Int, Int) -> DiffLine -> (Int, Int)
+    stepLine (!addCnt, !remCnt) dl = case dl.kind of
+        AddedLine   -> (addCnt + 1, remCnt)
+        RemovedLine -> (addCnt, remCnt + 1)
+        ContextLine -> (addCnt, remCnt)
+
+-- | 'UnifiedDiff' テキストをパースし、追加行数と削除行数の合計 @(added, removed)@ を集計する。
+-- 空差分または破損差分に対しては安全に @(0, 0)@ を返す。
+countUnifiedDiffLines :: UnifiedDiff -> (Int, Int)
+countUnifiedDiffLines diff =
+    either (const (0, 0)) countParsedDiffLines (parseUnifiedDiff diff)
 
 -- | unified diff テキストを検証しつつ構造化 'ParsedDiff' へパースする。
 -- 空文字列は変更なし ('ParsedDiff' @[]@) として受理し、先頭に @--- ...@ / @+++ ...@ の

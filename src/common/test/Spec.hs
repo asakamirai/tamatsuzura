@@ -121,6 +121,8 @@ import           TamaTsuzura.Common.Diff
     , applyParsedDiff
     , applyUnifiedDiff
     , applyUnifiedDiffReverse
+    , countParsedDiffLines
+    , countUnifiedDiffLines
     , defaultContextLines
     , emptyUnifiedDiff
     , generateDiff
@@ -260,9 +262,14 @@ import           TamaTsuzura.Common.Revision
     , RevisionId
     , RevisionListResponse(..)
     , RevisionSummary(..)
+    , UpdateRevisionMetadataRequest(..)
     , defaultRestoreRevisionRequest
     , mkContentHash
+    , mkOptionalRevisionNote
+    , mkOptionalSnapshotLabel
     , mkRevisionId
+    , mkRevisionNote
+    , mkSnapshotLabel
     , revisionContentCanonicalText
     , toRevisionSummary
     )
@@ -322,6 +329,8 @@ import           TamaTsuzura.Common.Validation
     , maxListLimit
     , maxPasswordBytes
     , maxRevisionIdLength
+    , maxRevisionNoteLength
+    , maxSnapshotLabelLength
     , maxSearchQueryLength
     , maxTagLength
     , maxTagsPerDocument
@@ -900,24 +909,28 @@ spec = do
             (Aeson.decode "{\"is_pinned\":null}" :: Maybe CreateDocumentRequest) `shouldBe` Nothing
             let pinnedCreateReq :: CreateDocumentRequest
                 pinnedCreateReq = CreateDocumentRequest
-                    { title    = emptyDocumentTitle
-                    , body     = emptyDocumentBody
-                    , format   = FormatMarkdown
-                    , folder   = Nothing
-                    , tags     = emptyTagSet
-                    , isPinned = True
+                    { title         = emptyDocumentTitle
+                    , body          = emptyDocumentBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = True
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             Aeson.decode "{\"is_pinned\":true}" `shouldBe` Just pinnedCreateReq
             validateCreateDocumentRequest defaultCreateDocumentRequest
                 `shouldBe` Right defaultCreateDocumentRequest
             let oversizedReq :: CreateDocumentRequest
                 oversizedReq = CreateDocumentRequest
-                    { title    = emptyDocumentTitle
-                    , body     = DocumentBody (Txt.replicate (maxDocumentBodyBytes + 1) "x")
-                    , format   = FormatMarkdown
-                    , folder   = Nothing
-                    , tags     = emptyTagSet
-                    , isPinned = False
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody (Txt.replicate (maxDocumentBodyBytes + 1) "x")
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = False
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             validateCreateDocumentRequest oversizedReq
                 `shouldBe` Left (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
@@ -1811,6 +1824,10 @@ spec = do
                             , diff             = sampleDiff
                             , contentHash      = hashVal
                             , createdAt        = sampleLaterTime
+                            , note             = Nothing
+                            , snapshotLabel    = Nothing
+                            , addedLines       = 1
+                            , removedLines     = 1
                             }
                         summary :: RevisionSummary
                         summary = toRevisionSummary detail
@@ -1832,6 +1849,10 @@ spec = do
                         , "format"             Aeson..= ("markdown" :: Text)
                         , "content_hash"       Aeson..= validHash
                         , "created_at"         Aeson..= sampleLaterTime
+                        , "note"               Aeson..= Aeson.Null
+                        , "snapshot_label"     Aeson..= Aeson.Null
+                        , "added_lines"        Aeson..= (1 :: Int)
+                        , "removed_lines"      Aeson..= (1 :: Int)
                         ]
                     Aeson.toJSON detail `shouldBe` Aeson.object
                         [ "id"                 Aeson..= ("rev-2" :: Text)
@@ -1844,6 +1865,10 @@ spec = do
                         , "diff"               Aeson..= toText sampleDiff
                         , "content_hash"       Aeson..= validHash
                         , "created_at"         Aeson..= sampleLaterTime
+                        , "note"               Aeson..= Aeson.Null
+                        , "snapshot_label"     Aeson..= Aeson.Null
+                        , "added_lines"        Aeson..= (1 :: Int)
+                        , "removed_lines"      Aeson..= (1 :: Int)
                         ]
                     Aeson.decode (Aeson.encode summary) `shouldBe` Just summary
                     Aeson.decode (Aeson.encode detail) `shouldBe` Just detail
@@ -1869,6 +1894,10 @@ spec = do
                             , diff             = generateUnifiedDiff "" "old\n"
                             , contentHash      = hashVal
                             , createdAt        = sampleTime
+                            , note             = Nothing
+                            , snapshotLabel    = Nothing
+                            , addedLines       = 1
+                            , removedLines     = 0
                             }
                     Aeson.decode (Aeson.encode initialDetail) `shouldBe` Just initialDetail
 
@@ -1910,7 +1939,127 @@ spec = do
                             ]
                     (Aeson.decode (Aeson.encode missingParentKey) :: Maybe RevisionSummary) `shouldBe` Nothing
                     (Aeson.decode (Aeson.encode missingParentKey) :: Maybe RevisionDetail) `shouldBe` Nothing
+
+                    -- M68 Phase 1: RevisionNote / SnapshotLabel / UpdateRevisionMetadataRequest / backward-compat JSON / negative line counts
+                    fmap toText (mkRevisionNote "  第2章を加筆  ") `shouldBe` Right "第2章を加筆"
+                    mkRevisionNote "   " `shouldBe` Left EmptyRevisionNote
+                    mkRevisionNote "line1\nline2" `shouldBe` Left RevisionNoteContainsControlChar
+                    mkRevisionNote (Txt.replicate (maxRevisionNoteLength + 1) "あ")
+                        `shouldBe` Left (RevisionNoteTooLong (maxRevisionNoteLength + 1) maxRevisionNoteLength)
+                    mkOptionalRevisionNote "   " `shouldBe` Right Nothing
+                    fmap (fmap toText) (mkOptionalRevisionNote " 初稿 ") `shouldBe` Right (Just "初稿")
+                    validationErrorField EmptyRevisionNote `shouldBe` "revision_note"
+
+                    fmap toText (mkSnapshotLabel "  v1.0 初稿完了 ") `shouldBe` Right "v1.0 初稿完了"
+                    mkSnapshotLabel "" `shouldBe` Left EmptySnapshotLabel
+                    mkSnapshotLabel "v1\tbeta" `shouldBe` Left SnapshotLabelContainsControlChar
+                    mkSnapshotLabel (Txt.replicate (maxSnapshotLabelLength + 1) "a")
+                        `shouldBe` Left (SnapshotLabelTooLong (maxSnapshotLabelLength + 1) maxSnapshotLabelLength)
+                    mkOptionalSnapshotLabel "" `shouldBe` Right Nothing
+                    fmap (fmap toText) (mkOptionalSnapshotLabel " v1.0 ") `shouldBe` Right (Just "v1.0")
+                    validationErrorField EmptySnapshotLabel `shouldBe` "snapshot_label"
+
+                    case (mkRevisionNote "誤字修正", mkSnapshotLabel "初稿完了") of
+                        (Right noteVal, Right labelVal) -> do
+                            let metaReq :: UpdateRevisionMetadataRequest
+                                metaReq = UpdateRevisionMetadataRequest
+                                    { note          = Just noteVal
+                                    , snapshotLabel = Just labelVal
+                                    }
+                                clearReq :: UpdateRevisionMetadataRequest
+                                clearReq = UpdateRevisionMetadataRequest
+                                    { note          = Nothing
+                                    , snapshotLabel = Nothing
+                                    }
+                            Aeson.decode (Aeson.encode metaReq) `shouldBe` Just metaReq
+                            Aeson.decode (Aeson.encode clearReq) `shouldBe` Just clearReq
+                            Aeson.decode "{}" `shouldBe` Just clearReq
+                            (Aeson.decode "{\"note\":\"\"}" :: Maybe UpdateRevisionMetadataRequest) `shouldBe` Nothing
+                            (Aeson.decode "{\"snapshot_label\":\"\"}" :: Maybe UpdateRevisionMetadataRequest) `shouldBe` Nothing
+
+                            -- Optional revision_note & snapshot_label roundtrip on CreateDocumentRequest / UpdateDocumentRequest
+                            let createWithMeta :: CreateDocumentRequest
+                                createWithMeta = CreateDocumentRequest
+                                    { title         = defaultCreateDocumentRequest.title
+                                    , body          = defaultCreateDocumentRequest.body
+                                    , format        = defaultCreateDocumentRequest.format
+                                    , folder        = defaultCreateDocumentRequest.folder
+                                    , tags          = defaultCreateDocumentRequest.tags
+                                    , isPinned      = defaultCreateDocumentRequest.isPinned
+                                    , revisionNote  = Just noteVal
+                                    , snapshotLabel = Just labelVal
+                                    }
+                            Aeson.decode (Aeson.encode createWithMeta) `shouldBe` Just createWithMeta
+                            let updJson :: Maybe UpdateDocumentRequest
+                                updJson = Aeson.decode (Aeson.encode (Aeson.object
+                                    [ "title"          Aeson..= ("T" :: Text)
+                                    , "body"           Aeson..= ("B" :: Text)
+                                    , "format"         Aeson..= ("markdown" :: Text)
+                                    , "tags"           Aeson..= ([] :: [Text])
+                                    , "revision_note"  Aeson..= ("誤字修正" :: Text)
+                                    , "snapshot_label" Aeson..= ("初稿完了" :: Text)
+                                    ]))
+                            case updJson of
+                                Nothing -> expectationFailure "Expected UpdateDocumentRequest with revision_note/snapshot_label to decode"
+                                Just uReq -> do
+                                    uReq.revisionNote `shouldBe` Just noteVal
+                                    uReq.snapshotLabel `shouldBe` Just labelVal
+                                    Aeson.decode (Aeson.encode uReq) `shouldBe` Just uReq
+                        _ -> expectationFailure "Expected sample RevisionNote and SnapshotLabel to succeed"
+
+                    -- Legacy JSON without note/snapshot_label/added_lines/removed_lines decodes cleanly with defaults
+                    let legacySummaryJson :: Aeson.Value
+                        legacySummaryJson = Aeson.object
+                            [ "id"                 Aeson..= ("rev-2" :: Text)
+                            , "document_id"        Aeson..= ("doc-1" :: Text)
+                            , "revision"           Aeson..= (2 :: Int)
+                            , "parent_revision_id" Aeson..= ("rev-1" :: Text)
+                            , "title"              Aeson..= ("第2版" :: Text)
+                            , "format"             Aeson..= ("markdown" :: Text)
+                            , "content_hash"       Aeson..= validHash
+                            , "created_at"         Aeson..= sampleLaterTime
+                            ]
+                    case (Aeson.decode (Aeson.encode legacySummaryJson) :: Maybe RevisionSummary) of
+                        Nothing -> expectationFailure "Expected legacy RevisionSummary JSON to decode"
+                        Just decodedLegacy -> do
+                            decodedLegacy.note `shouldBe` Nothing
+                            decodedLegacy.snapshotLabel `shouldBe` Nothing
+                            decodedLegacy.addedLines `shouldBe` 0
+                            decodedLegacy.removedLines `shouldBe` 0
+
+                    let negativeCountsJson :: Aeson.Value
+                        negativeCountsJson = Aeson.object
+                            [ "id"                 Aeson..= ("rev-2" :: Text)
+                            , "document_id"        Aeson..= ("doc-1" :: Text)
+                            , "revision"           Aeson..= (2 :: Int)
+                            , "parent_revision_id" Aeson..= ("rev-1" :: Text)
+                            , "title"              Aeson..= ("第2版" :: Text)
+                            , "format"             Aeson..= ("markdown" :: Text)
+                            , "content_hash"       Aeson..= validHash
+                            , "created_at"         Aeson..= sampleLaterTime
+                            , "added_lines"        Aeson..= (-1 :: Int)
+                            , "removed_lines"      Aeson..= (0 :: Int)
+                            ]
+                    (Aeson.decode (Aeson.encode negativeCountsJson) :: Maybe RevisionSummary) `shouldBe` Nothing
                 _ -> expectationFailure "Expected sample revision DTO components to construct successfully"
+
+        it "counts added and removed lines consistently across generateDiff, renderUnifiedDiff, and reverseParsedDiff (QuickCheck)" $
+            withMaxSuccess 100 $ property $
+                forAll ((,) <$> genDiffText <*> genDiffText) $ \ (oldTxt, newTxt) ->
+                    let parsed :: ParsedDiff
+                        parsed = generateDiff oldTxt newTxt
+
+                        (addCnt, remCnt) = countParsedDiffLines parsed
+
+                        rendered :: UnifiedDiff
+                        rendered = renderUnifiedDiff parsed
+
+                        (revAdd, revRem) = countParsedDiffLines (reverseParsedDiff parsed)
+                    in  countUnifiedDiffLines rendered == (addCnt, remCnt)
+                            && addCnt >= 0
+                            && remCnt >= 0
+                            && (revAdd, revRem) == (remCnt, addCnt)
+                            && ((oldTxt == newTxt) == (addCnt == 0 && remCnt == 0))
 
         it "canonicalizes (title, format, body) injectively for content hashing (QuickCheck)" $
             property $ \ t1Raw t2Raw isMd1 isMd2 b1Raw b2Raw ->

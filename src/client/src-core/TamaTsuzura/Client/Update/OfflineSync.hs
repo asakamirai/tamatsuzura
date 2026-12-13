@@ -1465,6 +1465,8 @@ handleSyncItemCompleted env seqNo docId eDoc =
                                 , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned))
                                 , isLocalCreate = False
                                 , queuedAt      = cur.queuedAt
+                                , revisionNote  = cur.revisionNote
+                                , snapshotLabel = cur.snapshotLabel
                                 }
                         _ -> Nothing
                 modify $ \ s ->
@@ -2096,6 +2098,8 @@ handleSaveResolvedMerge env = do
                                     , isPinned      = resolvedPinned
                                     , baseRevision  = Just ms.serverDocument.revision
                                     , baseUpdatedAt = Just ms.serverDocument.updatedAt
+                                    , revisionNote  = ms.localSave.revisionNote
+                                    , snapshotLabel = ms.localSave.snapshotLabel
                                     }
                             modify $ \ s -> s
                                 { conflictMerge = Just (MergeReady ms { isSavingMerge = True })
@@ -2234,6 +2238,8 @@ handleConflictMergeSaved env seqNo docId eDoc =
                                 , baseMetadata  = Just (BaseMetadataSnapshot ms.serverDocument.folder ms.serverDocument.tags (Just ms.serverDocument.isPinned))
                                 , isLocalCreate = False
                                 , queuedAt      = ms.localSave.queuedAt
+                                , revisionNote  = ms.localSave.revisionNote
+                                , snapshotLabel = ms.localSave.snapshotLabel
                                 }
 
                             nextReqSeq :: Int

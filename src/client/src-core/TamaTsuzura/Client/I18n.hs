@@ -2516,6 +2516,8 @@ data DiffUiMessages = DiffUiMessages
       -- ^ コンテキスト 10 行
     , diffContextOptTwenty          :: !Text
       -- ^ コンテキスト 20 行
+    , diffContextOptFifty           :: !Text
+      -- ^ コンテキスト 50 行
     , diffContextOptFull            :: !Text
       -- ^ 保存前差分向けの全文コンテキスト表示
     , diffStatsLinesUnit            :: !Text
@@ -2528,6 +2530,82 @@ data DiffUiMessages = DiffUiMessages
       -- ^ コマンドパレット項目名
     , cmdOpenDiffBeforeSaveDesc     :: !Text
       -- ^ コマンドパレット説明文
+    , saveDiffNoteLabel             :: !Text
+      -- ^ 保存前差分モーダル: リビジョンメモ入力欄ラベル
+    , saveDiffNotePlaceholder       :: !Text
+      -- ^ 保存前差分モーダル: リビジョンメモ入力欄プレースホルダ
+    , saveDiffLabelLabel            :: !Text
+      -- ^ 保存前差分モーダル: 名前付きスナップショットラベル入力欄ラベル
+    , saveDiffLabelPlaceholder      :: !Text
+      -- ^ 保存前差分モーダル: 名前付きスナップショットラベル入力欄プレースホルダ
+    , saveDiffMetaOnlyNoRevHint     :: !Text
+      -- ^ 保存前差分モーダル: メタデータのみ変更時は新リビジョンが作られないためメモ・ラベル非適用の案内
+    , historySearchPlaceholder      :: !Text
+      -- ^ 履歴パネル: キーワード検索入力欄プレースホルダ
+    , historySearchAria             :: !Text
+      -- ^ 履歴パネル: キーワード検索入力欄の aria-label
+    , historySearchSubmit           :: !Text
+      -- ^ 履歴パネル: 検索実行ボタン
+    , historySearchClear            :: !Text
+      -- ^ 履歴パネル: 検索クリアボタン
+    , historyNamedOnlyLabel         :: !Text
+      -- ^ 履歴パネル: 名前付きスナップショットのみフィルタトグル
+    , historyFilteredEmpty          :: !Text
+      -- ^ 履歴パネル: 検索・フィルタ条件に一致するリビジョンがない場合の案内
+    , historyTabDraftDiff           :: !Text
+      -- ^ 履歴パネル詳細タブ: 現在編集中のドラフトと過去版の直接比較
+    , historyDraftDiffTargetLabel   :: !Text
+      -- ^ ドラフト比較タブの比較先バッジ文言 (例: "編集中")
+    , historyDraftDiffHeading       :: !Text
+      -- ^ ドラフト比較タブの見出し説明 (選択リビジョン -> 現在の編集内容)
+    , historyDraftDiffUnchanged     :: !Text
+      -- ^ ドラフト比較タブで選択リビジョンと現在の編集内容が完全一致している場合の案内
+    , historyDraftDiffBodyUnchanged :: !Text
+      -- ^ ドラフト比較タブでタイトル・形式のみ異なり本文が一致している場合の案内
+    , historyDraftDiffRefresh       :: !Text
+      -- ^ ドラフト比較タブで最新の編集内容から再計算するボタン
+    , historyEditMetaAction         :: !Text
+      -- ^ 履歴詳細: メモ・ラベル編集フォームを開くボタン
+    , historyEditMetaSave           :: !Text
+      -- ^ 履歴詳細: メモ・ラベルを保存するボタン
+    , historyEditMetaSaving         :: !Text
+      -- ^ 履歴詳細: メモ・ラベル保存中ラベル
+    , historyNoteLabel              :: !Text
+      -- ^ 履歴詳細: メモラベル
+    , historySnapshotLabel          :: !Text
+      -- ^ 履歴詳細: スナップショットラベル
+    , historyActionFork             :: !Text
+      -- ^ 履歴詳細: 過去版を別文書として複製（フォーク）ボタン
+    , historyActionForking          :: !Text
+      -- ^ 履歴詳細: フォーク処理中ラベル
+    , historyActionCopyBody         :: !Text
+      -- ^ 履歴詳細: 過去版本文コピーボタン
+    , historyActionExportBody       :: !Text
+      -- ^ 履歴詳細: 過去版本文ダウンロードボタン
+    , historyForkTitleSuffixPrefix  :: !Text
+      -- ^ フォーク作成タイトル接尾辞の前半 (例: @" (r"@)
+    , historyForkTitleSuffixSuffix  :: !Text
+      -- ^ フォーク作成タイトル接尾辞の後半 (例: @" から複製)"@)
+    , historyForkDefaultNoteSuffix  :: !Text
+      -- ^ フォーク作成時に初版へ付与する既定メモの後半 (例: @" から複製"@)
+    , noticeRevisionMetaSaved       :: !Text
+      -- ^ リビジョンメモ・ラベル更新成功トースト
+    , noticeRevisionForked          :: !Text
+      -- ^ 過去版フォーク成功トースト
+    , noticeRevisionBodyCopied      :: !Text
+      -- ^ 過去版本文コピー成功トースト
+    , valRevisionNoteEmpty          :: !Text
+      -- ^ バリデーション: 空のリビジョンメモ
+    , valRevisionNoteTooLong        :: !Text
+      -- ^ バリデーション: リビジョンメモ文字数超過
+    , valRevisionNoteControlChar    :: !Text
+      -- ^ バリデーション: リビジョンメモ制御文字
+    , valSnapshotLabelEmpty         :: !Text
+      -- ^ バリデーション: 空のスナップショットラベル
+    , valSnapshotLabelTooLong       :: !Text
+      -- ^ バリデーション: スナップショットラベル文字数超過
+    , valSnapshotLabelControlChar   :: !Text
+      -- ^ バリデーション: スナップショットラベル制御文字
     } deriving (Eq)
 
 -- | ユーザー設定マルチ端末同期 UI およびマクロ／ショートカット JSON 入出力 UI 用の独立文言レコード (M54)。
@@ -3968,12 +4046,51 @@ jaMessages = UiMessages
         , diffContextOptFive            = "前後 5 行"
         , diffContextOptTen             = "前後 10 行"
         , diffContextOptTwenty          = "前後 20 行"
+        , diffContextOptFifty           = "前後 50 行"
         , diffContextOptFull            = "全文表示"
         , diffStatsLinesUnit            = "行"
         , diffSbsOldHeader              = "変更前"
         , diffSbsNewHeader              = "変更後"
         , cmdOpenDiffBeforeSave         = "保存前の差分を確認"
         , cmdOpenDiffBeforeSaveDesc     = "直近の保存内容と現在の未保存ドラフトの差分を確認しそのまま保存する"
+        , saveDiffNoteLabel             = "リビジョンメモ（任意）"
+        , saveDiffNotePlaceholder       = "この保存の変更点メモ（例: 第2章の会話を加筆）"
+        , saveDiffLabelLabel            = "スナップショット名（任意）"
+        , saveDiffLabelPlaceholder      = "例: 初稿完了 / v1.0"
+        , saveDiffMetaOnlyNoRevHint     = "フォルダ・タグのみの変更では新しいリビジョンが作成されないため、メモ・スナップショット名は付与されません。"
+        , historySearchPlaceholder      = "タイトル・メモ・ラベルで検索..."
+        , historySearchAria             = "リビジョン履歴をキーワード検索"
+        , historySearchSubmit           = "検索"
+        , historySearchClear            = "クリア"
+        , historyNamedOnlyLabel         = "名前付きのみ"
+        , historyFilteredEmpty          = "条件に一致するリビジョンがありません。"
+        , historyTabDraftDiff           = "編集中と比較"
+        , historyDraftDiffTargetLabel   = "編集中"
+        , historyDraftDiffHeading       = "選択リビジョン → 現在の編集内容"
+        , historyDraftDiffUnchanged     = "選択リビジョンと現在の編集内容は同じです。"
+        , historyDraftDiffBodyUnchanged = "本文は選択リビジョンと同じです（タイトルまたは形式のみ異なります）。"
+        , historyDraftDiffRefresh       = "最新の下書きで再計算"
+        , historyEditMetaAction         = "メモ・ラベル編集"
+        , historyEditMetaSave           = "メモ・ラベルを保存"
+        , historyEditMetaSaving         = "保存中..."
+        , historyNoteLabel              = "メモ"
+        , historySnapshotLabel          = "スナップショット名"
+        , historyActionFork             = "別文書として複製"
+        , historyActionForking          = "複製中..."
+        , historyActionCopyBody         = "本文コピー"
+        , historyActionExportBody       = "ダウンロード"
+        , historyForkTitleSuffixPrefix  = " (r"
+        , historyForkTitleSuffixSuffix  = " から複製)"
+        , historyForkDefaultNoteSuffix  = " から複製"
+        , noticeRevisionMetaSaved       = "リビジョンのメモ・スナップショット名を保存しました。"
+        , noticeRevisionForked          = "選択リビジョンから新しい文書を作成しました。"
+        , noticeRevisionBodyCopied      = "選択リビジョンの本文をクリップボードにコピーしました。"
+        , valRevisionNoteEmpty          = "リビジョンメモが空です"
+        , valRevisionNoteTooLong        = "リビジョンメモの文字数上限超過"
+        , valRevisionNoteControlChar    = "リビジョンメモに改行や制御文字は使用できません"
+        , valSnapshotLabelEmpty         = "スナップショット名が空です"
+        , valSnapshotLabelTooLong       = "スナップショット名の文字数上限超過"
+        , valSnapshotLabelControlChar   = "スナップショット名に改行や制御文字は使用できません"
         }
     , prefsSyncUi = PrefsSyncUiMessages
         { syncSectionTitle                    = "設定・カーソル位置のマルチ端末同期"
@@ -4295,6 +4412,18 @@ formatValidationError msgs err = case err of
         withDetail msgs.templateUi.valTemplateTitleControlChar
     TemplateBodyTooLarge{} ->
         msgs.templateUi.valTemplateBodyTooLarge
+    EmptyRevisionNote ->
+        withDetail msgs.diffUi.valRevisionNoteEmpty
+    RevisionNoteTooLong actual limit ->
+        withLimit msgs.diffUi.valRevisionNoteTooLong actual limit
+    RevisionNoteContainsControlChar ->
+        withDetail msgs.diffUi.valRevisionNoteControlChar
+    EmptySnapshotLabel ->
+        withDetail msgs.diffUi.valSnapshotLabelEmpty
+    SnapshotLabelTooLong actual limit ->
+        withLimit msgs.diffUi.valSnapshotLabelTooLong actual limit
+    SnapshotLabelContainsControlChar ->
+        withDetail msgs.diffUi.valSnapshotLabelControlChar
     _ ->
         withDetail (Txt.pack (show err))
   where

@@ -889,12 +889,14 @@ prepareImportedDocumentRequestWithFrontmatter parseFrontmatter imported mFolder 
                     resolvedPinned :: Bool
                     resolvedPinned = fromMaybe False fm.fmIsPinned
                 Right CreateDocumentRequest
-                    { title    = validTitle
-                    , body     = validBody
-                    , format   = resolvedFormat
-                    , folder   = resolvedFolder
-                    , tags     = resolvedTags
-                    , isPinned = resolvedPinned
+                    { title         = validTitle
+                    , body          = validBody
+                    , format        = resolvedFormat
+                    , folder        = resolvedFolder
+                    , tags          = resolvedTags
+                    , isPinned      = resolvedPinned
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             Nothing -> buildPlain derivedTitle inferredFormat
         else buildPlain derivedTitle inferredFormat
@@ -906,12 +908,14 @@ prepareImportedDocumentRequestWithFrontmatter parseFrontmatter imported mFolder 
         validTitle <- mapValidation (mkDocumentTitle derivedTitle)
         validBody  <- mapValidation (validateDocumentBody cleanBody)
         Right CreateDocumentRequest
-            { title    = validTitle
-            , body     = validBody
-            , format   = inferredFormat
-            , folder   = mFolder
-            , tags     = tags
-            , isPinned = False
+            { title         = validTitle
+            , body          = validBody
+            , format        = inferredFormat
+            , folder        = mFolder
+            , tags          = tags
+            , isPinned      = False
+            , revisionNote  = Nothing
+            , snapshotLabel = Nothing
             }
 
     mapValidation :: Either ValidationError a -> Either FileImportError a

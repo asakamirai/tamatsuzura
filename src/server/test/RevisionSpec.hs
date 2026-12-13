@@ -42,6 +42,7 @@ import           TamaTsuzura.Common.Api
     , listOffsetValue
     , mkListLimit
     , mkListOffset
+    , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -52,7 +53,8 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     )
 import           TamaTsuzura.Common.Diff
-    ( defaultContextLines
+    ( UnifiedDiff
+    , defaultContextLines
     , emptyUnifiedDiff
     , generateUnifiedDiff
     , generateUnifiedDiffWithContext
@@ -77,7 +79,10 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
+    , UpdateRevisionMetadataRequest(..)
     , defaultRestoreRevisionRequest
+    , mkRevisionNote
+    , mkSnapshotLabel
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Api
@@ -87,6 +92,7 @@ import           TamaTsuzura.Server.Api
     , defaultRevisionListQuery
     , emptyRawRevisionListQuery
     , parseCompareRevisionsQuery
+    , parseDiffContextParam
     , parseRevisionListQuery
     , parseRevisionNumberParam
     )
@@ -98,7 +104,8 @@ import           TamaTsuzura.Server.Auth.Crypto
     )
 import           TamaTsuzura.Server.Auth.Middleware (csrfHeaderName)
 import           TamaTsuzura.Server.Storage
-    ( StorageConfig(..)
+    ( RevisionListFilter(..)
+    , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
     , compareDocumentRevisions
@@ -107,14 +114,17 @@ import           TamaTsuzura.Server.Storage
     , defaultStorageConfig
     , getDocument
     , getDocumentRevision
+    , getDocumentRevisionWithContext
     , inMemoryStorageConfig
     , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , mkBusyTimeoutMs
     , permanentDeleteDocument
     , restoreDocumentRevisionAt
     , softDeleteDocumentAt
     , storageErrorToApiError
     , updateDocumentAt
+    , updateRevisionMetadata
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserWith)
@@ -132,14 +142,17 @@ revisionSpec = do
     revisionParamParserSpec
     revisionStorageSpec
     revisionApiSpec
+    m68RevisionPhase1Spec
 
 revisionParamParserSpec :: Spec
 revisionParamParserSpec = describe "Revision query and path parameter validation" $ do
     it "parses revision list pagination defaults and valid bounds" $ do
         parseRevisionListQuery emptyRawRevisionListQuery `shouldBe` Right defaultRevisionListQuery
         parsed <- mustRight $ parseRevisionListQuery RawRevisionListQuery
-            { rawLimit  = Just "20"
-            , rawOffset = Just "5"
+            { rawNamedOnly = Nothing
+            , rawSearch    = Nothing
+            , rawLimit     = Just "20"
+            , rawOffset    = Just "5"
             }
         listLimitValue parsed.limit `shouldBe` 20
         listOffsetValue parsed.offset `shouldBe` 5
@@ -213,6 +226,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Just folder1
                 , tags     = tags1
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             d1.revision `shouldBe` initialRevisionNumber
 
@@ -226,6 +241,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just initialRevisionNumber
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
             d2.revision `shouldBe` r2
@@ -240,6 +257,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just r2
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             d2Meta.revision `shouldBe` r2
             d2Meta.folder `shouldBe` Just folder2
@@ -255,6 +274,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just initialRevisionNumber
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             eConflict `shouldBe` Left (RevisionConflict docId initialRevisionNumber r2)
 
@@ -268,6 +289,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just r2
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             r3 <- mustRight (mkRevisionNumber 3)
             d3.revision `shouldBe` r3
@@ -346,6 +369,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             d2 <- mustRight =<< updateDocumentAt storage ownerId docId ts2 UpdateDocumentRequest
                 { title         = title2
@@ -356,6 +381,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
             r3 <- mustRight (mkRevisionNumber 3)
@@ -424,6 +451,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , folder   = Nothing
                     , tags     = emptyTagSet
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
                 _ <- mustRight =<< updateDocumentAt h ownerId docCascade ts2 UpdateDocumentRequest
                     { title         = emptyDocumentTitle
@@ -434,6 +463,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 _ <- mustRight =<< updateDocumentAt h ownerId docCascade ts3 UpdateDocumentRequest
                     { title         = emptyDocumentTitle
@@ -444,6 +475,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 _ <- mustRight =<< softDeleteDocumentAt h ownerId docCascade ts3
                 permanentDeleteDocument h ownerId docCascade)
@@ -467,6 +500,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , folder   = Nothing
                     , tags     = emptyTagSet
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
                 updateDocumentAt h ownerId docTamper ts2 UpdateDocumentRequest
                     { title         = emptyDocumentTitle
@@ -477,6 +512,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     })
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute
@@ -526,6 +563,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             _ <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h bobId docBob ts CreateDocumentRequest
                 { title    = emptyDocumentTitle
@@ -534,6 +573,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
 
             -- 各文書に 1,100 件 (SQLITE_MAX_TRIGGER_DEPTH = 1000 超) の parent_revision_id 連鎖を構築
@@ -605,6 +646,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId ts2 UpdateDocumentRequest
                 { title         = emptyDocumentTitle
@@ -615,6 +658,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId ts3 UpdateDocumentRequest
                 { title         = emptyDocumentTitle
@@ -625,6 +670,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
 
             -- sqlite-simple の withConnection には OsPath 版がないためロック検証時のみ String へ変換する
@@ -691,6 +738,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             -- Update 24 times -> revisions r2..r25 (checkpoint saved at r20)
             mapM_
@@ -706,6 +755,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                         , isPinned      = Nothing
                         , baseRevision  = Nothing
                         , baseUpdatedAt = Nothing
+                        , revisionNote  = Nothing
+                        , snapshotLabel = Nothing
                         })
                     pure ()
                 )
@@ -761,6 +812,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docClampId (utcAt 2026 11 22 0 5 1) UpdateDocumentRequest
                 { title         = emptyDocumentTitle
@@ -771,6 +824,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
             r2 <- mustRight (mkRevisionNumber 2)
             cmpClampNeg <- mustRight =<< withStorage baseCfg (\ h -> compareDocumentRevisionsWithContext h ownerId docClampId r1 r2 (-5))
@@ -804,6 +859,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             -- Replacing 70+ KiB bodyA with 70+ KiB bodyB produces ~140 KiB diff (>64 KiB & >body) -> forces checkpoint at r2!
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId (utcAt 2026 11 22 1 0 1) UpdateDocumentRequest
@@ -815,6 +872,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
             dbStr <- OS.decodeFS dbPath
             cpRevs <- SQLite.withConnection dbStr $ \ conn -> do
@@ -835,6 +894,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 })
             mapM_ (\ revNum -> do
                 _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docLegacy (utcAt 2026 11 22 2 0 revNum) UpdateDocumentRequest
@@ -846,6 +907,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     })
                 pure ()
                 ) [2 .. 5 :: Int]
@@ -1310,6 +1373,287 @@ revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do
                             WaiTest.assertStatus 401 resUnauth
                         )
                         app
+
+m68RevisionPhase1Spec :: Spec
+m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, line counts, filtering, and single-revision custom context" $ do
+    it "parses named_only, q, and diff context query parameters with exact field error reporting" $ do
+        qVal <- mustRight $ parseRevisionListQuery RawRevisionListQuery
+            { rawNamedOnly = Just "true"
+            , rawSearch    = Just "初稿 -draft"
+            , rawLimit     = Just "10"
+            , rawOffset    = Just "0"
+            }
+        qVal.namedOnly `shouldBe` True
+        fmap toText qVal.search `shouldBe` Just "初稿 -draft"
+        assertFieldError "named_only" (parseRevisionListQuery emptyRawRevisionListQuery { rawNamedOnly = Just "yes" })
+        assertFieldError "q" (parseRevisionListQuery emptyRawRevisionListQuery { rawSearch = Just "bad\nquery" })
+
+        parseDiffContextParam Nothing `shouldBe` Right defaultContextLines
+        parseDiffContextParam (Just "0") `shouldBe` Right 0
+        parseDiffContextParam (Just "3") `shouldBe` Right 3
+        parseDiffContextParam (Just "50") `shouldBe` Right 50
+        assertFieldError "context" (parseDiffContextParam (Just "-1"))
+        assertFieldError "context" (parseDiffContextParam (Just "51"))
+        assertFieldError "context" (parseDiffContextParam (Just "abc"))
+
+    it "persists notes, snapshot labels, line counts, supports filtering/search/metadata updates, and preserves context=3 fast path" $
+        withTempDbPath "m68-rev-phase1.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            (alice, bob, docId, r2, r3) <- mustRight =<< withStorage cfg (\ storage -> do
+                alice <- seedUser storage "user-m68-a" "m68_alice"
+                bob   <- seedUser storage "user-m68-b" "m68_bob"
+                docId <- mustRight (mkDocumentId "doc-m68-1")
+                t1    <- mustRight (mkDocumentTitle "序章")
+                t2    <- mustRight (mkDocumentTitle "第一章")
+                note1 <- mustRight (mkRevisionNote "初期プロット作成")
+                lbl1  <- mustRight (mkSnapshotLabel "v0.1 プロット")
+                note2 <- mustRight (mkRevisionNote "中盤の描写を加筆")
+                lbl2  <- mustRight (mkSnapshotLabel "初稿完了")
+                let body1 :: Text
+                    body1 = Txt.unlines (map (\ i -> "line-" <> Txt.pack (show i)) [1 :: Int .. 20])
+                    body2 :: Text
+                    body2 = Txt.unlines (map (\ i -> if i == 10 then "line-10-edited" else "line-" <> Txt.pack (show i)) [1 :: Int .. 20] <> ["line-21"])
+                    body3 :: Text
+                    body3 = Txt.unlines (map (\ i -> if i == 10 then "line-10-final" else "line-" <> Txt.pack (show i)) [1 :: Int .. 19])
+                _ <- mustRight =<< createDocumentWith storage alice docId (utcAt 2026 12 14 1 0 0) CreateDocumentRequest
+                    { title         = t1
+                    , body          = DocumentBody body1
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = False
+                    , revisionNote  = Just note1
+                    , snapshotLabel = Just lbl1
+                    }
+                _ <- mustRight =<< updateDocumentAt storage alice docId (utcAt 2026 12 14 2 0 0) UpdateDocumentRequest
+                    { title         = t2
+                    , body          = DocumentBody body2
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Just initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , revisionNote  = Just note2
+                    , snapshotLabel = Just lbl2
+                    }
+                rev2 <- mustRight (mkRevisionNumber 2)
+                _ <- mustRight =<< updateDocumentAt storage alice docId (utcAt 2026 12 14 3 0 0) UpdateDocumentRequest
+                    { title         = t2
+                    , body          = DocumentBody body3
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Just rev2
+                    , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                rev3 <- mustRight (mkRevisionNumber 3)
+                pure (Right (alice, bob, docId, rev2, rev3))
+                )
+
+            -- Verify line counts, notes, snapshot labels
+            allRevs <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice docId defaultListLimitValue defaultListOffsetValue)
+            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines, fmap toText s.note, fmap toText s.snapshotLabel)) allRevs.revisions
+                `shouldBe`
+                    [ (3, 1, 3, Nothing, Nothing)
+                    , (2, 2, 1, Just "中盤の描写を加筆", Just "初稿完了")
+                    , (1, 20, 0, Just "初期プロット作成", Just "v0.1 プロット")
+                    ]
+
+            -- named_only filter returns only r2 and r1
+            namedRevs <- mustRight =<< withStorage cfg (\ h ->
+                listDocumentRevisionsFiltered h alice docId (RevisionListFilter True Nothing) defaultListLimitValue defaultListOffsetValue)
+            namedRevs.total `shouldBe` 2
+            map (revisionNumberValue . (.revision)) namedRevs.revisions `shouldBe` [2, 1]
+
+            -- Keyword search across note, snapshot_label, title, and rN (with -exclude)
+            qNote <- mustRight (mkSearchQuery "描写")
+            byNote <- mustRight =<< withStorage cfg (\ h ->
+                listDocumentRevisionsFiltered h alice docId (RevisionListFilter False qNote) defaultListLimitValue defaultListOffsetValue)
+            map (revisionNumberValue . (.revision)) byNote.revisions `shouldBe` [2]
+
+            qExclude <- mustRight (mkSearchQuery "第一章 -初稿")
+            byExclude <- mustRight =<< withStorage cfg (\ h ->
+                listDocumentRevisionsFiltered h alice docId (RevisionListFilter False qExclude) defaultListLimitValue defaultListOffsetValue)
+            map (revisionNumberValue . (.revision)) byExclude.revisions `shouldBe` [3]
+
+            qRevNum <- mustRight (mkSearchQuery "r1")
+            byRevNum <- mustRight =<< withStorage cfg (\ h ->
+                listDocumentRevisionsFiltered h alice docId (RevisionListFilter False qRevNum) defaultListLimitValue defaultListOffsetValue)
+            map (revisionNumberValue . (.revision)) byRevNum.revisions `shouldBe` [1]
+
+            -- Update revision metadata on r3 and verify owner isolation & missing revision
+            newNote3 <- mustRight (mkRevisionNote "推敲済み")
+            newLbl3  <- mustRight (mkSnapshotLabel "提出版")
+            upd3 <- mustRight =<< withStorage cfg (\ h ->
+                updateRevisionMetadata h alice docId r3 UpdateRevisionMetadataRequest
+                    { note          = Just newNote3
+                    , snapshotLabel = Just newLbl3
+                    })
+            fmap toText upd3.note `shouldBe` Just "推敲済み"
+            fmap toText upd3.snapshotLabel `shouldBe` Just "提出版"
+
+            -- Clear metadata on r3
+            cleared3 <- mustRight =<< withStorage cfg (\ h ->
+                updateRevisionMetadata h alice docId r3 UpdateRevisionMetadataRequest
+                    { note          = Nothing
+                    , snapshotLabel = Nothing
+                    })
+            cleared3.note `shouldBe` Nothing
+            cleared3.snapshotLabel `shouldBe` Nothing
+
+            -- Cross-owner returns DocumentNotFound; missing revision returns RevisionNotFound
+            eBobMeta <- withStorage cfg (\ h ->
+                updateRevisionMetadata h bob docId r3 UpdateRevisionMetadataRequest { note = Nothing, snapshotLabel = Nothing })
+            eBobMeta `shouldBe` Left (DocumentNotFound docId)
+            r99 <- mustRight (mkRevisionNumber 99)
+            eMissingRev <- withStorage cfg (\ h ->
+                updateRevisionMetadata h alice docId r99 UpdateRevisionMetadataRequest { note = Nothing, snapshotLabel = Nothing })
+            eMissingRev `shouldBe` Left (RevisionNotFound docId r99)
+
+            -- Custom context lines on single revision detail (r1 on-demand initial diff & r2) vs default context=3
+            let expectedBody1 :: DocumentBody
+                expectedBody1 = DocumentBody (Txt.unlines (map (\ i -> "line-" <> Txt.pack (show i)) [1 :: Int .. 20]))
+                expectedR1Diff :: UnifiedDiff
+                expectedR1Diff = generateUnifiedDiff "" (toText expectedBody1)
+            detR1Ctx0  <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId initialRevisionNumber 0)
+            detR1Ctx3  <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId initialRevisionNumber defaultContextLines)
+            detR1Ctx10 <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId initialRevisionNumber 10)
+            detR1Ctx0.diff `shouldBe` expectedR1Diff
+            detR1Ctx3.diff `shouldBe` expectedR1Diff
+            detR1Ctx10.diff `shouldBe` expectedR1Diff
+            detR1Ctx0.body `shouldBe` expectedBody1
+
+            detCtx0  <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId r2 0)
+            detCtx3  <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId r2 defaultContextLines)
+            detCtx10 <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId r2 10)
+            detCtx0.body `shouldBe` detCtx3.body
+            detCtx10.body `shouldBe` detCtx3.body
+            Txt.length (toText detCtx0.diff) `shouldSatisfy` (< Txt.length (toText detCtx3.diff))
+            Txt.length (toText detCtx10.diff) `shouldSatisfy` (> Txt.length (toText detCtx3.diff))
+
+            -- Fast-path proof: tampering r2's stored content_hash does NOT break context=3 on r3 (never reconstructs r2),
+            -- whereas custom context=0 on r3 DOES rewind to r2 and detects the tampered hash!
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute conn
+                    "UPDATE document_revisions SET content_hash = ? WHERE document_id = ? AND revision = 2"
+                    (Txt.replicate 64 "0", toText docId)
+            detFast <- mustRight =<< withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId r3 defaultContextLines)
+            detFast.revision `shouldBe` r3
+            eCustomRewind <- withStorage cfg (\ h -> getDocumentRevisionWithContext h alice docId r3 0)
+            eCustomRewind `shouldSatisfy` isCorruptedData
+
+    it "serves M68 Phase 1 REST APIs (filtered revisions, ?context=, PUT metadata with CSRF/trash/owner checks)" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m68_api_alice") app
+            bob   <- WaiTest.runSession (registerTestUser "m68_api_bob") app
+            WaiTest.runSession
+                ( do
+                    let authHdrs s = [("Cookie", s.cookie)]
+                        csrfHdrs s = [("Cookie", s.cookie), (csrfHeaderName, s.csrf)]
+
+                    -- Create doc with revision_note & snapshot_label on r1
+                    let body1 :: Text
+                        body1 = Txt.unlines (map (\ i -> "alpha-" <> Txt.pack (show i)) [1 :: Int .. 15])
+                        body2 :: Text
+                        body2 = Txt.unlines (map (\ i -> if i == 8 then "alpha-8-mod" else "alpha-" <> Txt.pack (show i)) [1 :: Int .. 15])
+                    resCreate <- sendJsonRequest Http.methodPost "/api/documents" (csrfHdrs alice)
+                        (Just (Aeson.encode (Aeson.object
+                            [ "title"          Aeson..= ("API 履歴テスト" :: Text)
+                            , "body"           Aeson..= body1
+                            , "format"         Aeson..= ("markdown" :: Text)
+                            , "revision_note"  Aeson..= ("初版メモ" :: Text)
+                            , "snapshot_label" Aeson..= ("v1.0" :: Text)
+                            ])))
+                    WaiTest.assertStatus 201 resCreate
+                    doc1 <- liftDecode resCreate :: WaiTest.Session Document
+                    let docPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc1.id)
+
+                    -- Update doc with revision_note (no snapshot_label) -> r2
+                    resUpd <- sendJsonRequest Http.methodPut docPath (csrfHdrs alice)
+                        (Just (Aeson.encode (Aeson.object
+                            [ "title"         Aeson..= ("API 履歴テスト v2" :: Text)
+                            , "body"          Aeson..= body2
+                            , "format"        Aeson..= ("markdown" :: Text)
+                            , "tags"          Aeson..= ([] :: [Text])
+                            , "base_revision" Aeson..= (1 :: Int)
+                            , "revision_note" Aeson..= ("8行目を修正" :: Text)
+                            ])))
+                    WaiTest.assertStatus 200 resUpd
+
+                    -- GET /revisions?named_only=true -> only r1
+                    resNamed <- sendJsonRequest Http.methodGet (docPath <> "/revisions?named_only=true") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resNamed
+                    namedList <- liftDecode resNamed :: WaiTest.Session RevisionListResponse
+                    liftEq (map (revisionNumberValue . (.revision)) namedList.revisions) [1]
+
+                    -- GET /revisions?q=v2 -> only r2
+                    resSearch <- sendJsonRequest Http.methodGet (docPath <> "/revisions?q=v2") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resSearch
+                    searchList <- liftDecode resSearch :: WaiTest.Session RevisionListResponse
+                    liftEq (map (revisionNumberValue . (.revision)) searchList.revisions) [2]
+
+                    -- GET /revisions/1?context=0..10 (r1 on-demand initial diff matches default) and /revisions/2?context=0 vs default vs context=10 vs invalid context=99
+                    resR1Ctx0 <- sendJsonRequest Http.methodGet (docPath <> "/revisions/1?context=0") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resR1Ctx0
+                    detR1 <- liftDecode resR1Ctx0 :: WaiTest.Session RevisionDetail
+                    liftEq detR1.diff (generateUnifiedDiff "" body1)
+                    liftEq detR1.body (DocumentBody body1)
+
+                    resCtx0 <- sendJsonRequest Http.methodGet (docPath <> "/revisions/2?context=0") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resCtx0
+                    det0 <- liftDecode resCtx0 :: WaiTest.Session RevisionDetail
+
+                    resCtxDef <- sendJsonRequest Http.methodGet (docPath <> "/revisions/2") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resCtxDef
+                    detDef <- liftDecode resCtxDef :: WaiTest.Session RevisionDetail
+
+                    resCtx10 <- sendJsonRequest Http.methodGet (docPath <> "/revisions/2?context=10") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resCtx10
+                    det10 <- liftDecode resCtx10 :: WaiTest.Session RevisionDetail
+
+                    liftSatisfy (Txt.length (toText det0.diff)) (< Txt.length (toText detDef.diff))
+                    liftSatisfy (Txt.length (toText det10.diff)) (> Txt.length (toText detDef.diff))
+
+                    resBadCtx <- sendJsonRequest Http.methodGet (docPath <> "/revisions/2?context=99") (authHdrs alice) Nothing
+                    WaiTest.assertStatus 400 resBadCtx
+
+                    -- PUT /revisions/2/metadata: missing CSRF -> 403
+                    let metaPayload = Aeson.encode (Aeson.object
+                            [ "note"           Aeson..= ("更新メモ" :: Text)
+                            , "snapshot_label" Aeson..= ("確定版" :: Text)
+                            ])
+                    resNoCsrf <- sendJsonRequest Http.methodPut (docPath <> "/revisions/2/metadata") (authHdrs alice) (Just metaPayload)
+                    WaiTest.assertStatus 403 resNoCsrf
+
+                    -- PUT /revisions/2/metadata: cross-owner -> 404
+                    resBob <- sendJsonRequest Http.methodPut (docPath <> "/revisions/2/metadata") (csrfHdrs bob) (Just metaPayload)
+                    WaiTest.assertStatus 404 resBob
+
+                    -- PUT /revisions/2/metadata: valid -> 200
+                    resMetaOk <- sendJsonRequest Http.methodPut (docPath <> "/revisions/2/metadata") (csrfHdrs alice) (Just metaPayload)
+                    WaiTest.assertStatus 200 resMetaOk
+                    sum2 <- liftDecode resMetaOk :: WaiTest.Session RevisionSummary
+                    liftEq (fmap toText sum2.note) (Just "更新メモ")
+                    liftEq (fmap toText sum2.snapshotLabel) (Just "確定版")
+
+                    -- PUT /revisions/2/metadata: invalid control char -> 400
+                    resBadMeta <- sendJsonRequest Http.methodPut (docPath <> "/revisions/2/metadata") (csrfHdrs alice)
+                        (Just (Aeson.encode (Aeson.object [ "note" Aeson..= ("line1\nline2" :: Text) ])))
+                    WaiTest.assertStatus 400 resBadMeta
+
+                    -- Soft-delete doc -> PUT metadata returns 409 Conflict
+                    resDel <- sendJsonRequest Http.methodDelete docPath (csrfHdrs alice) Nothing
+                    WaiTest.assertStatus 200 resDel
+                    resTrashMeta <- sendJsonRequest Http.methodPut (docPath <> "/revisions/2/metadata") (csrfHdrs alice) (Just metaPayload)
+                    WaiTest.assertStatus 409 resTrashMeta
+                )
+                app
 
 seedUser :: StorageHandle -> Text -> Text -> IO UserId
 seedUser storage rawUid rawUname = do

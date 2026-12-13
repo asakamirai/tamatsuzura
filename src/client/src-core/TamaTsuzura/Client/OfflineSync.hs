@@ -232,6 +232,10 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Revision
+    ( RevisionNote
+    , SnapshotLabel
+    )
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo
@@ -485,6 +489,10 @@ data PendingSyncSave = PendingSyncSave
       -- ^ オフラインで新規作成された未登録文書か (@True@ なら同期時に @POST /api/documents@ を実行し ID を付け替える)
     , queuedAt      :: !UTCTime
       -- ^ キューへ積まれた日時 (UTC)
+    , revisionNote  :: !(Maybe RevisionNote)
+      -- ^ 同期時に新リビジョンへ付与する任意メモ (M68 Phase 1、既存キャッシュ互換のため任意)
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+      -- ^ 同期時に新リビジョンへ付与する名前付きスナップショットラベル (M68 Phase 1、既存キャッシュ互換のため任意)
     } deriving (Eq)
 
 instance ToJSON PendingSyncSave where
@@ -501,7 +509,10 @@ instance ToJSON PendingSyncSave where
         , "baseMetadata"  Aeson..= ps.baseMetadata
         , "isLocalCreate" Aeson..= ps.isLocalCreate
         , "queuedAt"      Aeson..= ps.queuedAt
-        ] <> maybe [] (\ p -> ["isPinned" Aeson..= p]) ps.isPinned
+        ]
+            <> maybe [] (\ p -> ["isPinned" Aeson..= p]) ps.isPinned
+            <> maybe [] (\ n -> ["revisionNote" Aeson..= n]) ps.revisionNote
+            <> maybe [] (\ l -> ["snapshotLabel" Aeson..= l]) ps.snapshotLabel
 
 instance FromJSON PendingSyncSave where
     parseJSON = Aeson.withObject "PendingSyncSave" $ \ obj ->
@@ -519,6 +530,8 @@ instance FromJSON PendingSyncSave where
             <*> obj Aeson..:? "baseMetadata"
             <*> obj Aeson..:? "isLocalCreate" Aeson..!= False
             <*> obj Aeson..:  "queuedAt"
+            <*> obj Aeson..:? "revisionNote"
+            <*> obj Aeson..:? "snapshotLabel"
 
 -- | 同期退避 ('SyncConflict') の原因種別。
 -- HTTP 404 (サーバ文書削除済み)・ゴミ箱移動済み 409・恒久 4xx 拒否では 3-way マージ対象の稼働中サーバ文書や
@@ -2220,6 +2233,8 @@ enqueuePendingSave incoming queue =
                 , baseMetadata  = mergeBaseMetadata prev.baseMetadata incoming.baseMetadata
                 , isLocalCreate = prev.isLocalCreate || incoming.isLocalCreate
                 , queuedAt      = incoming.queuedAt
+                , revisionNote  = incoming.revisionNote <|> prev.revisionNote
+                , snapshotLabel = incoming.snapshotLabel <|> prev.snapshotLabel
                 }
     in  Map.insert incoming.docId merged queue
 
@@ -2244,6 +2259,8 @@ hasPendingSavePayloadDiff a b =
         || a.folder /= b.folder
         || a.tags /= b.tags
         || a.isPinned /= b.isPinned
+        || a.revisionNote /= b.revisionNote
+        || a.snapshotLabel /= b.snapshotLabel
 
 -- | 未同期保存キューから次に同期すべき 1 件を 'queuedAt' 昇順（同日時は 'docId' 昇順）で決定的に選ぶ。
 nextPendingSyncSave :: Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
@@ -2269,12 +2286,14 @@ nextPendingSyncSaveExcluding skipped queue =
 -- | オフライン新規作成の 'PendingSyncSave' からサーバ登録用の 'CreateDocumentRequest' を構築する。
 buildSyncCreateRequest :: PendingSyncSave -> CreateDocumentRequest
 buildSyncCreateRequest ps = CreateDocumentRequest
-    { title    = ps.title
-    , body     = ps.body
-    , format   = ps.format
-    , folder   = ps.folder
-    , tags     = ps.tags
-    , isPinned = fromMaybe False ps.isPinned
+    { title         = ps.title
+    , body          = ps.body
+    , format        = ps.format
+    , folder        = ps.folder
+    , tags          = ps.tags
+    , isPinned      = fromMaybe False ps.isPinned
+    , revisionNote  = ps.revisionNote
+    , snapshotLabel = ps.snapshotLabel
     }
 
 -- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@ / @base_updated_at@) 付きの 'UpdateDocumentRequest' を構築する。
@@ -2288,6 +2307,8 @@ buildSyncUpdateRequest ps = UpdateDocumentRequest
     , isPinned      = ps.isPinned
     , baseRevision  = Just ps.baseRevision
     , baseUpdatedAt = ps.baseUpdatedAt
+    , revisionNote  = ps.revisionNote
+    , snapshotLabel = ps.snapshotLabel
     }
 
 -- | 競合退避された 'SyncConflict' を別名の新規文書として安全に救出するための 'CreateDocumentRequest' を構築する。
@@ -2310,12 +2331,14 @@ buildConflictRecoveryRequest titleSuffix conflict = do
         validTitle :: DocumentTitle
         validTitle = fromRight emptyDocumentTitle (mkDocumentTitle candidateTitle)
     Right CreateDocumentRequest
-        { title    = validTitle
-        , body     = validBody
-        , format   = conflict.localSave.format
-        , folder   = conflict.localSave.folder
-        , tags     = conflict.localSave.tags
-        , isPinned = False
+        { title         = validTitle
+        , body          = validBody
+        , format        = conflict.localSave.format
+        , folder        = conflict.localSave.folder
+        , tags          = conflict.localSave.tags
+        , isPinned      = False
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
 
 -- | 現在の同期中文書・未同期キュー・競合マップから UI インジケータ用の 'SyncStatus' を算出する。

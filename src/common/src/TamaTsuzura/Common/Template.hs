@@ -451,12 +451,14 @@ applyTemplateToCreateRequest tzOffsetMins now userTitleInput fallbackFolder fall
                 else tpl.tplTags
     validBody <- validateDocumentBody (DocumentBody expandedBodyText)
     Right CreateDocumentRequest
-        { title    = clampedTitle
-        , body     = validBody
-        , format   = tpl.tplFormat
-        , folder   = resolvedFolder
-        , tags     = resolvedTags
-        , isPinned = False
+        { title         = clampedTitle
+        , body          = validBody
+        , format        = tpl.tplFormat
+        , folder        = resolvedFolder
+        , tags          = resolvedTags
+        , isPinned      = False
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
   where
     clampDocTitle :: Text -> DocumentTitle

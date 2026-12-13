@@ -492,12 +492,14 @@ planBackupRestore policy existingSummaries bundle = case policy of
 -- | 検証済みの 'BackupDocumentEntry' を @POST /api/documents@ 用の 'CreateDocumentRequest' へ変換する。
 backupEntryToCreateRequest :: BackupDocumentEntry -> CreateDocumentRequest
 backupEntryToCreateRequest entry = CreateDocumentRequest
-    { title    = entry.title
-    , body     = entry.body
-    , format   = entry.format
-    , folder   = entry.folder
-    , tags     = entry.tags
-    , isPinned = entry.isPinned
+    { title         = entry.title
+    , body          = entry.body
+    , format        = entry.format
+    , folder        = entry.folder
+    , tags          = entry.tags
+    , isPinned      = entry.isPinned
+    , revisionNote  = Nothing
+    , snapshotLabel = Nothing
     }
 
 -- | フォルダ階層 ZIP 一括エクスポートの対象範囲。
@@ -1471,12 +1473,14 @@ buildCreateRequestFromZipEntry cand rawContent = do
         normalizedBody = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" extractedBody)
     validBody <- validateDocumentBody (DocumentBody normalizedBody)
     Right CreateDocumentRequest
-        { title    = cand.zipCandTitle
-        , body     = validBody
-        , format   = cand.zipCandFormat
-        , folder   = cand.zipCandFolder
-        , tags     = cand.zipCandTags
-        , isPinned = cand.zipCandIsPinned
+        { title         = cand.zipCandTitle
+        , body          = validBody
+        , format        = cand.zipCandFormat
+        , folder        = cand.zipCandFolder
+        , tags          = cand.zipCandTags
+        , isPinned      = cand.zipCandIsPinned
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
   where
     stripBom :: Text -> Text

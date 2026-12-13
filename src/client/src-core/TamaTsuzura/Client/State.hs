@@ -265,7 +265,9 @@ import           TamaTsuzura.Common.Preferences
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
+    , RevisionNote
     , RevisionSummary(..)
+    , SnapshotLabel
     )
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Template     (DocumentTemplate(..), TemplateId)
@@ -746,6 +748,8 @@ data PendingNavigation
       -- ^ 指定フォルダ配下に新規文書を作成する (M66)
     | NavDuplicateDocument !DocumentId
       -- ^ 指定文書を複製して新規作成する
+    | NavForkFromRevision !DocumentId !RevisionDetail
+      -- ^ 未保存確認後に選択過去リビジョンから別文書を新規作成（フォーク）する (M68 Phase 1)
     | NavSwitchStatus !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱タブを切り替える
     | NavReturnToList
@@ -1028,9 +1032,11 @@ data RevisionDetailTab
       -- ^ 親リビジョンからの unified diff 表示
     | RevTabCompare
       -- ^ 任意 2 リビジョン間の差分比較表示
+    | RevTabDraftDiff
+      -- ^ 選択リビジョンと現在の未保存編集ドラフトの直接比較表示 (M68 Phase 1)
     deriving (Eq)
 
--- | 編集履歴パネル (過去リビジョン一覧・詳細閲覧・任意 2 版比較・復元) の状態。
+-- | 編集履歴パネル (過去リビジョン一覧・詳細閲覧・任意 2 版比較・ドラフト比較・復元・フォーク) の状態。
 -- 文書切替やログアウト時に 'resetRevisionHistory' で世代番号を進めつつ初期化することで、
 -- 旧文書の遅延 API 応答による履歴混入を構造的に防ぐ。
 data RevisionHistoryState = RevisionHistoryState
@@ -1047,7 +1053,13 @@ data RevisionHistoryState = RevisionHistoryState
     , revisions           :: ![RevisionSummary]
       -- ^ リビジョンサマリ一覧 (リビジョン番号降順)
     , totalRevisions      :: !Int
-      -- ^ サーバ側の総リビジョン件数
+      -- ^ サーバ側の総リビジョン件数 (フィルタ適用後)
+    , namedOnly           :: !Bool
+      -- ^ 名前付きスナップショットのみへ絞り込み中か (M68 Phase 1)
+    , revSearchInput      :: !Text
+      -- ^ 履歴キーワード検索入力欄の現在文字列 (M68 Phase 1)
+    , appliedSearchQuery  :: !Text
+      -- ^ 現在一覧へ適用済みの履歴検索キーワード (M68 Phase 1)
     , selectedRevision    :: !(Maybe RevisionNumber)
       -- ^ 選択中のリビジョン番号
     , detailRequestSeq    :: !Int
@@ -1056,8 +1068,18 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ リビジョン詳細取得中フラグ
     , revisionDetail      :: !(Maybe RevisionDetail)
       -- ^ 取得済みの選択リビジョン詳細
+    , detailContextLines  :: !Int
+      -- ^ 単一リビジョン詳細 API (@context@) のコンテキスト行数 (既定 3 = 無再構成高速パス, M68 Phase 1)
     , activeTab           :: !RevisionDetailTab
-      -- ^ 詳細ビューの表示タブ (本文 / 差分 / 2 版比較)
+      -- ^ 詳細ビューの表示タブ (本文 / 差分 / 2 版比較 / 編集中と比較)
+    , draftDiffContext    :: !DiffBeforeSaveContext
+      -- ^ 編集中ドラフト比較タブのコンテキスト行数オプション (M68 Phase 1)
+    , draftDiffParsed     :: !ParsedDiff
+      -- ^ 算出済みの選択リビジョン → 現在ドラフト構造化差分キャッシュ (M68 Phase 1)
+    , draftDiffAdded      :: !Int
+      -- ^ ドラフト比較の追加行数合計 (M68 Phase 1)
+    , draftDiffRemoved    :: !Int
+      -- ^ ドラフト比較の削除行数合計 (M68 Phase 1)
     , compareFromRev      :: !(Maybe RevisionNumber)
       -- ^ 任意 2 版比較の比較元リビジョン番号
     , compareToRev        :: !(Maybe RevisionNumber)
@@ -1070,6 +1092,18 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 任意 2 版比較取得中フラグ
     , compareResult       :: !(Maybe RevisionCompareResponse)
       -- ^ 取得済みの任意 2 版比較レスポンス
+    , editingMetaRev      :: !(Maybe RevisionNumber)
+      -- ^ インラインでメモ・スナップショットラベル編集中のリビジョン番号 (M68 Phase 1)
+    , editNoteInput       :: !Text
+      -- ^ メモ編集入力欄の現在値 (M68 Phase 1)
+    , editLabelInput      :: !Text
+      -- ^ スナップショットラベル編集入力欄の現在値 (M68 Phase 1)
+    , editMetaError       :: !(Maybe Text)
+      -- ^ メモ・ラベル入力の検証エラーまたは更新失敗メッセージ (M68 Phase 1)
+    , isSavingMeta        :: !Bool
+      -- ^ @PUT /api/documents/{id}/revisions/{rev}/metadata@ 送信中か (M68 Phase 1)
+    , isForkingRev        :: !Bool
+      -- ^ 過去版フォーク (@POST /api/documents@) 送信中か (M68 Phase 1)
     , confirmRestoreRev   :: !(Maybe RevisionNumber)
       -- ^ 復元確認モーダル表示中の対象リビジョン番号
     , bodyDisplayLimit    :: !Int
@@ -1100,17 +1134,31 @@ emptyRevisionHistoryState = RevisionHistoryState
     , isLoadingMore       = False
     , revisions           = []
     , totalRevisions      = 0
+    , namedOnly           = False
+    , revSearchInput      = ""
+    , appliedSearchQuery  = ""
     , selectedRevision    = Nothing
     , detailRequestSeq    = 0
     , isLoadingDetail     = False
     , revisionDetail      = Nothing
+    , detailContextLines  = defaultContextLines
     , activeTab           = RevTabBody
+    , draftDiffContext    = SaveDiffContextLines defaultContextLines
+    , draftDiffParsed     = ParsedDiff []
+    , draftDiffAdded      = 0
+    , draftDiffRemoved    = 0
     , compareFromRev      = Nothing
     , compareToRev        = Nothing
     , compareContextLines = defaultContextLines
     , compareRequestSeq   = 0
     , isLoadingCompare    = False
     , compareResult       = Nothing
+    , editingMetaRev      = Nothing
+    , editNoteInput       = ""
+    , editLabelInput      = ""
+    , editMetaError       = Nothing
+    , isSavingMeta        = False
+    , isForkingRev        = False
     , confirmRestoreRev   = Nothing
     , bodyDisplayLimit    = defaultRevBodyDisplayLimit
     , diffLineLimit       = defaultDiffLineLimit
@@ -1174,24 +1222,33 @@ data DiffBeforeSaveState = DiffBeforeSaveState
       -- ^ フォルダ変更ありの場合 @(保存済みフォルダ, ドラフト表示フォルダ)@
     , saveDiffTagsChange   :: !(Maybe (TagSet, Text))
       -- ^ タグ変更ありの場合 @(保存済みタグ集合, ドラフト表示タグ)@
-    , saveDiffValidation   :: !(Maybe ValidationError)
-      -- ^ ドラフト入力に検証エラーがある場合はその先頭エラー
+    , saveDiffValidation     :: !(Maybe ValidationError)
+      -- ^ ドラフト入力またはメモ・ラベル入力に検証エラーがある場合はその先頭エラー
+    , saveDiffNoteInput      :: !Text
+      -- ^ 保存時に新リビジョンへ付与する任意メモ入力欄 (M68 Phase 1)
+    , saveDiffLabelInput     :: !Text
+      -- ^ 保存時に新リビジョンへ付与する名前付きスナップショットラベル入力欄 (M68 Phase 1)
+    , saveDiffContentChanged :: !Bool
+      -- ^ タイトル・形式・本文のいずれかが変化しており新リビジョンが生成されるか (M68 Phase 1)
     } deriving (Eq)
 
 -- | 保存前差分確認モーダルの初期状態。
 initialDiffBeforeSaveState :: DiffBeforeSaveState
 initialDiffBeforeSaveState = DiffBeforeSaveState
-    { diffModalOpen        = False
-    , saveDiffContext      = SaveDiffContextLines defaultContextLines
-    , saveDiffLineLimit    = defaultDiffLineLimit
-    , saveDiffParsed       = ParsedDiff []
-    , saveDiffAddedCount   = 0
-    , saveDiffRemovedCount = 0
-    , saveDiffTitleChange  = Nothing
-    , saveDiffFmtChange    = Nothing
-    , saveDiffFolderChange = Nothing
-    , saveDiffTagsChange   = Nothing
-    , saveDiffValidation   = Nothing
+    { diffModalOpen          = False
+    , saveDiffContext        = SaveDiffContextLines defaultContextLines
+    , saveDiffLineLimit      = defaultDiffLineLimit
+    , saveDiffParsed         = ParsedDiff []
+    , saveDiffAddedCount     = 0
+    , saveDiffRemovedCount   = 0
+    , saveDiffTitleChange    = Nothing
+    , saveDiffFmtChange      = Nothing
+    , saveDiffFolderChange   = Nothing
+    , saveDiffTagsChange     = Nothing
+    , saveDiffValidation     = Nothing
+    , saveDiffNoteInput      = ""
+    , saveDiffLabelInput     = ""
+    , saveDiffContentChanged = False
     }
 
 -- | 保存前差分確認モーダルを閉じ、キャッシュ済み差分を解放する (コンテキスト行数設定は維持)。
@@ -1698,6 +1755,10 @@ data ClientState = ClientState
       -- ^ 現在 PUT 保存中の (文書 ID, 送信時点のドラフト) (二重送信防止および保存中追加入力の保持)
     , savingBaseDocument           :: !(Maybe Document)
       -- ^ 保存送信開始時点のベース文書スナップショット (LRU 追い出し後の保存失敗時でも退避・キュー投入を保証)
+    , savingRevisionNote           :: !(Maybe RevisionNote)
+      -- ^ 保存送信開始時点の任意リビジョンメモ (通信失敗時のオフラインキュー／409 競合退避へ引き継ぐ; M68 Phase 1)
+    , savingSnapshotLabel          :: !(Maybe SnapshotLabel)
+      -- ^ 保存送信開始時点の任意スナップショット名 (通信失敗時のオフラインキュー／409 競合退避へ引き継ぐ; M68 Phase 1)
     , mutatingDocumentId           :: !(Maybe DocumentId)
       -- ^ 現在ゴミ箱移動・復元・完全削除中の文書 ID
     , restoringRevisionDoc         :: !(Maybe DocumentId)
@@ -2076,6 +2137,8 @@ initialClientStateWithBase initBasePath exts =
             , autoOpeningDraftId           = Nothing
             , savingDocument               = Nothing
             , savingBaseDocument           = Nothing
+            , savingRevisionNote           = Nothing
+            , savingSnapshotLabel          = Nothing
             , mutatingDocumentId           = Nothing
             , restoringRevisionDoc         = Nothing
             , selectedDocument             = Nothing

@@ -962,6 +962,20 @@ paths:
       security:
         - SessionCookie: []
       parameters:
+        - name: named_only
+          in: query
+          description: When `"true"`, returns only revisions that have a non-null `snapshot_label` (M68 Phase 1).
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - name: q
+          in: query
+          description: Optional keyword search query matching revision `title`, `note`, `snapshot_label`, or revision number (`rN`) with multi-term AND / `-exclude` syntax (M68 Phase 1).
+          required: false
+          schema:
+            type: string
+            maxLength: 200
         - name: limit
           in: query
           description: Maximum number of revisions to return (1..200).
@@ -1006,12 +1020,24 @@ paths:
         - revisions
       summary: Get a specific revision detail with reconstructed body and unified diff
       description: |
-        Reconstructs and returns the document snapshot (`title`, `format`, `body`) and stored unified diff
+        Reconstructs and returns the document snapshot (`title`, `format`, `body`) and unified diff
         for the specified 1-based revision number of a document owned by the authenticated user.
+        When `context` is omitted or `3` (default), returns the stored unified diff without reconstructing the parent revision (fast path).
+        When a custom `context` (`0..50`, != 3) is requested, rewinds one step to the parent revision and recomputes the unified diff with the requested context lines.
         Returns `404 Not Found` if the document or revision does not exist or belongs to another user.
       operationId: getDocumentRevision
       security:
         - SessionCookie: []
+      parameters:
+        - name: context
+          in: query
+          required: false
+          description: Number of unchanged context lines included around each diff hunk (0..50; defaults to 3 using stored diff fast path)
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 3
       responses:
         '200':
           description: Reconstructed revision detail
@@ -1028,6 +1054,52 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/documents/{id}/revisions/{revision}/metadata:
+    parameters:
+      - $ref: '#/components/parameters/DocumentIdPath'
+      - $ref: '#/components/parameters/RevisionNumberPath'
+
+    put:
+      tags:
+        - revisions
+      summary: Update note and snapshot label metadata on an existing revision
+      description: |
+        Sets or clears (`null` / omitted) the optional `note` and `snapshot_label` metadata on an existing revision
+        of an active document owned by the authenticated user (M68 Phase 1).
+        Returns `409 Conflict` if the document is in the trash, or `404 Not Found` if the document/revision does not exist or belongs to another user.
+      operationId: updateRevisionMetadata
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRevisionMetadataRequest'
+      responses:
+        '200':
+          description: Updated revision summary
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevisionSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
 
@@ -2053,6 +2125,10 @@ components:
           type: boolean
           default: false
           description: Optional initial pinned state (defaults to `false`)
+        revision_note:
+          $ref: '#/components/schemas/NullableRevisionNote'
+        snapshot_label:
+          $ref: '#/components/schemas/NullableSnapshotLabel'
 
     UpdateDocumentRequest:
       type: object
@@ -2087,6 +2163,10 @@ components:
           format: date-time
           nullable: true
           description: Optional expected `updated_at` timestamp (UTC) for optimistic concurrency checks on metadata-only updates (`folder` / `tags`) that do not increment `revision`.
+        revision_note:
+          $ref: '#/components/schemas/NullableRevisionNote'
+        snapshot_label:
+          $ref: '#/components/schemas/NullableSnapshotLabel'
 
     UpdateDocumentPinRequest:
       type: object
@@ -2139,6 +2219,30 @@ components:
       description: Standard unified diff text from parent revision body to this revision body (empty string when body is unchanged)
       example: "@@ -1 +1 @@\n-old line\n+new line\n"
 
+    NullableRevisionNote:
+      type: string
+      nullable: true
+      minLength: 1
+      maxLength: 500
+      description: Optional short single-line note attached to a revision (trimmed; control characters forbidden; `null` when unset)
+      example: 第2章の会話を加筆
+
+    NullableSnapshotLabel:
+      type: string
+      nullable: true
+      minLength: 1
+      maxLength: 80
+      description: Optional named snapshot label for milestone revisions (trimmed; control characters forbidden; `null` when unset)
+      example: 初稿完了
+
+    UpdateRevisionMetadataRequest:
+      type: object
+      properties:
+        note:
+          $ref: '#/components/schemas/NullableRevisionNote'
+        snapshot_label:
+          $ref: '#/components/schemas/NullableSnapshotLabel'
+
     RevisionSummary:
       type: object
       required:
@@ -2150,6 +2254,10 @@ components:
         - format
         - content_hash
         - created_at
+        - note
+        - snapshot_label
+        - added_lines
+        - removed_lines
       properties:
         id:
           $ref: '#/components/schemas/RevisionId'
@@ -2169,6 +2277,20 @@ components:
           type: string
           format: date-time
           example: '2026-11-21T12:00:00Z'
+        note:
+          $ref: '#/components/schemas/NullableRevisionNote'
+        snapshot_label:
+          $ref: '#/components/schemas/NullableSnapshotLabel'
+        added_lines:
+          type: integer
+          minimum: 0
+          description: Number of added lines compared to parent revision
+          example: 12
+        removed_lines:
+          type: integer
+          minimum: 0
+          description: Number of removed lines compared to parent revision
+          example: 3
 
     RevisionDetail:
       type: object
@@ -2183,6 +2305,10 @@ components:
         - diff
         - content_hash
         - created_at
+        - note
+        - snapshot_label
+        - added_lines
+        - removed_lines
       properties:
         id:
           $ref: '#/components/schemas/RevisionId'
@@ -2206,6 +2332,20 @@ components:
           type: string
           format: date-time
           example: '2026-11-21T12:00:00Z'
+        note:
+          $ref: '#/components/schemas/NullableRevisionNote'
+        snapshot_label:
+          $ref: '#/components/schemas/NullableSnapshotLabel'
+        added_lines:
+          type: integer
+          minimum: 0
+          description: Number of added lines compared to parent revision
+          example: 12
+        removed_lines:
+          type: integer
+          minimum: 0
+          description: Number of removed lines compared to parent revision
+          example: 3
 
     RevisionListResponse:
       type: object

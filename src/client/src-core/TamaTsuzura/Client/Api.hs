@@ -74,8 +74,12 @@ module TamaTsuzura.Client.Api
     , buildUpdateTemplateRequest
     , buildDeleteTemplateRequest
     , buildRevisionListQueryString
+    , buildRevisionListQueryStringWithFilter
     , buildListRevisionsRequest
+    , buildListRevisionsRequestWithFilter
     , buildGetRevisionRequest
+    , buildGetRevisionRequestWithContext
+    , buildUpdateRevisionMetadataRequest
     , buildCompareRevisionsRequest
     , buildCompareRevisionsRequestWithContext
     , buildRestoreRevisionRequest
@@ -122,7 +126,10 @@ module TamaTsuzura.Client.Api
     , deleteTemplate
       -- * リビジョン履歴 REST API クライアント操作
     , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , getDocumentRevision
+    , getDocumentRevisionWithContext
+    , updateRevisionMetadata
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
     , restoreDocumentRevision
@@ -203,6 +210,8 @@ import           TamaTsuzura.Common.Revision
     , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
+    , RevisionSummary
+    , UpdateRevisionMetadataRequest
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
@@ -975,14 +984,30 @@ buildDeleteTemplateRequest base csrf tplId = HttpRequest
 
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
-buildRevisionListQueryString mLimit mOffset =
+buildRevisionListQueryString = buildRevisionListQueryStringWithFilter False Nothing
+
+-- | 名前付きスナップショット絞り込み・キーワード検索付きのリビジョン一覧クエリ文字列を構築する (M68 Phase 1)。
+buildRevisionListQueryStringWithFilter ::
+       Bool
+    -> Maybe Text
+    -> Maybe ListLimit
+    -> Maybe ListOffset
+    -> Text
+buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset =
     case queryPairs of
         []    -> ""
         pairs -> "?" <> Txt.intercalate "&" (map formatPair pairs)
   where
+    mTrimmedQuery :: Maybe Text
+    mTrimmedQuery = case fmap Txt.strip mQuery of
+        Just q | not (Txt.null q) -> Just q
+        _                         -> Nothing
+
     queryPairs :: [(Text, Text)]
     queryPairs =
-        [ ("limit", toText l) | Just l <- [mLimit], l /= defaultListLimitValue ]
+        [ ("named_only", "true") | namedOnly ]
+            <> [ ("q", q) | Just q <- [mTrimmedQuery] ]
+            <> [ ("limit", toText l) | Just l <- [mLimit], l /= defaultListLimitValue ]
             <> [ ("offset", toText o) | Just o <- [mOffset], o /= defaultListOffsetValue ]
 
     formatPair :: (Text, Text) -> Text
@@ -996,20 +1021,62 @@ buildListRevisionsRequest ::
     -> Maybe ListLimit
     -> Maybe ListOffset
     -> HttpRequest
-buildListRevisionsRequest base docId mLimit mOffset = HttpRequest
+buildListRevisionsRequest base docId =
+    buildListRevisionsRequestWithFilter base docId False Nothing
+
+-- | 名前付き版フィルタ・キーワード検索付きで @GET /api/documents/{id}/revisions@ のリクエストを構築する (M68 Phase 1)。
+buildListRevisionsRequestWithFilter ::
+       ApiBaseUrl
+    -> DocumentId
+    -> Bool
+    -> Maybe Text
+    -> Maybe ListLimit
+    -> Maybe ListOffset
+    -> HttpRequest
+buildListRevisionsRequestWithFilter base docId namedOnly mQuery mLimit mOffset = HttpRequest
     { method  = MethodGet
-    , url     = documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryString mLimit mOffset)
+    , url     = documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset)
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
 
 -- | @GET /api/documents/{id}/revisions/{revision}@ のリクエストを構築する。
 buildGetRevisionRequest :: ApiBaseUrl -> DocumentId -> RevisionNumber -> HttpRequest
-buildGetRevisionRequest base docId revNo = HttpRequest
-    { method  = MethodGet
-    , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
+buildGetRevisionRequest base docId revNo =
+    buildGetRevisionRequestWithContext base docId revNo Nothing
+
+-- | @GET /api/documents/{id}/revisions/{revision}[?context={n}]@ のリクエストを構築する (M68 Phase 1)。
+buildGetRevisionRequestWithContext ::
+       ApiBaseUrl
+    -> DocumentId
+    -> RevisionNumber
+    -> Maybe Int
+    -> HttpRequest
+buildGetRevisionRequestWithContext base docId revNo mContext =
+    let contextSuffix :: Text
+        contextSuffix = case mContext of
+            Nothing  -> ""
+            Just ctx -> "?context=" <> Txt.pack (show ctx)
+    in  HttpRequest
+            { method  = MethodGet
+            , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo <> contextSuffix)
+            , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
+
+-- | @PUT /api/documents/{id}/revisions/{revision}/metadata@ のリクエストを CSRF ヘッダ付きで構築する (M68 Phase 1)。
+buildUpdateRevisionMetadataRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> DocumentId
+    -> RevisionNumber
+    -> UpdateRevisionMetadataRequest
+    -> HttpRequest
+buildUpdateRevisionMetadataRequest base csrf docId revNo req = HttpRequest
+    { method  = MethodPut
+    , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo <> "/metadata")
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
     }
 
 -- | @GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}@ のリクエストを構築する。
@@ -1362,8 +1429,23 @@ listDocumentRevisions ::
     -> Maybe ListLimit
     -> Maybe ListOffset
     -> IO (Either ApiClientError RevisionListResponse)
-listDocumentRevisions client docId mLimit mOffset =
-    executeRequest client (buildListRevisionsRequest client.baseUrl docId mLimit mOffset) (parseJsonResponse 200)
+listDocumentRevisions client docId =
+    listDocumentRevisionsFiltered client docId False Nothing
+
+-- | 名前付き版フィルタ・キーワード検索付きでリビジョン履歴サマリ一覧を取得する (M68 Phase 1)。
+listDocumentRevisionsFiltered ::
+       ApiClient
+    -> DocumentId
+    -> Bool
+    -> Maybe Text
+    -> Maybe ListLimit
+    -> Maybe ListOffset
+    -> IO (Either ApiClientError RevisionListResponse)
+listDocumentRevisionsFiltered client docId namedOnly mQuery mLimit mOffset =
+    executeRequest
+        client
+        (buildListRevisionsRequestWithFilter client.baseUrl docId namedOnly mQuery mLimit mOffset)
+        (parseJsonResponse 200)
 
 -- | 特定リビジョンの再構成済み詳細 (@GET /api/documents/{id}/revisions/{revision}@) を取得する。
 getDocumentRevision ::
@@ -1372,7 +1454,34 @@ getDocumentRevision ::
     -> RevisionNumber
     -> IO (Either ApiClientError RevisionDetail)
 getDocumentRevision client docId revNo =
-    executeRequest client (buildGetRevisionRequest client.baseUrl docId revNo) (parseJsonResponse 200)
+    getDocumentRevisionWithContext client docId revNo Nothing
+
+-- | コンテキスト行数を指定して特定リビジョンの再構成済み詳細を取得する (M68 Phase 1)。
+getDocumentRevisionWithContext ::
+       ApiClient
+    -> DocumentId
+    -> RevisionNumber
+    -> Maybe Int
+    -> IO (Either ApiClientError RevisionDetail)
+getDocumentRevisionWithContext client docId revNo mContext =
+    executeRequest
+        client
+        (buildGetRevisionRequestWithContext client.baseUrl docId revNo mContext)
+        (parseJsonResponse 200)
+
+-- | 既存リビジョンのメモおよび名前付きスナップショットラベルを更新 (@PUT /api/documents/{id}/revisions/{revision}/metadata@) する (M68 Phase 1)。
+updateRevisionMetadata ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentId
+    -> RevisionNumber
+    -> UpdateRevisionMetadataRequest
+    -> IO (Either ApiClientError RevisionSummary)
+updateRevisionMetadata client csrf docId revNo req =
+    executeRequest
+        client
+        (buildUpdateRevisionMetadataRequest client.baseUrl csrf docId revNo req)
+        (parseJsonResponse 200)
 
 -- | 任意 2 リビジョン間の差分比較 (@GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}@) を取得する。
 compareDocumentRevisions ::

@@ -102,7 +102,11 @@ import           TamaTsuzura.Common.Preferences
     , emptyUserPreferencesPayload
     , maxStoredUserCursors
     )
-import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
+import           TamaTsuzura.Common.Revision
+    ( RevisionListResponse(..)
+    , RevisionSummary(..)
+    , defaultRestoreRevisionRequest
+    )
 import           TamaTsuzura.Common.Search         (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -157,6 +161,7 @@ import           TamaTsuzura.Server.Storage
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , listDocumentBacklinks
+    , listDocumentRevisions
     , listDocuments
     , listFolders
     , listTags
@@ -220,6 +225,7 @@ storageSpec = do
     m66BatchAndFolderTagSpec
     m66TemplatesSpec
     m67BacklinksSpec
+    m68RevisionMigrationSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -406,6 +412,8 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     , folder   = Just folder
                     , tags     = tags
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
             created <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h ownerId docId createdTime req)
             fetched <- mustRight =<< withStorage cfg (\ h -> getDocument h ownerId docId)
@@ -509,6 +517,8 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 , isPinned      = Nothing
                 , baseRevision  = Just fetchedV4.revision
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
             revisionNumberValue updatedV4.revision `shouldBe` 2
             -- Verify unsupported v3 DB is still rejected
@@ -843,6 +853,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , folder   = Just folder
                     , tags     = tags
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
             created <- mustRight =<< createDocumentWith storage ownerId docId t1 req
             created.id `shouldBe` docId
@@ -867,6 +879,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , folder   = Nothing
                     , tags     = emptyTagSet
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
             eCreate <- createDocument storage ownerId badCreate
             eCreate `shouldBe`
@@ -883,6 +897,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             eUpdate <- updateDocumentAt storage ownerId created.id (utcAt 2026 11 20 9 0 0 0) badUpdate
             eUpdate `shouldBe`
@@ -905,6 +921,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             updateDocumentAt storage ownerId missingId (utcAt 2026 11 20 9 0 0 0) req
                 `shouldReturnEq` Left (DocumentNotFound missingId)
@@ -930,6 +948,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 , folder   = Just folder1
                 , tags     = tags1
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             updated <- mustRight =<< updateDocumentAt storage ownerId docId t2 UpdateDocumentRequest
                 { title         = title2
@@ -940,6 +960,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             updated.title `shouldBe` title2
             updated.body `shouldBe` DocumentBody "after"
@@ -964,6 +986,8 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             updatedNow.title `shouldBe` title3
             updatedNow.createdAt `shouldBe` t1
@@ -1007,6 +1031,8 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             eUpdate `shouldBe` Left (DocumentInTrash docId)
 
@@ -1043,6 +1069,8 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
                     , folder   = Nothing
                     , tags     = tags
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     })
 
             -- 稼働中文書の完全削除は DocumentNotTrashed (409 Conflict)
@@ -1266,6 +1294,8 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , isPinned      = Nothing
                 , baseRevision  = Just c1.revision
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             _  <- mustRight =<< updateDocumentAt storage ownerId c2.id (utcAt 2026 11 20 12 0 0 0) UpdateDocumentRequest
                 { title         = c2.title
@@ -1276,6 +1306,8 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , isPinned      = Nothing
                 , baseRevision  = Just c2.revision
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
 
             let listIds :: DocumentSortOrder -> IO [DocumentId]
@@ -1327,6 +1359,8 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = True
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             pinnedCreated.isPinned `shouldBe` True
 
@@ -1358,6 +1392,8 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
                 , isPinned      = Nothing
                 , baseRevision  = Just doc.revision
                 , baseUpdatedAt = Just tCreate
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             updatedPreserve.isPinned `shouldBe` True
             revisionNumberValue updatedPreserve.revision `shouldBe` 2
@@ -1372,6 +1408,8 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
                 , isPinned      = Just False
                 , baseRevision  = Just updatedPreserve.revision
                 , baseUpdatedAt = Just tEdit
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             updatedUnpin.isPinned `shouldBe` False
             updatedUnpin.revision `shouldBe` updatedPreserve.revision
@@ -1541,6 +1579,8 @@ ownerIsolationSpec = describe "Multi-user document and metadata owner isolation"
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             withStorage cfg (\ h -> getDocument h bobId aliceActive.id) `shouldReturnEq` Left (DocumentNotFound aliceActive.id)
             withStorage cfg (\ h -> getDocument h bobId aliceTrashed.id) `shouldReturnEq` Left (DocumentNotFound aliceTrashed.id)
@@ -1831,6 +1871,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , folder   = Just folder1
                 , tags     = tags1
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             replayed <- mustRight =<< createDocumentWithIdempotency storage aliceId (Just "local-12345-1") CreateDocumentRequest
                 { title    = title1
@@ -1839,6 +1881,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , folder   = Just folder1
                 , tags     = tags1
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             replayed.id `shouldBe` created1.id
             replayed.body `shouldBe` DocumentBody "初稿"
@@ -1850,6 +1894,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , folder   = Nothing
                 , tags     = emptyTagSet
                 , isPinned = False
+                , revisionNote = Nothing
+                , snapshotLabel = Nothing
                 }
             (bobCreated.id /= created1.id) `shouldBe` True
 
@@ -1864,6 +1910,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Just doc0.updatedAt
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             docMetaUpdated.revision `shouldBe` doc0.revision
             docMetaUpdated.updatedAt `shouldBe` t2
@@ -1876,6 +1924,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Just doc0.updatedAt
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             eStaleMeta `shouldBe` Left (UpdatedAtConflict doc0.id doc0.updatedAt docMetaUpdated.updatedAt)
             (storageErrorToApiError (UpdatedAtConflict doc0.id doc0.updatedAt docMetaUpdated.updatedAt)).field
@@ -1891,6 +1941,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             revisionNumberValue docRevOnly.revision `shouldBe` 2
 
@@ -1951,6 +2003,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 1 0) (mkUpd "rev2"))
             _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 2 0) (mkUpd "rev3"))
@@ -1971,6 +2025,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
 
             -- Total byte quota: store ~1400 bytes under 2048-byte quota, then tighten quota to 1024 bytes
@@ -1998,6 +2054,8 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 })
             -- Trashing and permanently deleting frees storage quota so Bob can create a new document again
             _ <- mustRight =<< withStorage tightCfg (\ h -> softDeleteDocumentAt h bob bobDoc.id (utcAt 2026 11 20 12 1 3 0))
@@ -2296,6 +2354,8 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                         , folder   = Nothing
                         , tags     = emptyTagSet
                         , isPinned = False
+                        , revisionNote = Nothing
+                        , snapshotLabel = Nothing
                         }
                 doc1 <- mustRight =<< createDocumentWithIdempotency h alice (Just "req-m64-001") createReq
                 uAfterCreate <- assertParity h alice
@@ -2319,6 +2379,8 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                     , isPinned      = Just True
                     , baseRevision  = Just doc1.revision
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 uAfterMeta <- assertParity h alice
                 uAfterMeta `shouldBe` uAfterCreate
@@ -2334,6 +2396,8 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                     , isPinned      = Nothing
                     , baseRevision  = Just doc1.revision
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 uAfterGrow <- assertParity h alice
                 uAfterGrow.activeBytes `shouldSatisfy` (> uAfterCreate.activeBytes)
@@ -2347,6 +2411,8 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                     , isPinned      = Nothing
                     , baseRevision  = Just doc2.revision
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 _ <- assertParity h alice
 
@@ -2615,6 +2681,8 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 mi
                 , isPinned      = Nothing
                 , baseRevision  = Just d1.revision
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             searchIds "観察記" `shouldReturnEq` ["m65-d1"]
             searchIds "Phoenix" `shouldReturnEq` ["m65-d1"]
@@ -2644,6 +2712,8 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 mi
                         , folder   = Nothing
                         , tags     = tags
                         , isPinned = pinned
+                        , revisionNote = Nothing
+                        , snapshotLabel = Nothing
                         }
             _ <- mkDoc "f-md-ab-pin"   (utcAt 2026 12 13 10 0 0 0) FormatMarkdown  ["alpha", "beta"] True
             _ <- mkDoc "f-md-a"        (utcAt 2026 12 13 11 0 0 0) FormatMarkdown  ["alpha"] False
@@ -2730,6 +2800,12 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
                     "CREATE TABLE auth_rate_limits (\
                     \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
                     \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
                 SQLite.execute_ conn
                     "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
                     \ VALUES ('user-v11-a', 'v11_alice', 'Alice', 'dummyhash', '2026-12-13T00:00:00.000000Z', '2026-12-13T00:00:00.000000Z')"
@@ -2902,6 +2978,12 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
                     \ format TEXT NOT NULL, folder TEXT, tags_json TEXT NOT NULL,\
                     \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
                 SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                SQLite.execute_ conn
                     "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
                     \ VALUES ('user-v12-a', 'v12_alice', 'Alice', 'dummyhash', '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z')"
                 SQLite.execute_ conn
@@ -2960,6 +3042,8 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
                 , isPinned = Nothing
                 , baseRevision = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             _bobSrc <- seedDoc storage bob "doc-bl-bob" t4 "Bob Chapter" ("[[World Lore]] [x](/documents/" <> toText tgt.id <> ")") Nothing []
 
@@ -2991,6 +3075,8 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
                 , isPinned = Nothing
                 , baseRevision = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             blAfterEdit <- mustRight =<< listDocumentBacklinks storage alice tgt.id
             map (.id) blAfterEdit.backlinks `shouldBe` [srcUrl.id]
@@ -3005,6 +3091,111 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
             () <- mustRight =<< permanentDeleteDocument storage alice srcWiki.id
             blAfterPermDel <- mustRight =<< listDocumentBacklinks storage alice tgt.id
             map (.id) blAfterPermDel.backlinks `shouldBe` [srcUrl.id]
+
+m68RevisionMigrationSpec :: Spec
+m68RevisionMigrationSpec = describe "M68 Phase 1: v13->v14 schema migration and line-count backfill" $
+    it "migrates v13 databases to v14 losslessly and backfills added_lines/removed_lines" $
+        withTempDbPath "migrate-v13-to-v14.sqlite3" $ \ v13Path -> do
+            v13Str <- OS.decodeFS v13Path
+            let dummyHash :: Text
+                dummyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            SQLite.withConnection v13Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT, password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL, body TEXT NOT NULL, format TEXT NOT NULL,\
+                    \ folder TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,\
+                    \ client_request_id TEXT, storage_bytes INTEGER NOT NULL DEFAULT 0)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v13-a', 'v13_alice', 'Alice', 'dummyhash', '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z')"
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v13-1', 'user-v13-a', 'SingleRev', 'line1\nline2\nline3\n', 'markdown', NULL, 0, 1, '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z', NULL, NULL, 30)"
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-1', 'doc-v13-1', 1, NULL, 'SingleRev', 'markdown', '', ?, '2026-12-14T00:00:00.000000Z', NULL)"
+                    (Only dummyHash)
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v13-2', 'user-v13-a', 'MultiRevNullSnap', 'a\nb2\n', 'markdown', NULL, 0, 3, '2026-12-14T00:00:00.000000Z', '2026-12-14T00:02:00.000000Z', NULL, NULL, 40)"
+                -- Real v13 multi-revision document: r1.snapshot_body IS NULL (must be backfilled via telescoping sum)
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-2a', 'doc-v13-2', 1, NULL, 'MultiRevNullSnap', 'markdown', '', ?, '2026-12-14T00:00:00.000000Z', NULL)"
+                    (Only dummyHash)
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-2b', 'doc-v13-2', 2, 'rev-v13-2a', 'MultiRevNullSnap', 'markdown', ?, ?, '2026-12-14T00:01:00.000000Z', NULL)"
+                    ("@@ -1,3 +1,4 @@\n a\n-b1\n+b2\n c\n+d\n" :: Text, dummyHash)
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-2c', 'doc-v13-2', 3, 'rev-v13-2b', 'MultiRevNullSnap', 'markdown', ?, ?, '2026-12-14T00:02:00.000000Z', NULL)"
+                    ("@@ -1,4 +1,2 @@\n a\n b2\n-c\n-d\n" :: Text, dummyHash)
+                -- Multi-revision doc starting from empty r1 (snapshot_body NULL) -> r2 adds 2 lines
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v13-3', 'user-v13-a', 'EmptyR1', 'x\ny\n', 'markdown', NULL, 0, 2, '2026-12-14T00:00:00.000000Z', '2026-12-14T00:01:00.000000Z', NULL, NULL, 20)"
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-3a', 'doc-v13-3', 1, NULL, 'EmptyR1', 'markdown', '', ?, '2026-12-14T00:00:00.000000Z', NULL)"
+                    (Only dummyHash)
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-3b', 'doc-v13-3', 2, 'rev-v13-3a', 'EmptyR1', 'markdown', ?, ?, '2026-12-14T00:01:00.000000Z', NULL)"
+                    ("@@ -0,0 +1,2 @@\n+x\n+y\n" :: Text, dummyHash)
+                -- Multi-revision doc with explicit r1.snapshot_body checkpoint
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v13-4', 'user-v13-a', 'ExplicitSnap', 'p\nq\nr\n', 'markdown', NULL, 0, 2, '2026-12-14T00:00:00.000000Z', '2026-12-14T00:01:00.000000Z', NULL, NULL, 20)"
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-4a', 'doc-v13-4', 1, NULL, 'ExplicitSnap', 'markdown', '', ?, '2026-12-14T00:00:00.000000Z', 'p\nq\n')"
+                    (Only dummyHash)
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-v13-4b', 'doc-v13-4', 2, 'rev-v13-4a', 'ExplicitSnap', 'markdown', ?, ?, '2026-12-14T00:01:00.000000Z', NULL)"
+                    ("@@ -1,2 +1,3 @@\n p\n q\n+r\n" :: Text, dummyHash)
+                SQLite.execute_ conn "PRAGMA user_version = 13"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v13Path
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v13-a")
+            doc1Id <- mustRight (mkDocumentId "doc-v13-1")
+            doc2Id <- mustRight (mkDocumentId "doc-v13-2")
+            doc3Id <- mustRight (mkDocumentId "doc-v13-3")
+            doc4Id <- mustRight (mkDocumentId "doc-v13-4")
+            lim <- mustRight (mkListLimit 50)
+            off <- mustRight (mkListOffset 0)
+            rList1 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc1Id lim off)
+            map (\ s -> (s.addedLines, s.removedLines, s.note, s.snapshotLabel)) rList1.revisions
+                `shouldBe` [(3, 0, Nothing, Nothing)]
+            rList2 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc2Id lim off)
+            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList2.revisions
+                `shouldBe` [(3, 0, 2), (2, 2, 1), (1, 3, 0)]
+            rList3 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc3Id lim off)
+            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList3.revisions
+                `shouldBe` [(2, 2, 0), (1, 0, 0)]
+            rList4 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc4Id lim off)
+            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList4.revisions
+                `shouldBe` [(2, 1, 0), (1, 2, 0)]
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do
@@ -3060,6 +3251,8 @@ seedDoc storage ownerId rawId ts rawTitle rawBody mRawFolder rawTags = do
         , folder   = mFolder
         , tags     = tags
         , isPinned = False
+        , revisionNote = Nothing
+        , snapshotLabel = Nothing
         }
 
 utcAt :: Integer -> Int -> Int -> Int -> Int -> Int -> Integer -> UTCTime

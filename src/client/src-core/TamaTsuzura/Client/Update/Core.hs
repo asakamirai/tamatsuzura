@@ -15,6 +15,7 @@ module TamaTsuzura.Client.Update.Core
     , loadUserTemplatesFromServer
     , executeCreateFromTemplate
     , executeDuplicateDocument
+    , executeForkFromRevision
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
     , syncDisplaySettingsToDomAndEditor
@@ -40,11 +41,14 @@ module TamaTsuzura.Client.Update.Core
     , syncLocalDraftForCurrentState
     , syncLocalDraftMetaForCurrentState
     , triggerSaveCurrentDocument
+    , triggerSaveCurrentDocumentWithRevisionMeta
     , cacheDocumentLocally
     , markConflictInTrash
     , applyConflictToEditor
     , queueOfflineDraftSave
+    , queueOfflineDraftSaveWithRevisionMeta
     , stashSaveConflictFromDraft
+    , stashSaveConflictFromDraftWithMeta
     , draftFromPendingSave
     , releaseSyncLockIfHeld
     , scheduleReconnectProbeIfOnline
@@ -87,7 +91,7 @@ import           TamaTsuzura.Client.Api
     , getDocumentBacklinks
     , isAuthMismatchError
     , isUnauthorizedError
-    , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , listDocuments
     , listFoldersWithStatus
     , listTagsWithStatus
@@ -119,7 +123,8 @@ import           TamaTsuzura.Client.FolderTree
     , collectFolderListFromSummaries
     )
 import           TamaTsuzura.Client.I18n
-    ( OrganizeUiMessages(..)
+    ( DiffUiMessages(..)
+    , OrganizeUiMessages(..)
     , UiMessages(..)
     , formatValidationError
     )
@@ -172,6 +177,7 @@ import           TamaTsuzura.Common.Auth
     , UserProfile(..)
     )
 import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..))
+import           TamaTsuzura.Common.Revision     (RevisionDetail(..), RevisionNote, SnapshotLabel)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -234,6 +240,7 @@ import           TamaTsuzura.Client.State
     , ExtensionCatalogEntry(..)
     , MacroUiState(..)
     , BackupZipModalState(..)
+    , BulkOrganizeState(..)
     , MultiImportState(..)
     , TemplateModalState(..)
     , BacklinksState(..)
@@ -244,6 +251,7 @@ import           TamaTsuzura.Client.State.Helpers
     , draftFromDocument
     , toStoredDraft
     , buildCreateRequestFromFilter
+    , buildForkDocumentRequest
     , formatTagsInput
     , validateEditorDraft
     , mergeDraftAfterSave
@@ -319,12 +327,14 @@ createLocalOfflineDocumentWithFolder env mTargetFolder = do
         initialReq :: CreateDocumentRequest
         initialReq = case mTargetFolder of
             Just fp -> CreateDocumentRequest
-                { title    = baseReq.title
-                , body     = baseReq.body
-                , format   = baseReq.format
-                , folder   = Just fp
-                , tags     = baseReq.tags
-                , isPinned = baseReq.isPinned
+                { title         = baseReq.title
+                , body          = baseReq.body
+                , format        = baseReq.format
+                , folder        = Just fp
+                , tags          = baseReq.tags
+                , isPinned      = baseReq.isPinned
+                , revisionNote  = baseReq.revisionNote
+                , snapshotLabel = baseReq.snapshotLabel
                 }
             Nothing -> baseReq
     createLocalOfflineDocumentFromRequest env initialReq
@@ -383,6 +393,8 @@ createLocalOfflineDocumentFromRequest env initialReq = do
                                 , baseMetadata  = Nothing
                                 , isLocalCreate = True
                                 , queuedAt      = now
+                                , revisionNote  = initialReq.revisionNote
+                                , snapshotLabel = initialReq.snapshotLabel
                                 }
                         in  pure (LocalDocumentCreated authSeq localDoc pendingItem)
 
@@ -422,6 +434,51 @@ executeCreateFromTemplate env tpl customTitle = do
             pure $ case applyTemplateToCreateRequest tzOffset now customTitle baseReq.folder baseReq.tags tpl of
                 Left vErr       -> DocumentCreated authSeq (Left (ClientValidationError vErr))
                 Right createReq -> TemplateDocReadyToCreate authSeq createReq
+
+-- | 選択中の過去リビジョン詳細から新しい文書をフォーク作成する (M68 Phase 1)。
+-- 未保存変更確認モーダル（保存して進む／破棄して進む）経由でも安全に実行される。
+executeForkFromRevision :: ClientEnv -> DocumentId -> RevisionDetail -> Effect () () ClientState ClientAction
+executeForkFromRevision env targetDocId detail = do
+    st <- get
+    let isBusy :: Bool
+        isBusy =
+            st.revisionHistory.isForkingRev
+                || st.isCreatingDocument
+                || st.isImportingDocument
+                || isJust st.duplicatingDocId
+                || st.bulkOrganize.isMutating
+                || st.isBulkTrashMutating
+                || isJust st.savingDocument
+                || isJust st.mutatingDocumentId
+                || isJust st.restoringRevisionDoc
+                || st.isLoggingOut
+
+        mSourceDoc :: Maybe Document
+        mSourceDoc = case st.selectedDocument of
+            Just selDoc | selDoc.id == targetDocId -> Just selDoc
+            _                                      -> fmap (.document) (Map.lookup targetDocId st.cachedDocuments)
+    case (currentAuthSession st, mSourceDoc) of
+        (Just session, Just srcDoc)
+            | not isBusy && st.networkStatus == NetworkOnline ->
+                let dUi :: DiffUiMessages
+                    dUi = env.messages.diffUi
+                in  case buildForkDocumentRequest
+                        env.messages.untitledDocument
+                        dUi.historyForkTitleSuffixPrefix
+                        dUi.historyForkTitleSuffixSuffix
+                        dUi.historyForkDefaultNoteSuffix
+                        srcDoc
+                        detail of
+                        Left vErr ->
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                        Right createReq -> do
+                            modify $ \ s -> s
+                                { revisionHistory = s.revisionHistory { isForkingRev = True }
+                                , lastError       = Nothing
+                                , statusNotice    = Nothing
+                                }
+                            withAuthedApi env (\ api -> RevisionForked st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+        _ -> pure ()
 
 -- | 指定文書をオンライン API またはオフラインフォールバックで複製する。
 executeDuplicateDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -564,6 +621,8 @@ createLocalDuplicateFromDoc env uid sourceDoc = do
                                 , baseMetadata  = Nothing
                                 , isLocalCreate = True
                                 , queuedAt      = now
+                                , revisionNote  = createReq.revisionNote
+                                , snapshotLabel = createReq.snapshotLabel
                                 }
                         in  pure (LocalDocumentDuplicated authSeq localDoc pendingItem)
 
@@ -984,7 +1043,16 @@ syncLocalDraftWith env isMetaOnly = do
 
 -- | 現在選択中文書のドラフトを検証し、オンライン保存またはオフライン未同期保存キュー投入を実行する。
 triggerSaveCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
-triggerSaveCurrentDocument env = do
+triggerSaveCurrentDocument env =
+    triggerSaveCurrentDocumentWithRevisionMeta env Nothing Nothing
+
+-- | 任意のリビジョンメモ・名前付きスナップショットラベル付きで現在選択中文書を保存する (M68 Phase 1)。
+triggerSaveCurrentDocumentWithRevisionMeta ::
+       ClientEnv
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
+    -> Effect () () ClientState ClientAction
+triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
     st <- get
     case (currentUserProfile st, st.selectedDocument) of
         (Just _, Just doc)
@@ -1012,21 +1080,25 @@ triggerSaveCurrentDocument env = do
                                         isLocalDocumentId doc.id
                                             || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
                                 modify $ \ s -> s
-                                    { savingDocument     = Just (doc.id, st.draft)
-                                    , savingBaseDocument = Just doc
-                                    , lastError          = Nothing
-                                    , statusNotice       = Nothing
+                                    { savingDocument      = Just (doc.id, st.draft)
+                                    , savingBaseDocument  = Just doc
+                                    , savingRevisionNote  = mNote
+                                    , savingSnapshotLabel = mLabel
+                                    , lastError           = Nothing
+                                    , statusNotice        = Nothing
                                     }
                                 if isLocalNew
                                     then
                                         let createReq :: CreateDocumentRequest
                                             createReq = CreateDocumentRequest
-                                                { title    = updateReq.title
-                                                , body     = updateReq.body
-                                                , format   = updateReq.format
-                                                , folder   = updateReq.folder
-                                                , tags     = updateReq.tags
-                                                , isPinned = doc.isPinned
+                                                { title         = updateReq.title
+                                                , body          = updateReq.body
+                                                , format        = updateReq.format
+                                                , folder        = updateReq.folder
+                                                , tags          = updateReq.tags
+                                                , isPinned      = doc.isPinned
+                                                , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
+                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
                                                 }
                                         in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
                                     else
@@ -1050,9 +1122,11 @@ triggerSaveCurrentDocument env = do
                                                 , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
                                                 , baseRevision  = Just expectedRev
                                                 , baseUpdatedAt = expectedUpdatedAt
+                                                , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
+                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
                                                 }
                                         in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
-                            _ -> queueOfflineDraftSave env doc.id (Just doc) st.draft
+                            _ -> queueOfflineDraftSaveWithRevisionMeta env doc.id (Just doc) st.draft mNote mLabel
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
             modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
@@ -1163,7 +1237,18 @@ resolveDocumentForOfflineOp docId mFallbackDoc st =
 
 -- | オフラインまたはネットワーク失敗時に現在の編集ドラフトを未同期保存キュー ('PendingSyncSave') へ積む。
 queueOfflineDraftSave :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> Effect () () ClientState ClientAction
-queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
+queueOfflineDraftSave env docId mFallbackDoc targetDraft =
+    queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft Nothing Nothing
+
+queueOfflineDraftSaveWithRevisionMeta ::
+       ClientEnv
+    -> DocumentId
+    -> Maybe Document
+    -> EditorDraft
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
+    -> Effect () () ClientState ClientAction
+queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft mNote mLabel = do
     st <- get
     case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
         (Just uid, Just doc) ->
@@ -1204,6 +1289,8 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
                                 isLocalDocumentId doc.id
                                     || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
                             , queuedAt      = doc.updatedAt
+                            , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
+                            , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
                             }
 
                         -- ローカル表示とオフラインキャッシュを更新しつつ、サーバ確定リビジョン番号は維持する
@@ -1303,7 +1390,21 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
 
 -- | 保存時 409 競合発生時のローカルドラフト内容を 'SyncConflict' として IndexedDB へ退避する。
 stashSaveConflictFromDraft :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
-stashSaveConflictFromDraft env docId mFallbackDoc targetDraft conflictKind reasonText = do
+stashSaveConflictFromDraft env docId mFallbackDoc targetDraft =
+    stashSaveConflictFromDraftWithMeta env docId mFallbackDoc targetDraft Nothing Nothing
+
+-- | リビジョンメモ・スナップショット名を引き継ぎつつ、保存時競合のローカルドラフト内容を 'SyncConflict' として退避する (M68 Phase 1)。
+stashSaveConflictFromDraftWithMeta ::
+       ClientEnv
+    -> DocumentId
+    -> Maybe Document
+    -> EditorDraft
+    -> Maybe RevisionNote
+    -> Maybe SnapshotLabel
+    -> ConflictKind
+    -> Text
+    -> Effect () () ClientState ClientAction
+stashSaveConflictFromDraftWithMeta env docId mFallbackDoc targetDraft mNote mLabel conflictKind reasonText = do
     st <- get
     case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
         (Just uid, Just doc) ->
@@ -1340,6 +1441,8 @@ stashSaveConflictFromDraft env docId mFallbackDoc targetDraft conflictKind reaso
                             , baseMetadata  = baseMeta
                             , isLocalCreate = False
                             , queuedAt      = doc.updatedAt
+                            , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
+                            , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
                             }
 
                         conflict :: SyncConflict
@@ -1659,6 +1762,15 @@ loadRevisionListForDocument env docId isAppend = do
                     if isAppend
                         then either (const Nothing) Just (mkListOffset (length st.revisionHistory.revisions))
                         else Nothing
+
+                namedOnlyFlag :: Bool
+                namedOnlyFlag = st.revisionHistory.namedOnly
+
+                mQuery :: Maybe Text
+                mQuery =
+                    let trimmed :: Text
+                        trimmed = Txt.strip st.revisionHistory.appliedSearchQuery
+                    in  if Txt.null trimmed then Nothing else Just trimmed
             modify $ \ s -> s
                 { revisionHistory = s.revisionHistory
                     { documentId     = Just docId
@@ -1667,7 +1779,7 @@ loadRevisionListForDocument env docId isAppend = do
                     , isLoadingMore  = isAppend
                     }
                 }
-            withAuthedApi env (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisions api docId Nothing mOffset)
+            withAuthedApi env (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing mOffset)
 
 -- | 指定文書へのバックリンク一覧をサーバ API (@GET /api/documents/{id}/backlinks@) または
 -- オフラインキャッシュから取得／算出する (M67 Phase 3)。

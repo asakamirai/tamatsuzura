@@ -38,6 +38,7 @@ module TamaTsuzura.Server.Api
     , parseRevisionListQuery
     , CompareRevisionsQuery(..)
     , parseCompareRevisionsQuery
+    , parseDiffContextParam
     , parseFoldersStatusQuery
     , parseDocumentIdParam
     , parseTemplateIdParam
@@ -162,6 +163,8 @@ import           TamaTsuzura.Common.Revision
     , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
+    , RevisionSummary
+    , UpdateRevisionMetadataRequest
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
@@ -360,6 +363,8 @@ type DocumentByIdApi
 -- | 単一文書のリビジョン履歴リソース (@/api/documents/{id}/revisions...@) の Servant 型定義。
 type DocumentRevisionsApi
     =      SessionAuth
+        :> QueryParam "named_only" Text
+        :> QueryParam "q" Text
         :> QueryParam "limit" Text
         :> QueryParam "offset" Text
         :> Get '[JSON] RevisionListResponse
@@ -375,7 +380,12 @@ type DocumentRevisionsApi
 -- | 特定リビジョンリソース (@/api/documents/{id}/revisions/{revision}...@) の Servant 型定義。
 type DocumentRevisionByNumberApi
     =      SessionAuth
+        :> QueryParam "context" Text
         :> Get '[JSON] RevisionDetail
+      :<|> "metadata"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateRevisionMetadataRequest
+        :> Put '[JSON] RevisionSummary
       :<|> "restore"
         :> SessionCsrfAuth
         :> ReqBody '[JSON] RestoreRevisionRequest
@@ -608,43 +618,73 @@ parseFoldersStatusQuery (Just s) = first validationErrorToApiError (parseDocumen
 
 -- | @GET /api/documents/{id}/revisions@ の未検証クエリパラメータ群。
 data RawRevisionListQuery = RawRevisionListQuery
-    { rawLimit  :: !(Maybe Text)
+    { rawNamedOnly :: !(Maybe Text)
+      -- ^ @named_only@ クエリ文字列 (@"true"@ で名前付きスナップショットのみ)
+    , rawSearch    :: !(Maybe Text)
+      -- ^ @q@ クエリ文字列 (タイトル・メモ・ラベル・リビジョン番号横断検索)
+    , rawLimit     :: !(Maybe Text)
       -- ^ @limit@ クエリ文字列
-    , rawOffset :: !(Maybe Text)
+    , rawOffset    :: !(Maybe Text)
       -- ^ @offset@ クエリ文字列
     } deriving (Eq, Show)
 
 -- | 全クエリパラメータ未指定を表す 'RawRevisionListQuery'。
 emptyRawRevisionListQuery :: RawRevisionListQuery
 emptyRawRevisionListQuery = RawRevisionListQuery
-    { rawLimit  = Nothing
-    , rawOffset = Nothing
+    { rawNamedOnly = Nothing
+    , rawSearch    = Nothing
+    , rawLimit     = Nothing
+    , rawOffset    = Nothing
     }
 
--- | リビジョン履歴一覧取得の検証済みページネーション条件。
+-- | リビジョン履歴一覧取得の検証済みクエリ条件。
 data RevisionListQuery = RevisionListQuery
-    { limit  :: !ListLimit
+    { namedOnly :: !Bool
+      -- ^ 名前付きスナップショットのみへ絞り込むか (既定 'False')
+    , search    :: !(Maybe SearchQuery)
+      -- ^ 履歴検索クエリ (既定 'Nothing')
+    , limit     :: !ListLimit
       -- ^ 1 回の取得件数上限
-    , offset :: !ListOffset
+    , offset    :: !ListOffset
       -- ^ 取得開始位置のオフセット
     } deriving (Eq, Show)
 
 -- | パラメータ未指定時の既定リビジョン一覧クエリ条件。
 defaultRevisionListQuery :: RevisionListQuery
 defaultRevisionListQuery = RevisionListQuery
-    { limit  = defaultListLimitValue
-    , offset = defaultListOffsetValue
+    { namedOnly = False
+    , search    = Nothing
+    , limit     = defaultListLimitValue
+    , offset    = defaultListOffsetValue
     }
 
 -- | 未検証リビジョン一覧クエリを検証済み 'RevisionListQuery' へ変換する。
 parseRevisionListQuery :: RawRevisionListQuery -> Either ApiError RevisionListQuery
 parseRevisionListQuery raw = do
-    limit  <- parseListLimitParam raw.rawLimit
-    offset <- parseListOffsetParam raw.rawOffset
+    namedOnlyFlag <- parseBoolParam "named_only" raw.rawNamedOnly
+    mSearch       <- parseSearch raw.rawSearch
+    limit         <- parseListLimitParam raw.rawLimit
+    offset        <- parseListOffsetParam raw.rawOffset
     Right RevisionListQuery
-        { limit  = limit
-        , offset = offset
+        { namedOnly = namedOnlyFlag
+        , search    = mSearch
+        , limit     = limit
+        , offset    = offset
         }
+  where
+    parseBoolParam :: Text -> Maybe Text -> Either ApiError Bool
+    parseBoolParam _         Nothing        = Right False
+    parseBoolParam _         (Just "true")  = Right True
+    parseBoolParam _         (Just "false") = Right False
+    parseBoolParam paramName (Just other)   = Left ApiError
+        { code    = ErrValidation
+        , message = "Invalid boolean for " <> paramName <> ": " <> other <> " (expected \"true\" or \"false\")"
+        , field   = Just paramName
+        }
+
+    parseSearch :: Maybe Text -> Either ApiError (Maybe SearchQuery)
+    parseSearch Nothing  = Right Nothing
+    parseSearch (Just s) = first validationErrorToApiError (mkSearchQuery s)
 
 -- | URL パスセグメントの文書 ID を検証して 'DocumentId' へ変換する。
 parseDocumentIdParam :: Text -> Either ApiError DocumentId
@@ -677,7 +717,7 @@ parseCompareRevisionsQuery ::
 parseCompareRevisionsQuery mFrom mTo mContext = do
     fromRev <- parseRequired "from" mFrom
     toRev   <- parseRequired "to" mTo
-    ctx     <- parseContextParam mContext
+    ctx     <- parseDiffContextParam mContext
     Right CompareRevisionsQuery
         { fromRevision = fromRev
         , toRevision   = toRev
@@ -692,20 +732,22 @@ parseCompareRevisionsQuery mFrom mTo mContext = do
         }
     parseRequired paramName (Just rawVal) = parseNamedRevisionNumber paramName rawVal
 
-    parseContextParam :: Maybe Text -> Either ApiError Int
-    parseContextParam Nothing       = Right defaultContextLines
-    parseContextParam (Just rawVal) =
-        parseBoundedInteger
-            "context"
-            rawVal
-            (toInteger minDiffContextLines)
-            (toInteger maxDiffContextLines)
-            contextRangeMessage
-
+-- | リビジョン差分 API (@GET .../revisions/{revision}@ / @GET .../revisions/compare@) 共通の
+-- 任意 @context@ クエリパラメータ (@0..50@、未指定時は既定 'defaultContextLines') を検証する。
+parseDiffContextParam :: Maybe Text -> Either ApiError Int
+parseDiffContextParam Nothing       = Right defaultContextLines
+parseDiffContextParam (Just rawVal) =
+    parseBoundedInteger
+        "context"
+        rawVal
+        (toInteger minDiffContextLines)
+        (toInteger maxDiffContextLines)
+        contextRangeMessage
+  where
     contextRangeMessage :: Text -> Text
-    contextRangeMessage rawVal =
+    contextRangeMessage rawTxt =
         "Diff context lines "
-            <> rawVal
+            <> rawTxt
             <> " is out of range ("
             <> Txt.pack (show minDiffContextLines)
             <> ".."

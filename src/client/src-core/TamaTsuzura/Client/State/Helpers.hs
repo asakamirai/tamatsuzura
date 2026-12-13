@@ -12,6 +12,9 @@ module TamaTsuzura.Client.State.Helpers
     , buildRecoveryRequestFromStoredDraft
     , diffBeforeSaveHasChanges
     , buildDiffBeforeSaveState
+    , validateRevisionMetaInputs
+    , computeRevisionDraftDiff
+    , buildForkDocumentRequest
     , resetWorkspaceForOfflineCached
     , resetWorkspaceForAuthenticated
     , filterDraftsForOwner
@@ -237,15 +240,21 @@ import           TamaTsuzura.Common.Auth
     , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Diff
-    ( DiffHunk(..)
-    , DiffLine(..)
-    , DiffLineKind(..)
-    , ParsedDiff(..)
+    ( ParsedDiff(..)
+    , countParsedDiffLines
     , generateDiffWithContext
     )
 import           TamaTsuzura.Common.DocLink
     ( BacklinksResponse(..)
     , normalizeDocLinkTitle
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionNote
+    , SnapshotLabel
+    , mkOptionalRevisionNote
+    , mkOptionalSnapshotLabel
+    , mkRevisionNote
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -274,6 +283,7 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Validation
     ( ValidationError
+    , maxDocumentTitleLength
     , minDiffContextLines
     )
 import           TamaTsuzura.ExtensionApi
@@ -397,10 +407,12 @@ buildRecoveryRequestFromStoredDraft sd = do
     Right CreateDocumentRequest
         { title    = validTitle
         , body     = validBody
-        , format   = sd.format
-        , folder   = validFolder
-        , tags     = validTags
-        , isPinned = False
+        , format        = sd.format
+        , folder        = validFolder
+        , tags          = validTags
+        , isPinned      = False
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
 
 -- | 保存前差分確認モーダルに本文またはメタデータの変更が含まれるか判定する。
@@ -415,15 +427,7 @@ diffBeforeSaveHasChanges ds =
 -- | 直近保存済み 'Document' と現在の 'EditorDraft' から保存前差分モーダル状態を純粋に構築する。
 buildDiffBeforeSaveState :: DiffBeforeSaveContext -> Document -> EditorDraft -> DiffBeforeSaveState
 buildDiffBeforeSaveState ctxOpt doc currentDraft =
-    let ctxInt :: Int
-        ctxInt = case ctxOpt of
-            SaveDiffContextLines n -> max minDiffContextLines n
-            SaveDiffContextFull    -> maxBound
-
-        parsed :: ParsedDiff
-        parsed = generateDiffWithContext ctxInt (toText doc.body) (toText currentDraft.body)
-
-        (addCnt, remCnt) = countParsedDiffChanges parsed
+    let (parsed, addCnt, remCnt) = computeRevisionDraftDiff ctxOpt doc.body currentDraft
 
         mTitleChange :: Maybe (Text, Text)
         mTitleChange =
@@ -449,33 +453,108 @@ buildDiffBeforeSaveState ctxOpt doc currentDraft =
                 then Just (doc.tags, either (const currentDraft.tagsInput) formatTagsInput (parseTagsInput currentDraft.tagsInput))
                 else Nothing
 
+        contentChanged :: Bool
+        contentChanged = not (null parsed.hunks) || isJust mTitleChange || isJust mFmtChange
+
         mValErr :: Maybe ValidationError
         mValErr = either Just (const Nothing) (validateEditorDraft currentDraft)
     in  DiffBeforeSaveState
-            { diffModalOpen        = True
-            , saveDiffContext      = ctxOpt
-            , saveDiffLineLimit    = defaultDiffLineLimit
-            , saveDiffParsed       = parsed
-            , saveDiffAddedCount   = addCnt
-            , saveDiffRemovedCount = remCnt
-            , saveDiffTitleChange  = mTitleChange
-            , saveDiffFmtChange    = mFmtChange
-            , saveDiffFolderChange = mFolderChange
-            , saveDiffTagsChange   = mTagsChange
-            , saveDiffValidation   = mValErr
+            { diffModalOpen          = True
+            , saveDiffContext        = ctxOpt
+            , saveDiffLineLimit      = defaultDiffLineLimit
+            , saveDiffParsed         = parsed
+            , saveDiffAddedCount     = addCnt
+            , saveDiffRemovedCount   = remCnt
+            , saveDiffTitleChange    = mTitleChange
+            , saveDiffFmtChange      = mFmtChange
+            , saveDiffFolderChange   = mFolderChange
+            , saveDiffTagsChange     = mTagsChange
+            , saveDiffValidation     = mValErr
+            , saveDiffNoteInput      = ""
+            , saveDiffLabelInput     = ""
+            , saveDiffContentChanged = contentChanged
             }
-  where
-    countParsedDiffChanges :: ParsedDiff -> (Int, Int)
-    countParsedDiffChanges pd = foldl' stepHunk (0, 0) pd.hunks
 
-    stepHunk :: (Int, Int) -> DiffHunk -> (Int, Int)
-    stepHunk acc h = foldl' stepLine acc h.lines
+-- | フォーム入力から任意のリビジョンメモ・名前付きスナップショットラベルを検証する (M68 Phase 1)。
+validateRevisionMetaInputs ::
+       Text
+    -> Text
+    -> Either ValidationError (Maybe RevisionNote, Maybe SnapshotLabel)
+validateRevisionMetaInputs rawNote rawLabel = do
+    mNote  <- mkOptionalRevisionNote rawNote
+    mLabel <- mkOptionalSnapshotLabel rawLabel
+    Right (mNote, mLabel)
 
-    stepLine :: (Int, Int) -> DiffLine -> (Int, Int)
-    stepLine (!adds, !rems) dl = case dl.kind of
-        AddedLine   -> (adds + 1, rems)
-        RemovedLine -> (adds, rems + 1)
-        ContextLine -> (adds, rems)
+-- | 基準本文 (保存版または過去リビジョン) と現在の編集ドラフト本文の構造化差分および追加・削除行数を算出する (M68 Phase 1)。
+computeRevisionDraftDiff ::
+       DiffBeforeSaveContext
+    -> DocumentBody
+    -> EditorDraft
+    -> (ParsedDiff, Int, Int)
+computeRevisionDraftDiff ctxOpt baseBody currentDraft =
+    let ctxInt :: Int
+        ctxInt = case ctxOpt of
+            SaveDiffContextLines n -> max minDiffContextLines n
+            SaveDiffContextFull    -> maxBound
+
+        parsed :: ParsedDiff
+        parsed = generateDiffWithContext ctxInt (toText baseBody) (toText currentDraft.body)
+
+        (addCnt, remCnt) = countParsedDiffLines parsed
+    in  (parsed, addCnt, remCnt)
+
+-- | 選択中の過去リビジョン詳細から別文書複製（フォーク）用の 'CreateDocumentRequest' を構築する (M68 Phase 1)。
+-- タイトルは上限 ('maxDocumentTitleLength') 内で安全に切り詰めてリビジョン接尾辞を付与し、
+-- 現行文書のフォルダ・タグおよび過去リビジョン時点の形式・本文を引き継ぐ。
+buildForkDocumentRequest ::
+       Text
+       -- ^ 元タイトルが空の場合に用いる既定ラベル
+    -> Text
+       -- ^ 接尾辞の前半 (例: @" (r"@)
+    -> Text
+       -- ^ 接尾辞の後半 (例: @" から複製)"@)
+    -> Text
+       -- ^ 初版へ付与する既定メモの後半 (例: @" から複製"@)
+    -> Document
+       -- ^ 親文書 (フォルダ・タグの引き継ぎ元)
+    -> RevisionDetail
+       -- ^ フォーク対象の過去リビジョン詳細
+    -> Either ValidationError CreateDocumentRequest
+buildForkDocumentRequest untitledLabel suffixPrefix suffixSuffix noteSuffix doc detail = do
+    validBody <- validateDocumentBody detail.body
+    let revText :: Text
+        revText = toText detail.revision
+
+        suffix :: Text
+        suffix = suffixPrefix <> revText <> suffixSuffix
+
+        rawBase :: Text
+        rawBase = Txt.strip (toText detail.title)
+
+        baseTitle :: Text
+        baseTitle = if Txt.null rawBase then untitledLabel else rawBase
+
+        maxBaseLen :: Int
+        maxBaseLen = max 0 (maxDocumentTitleLength - Txt.length suffix)
+
+        candidateTitle :: Text
+        candidateTitle = Txt.take maxDocumentTitleLength (Txt.take maxBaseLen baseTitle <> suffix)
+
+        validTitle :: DocumentTitle
+        validTitle = fromRight emptyDocumentTitle (mkDocumentTitle candidateTitle)
+
+        mForkNote :: Maybe RevisionNote
+        mForkNote = either (const Nothing) Just (mkRevisionNote ("r" <> revText <> noteSuffix))
+    Right CreateDocumentRequest
+        { title         = validTitle
+        , body          = validBody
+        , format        = detail.format
+        , folder        = doc.folder
+        , tags          = doc.tags
+        , isPinned      = False
+        , revisionNote  = mForkNote
+        , snapshotLabel = Nothing
+        }
 
 -- | ワークスペース上の全ユーザーデータを破棄し、未認証状態へ戻すための純粋リセット関数。
 -- 接続状態および拡張メタデータは保持しつつ、文書一覧・選択文書・編集ドラフト・フィルタ・
@@ -542,6 +621,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
+    , savingRevisionNote           = Nothing
+    , savingSnapshotLabel          = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -882,6 +963,8 @@ validateEditorDraft currentDraft = do
         , isPinned      = Nothing
         , baseRevision  = Nothing
         , baseUpdatedAt = Nothing
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
 
 -- | 保存送信時点のドラフト (@sentDraft@)、サーバ正規化済みドラフト (@savedDraft@)、
@@ -1959,6 +2042,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
+    , savingRevisionNote           = Nothing
+    , savingSnapshotLabel          = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -2154,6 +2239,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
+    , savingRevisionNote           = Nothing
+    , savingSnapshotLabel          = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -2302,12 +2389,14 @@ buildCreateRequestFromFilter flt
                     then emptyTagSet
                     else fromRight emptyTagSet (mkTagSet flt.selectedTags)
         in  CreateDocumentRequest
-                { title    = defaultCreateDocumentRequest.title
-                , body     = defaultCreateDocumentRequest.body
-                , format   = fromMaybe defaultCreateDocumentRequest.format flt.selectedFormat
-                , folder   = selectedFolderPath flt
-                , tags     = initialTags
-                , isPinned = False
+                { title         = defaultCreateDocumentRequest.title
+                , body          = defaultCreateDocumentRequest.body
+                , format        = fromMaybe defaultCreateDocumentRequest.format flt.selectedFormat
+                , folder        = selectedFolderPath flt
+                , tags          = initialTags
+                , isPinned      = False
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
 
 -- | 編集ドラフトのタイトル入力文字列を更新する。

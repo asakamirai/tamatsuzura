@@ -2559,6 +2559,8 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm im
                                         , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just createReq.isPinned))
                                         , isLocalCreate = True
                                         , queuedAt      = now
+                                        , revisionNote  = createReq.revisionNote
+                                        , snapshotLabel = createReq.snapshotLabel
                                         }
 
                                     cachedRec :: CachedDocument
@@ -3246,6 +3248,8 @@ stepBackupRestore env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirst
                                                 , baseMetadata  = Just (BaseMetadataSnapshot entry.folder entry.tags (Just entry.isPinned))
                                                 , isLocalCreate = True
                                                 , queuedAt      = now
+                                                , revisionNote  = Nothing
+                                                , snapshotLabel = Nothing
                                                 }
 
                                             cachedRec :: CachedDocument
@@ -3399,6 +3403,8 @@ persistOfflineCreatedRequest env uid now seqIdx createReq =
                     , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just createReq.isPinned))
                     , isLocalCreate = True
                     , queuedAt      = now
+                    , revisionNote  = createReq.revisionNote
+                    , snapshotLabel = createReq.snapshotLabel
                     }
 
                 cachedRec :: CachedDocument

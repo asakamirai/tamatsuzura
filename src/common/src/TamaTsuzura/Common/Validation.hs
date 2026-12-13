@@ -29,6 +29,8 @@ module TamaTsuzura.Common.Validation
     , maxCsrfTokenLength
     , maxRevisionIdLength
     , minRevisionNumber
+    , maxRevisionNoteLength
+    , maxSnapshotLabelLength
     , contentHashHexLength
     , minDiffContextLines
     , maxDiffContextLines
@@ -152,6 +154,14 @@ maxRevisionIdLength = 64
 minRevisionNumber :: Int
 minRevisionNumber = 1
 
+-- | リビジョンメモ (@note@ / @revision_note@) の最大文字数。
+maxRevisionNoteLength :: Int
+maxRevisionNoteLength = 500
+
+-- | 名前付きスナップショットラベル (@snapshot_label@) の最大文字数。
+maxSnapshotLabelLength :: Int
+maxSnapshotLabelLength = 80
+
 -- | リビジョン比較 API (@context@ クエリ) の最小コンテキスト行数 (0 で変更行のみ)。
 minDiffContextLines :: Int
 minDiffContextLines = 0
@@ -248,6 +258,18 @@ data ValidationError
       -- ^ リビジョン ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
     | InvalidRevisionNumber !Int
       -- ^ リビジョン番号が 1 未満である (実際値)
+    | EmptyRevisionNote
+      -- ^ 前後空白除去後のリビジョンメモが空である (未設定は 'Nothing' で表現する)
+    | RevisionNoteTooLong !Int !Int
+      -- ^ リビジョンメモが上限文字数を超えている (実際値, 上限)
+    | RevisionNoteContainsControlChar
+      -- ^ リビジョンメモに改行・タブ・NUL などの制御文字が含まれている
+    | EmptySnapshotLabel
+      -- ^ 前後空白除去後の名前付きスナップショットラベルが空である (未設定は 'Nothing' で表現する)
+    | SnapshotLabelTooLong !Int !Int
+      -- ^ 名前付きスナップショットラベルが上限文字数を超えている (実際値, 上限)
+    | SnapshotLabelContainsControlChar
+      -- ^ 名前付きスナップショットラベルに改行・タブ・NUL などの制御文字が含まれている
     | InvalidContentHash !Text
       -- ^ コンテンツハッシュが 64 文字の小文字 16 進文字列 (SHA-256) ではない
     | EmptyBatchDocuments
@@ -363,6 +385,18 @@ instance ToText ValidationError where
         "Revision ID contains invalid characters: " <> raw
     toText (InvalidRevisionNumber actual) =
         "Revision number must be at least " <> showInt minRevisionNumber <> ", got " <> showInt actual
+    toText EmptyRevisionNote =
+        "Revision note must not be empty (use null when unset)"
+    toText (RevisionNoteTooLong actual limit) =
+        "Revision note length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText RevisionNoteContainsControlChar =
+        "Revision note must not contain control characters"
+    toText EmptySnapshotLabel =
+        "Snapshot label must not be empty (use null when unset)"
+    toText (SnapshotLabelTooLong actual limit) =
+        "Snapshot label length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText SnapshotLabelContainsControlChar =
+        "Snapshot label must not contain control characters"
     toText (InvalidContentHash raw) =
         "Content hash must be a " <> showInt contentHashHexLength <> "-character lowercase hexadecimal SHA-256 digest: " <> raw
     toText EmptyBatchDocuments =
@@ -404,52 +438,58 @@ instance Show ValidationError where
 -- 単数形クエリパラメータ (@GET /api/documents?tag=...@) の検証時に利用する場合は
 -- 呼び出し側で @field@ を @"tag"@ へ上書きすること。
 validationErrorField :: ValidationError -> Text
-validationErrorField EmptyDocumentId                = "id"
-validationErrorField DocumentIdTooLong{}            = "id"
-validationErrorField InvalidDocumentIdChar{}        = "id"
-validationErrorField TitleTooLong{}                 = "title"
-validationErrorField TitleContainsControlChar       = "title"
-validationErrorField BodyTooLarge{}                 = "body"
-validationErrorField InvalidDocumentFormat{}        = "format"
-validationErrorField EmptyTag                       = "tags"
-validationErrorField TagTooLong{}                   = "tags"
-validationErrorField TagContainsControlChar{}       = "tags"
-validationErrorField TooManyTags{}                  = "tags"
-validationErrorField EmptyFolderPath                = "folder"
-validationErrorField FolderPathTooLong{}            = "folder"
-validationErrorField FolderPathTooDeep{}            = "folder"
-validationErrorField InvalidFolderPathSegment{}     = "folder"
-validationErrorField InvalidDocumentStatusFilter{}  = "status"
-validationErrorField InvalidDocumentSortOrder{}     = "sort"
-validationErrorField InvalidTagFilterMode{}         = "tag_mode"
-validationErrorField SearchQueryTooLong{}           = "q"
-validationErrorField SearchQueryContainsControlChar = "q"
-validationErrorField ListLimitOutOfRange{}          = "limit"
-validationErrorField NegativeListOffset{}           = "offset"
-validationErrorField EmptyUserId                    = "user_id"
-validationErrorField UserIdTooLong{}                = "user_id"
-validationErrorField InvalidUserIdChar{}            = "user_id"
-validationErrorField UsernameTooShort{}             = "username"
-validationErrorField UsernameTooLong{}              = "username"
-validationErrorField InvalidUsernameFormat{}        = "username"
-validationErrorField EmptyDisplayName               = "display_name"
-validationErrorField DisplayNameTooLong{}           = "display_name"
-validationErrorField DisplayNameContainsControlChar = "display_name"
-validationErrorField EmptyPassword                  = "password"
-validationErrorField PasswordTooShort{}             = "password"
-validationErrorField PasswordTooLong{}              = "password"
-validationErrorField PasswordContainsNullChar       = "password"
-validationErrorField InvalidCsrfToken               = "csrf_token"
-validationErrorField EmptyRevisionId                = "revision_id"
-validationErrorField RevisionIdTooLong{}            = "revision_id"
-validationErrorField InvalidRevisionIdChar{}        = "revision_id"
-validationErrorField InvalidRevisionNumber{}        = "revision"
-validationErrorField InvalidContentHash{}           = "content_hash"
-validationErrorField EmptyBatchDocuments            = "document_ids"
-validationErrorField TooManyBatchDocuments{}        = "document_ids"
-validationErrorField EmptyBatchTags                 = "tags"
-validationErrorField FolderRenameSamePath{}         = "to_folder"
-validationErrorField FolderRenameIntoDescendant{}   = "to_folder"
+validationErrorField EmptyDocumentId                  = "id"
+validationErrorField DocumentIdTooLong{}              = "id"
+validationErrorField InvalidDocumentIdChar{}          = "id"
+validationErrorField TitleTooLong{}                   = "title"
+validationErrorField TitleContainsControlChar         = "title"
+validationErrorField BodyTooLarge{}                   = "body"
+validationErrorField InvalidDocumentFormat{}          = "format"
+validationErrorField EmptyTag                         = "tags"
+validationErrorField TagTooLong{}                     = "tags"
+validationErrorField TagContainsControlChar{}         = "tags"
+validationErrorField TooManyTags{}                    = "tags"
+validationErrorField EmptyFolderPath                  = "folder"
+validationErrorField FolderPathTooLong{}              = "folder"
+validationErrorField FolderPathTooDeep{}              = "folder"
+validationErrorField InvalidFolderPathSegment{}       = "folder"
+validationErrorField InvalidDocumentStatusFilter{}    = "status"
+validationErrorField InvalidDocumentSortOrder{}       = "sort"
+validationErrorField InvalidTagFilterMode{}           = "tag_mode"
+validationErrorField SearchQueryTooLong{}             = "q"
+validationErrorField SearchQueryContainsControlChar   = "q"
+validationErrorField ListLimitOutOfRange{}            = "limit"
+validationErrorField NegativeListOffset{}             = "offset"
+validationErrorField EmptyUserId                      = "user_id"
+validationErrorField UserIdTooLong{}                  = "user_id"
+validationErrorField InvalidUserIdChar{}              = "user_id"
+validationErrorField UsernameTooShort{}               = "username"
+validationErrorField UsernameTooLong{}                = "username"
+validationErrorField InvalidUsernameFormat{}          = "username"
+validationErrorField EmptyDisplayName                 = "display_name"
+validationErrorField DisplayNameTooLong{}             = "display_name"
+validationErrorField DisplayNameContainsControlChar   = "display_name"
+validationErrorField EmptyPassword                    = "password"
+validationErrorField PasswordTooShort{}               = "password"
+validationErrorField PasswordTooLong{}                = "password"
+validationErrorField PasswordContainsNullChar         = "password"
+validationErrorField InvalidCsrfToken                 = "csrf_token"
+validationErrorField EmptyRevisionId                  = "revision_id"
+validationErrorField RevisionIdTooLong{}              = "revision_id"
+validationErrorField InvalidRevisionIdChar{}          = "revision_id"
+validationErrorField InvalidRevisionNumber{}          = "revision"
+validationErrorField EmptyRevisionNote                = "revision_note"
+validationErrorField RevisionNoteTooLong{}            = "revision_note"
+validationErrorField RevisionNoteContainsControlChar  = "revision_note"
+validationErrorField EmptySnapshotLabel               = "snapshot_label"
+validationErrorField SnapshotLabelTooLong{}           = "snapshot_label"
+validationErrorField SnapshotLabelContainsControlChar = "snapshot_label"
+validationErrorField InvalidContentHash{}             = "content_hash"
+validationErrorField EmptyBatchDocuments              = "document_ids"
+validationErrorField TooManyBatchDocuments{}          = "document_ids"
+validationErrorField EmptyBatchTags                   = "tags"
+validationErrorField FolderRenameSamePath{}           = "to_folder"
+validationErrorField FolderRenameIntoDescendant{}     = "to_folder"
 validationErrorField TagRenameSameName{}              = "to_tag"
 validationErrorField EmptyTemplateId                  = "id"
 validationErrorField TemplateIdTooLong{}              = "id"

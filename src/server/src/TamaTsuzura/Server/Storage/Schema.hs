@@ -63,6 +63,11 @@ import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath, (</>))
 import qualified System.OsPath                      as OS
 import           TamaTsuzura.Common.Auth            (UserId)
+import           TamaTsuzura.Common.Diff
+    ( UnifiedDiff(..)
+    , countUnifiedDiffLines
+    , splitTextLines
+    )
 import           TamaTsuzura.Common.DocLink
     ( ExtractedDocLink(..)
     , extractDocumentLinksWithSnippets
@@ -118,9 +123,10 @@ data StorageHandle = StorageHandle
 -- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加し、
 -- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加し、
 -- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加し、
--- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加した。
+-- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加し、
+-- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 13
+currentSchemaVersion = 14
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -190,7 +196,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@12@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@13@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -200,7 +206,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 12) ->
+            | version == 0 || (version >= 4 && version <= 13) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -219,6 +225,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -229,6 +236,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -238,6 +246,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
@@ -246,6 +255,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
@@ -253,24 +263,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 11 -> do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == 12 -> do
                                 migrateV12ToV13 conn
+                                migrateV13ToV14 conn
+                                pure (Right ())
+                            | rechecked == 13 -> do
+                                migrateV13ToV14 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -736,6 +754,7 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createTagIndexSql
     SQLite.execute_ conn createRevisionsParentIndexSql
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
+    SQLite.execute_ conn createRevisionsSnapshotLabelIndexSql
     SQLite.execute_ conn createSessionsUserIndexSql
     SQLite.execute_ conn createSessionsExpiresIndexSql
     SQLite.execute_ conn createAuthRateLimitsTableSql
@@ -844,6 +863,65 @@ migrateV12ToV13 conn = do
     SQLite.execute_ conn createDocumentLinksSourceIndexSql
     void (rebuildDocumentLinksIndexInTx conn)
     SQLite.execute_ conn "PRAGMA user_version = 13"
+
+-- | v13 スキーマから v14 スキーマへ @document_revisions@ の任意メモ (@note@)・
+-- 名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) 列および
+-- 部分インデックスを追加し、既存リビジョンの変更行数を無損失でバックフィルする (M68 Phase 1)。
+migrateV13ToV14 :: SQLite.Connection -> IO ()
+migrateV13ToV14 conn = do
+    hasNoteCol <- hasTableColumn conn "document_revisions" "note"
+    unless hasNoteCol $
+        SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN note TEXT"
+    hasLabelCol <- hasTableColumn conn "document_revisions" "snapshot_label"
+    unless hasLabelCol $
+        SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN snapshot_label TEXT"
+    hasAddedCol <- hasTableColumn conn "document_revisions" "added_lines"
+    unless hasAddedCol $
+        SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN added_lines INTEGER NOT NULL DEFAULT 0 CHECK (added_lines >= 0)"
+    hasRemovedCol <- hasTableColumn conn "document_revisions" "removed_lines"
+    unless hasRemovedCol $
+        SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0)"
+    SQLite.execute_ conn createRevisionsSnapshotLabelIndexSql
+
+    -- 既存の保存済み diff 行を 1 行ずつストリーム処理して (added, removed) をバックフィルする
+    SQLite.fold_
+        conn
+        "SELECT id, diff FROM document_revisions WHERE diff <> ''"
+        ()
+        ( \ () (revId :: Text, rawDiff :: Text) -> do
+            let !(addedCnt, removedCnt) = countUnifiedDiffLines (UnifiedDiff rawDiff)
+            when (addedCnt > 0 || removedCnt > 0) $
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET added_lines = ?, removed_lines = ? WHERE id = ?"
+                    (addedCnt, removedCnt, revId)
+        )
+
+    -- 初版 r1 で diff が空の行を 1 行ずつストリーム処理して追加行数をバックフィルする。
+    -- snapshot_body が NULL の複数リビジョン文書では、L(N) - L(1) = SUM_{k=2..N}(added_k - removed_k) の
+    -- 望遠和恒等式を用いて r2..rN の集計値と現在本文行数から r1 の行数を復元する。
+    SQLite.fold_
+        conn
+        "SELECT r.id, r.snapshot_body, d.body,\
+        \ COALESCE((SELECT SUM(r2.added_lines - r2.removed_lines)\
+        \           FROM document_revisions r2\
+        \           WHERE r2.document_id = r.document_id AND r2.revision > 1), 0)\
+        \ FROM document_revisions r\
+        \ INNER JOIN documents d ON d.id = r.document_id\
+        \ WHERE r.revision = 1 AND r.diff = ''"
+        ()
+        ( \ () (revId :: Text, mSnapBody :: Maybe Text, curDocBody :: Text, netDelta :: Int) -> do
+            let !addedCnt = case mSnapBody of
+                    Just snapBody -> length (splitTextLines snapBody)
+                    Nothing       -> max 0 (length (splitTextLines curDocBody) - netDelta)
+            when (addedCnt > 0) $
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET added_lines = ? WHERE id = ?"
+                    (addedCnt, revId)
+        )
+
+    SQLite.execute_ conn "PRAGMA user_version = 14"
 
 createDocumentLinksTableSql :: SQLite.Query
 createDocumentLinksTableSql =
@@ -1066,6 +1144,10 @@ createDocumentRevisionsTableSql =
     \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
     \ created_at TEXT NOT NULL,\
     \ snapshot_body TEXT,\
+    \ note TEXT,\
+    \ snapshot_label TEXT,\
+    \ added_lines INTEGER NOT NULL DEFAULT 0 CHECK (added_lines >= 0),\
+    \ removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0),\
     \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
     \ UNIQUE (document_id, revision),\
     \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
@@ -1129,6 +1211,11 @@ createRevisionsCheckpointIndexSql :: SQLite.Query
 createRevisionsCheckpointIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_document_revisions_checkpoint\
     \ ON document_revisions (document_id, revision) WHERE snapshot_body IS NOT NULL"
+
+createRevisionsSnapshotLabelIndexSql :: SQLite.Query
+createRevisionsSnapshotLabelIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_revisions_snapshot_label\
+    \ ON document_revisions (document_id, revision DESC) WHERE snapshot_label IS NOT NULL"
 
 createSessionsUserIndexSql :: SQLite.Query
 createSessionsUserIndexSql =

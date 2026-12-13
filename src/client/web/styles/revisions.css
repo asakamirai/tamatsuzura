@@ -280,8 +280,152 @@
 }
 
 .tt-rev-tabs {
-  grid-template-columns: repeat(3, 1fr);
-  max-width: 360px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  max-width: 520px;
+}
+
+@media (max-width: 480px) {
+  .tt-rev-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-width: 100%;
+  }
+}
+
+.tt-history-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.55rem;
+}
+
+.tt-history-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.tt-history-search-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.82rem;
+  padding: 0.3rem 0.5rem;
+}
+
+.tt-history-filter-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-rev-line-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.tt-rev-label-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.1rem;
+}
+
+.tt-rev-label-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.45rem;
+  border-radius: 999px;
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border: 1px solid var(--tt-border);
+  font-size: 0.72rem;
+  font-weight: 700;
+  max-width: 100%;
+  word-break: break-word;
+}
+
+.tt-rev-note-preview {
+  margin: 0.1rem 0 0;
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.tt-rev-detail-annotations {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.45rem 0.6rem;
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+}
+
+.tt-rev-annotation-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.tt-rev-detail-note {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--tt-text);
+  word-break: break-word;
+}
+
+.tt-rev-meta-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+}
+
+.tt-rev-meta-fields,
+.tt-save-diff-rev-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 0.5rem;
+}
+
+.tt-save-diff-rev-meta {
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--tt-border);
+}
+
+.tt-rev-meta-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.tt-draft-diff-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.tt-draft-diff-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+}
+
+@media (forced-colors: active) {
+  .tt-rev-label-badge {
+    border: 1px solid CanvasText;
+  }
 }
 
 .tt-rev-content {

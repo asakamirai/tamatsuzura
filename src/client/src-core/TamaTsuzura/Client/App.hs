@@ -94,6 +94,9 @@ module TamaTsuzura.Client.App
     , initialDiffBeforeSaveState
     , closeDiffBeforeSaveState
     , buildDiffBeforeSaveState
+    , validateRevisionMetaInputs
+    , computeRevisionDraftDiff
+    , buildForkDocumentRequest
     , diffBeforeSaveHasChanges
     , canUseSideBySideDiff
     , effectiveDiffDisplayMode
@@ -178,6 +181,7 @@ module TamaTsuzura.Client.App
     , applyDocumentPermanentlyDeleted
     , applyRevisionListLoaded
     , applyRevisionDetailLoaded
+    , applyRevisionMetaSaved
     , applyRevisionCompareLoaded
     , applyRevisionRestored
     , applyEditorEvent
@@ -290,6 +294,7 @@ import           TamaTsuzura.Client.Logic
     , applyDocumentPermanentlyDeleted
     , applyRevisionListLoaded
     , applyRevisionDetailLoaded
+    , applyRevisionMetaSaved
     , applyRevisionCompareLoaded
     , applyRevisionRestored
     , applyEditorEvent
@@ -403,6 +408,9 @@ import           TamaTsuzura.Client.State.Helpers
     , buildRecoveryRequestFromStoredDraft
     , diffBeforeSaveHasChanges
     , buildDiffBeforeSaveState
+    , validateRevisionMetaInputs
+    , computeRevisionDraftDiff
+    , buildForkDocumentRequest
     , resetWorkspaceForOfflineCached
     , parseDisplayNameInput
     , validateLoginForm
@@ -1254,10 +1262,50 @@ updateClientCore env action = case action of
         UpdateRevisions.handleCloseDiffBeforeSaveModal
     SetDiffBeforeSaveContext a1 ->
         UpdateRevisions.handleSetDiffBeforeSaveContext a1
+    SetDiffBeforeSaveNote a1 ->
+        UpdateRevisions.handleSetDiffBeforeSaveNote a1
+    SetDiffBeforeSaveLabel a1 ->
+        UpdateRevisions.handleSetDiffBeforeSaveLabel a1
     ExpandDiffBeforeSave a1 ->
         UpdateRevisions.handleExpandDiffBeforeSave a1
     SaveFromDiffBeforeSave ->
         UpdateRevisions.handleSaveFromDiffBeforeSave env
+    ToggleRevisionNamedOnly ->
+        UpdateRevisions.handleToggleRevisionNamedOnly env
+    SetRevisionSearchInput a1 ->
+        UpdateRevisions.handleSetRevisionSearchInput a1
+    SubmitRevisionSearch ->
+        UpdateRevisions.handleSubmitRevisionSearch env
+    ClearRevisionSearch ->
+        UpdateRevisions.handleClearRevisionSearch env
+    SetRevisionDetailContextLines a1 ->
+        UpdateRevisions.handleSetRevisionDetailContextLines env a1
+    SetRevisionDraftDiffContext a1 ->
+        UpdateRevisions.handleSetRevisionDraftDiffContext a1
+    RefreshRevisionDraftDiff ->
+        UpdateRevisions.handleRefreshRevisionDraftDiff
+    StartEditRevisionMeta a1 ->
+        UpdateRevisions.handleStartEditRevisionMeta a1
+    CancelEditRevisionMeta ->
+        UpdateRevisions.handleCancelEditRevisionMeta
+    SetEditRevisionNoteInput a1 ->
+        UpdateRevisions.handleSetEditRevisionNoteInput a1
+    SetEditRevisionLabelInput a1 ->
+        UpdateRevisions.handleSetEditRevisionLabelInput a1
+    SaveRevisionMeta ->
+        UpdateRevisions.handleSaveRevisionMeta env
+    RevisionMetaSaved a1 a2 a3 a4 ->
+        UpdateRevisions.handleRevisionMetaSaved env a1 a2 a3 a4
+    ForkFromRevision a1 ->
+        UpdateRevisions.handleForkFromRevision env a1
+    RevisionForked a1 a2 ->
+        UpdateRevisions.handleRevisionForked env a1 a2
+    CopyRevisionBody ->
+        UpdateRevisions.handleCopyRevisionBody env
+    RevisionBodyCopied a1 a2 ->
+        UpdateRevisions.handleRevisionBodyCopied env a1 a2
+    ExportRevisionBody ->
+        UpdateRevisions.handleExportRevisionBody env
     CompareRevisions ->
         UpdateRevisions.handleCompareRevisions env
     RevisionsCompared a1 a2 a3 a4 ->

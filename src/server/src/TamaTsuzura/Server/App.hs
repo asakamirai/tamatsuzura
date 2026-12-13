@@ -118,6 +118,8 @@ import           TamaTsuzura.Common.Revision
     , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
+    , RevisionSummary
+    , UpdateRevisionMetadataRequest
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
@@ -150,6 +152,7 @@ import           TamaTsuzura.Server.Api
     , apiErrorToServerError
     , jsonContentType
     , parseCompareRevisionsQuery
+    , parseDiffContextParam
     , parseDocumentIdParam
     , parseDocumentListQuery
     , parseFoldersStatusQuery
@@ -783,6 +786,7 @@ documentRevisionsHandlers storageRunner rawId =
 documentRevisionByNumberHandlers :: StorageRunner -> Text -> Text -> Server DocumentRevisionByNumberApi
 documentRevisionByNumberHandlers storageRunner rawId rawRev =
     handleGetDocumentRevision storageRunner rawId rawRev
+        :<|> handleUpdateRevisionMetadata storageRunner rawId rawRev
         :<|> handleRestoreDocumentRevision storageRunner rawId rawRev
 
 handleHealth :: AuthConfig -> StorageRunner -> Handler HealthStatus
@@ -1320,19 +1324,28 @@ handleListDocumentRevisions ::
     -> SessionAuthContext
     -> Maybe Text
     -> Maybe Text
+    -> Maybe Text
+    -> Maybe Text
     -> Handler RevisionListResponse
-handleListDocumentRevisions storageRunner rawId sessionCtx mLimit mOffset = do
+handleListDocumentRevisions storageRunner rawId sessionCtx mNamedOnly mSearch mLimit mOffset = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
         rawQuery :: RawRevisionListQuery
         rawQuery = RawRevisionListQuery
-            { rawLimit  = mLimit
-            , rawOffset = mOffset
+            { rawNamedOnly = mNamedOnly
+            , rawSearch    = mSearch
+            , rawLimit     = mLimit
+            , rawOffset    = mOffset
             }
     docId <- parseIdOrThrow rawId
     query <- either (Servant.throwError . apiErrorToServerError) pure (parseRevisionListQuery rawQuery)
-    runStorage storageRunner (\ handle -> Storage.listDocumentRevisions handle ownerId docId query.limit query.offset)
+    let flt :: Storage.RevisionListFilter
+        flt = Storage.RevisionListFilter
+            { namedOnly = query.namedOnly
+            , search    = query.search
+            }
+    runStorage storageRunner (\ handle -> Storage.listDocumentRevisionsFiltered handle ownerId docId flt query.limit query.offset)
 
 handleCompareDocumentRevisions ::
        StorageRunner
@@ -1355,13 +1368,29 @@ handleGetDocumentRevision ::
     -> Text
     -> Text
     -> SessionAuthContext
+    -> Maybe Text
     -> Handler RevisionDetail
-handleGetDocumentRevision storageRunner rawId rawRev sessionCtx = do
+handleGetDocumentRevision storageRunner rawId rawRev sessionCtx mContext = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
     docId <- parseIdOrThrow rawId
     targetRev <- parseRevisionOrThrow rawRev
-    runStorage storageRunner (\ handle -> Storage.getDocumentRevision handle ownerId docId targetRev)
+    ctxLines <- either (Servant.throwError . apiErrorToServerError) pure (parseDiffContextParam mContext)
+    runStorage storageRunner (\ handle -> Storage.getDocumentRevisionWithContext handle ownerId docId targetRev ctxLines)
+
+handleUpdateRevisionMetadata ::
+       StorageRunner
+    -> Text
+    -> Text
+    -> CsrfVerifiedSession
+    -> UpdateRevisionMetadataRequest
+    -> Handler RevisionSummary
+handleUpdateRevisionMetadata storageRunner rawId rawRev csrfSession req = do
+    let ownerId :: UserId
+        ownerId = csrfSession.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    targetRev <- parseRevisionOrThrow rawRev
+    runStorage storageRunner (\ handle -> Storage.updateRevisionMetadata handle ownerId docId targetRev req)
 
 handleRestoreDocumentRevision ::
        StorageRunner

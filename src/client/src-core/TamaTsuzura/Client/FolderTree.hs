@@ -295,12 +295,14 @@ buildDuplicateDocumentRequest ::
 buildDuplicateDocumentRequest untitledCopyLabel copySuffix sourceDoc = do
     validBody <- validateDocumentBody sourceDoc.body
     Right CreateDocumentRequest
-        { title    = buildDuplicateTitle untitledCopyLabel copySuffix sourceDoc.title
-        , body     = validBody
-        , format   = sourceDoc.format
-        , folder   = sourceDoc.folder
-        , tags     = sourceDoc.tags
-        , isPinned = False
+        { title         = buildDuplicateTitle untitledCopyLabel copySuffix sourceDoc.title
+        , body          = validBody
+        , format        = sourceDoc.format
+        , folder        = sourceDoc.folder
+        , tags          = sourceDoc.tags
+        , isPinned      = False
+        , revisionNote  = Nothing
+        , snapshotLabel = Nothing
         }
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。

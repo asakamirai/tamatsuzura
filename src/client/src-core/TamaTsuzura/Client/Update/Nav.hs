@@ -141,6 +141,7 @@ import           TamaTsuzura.Client.Update.Core
     , loadUserTemplatesFromServer
     , executeCreateFromTemplate
     , executeDuplicateDocument
+    , executeForkFromRevision
     , resetEditorForDocumentLeave
     , reloadTagsAndFolders
     , reloadDocumentsForCurrentFilter
@@ -567,6 +568,8 @@ executeNavigation env nav = case nav of
             reloadTagsAndFolders env
     NavDuplicateDocument docId ->
         executeDuplicateDocument env docId
+    NavForkFromRevision docId detail ->
+        executeForkFromRevision env docId detail
     NavReturnToList -> do
         flushSelectedCursorPosition env
         modify $ \ s ->
@@ -690,12 +693,14 @@ executeNavigation env nav = case nav of
                         initialReq :: CreateDocumentRequest
                         initialReq = case mTargetFolder of
                             Just fp -> CreateDocumentRequest
-                                { title    = baseReq.title
-                                , body     = baseReq.body
-                                , format   = baseReq.format
-                                , folder   = Just fp
-                                , tags     = baseReq.tags
-                                , isPinned = baseReq.isPinned
+                                { title         = baseReq.title
+                                , body          = baseReq.body
+                                , format        = baseReq.format
+                                , folder        = Just fp
+                                , tags          = baseReq.tags
+                                , isPinned      = baseReq.isPinned
+                                , revisionNote  = baseReq.revisionNote
+                                , snapshotLabel = baseReq.snapshotLabel
                                 }
                             Nothing -> baseReq
                     modify $ \ s -> s

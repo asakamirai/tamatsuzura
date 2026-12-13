@@ -58,6 +58,9 @@ import           TamaTsuzura.Client.Api
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
+    , buildListRevisionsRequestWithFilter
+    , buildGetRevisionRequestWithContext
+    , buildUpdateRevisionMetadataRequest
     , buildListTagsRequest
     , buildListTagsRequestWithStatus
     , buildListUserCursorPositionsRequest
@@ -198,6 +201,9 @@ import           TamaTsuzura.Client.App
     , buildTagSuggestionItems
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
+    , buildForkDocumentRequest
+    , computeRevisionDraftDiff
+    , validateRevisionMetaInputs
     , canUseSideBySideDiff
     , computeBrowserTitle
     , currentAuthSession
@@ -843,8 +849,11 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
+    , UpdateRevisionMetadataRequest(..)
     , mkContentHash
     , mkRevisionId
+    , mkRevisionNote
+    , mkSnapshotLabel
     , toRevisionSummary
     )
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
@@ -1080,6 +1089,8 @@ spec = do
                 , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
                 }
             updateReq.method `shouldBe` MethodPut
             updateReq.url `shouldBe` "/app/api/documents/doc-123"
@@ -1100,6 +1111,8 @@ spec = do
                     , folder   = Nothing
                     , tags     = emptyTagSet
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 client :: ApiClient
@@ -1129,6 +1142,8 @@ spec = do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             updRes <- updateDocument client csrf docId updReq
             case updRes of
@@ -1252,6 +1267,8 @@ spec = do
                     , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             eUpdated <- updateDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id updReq
             eUpdated `shouldBe` Right sampleDoc
@@ -4313,6 +4330,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" (toText doc.body)
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
                 listRes :: RevisionListResponse
                 listRes = RevisionListResponse
@@ -4360,6 +4381,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" "初版本文"
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 detail2 :: RevisionDetail
@@ -4374,6 +4399,10 @@ spec = do
                     , diff             = generateUnifiedDiff "初版本文" "第2版本文"
                     , contentHash      = hash2
                     , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 listRes :: RevisionListResponse
@@ -4500,6 +4529,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" "line1\nline2-v1\n"
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 detail2 :: RevisionDetail
@@ -4514,6 +4547,10 @@ spec = do
                     , diff             = generateUnifiedDiff "line1\nline2-v1\n" "line1\nline2-v2\n"
                     , contentHash      = hash2
                     , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 detail3 :: RevisionDetail
@@ -4528,6 +4565,10 @@ spec = do
                     , diff             = generateUnifiedDiff "line1\nline2-v2\n" "line1\nline2-v1\n"
                     , contentHash      = hash3
                     , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
             restoredFlagRef <- newIORef False
@@ -4686,6 +4727,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" "v1-no-nl"
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 detail2 :: RevisionDetail
@@ -4700,6 +4745,10 @@ spec = do
                     , diff             = generateUnifiedDiff "lineA\nv1" "lineA\nv2"
                     , contentHash      = hash2
                     , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 page1 :: RevisionListResponse
@@ -4823,6 +4872,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" (toText doc.body)
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 st :: ClientState
@@ -5060,6 +5113,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 pending2 :: PendingSyncSave
@@ -5077,6 +5132,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 conflict :: SyncConflict
@@ -5301,8 +5358,8 @@ spec = do
 
                 pendingAll :: [PendingSyncSave]
                 pendingAll =
-                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime
-                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime
+                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime Nothing Nothing
+                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime Nothing Nothing
                     ]
 
                 loaded :: ClientState
@@ -5347,6 +5404,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 pFollowUp :: PendingSyncSave
@@ -5364,6 +5423,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 queued :: Map.Map DocumentId PendingSyncSave
@@ -5631,6 +5692,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 localDraft :: StoredDraft
@@ -5751,9 +5814,9 @@ spec = do
             let rev1 = initialRevisionNumber
                 rev2 = nextRevisionNumber rev1
                 dbPending :: PendingSyncSave
-                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime
+                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime Nothing Nothing
                 memPending :: PendingSyncSave
-                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet Nothing rev2 Nothing Nothing False sampleLaterUtcTime
+                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet Nothing rev2 Nothing Nothing False sampleLaterUtcTime Nothing Nothing
                 mergedPending :: Map.Map DocumentId PendingSyncSave
                 mergedPending = mergeLoadedPendingSaves (Map.singleton localId memPending) (Map.singleton localId dbPending)
             fmap (.body) (Map.lookup localId mergedPending) `shouldBe` Just (DocumentBody "new")
@@ -5762,9 +5825,9 @@ spec = do
 
             -- 5. Head-of-line blocking: 500 on doc1 skips to doc2; 413 on doc1 stashes to syncConflicts and continues to doc2
             let p1 :: PendingSyncSave
-                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
+                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime Nothing Nothing
                 p2 :: PendingSyncSave
-                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime
+                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime Nothing Nothing
                 doc2Rev2 :: Document
                 doc2Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit2") doc2)
             failModeRef <- newIORef (500 :: Int)
@@ -5848,7 +5911,7 @@ spec = do
 
             -- 8. SyncItemCompleted preserves newer pendingSaves (mSupersededPending) for both same-ID and local-to-server ID reconciliation
             let p1Newer :: PendingSyncSave
-                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime
+                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime Nothing Nothing
                 doc1Rev2 :: Document
                 doc1Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit1") doc1)
                 syncingSuperseded :: ClientState
@@ -5874,9 +5937,9 @@ spec = do
             readIORef delPendingSupersededRef `shouldReturn` []
 
             let pLocalSent :: PendingSyncSave
-                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime
+                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime Nothing Nothing
                 pLocalNewer :: PendingSyncSave
-                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleLaterUtcTime
+                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleLaterUtcTime Nothing Nothing
                 syncingLocalSup :: ClientState
                 syncingLocalSup = authBase
                     { syncingDocId = Just localId
@@ -5980,7 +6043,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet Nothing doc.revision Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet Nothing doc.revision Nothing Nothing False sampleUtcTime Nothing Nothing
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -6035,10 +6098,10 @@ spec = do
                 rev2 = nextRevisionNumber rev1
 
                 sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
 
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hashVal sampleLaterUtcTime
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hashVal sampleLaterUtcTime Nothing Nothing 0 0
 
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse
@@ -6115,6 +6178,10 @@ spec = do
                     , diff             = generateUnifiedDiff "" "header\noriginal\nfooter\n"
                     , contentHash      = hashVal
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 serverDoc :: Document
@@ -6151,7 +6218,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = docBase.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime Nothing Nothing
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -6234,10 +6301,10 @@ spec = do
                 rev2 = nextRevisionNumber rev1
 
                 sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
 
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatPlainText hashVal sampleLaterUtcTime
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatPlainText hashVal sampleLaterUtcTime Nothing Nothing 0 0
 
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse
@@ -6250,7 +6317,7 @@ spec = do
                     }
 
                 detail2 :: RevisionDetail
-                detail2 = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "new\n") FormatPlainText (generateUnifiedDiff "old\n" "new\n") hashVal sampleLaterUtcTime
+                detail2 = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "new\n") FormatPlainText (generateUnifiedDiff "old\n" "new\n") hashVal sampleLaterUtcTime Nothing Nothing 1 1
 
             authBase <- mkAuthenticatedState
             let histOpen :: ClientState
@@ -6303,7 +6370,7 @@ spec = do
 
             -- 3. 3-way merge edge cases: SelectAllMergeChoices, 409 re-conflict, CloseConflictMerge guard, auto-clean merge, and other-doc preservation
             let baseDet :: RevisionDetail
-                baseDet = RevisionDetail revId1 doc.id rev1 Nothing doc.title (DocumentBody "a\nb\nc\n") FormatMarkdown (generateUnifiedDiff "" "a\nb\nc\n") hashVal sampleUtcTime
+                baseDet = RevisionDetail revId1 doc.id rev1 Nothing doc.title (DocumentBody "a\nb\nc\n") FormatMarkdown (generateUnifiedDiff "" "a\nb\nc\n") hashVal sampleUtcTime Nothing Nothing 3 0
 
                 serverCleanDoc :: Document
                 serverCleanDoc = Document doc.id doc.title (DocumentBody "a\nb\nC-SERVER\n") FormatMarkdown Nothing emptyTagSet False rev2 sampleUtcTime sampleLaterUtcTime Nothing
@@ -6312,7 +6379,7 @@ spec = do
                 conflictClean = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime Nothing Nothing
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -6419,6 +6486,10 @@ spec = do
                     (generateUnifiedDiff "" "top\nbase-line\nbottom\n")
                     hash1
                     sampleUtcTime
+                    Nothing
+                    Nothing
+                    3
+                    0
 
                 localPending :: PendingSyncSave
                 localPending = PendingSyncSave
@@ -6435,6 +6506,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 conflict409 :: SyncConflict
@@ -7214,6 +7287,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
             getCalledRef <- newIORef False
             (envOnline, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
@@ -7267,6 +7342,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 localDraft :: StoredDraft
                 localDraft = StoredDraft
@@ -7517,6 +7594,10 @@ spec = do
                     , diff             = UnifiedDiff ""
                     , contentHash      = hash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
                 localUnchangedMeta :: PendingSyncSave
                 localUnchangedMeta = PendingSyncSave
@@ -7533,6 +7614,8 @@ spec = do
                     , baseMetadata  = Just (BaseMetadataSnapshot (Just folderBase) tagsBase Nothing)
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 serverChangedMeta :: Document
                 serverChangedMeta = Document
@@ -7618,6 +7701,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 withLocalPending :: ClientState
                 withLocalPending = authBase { pendingSaves = Map.singleton localId localPending }
@@ -8091,6 +8176,8 @@ spec = do
                     , baseMetadata  = Just (BaseMetadataSnapshot docA.folder docA.tags (Just docA.isPinned))
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 sCleanWithPending :: ClientState
                 sCleanWithPending = authBase
@@ -8353,7 +8440,7 @@ spec = do
             let localDoc :: Document
                 localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
                 localPs :: PendingSyncSave
-                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime
+                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime Nothing Nothing
                 sWithLocalPending :: ClientState
                 sWithLocalPending = authBase
                     { listRequestSeq     = 1
@@ -8505,6 +8592,10 @@ spec = do
                     , diff             = UnifiedDiff ""
                     , contentHash      = revHash1
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
                 serverDoc1 :: Document
                 serverDoc1 = Document
@@ -8549,6 +8640,8 @@ spec = do
                     , baseMetadata  = Just (BaseMetadataSnapshot Nothing (expectPureTagSet tagBase) Nothing)
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 sc :: SyncConflict
                 sc = SyncConflict docBase.id uid localPs sampleLaterUtcTime "conflict" ConflictRevisionMismatch
@@ -8787,6 +8880,8 @@ spec = do
                     , baseUpdatedAt = Just docSrv.updatedAt
                     , baseMetadata  = Nothing
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 ms :: MergeSession
                 ms = MergeSession
@@ -8903,6 +8998,8 @@ spec = do
                     , baseUpdatedAt = Just srvDoc.updatedAt
                     , baseMetadata  = Nothing
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 pendingLocal :: PendingSyncSave
                 pendingLocal = PendingSyncSave
@@ -8919,6 +9016,8 @@ spec = do
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 pendingMap :: Map.Map DocumentId PendingSyncSave
                 pendingMap = Map.fromList [(srvDoc.id, pendingOverlay), (localId, pendingLocal)]
@@ -9241,6 +9340,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 conflict :: SyncConflict
                 conflict = SyncConflict
@@ -10350,6 +10451,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
                 sLocalOpen :: ClientState
@@ -10551,6 +10654,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 sWithPending :: ClientState
                 sWithPending = (mkAuthenticatedStateFor session)
@@ -15302,6 +15407,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 stSyncing :: ClientState
                 stSyncing = stLocal
@@ -17447,9 +17554,9 @@ spec = do
                 other -> expectationFailure ("Expected 1 decoded PendingSyncSave, got: " <> show (length other))
 
             let pinPending :: PendingSyncSave
-                pinPending = PendingSyncSave doc1.id uid doc1.title doc1.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime
+                pinPending = PendingSyncSave doc1.id uid doc1.title doc1.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime Nothing Nothing
                 editWithoutPin :: PendingSyncSave
-                editWithoutPin = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edited") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleLaterUtcTime
+                editWithoutPin = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edited") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleLaterUtcTime Nothing Nothing
                 mergedMap :: Map.Map DocumentId PendingSyncSave
                 mergedMap = enqueuePendingSave editWithoutPin (enqueuePendingSave pinPending Map.empty)
             (Map.lookup doc1.id mergedMap >>= (.isPinned)) `shouldBe` Just True
@@ -17622,13 +17729,13 @@ spec = do
             revId1 <- expectRight (mkRevisionId "rev-m51-merge")
             hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
             let baseDet :: RevisionDetail
-                baseDet = RevisionDetail revId1 docA.id initialRevisionNumber Nothing docA.title docA.body FormatMarkdown (UnifiedDiff "") hash1 sampleUtcTime
+                baseDet = RevisionDetail revId1 docA.id initialRevisionNumber Nothing docA.title docA.body FormatMarkdown (UnifiedDiff "") hash1 sampleUtcTime Nothing Nothing 0 0
                 localPinPs :: PendingSyncSave
-                localPinPs = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime
+                localPinPs = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime Nothing Nothing
                 localPinNoBaseMeta :: PendingSyncSave
-                localPinNoBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing Nothing False sampleUtcTime
+                localPinNoBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing Nothing False sampleUtcTime Nothing Nothing
                 localPinLegacyBaseMeta :: PendingSyncSave
-                localPinLegacyBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet Nothing)) False sampleUtcTime
+                localPinLegacyBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet Nothing)) False sampleUtcTime Nothing Nothing
                 srvUnpinned :: Document
                 srvUnpinned = Document docA.id docA.title docA.body FormatMarkdown Nothing emptyTagSet False (nextRevisionNumber initialRevisionNumber) docA.createdAt sampleLaterUtcTime Nothing
                 pinAutoChoices :: Map.Map MetadataField MetadataChoice
@@ -17802,7 +17909,7 @@ spec = do
 
             -- (M4) Offline duplication overlays newer pendingSaves edits onto cached document
             let editedPendingB :: PendingSyncSave
-                editedPendingB = PendingSyncSave docBUpdated.id uid docBUpdated.title (DocumentBody "未同期の最新本文") docBUpdated.format (Just fpWork) emptyTagSet Nothing docBUpdated.revision (Just docBUpdated.updatedAt) Nothing False sampleLaterUtcTime
+                editedPendingB = PendingSyncSave docBUpdated.id uid docBUpdated.title (DocumentBody "未同期の最新本文") docBUpdated.format (Just fpWork) emptyTagSet Nothing docBUpdated.revision (Just docBUpdated.updatedAt) Nothing False sampleLaterUtcTime Nothing Nothing
                 stOffOverlay :: ClientState
                 stOffOverlay = stCleanOffline
                     { cachedDocuments = Map.singleton docBUpdated.id (CachedDocument uid docBUpdated sampleLaterUtcTime)
@@ -17870,6 +17977,8 @@ spec = do
                     , folder   = Just fpNovel
                     , tags     = tagsA
                     , isPinned = True
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
                 , CreateDocumentRequest
                     { title    = docB.title
@@ -17878,6 +17987,8 @@ spec = do
                     , folder   = Nothing
                     , tags     = emptyTagSet
                     , isPinned = False
+                    , revisionNote = Nothing
+                    , snapshotLabel = Nothing
                     }
                 ]
 
@@ -18199,6 +18310,8 @@ spec = do
                     , baseMetadata  = Just (BaseMetadataSnapshot (Just fpWork) emptyTagSet (Just False))
                     , isLocalCreate = True
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
 
             -- 1. Online ZIP export (AllActive + CurrentFilter + Cancel)
@@ -18876,15 +18989,15 @@ spec = do
             hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
             hash2 <- expectRight (mkContentHash (Txt.replicate 64 "b"))
             let sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hash1 sampleUtcTime
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hash2 sampleLaterUtcTime
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
                 sampleDiff :: UnifiedDiff
                 sampleDiff = generateUnifiedDiff "段落A\n吾輩は猫である。\n段落B\n" "段落A\n吾輩は犬である。\n段落B\n"
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse doc.id sum1 sum2 False False sampleDiff
                 revDet :: RevisionDetail
-                revDet = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "段落A\n吾輩は犬である。\n段落B\n") FormatMarkdown sampleDiff hash2 sampleLaterUtcTime
+                revDet = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "段落A\n吾輩は犬である。\n段落B\n") FormatMarkdown sampleDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
 
             cmpUrlsRef <- newIORef ([] :: [Text])
             (env, _, _) <- mkMockClientEnv $ \ req -> do
@@ -18955,6 +19068,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 mergeSess :: MergeSession
                 mergeSess = MergeSession
@@ -19111,15 +19226,15 @@ spec = do
 
             -- 6. RevTabCompare HTML, same-value context no-op, offline context guard, and stale compareRequestSeq guard
             let sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc1.id rev1 Nothing doc1.title FormatMarkdown hash1 sampleUtcTime
+                sum1 = RevisionSummary revId1 doc1.id rev1 Nothing doc1.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc1.id rev2 (Just revId1) doc1.title FormatMarkdown hash2 sampleLaterUtcTime
+                sum2 = RevisionSummary revId2 doc1.id rev2 (Just revId1) doc1.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
                 cmpDiff :: UnifiedDiff
                 cmpDiff = generateUnifiedDiff "古い文章\n" "新しい文章\n"
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse doc1.id sum1 sum2 False False cmpDiff
                 revDet2 :: RevisionDetail
-                revDet2 = RevisionDetail revId2 doc1.id rev2 (Just revId1) doc1.title (DocumentBody "新しい文章\n") FormatMarkdown cmpDiff hash2 sampleLaterUtcTime
+                revDet2 = RevisionDetail revId2 doc1.id rev2 (Just revId1) doc1.title (DocumentBody "新しい文章\n") FormatMarkdown cmpDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
                 stCmp :: ClientState
                 stCmp = baseAuth
                     { selectedDocument = Just doc1
@@ -19181,6 +19296,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 fallbackSess :: MergeSession
                 fallbackSess = MergeSession
@@ -22083,6 +22200,8 @@ spec = do
                     , baseMetadata  = Nothing
                     , isLocalCreate = isLocal
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 pendingLocal :: PendingSyncSave
                 pendingLocal = mkPending localId True localDoc.title localDoc.body
@@ -22671,6 +22790,8 @@ spec = do
                     , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just False))
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
                     }
                 stQueued429 :: ClientState
                 stQueued429 = authBase
@@ -22851,6 +22972,10 @@ spec = do
                     , diff             = emptyUnifiedDiff
                     , contentHash      = revHash
                     , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
                     }
 
                 -- Revision panel open -> revision detail tablist
@@ -26163,6 +26288,406 @@ spec = do
             -- 6. buildGetDocumentBacklinksRequest builds expected URL path
             (buildGetDocumentBacklinksRequest defaultApiBaseUrl docTarget.id).url
                 `shouldBe` ("/api/documents/" <> toText docTarget.id <> "/backlinks")
+
+    describe "M68 Phase 1: Revision notes, snapshot labels, history filter/search, draft diff, custom context, fork, copy/export" $ do
+        it "builds filtered revision list, single-revision context, and metadata update HTTP requests" $ do
+            docId <- expectRight (mkDocumentId "doc-m68-api")
+            rev2  <- expectRight (mkRevisionNumber 2)
+            csrf  <- mkSampleCsrfToken
+            noteV <- expectRight (mkRevisionNote "初稿メモ")
+            lblV  <- expectRight (mkSnapshotLabel "v1.0")
+
+            let reqList :: HttpRequest
+                reqList = buildListRevisionsRequestWithFilter defaultApiBaseUrl docId True (Just "初稿") Nothing Nothing
+            reqList.url `shouldSatisfy` Txt.isInfixOf "named_only=true"
+            reqList.url `shouldSatisfy` Txt.isInfixOf "q="
+
+            let reqDefaultCtx :: HttpRequest
+                reqDefaultCtx = buildGetRevisionRequestWithContext defaultApiBaseUrl docId rev2 Nothing
+                reqCustomCtx :: HttpRequest
+                reqCustomCtx = buildGetRevisionRequestWithContext defaultApiBaseUrl docId rev2 (Just 10)
+            reqDefaultCtx.url `shouldBe` "/api/documents/doc-m68-api/revisions/2"
+            reqCustomCtx.url `shouldBe` "/api/documents/doc-m68-api/revisions/2?context=10"
+
+            let reqMeta :: HttpRequest
+                reqMeta = buildUpdateRevisionMetadataRequest defaultApiBaseUrl csrf docId rev2 UpdateRevisionMetadataRequest
+                    { note          = Just noteV
+                    , snapshotLabel = Just lblV
+                    }
+            reqMeta.method `shouldBe` MethodPut
+            reqMeta.url `shouldBe` "/api/documents/doc-m68-api/revisions/2/metadata"
+            lookup csrfHeaderName reqMeta.headers `shouldBe` Just (toText csrf)
+
+        it "preserves revisionNote and snapshotLabel across Diff-before-Save online/offline save and PendingSyncSave coalescing" $ do
+            doc0 <- mkSampleDocument "doc-m68-save" "本文タイトル"
+            authBase <- mkAuthenticatedState
+            let stDirty :: ClientState
+                stDirty = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftBody (DocumentBody "# 見出し\n本文\n加筆行") (draftFromDocument doc0)
+                    , draftBodyDirty   = True
+                    }
+            (envOnline, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-save" req.url
+                    then do
+                        let savedDoc :: Document
+                            savedDoc = withDocRevision (nextRevisionNumber doc0.revision) (withDocBody (DocumentBody "# 見出し\n本文\n加筆行") doc0)
+                        pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            -- Open Diff-before-Save -> reject control char in note -> fix note & label -> context switch preserves both -> save forwards them
+            (stModal, _) <- runActionQueue envOnline
+                [ OpenDiffBeforeSaveModal
+                , SetDiffBeforeSaveNote "bad\nnote"
+                ]
+                stDirty
+            stModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            stModal.diffBeforeSave.saveDiffContentChanged `shouldBe` True
+            stModal.diffBeforeSave.saveDiffValidation `shouldBe` Just RevisionNoteContainsControlChar
+
+            (stReady, _) <- runActionQueue envOnline
+                [ SetDiffBeforeSaveNote "章末を加筆"
+                , SetDiffBeforeSaveLabel "第二稿"
+                , SetDiffBeforeSaveContext (SaveDiffContextLines 5)
+                ]
+                stModal
+            stReady.diffBeforeSave.saveDiffNoteInput `shouldBe` "章末を加筆"
+            stReady.diffBeforeSave.saveDiffLabelInput `shouldBe` "第二稿"
+            stReady.diffBeforeSave.saveDiffValidation `shouldBe` Nothing
+
+            (stSaved, _) <- runActionQueue envOnline [SaveFromDiffBeforeSave] stReady
+            stSaved.diffBeforeSave.diffModalOpen `shouldBe` False
+            reqs <- readIORef reqRef
+            let putBodies :: [UpdateDocumentRequest]
+                putBodies =
+                    [ uReq
+                    | r <- reqs
+                    , r.method == MethodPut
+                    , Just rawB <- [r.body]
+                    , Just uReq <- [Aeson.decodeStrict' rawB]
+                    ]
+            case putBodies of
+                [uReq] -> do
+                    fmap toText uReq.revisionNote `shouldBe` Just "章末を加筆"
+                    fmap toText uReq.snapshotLabel `shouldBe` Just "第二稿"
+                _ -> expectationFailure ("Expected 1 PUT UpdateDocumentRequest, got: " <> show (length putBodies))
+
+            -- Offline save from Diff-before-Save stores revisionNote & snapshotLabel on PendingSyncSave
+            let stOffline :: ClientState
+                stOffline = stDirty { networkStatus = NetworkOffline }
+            (stOffSaved, _) <- runActionQueue envOnline
+                [ OpenDiffBeforeSaveModal
+                , SetDiffBeforeSaveNote "オフラインメモ"
+                , SetDiffBeforeSaveLabel "移動中版"
+                , SaveFromDiffBeforeSave
+                ]
+                stOffline
+            case Map.lookup doc0.id stOffSaved.pendingSaves of
+                Nothing -> expectationFailure "Expected offline save to enqueue PendingSyncSave"
+                Just ps -> do
+                    fmap toText ps.revisionNote `shouldBe` Just "オフラインメモ"
+                    fmap toText ps.snapshotLabel `shouldBe` Just "移動中版"
+                    let syncReq :: UpdateDocumentRequest
+                        syncReq = buildSyncUpdateRequest ps
+                    fmap toText syncReq.revisionNote `shouldBe` Just "オフラインメモ"
+                    fmap toText syncReq.snapshotLabel `shouldBe` Just "移動中版"
+
+                    -- PendingSyncSave coalescing preserves existing note/label when follow-up save omits them, and overrides when provided
+                    let followNoMeta :: PendingSyncSave
+                        followNoMeta = PendingSyncSave
+                            { docId         = ps.docId
+                            , ownerId       = ps.ownerId
+                            , title         = ps.title
+                            , body          = DocumentBody "# 見出し\n本文\n加筆行2"
+                            , format        = ps.format
+                            , folder        = ps.folder
+                            , tags          = ps.tags
+                            , isPinned      = ps.isPinned
+                            , baseRevision  = ps.baseRevision
+                            , baseUpdatedAt = ps.baseUpdatedAt
+                            , baseMetadata  = ps.baseMetadata
+                            , isLocalCreate = ps.isLocalCreate
+                            , queuedAt      = ps.queuedAt
+                            , revisionNote  = Nothing
+                            , snapshotLabel = Nothing
+                            }
+                        coalescedKeep :: Map.Map DocumentId PendingSyncSave
+                        coalescedKeep = enqueuePendingSave followNoMeta stOffSaved.pendingSaves
+                    fmap (.revisionNote) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.revisionNote
+                    fmap (.snapshotLabel) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.snapshotLabel
+
+                    newNoteV <- expectRight (mkRevisionNote "上書きメモ")
+                    newLblV  <- expectRight (mkSnapshotLabel "改訂版")
+                    let followWithMeta :: PendingSyncSave
+                        followWithMeta = PendingSyncSave
+                            { docId         = ps.docId
+                            , ownerId       = ps.ownerId
+                            , title         = ps.title
+                            , body          = DocumentBody "# 見出し\n本文\n加筆行3"
+                            , format        = ps.format
+                            , folder        = ps.folder
+                            , tags          = ps.tags
+                            , isPinned      = ps.isPinned
+                            , baseRevision  = ps.baseRevision
+                            , baseUpdatedAt = ps.baseUpdatedAt
+                            , baseMetadata  = ps.baseMetadata
+                            , isLocalCreate = ps.isLocalCreate
+                            , queuedAt      = ps.queuedAt
+                            , revisionNote  = Just newNoteV
+                            , snapshotLabel = Just newLblV
+                            }
+                        coalescedOverride :: Map.Map DocumentId PendingSyncSave
+                        coalescedOverride = enqueuePendingSave followWithMeta coalescedKeep
+                    fmap (.revisionNote) (Map.lookup doc0.id coalescedOverride) `shouldBe` Just (Just newNoteV)
+                    fmap (.snapshotLabel) (Map.lookup doc0.id coalescedOverride) `shouldBe` Just (Just newLblV)
+
+            -- Online Diff-before-Save preserves revisionNote & snapshotLabel on network error (queued offline) and 409 Conflict (stashed conflict)
+            (envNetFail, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline network"))
+            (stNetQueued, _) <- runActionQueue envNetFail
+                [ OpenDiffBeforeSaveModal
+                , SetDiffBeforeSaveNote "通信失敗メモ"
+                , SetDiffBeforeSaveLabel "退避版"
+                , SaveFromDiffBeforeSave
+                ]
+                stDirty
+            case Map.lookup doc0.id stNetQueued.pendingSaves of
+                Nothing -> expectationFailure "Expected network failure during online Diff-before-Save to queue PendingSyncSave"
+                Just psNet -> do
+                    fmap toText psNet.revisionNote `shouldBe` Just "通信失敗メモ"
+                    fmap toText psNet.snapshotLabel `shouldBe` Just "退避版"
+
+            (envConflict, _, _) <- mkMockClientEnv (\ req ->
+                if req.method == MethodPut
+                    then pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"stale\"}"))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse))))
+            (stConflicted, _) <- runActionQueue envConflict
+                [ OpenDiffBeforeSaveModal
+                , SetDiffBeforeSaveNote "競合メモ"
+                , SetDiffBeforeSaveLabel "競合版"
+                , SaveFromDiffBeforeSave
+                ]
+                stDirty
+            case Map.lookup doc0.id stConflicted.syncConflicts of
+                Nothing -> expectationFailure "Expected 409 conflict during online Diff-before-Save to stash SyncConflict"
+                Just sc -> do
+                    fmap toText sc.localSave.revisionNote `shouldBe` Just "競合メモ"
+                    fmap toText sc.localSave.snapshotLabel `shouldBe` Just "競合版"
+
+            -- Metadata-only change sets saveDiffContentChanged = False and ignores note/label validation
+            let stMetaOnly :: ClientState
+                stMetaOnly = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftFolder "novel/ch1" (draftFromDocument doc0)
+                    , draftMetaDirty   = True
+                    }
+            (stMetaModal, _) <- runActionQueue envOnline [OpenDiffBeforeSaveModal] stMetaOnly
+            stMetaModal.diffBeforeSave.saveDiffContentChanged `shouldBe` False
+            validateRevisionMetaInputs " メモ " " ラベル " `shouldSatisfy` (not . isLeftEither)
+
+        it "handles revision history filtering, search, custom detail context, draft diff, inline metadata edit, fork, and copy/export" $ do
+            docBase <- mkSampleDocument "doc-m68-hist" "物語本編"
+            rev2    <- expectRight (mkRevisionNumber 2)
+            let doc0 :: Document
+                doc0 = withDocRevision rev2 (withDocBody (DocumentBody "line1\nline2-v2\nline3\n") docBase)
+            revId1  <- expectRight (mkRevisionId "rev-m68-1")
+            revId2  <- expectRight (mkRevisionId "rev-m68-2")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            note1   <- expectRight (mkRevisionNote "初版メモ")
+            lbl1    <- expectRight (mkSnapshotLabel "初稿")
+            let sum1 :: RevisionSummary
+                sum1 = RevisionSummary
+                    { id               = revId1
+                    , documentId       = doc0.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc0.title
+                    , format           = FormatMarkdown
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Just note1
+                    , snapshotLabel    = Just lbl1
+                    , addedLines       = 3
+                    , removedLines     = 0
+                    }
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary
+                    { id               = revId2
+                    , documentId       = doc0.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc0.title
+                    , format           = FormatMarkdown
+                    , contentHash      = hashVal
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 1
+                    , removedLines     = 1
+                    }
+                det1 :: RevisionDetail
+                det1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc0.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc0.title
+                    , body             = DocumentBody "line1\nline2-v1\nline3\n"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "line1\nline2-v1\nline3\n"
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Just note1
+                    , snapshotLabel    = Just lbl1
+                    , addedLines       = 3
+                    , removedLines     = 0
+                    }
+                det2 :: RevisionDetail
+                det2 = RevisionDetail
+                    { id               = revId2
+                    , documentId       = doc0.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc0.title
+                    , body             = doc0.body
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "line1\nline2-v1\nline3\n" "line1\nline2-v2\nline3\n"
+                    , contentHash      = hashVal
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 1
+                    , removedLines     = 1
+                    }
+            forkedDoc <- mkSampleDocument "doc-m68-forked" "物語本編 (r1 から複製)"
+            (envFull, reqRef, _, _, _, exportsRef) <- mkFullMockClientEnv
+                (\ req ->
+                    if req.method == MethodGet && Txt.isInfixOf "/revisions/1" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict det1)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/revisions/2" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict det2)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/revisions" req.url
+                        then do
+                            let revs = if Txt.isInfixOf "named_only=true" req.url then [sum1] else [sum2, sum1]
+                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (length revs)))))
+                    else if req.method == MethodPut && Txt.isSuffixOf "/revisions/1/metadata" req.url
+                        then do
+                            let updatedSum1 :: RevisionSummary
+                                updatedSum1 = RevisionSummary
+                                    { id               = sum1.id
+                                    , documentId       = sum1.documentId
+                                    , revision         = sum1.revision
+                                    , parentRevisionId = sum1.parentRevisionId
+                                    , title            = sum1.title
+                                    , format           = sum1.format
+                                    , contentHash      = sum1.contentHash
+                                    , createdAt        = sum1.createdAt
+                                    , note             = Nothing
+                                    , snapshotLabel    = Nothing
+                                    , addedLines       = sum1.addedLines
+                                    , removedLines     = sum1.removedLines
+                                    }
+                            pure (Right (mkHttpResponse 200 (encodeStrict updatedSum1)))
+                    else if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                        then pure (Right (mkHttpResponse 201 (encodeStrict forkedDoc)))
+                    else if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (withDocRevision (nextRevisionNumber doc0.revision) (withDocBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") doc0)))))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            authBase <- mkAuthenticatedState
+            let stOpen :: ClientState
+                stOpen = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") (draftFromDocument doc0)
+                    , draftBodyDirty   = True
+                    }
+
+            -- 1. Open history -> Toggle named_only -> Search -> Clear
+            (stHist, _) <- runActionQueue envFull [ToggleRevisionHistory] stOpen
+            length stHist.revisionHistory.revisions `shouldBe` 2
+
+            (stNamed, _) <- runActionQueue envFull [ToggleRevisionNamedOnly] stHist
+            stNamed.revisionHistory.namedOnly `shouldBe` True
+            map (.revision) stNamed.revisionHistory.revisions `shouldBe` [initialRevisionNumber]
+
+            (stSearched, _) <- runActionQueue envFull
+                [ SetRevisionSearchInput "初稿"
+                , SubmitRevisionSearch
+                ]
+                stNamed
+            stSearched.revisionHistory.appliedSearchQuery `shouldBe` "初稿"
+
+            -- 2. Custom context on single revision detail omits ?context= at 3 and sends ?context=10 at 10
+            writeIORef reqRef []
+            (stCtx10, _) <- runActionQueue envFull [SetRevisionDetailContextLines 10] stSearched
+            stCtx10.revisionHistory.detailContextLines `shouldBe` 10
+            ctxReqs <- readIORef reqRef
+            any (\ r -> Txt.isInfixOf "/revisions/1?context=10" r.url) ctxReqs `shouldBe` True
+
+            -- 3. Draft diff tab computes diff directly against unsaved editor draft without extra API call
+            let (directParsed, directAdd, directRem) = computeRevisionDraftDiff (SaveDiffContextLines 3) det1.body stCtx10.draft
+            directAdd `shouldBe` 2
+            directRem `shouldBe` 1
+            null directParsed.hunks `shouldBe` False
+
+            (stDraftTab, _) <- runActionQueue envFull [SetRevisionDetailTab RevTabDraftDiff] stCtx10
+            stDraftTab.revisionHistory.activeTab `shouldBe` RevTabDraftDiff
+            stDraftTab.revisionHistory.draftDiffAdded `shouldBe` 2
+            stDraftTab.revisionHistory.draftDiffRemoved `shouldBe` 1
+
+            (stDraftFull, _) <- runActionQueue envFull [SetRevisionDraftDiffContext SaveDiffContextFull, RefreshRevisionDraftDiff] stDraftTab
+            stDraftFull.revisionHistory.draftDiffContext `shouldBe` SaveDiffContextFull
+
+            -- 4. Copy & Export revision body
+            (stCopied, _) <- runActionQueue envFull [CopyRevisionBody, ExportRevisionBody] stDraftFull
+            statusNoticeMessage stCopied `shouldSatisfy` isJust
+            exportedSpecs <- readIORef exportsRef
+            any (\ sp -> Txt.isInfixOf "_r1.md" sp.fileName) exportedSpecs `shouldBe` True
+
+            -- 5. Inline edit revision metadata: clearing label while namedOnly=True drops item from filtered list
+            (stMetaCleared, _) <- runActionQueue envFull
+                [ StartEditRevisionMeta initialRevisionNumber
+                , SetEditRevisionNoteInput ""
+                , SetEditRevisionLabelInput ""
+                , SaveRevisionMeta
+                ]
+                stCopied
+            stMetaCleared.revisionHistory.editingMetaRev `shouldBe` Nothing
+            stMetaCleared.revisionHistory.revisions `shouldBe` []
+            stMetaCleared.revisionHistory.totalRevisions `shouldBe` 0
+            fmap (.snapshotLabel) stMetaCleared.revisionHistory.revisionDetail `shouldBe` Just Nothing
+
+            -- 6. Clear filter restores full list; Fork guards unsaved edits via NavForkFromRevision (both Discard and Save flows)
+            (stCleared, _) <- runActionQueue envFull [ClearRevisionSearch, SelectRevision initialRevisionNumber] stMetaCleared
+            stCleared.revisionHistory.namedOnly `shouldBe` False
+            stCleared.revisionHistory.appliedSearchQuery `shouldBe` ""
+
+            forkReq <- expectRight (buildForkDocumentRequest "無題" " (r" " から複製)" " から複製" doc0 det1)
+            toText forkReq.title `shouldBe` "物語本編 (r1 から複製)"
+            fmap toText forkReq.revisionNote `shouldBe` Just "r1 から複製"
+
+            -- Dirty editor triggers NavForkFromRevision confirmation modal without issuing POST
+            writeIORef reqRef []
+            (stForkGuarded, _) <- runActionQueue envFull [ForkFromRevision initialRevisionNumber] stCleared
+            stForkGuarded.pendingNavigation `shouldBe` Just (NavForkFromRevision doc0.id det1)
+            guardedReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) guardedReqs `shouldBe` False
+
+            -- ConfirmDiscardNavigation proceeds to fork and opens new document
+            (stForkedDiscard, _) <- runActionQueue envFull [ConfirmDiscardNavigation] stForkGuarded
+            fmap (.id) stForkedDiscard.selectedDocument `shouldBe` Just forkedDoc.id
+            stForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
+            statusNoticeMessage stForkedDiscard `shouldBe` Just jaMessages.diffUi.noticeRevisionForked
+
+            -- ConfirmSaveAndNavigate saves dirty doc first (PUT), then forks (POST)
+            writeIORef reqRef []
+            (stForkedSave, _) <- runActionQueue envFull [ConfirmSaveAndNavigate] stForkGuarded
+            fmap (.id) stForkedSave.selectedDocument `shouldBe` Just forkedDoc.id
+            saveForkReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) saveForkReqs `shouldBe` True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
