@@ -37,6 +37,7 @@ module TamaTsuzura.Client.Update.Display
     , handleSetRememberDocViewMode
     , handleSetMarkdownGfmBreaks
     , handleSetVerticalParagraphIndent
+    , handleSetReadingSpeedCpm
     , handleToggleZenMode
     , handleExitZenMode
     , handleFoldAllEditor
@@ -102,6 +103,7 @@ import           TamaTsuzura.Client.EditorBridge
     , InlineFormatKind(..)
     , ListFormatKind(..)
     , TableEditOp(..)
+    , sanitizeReadingSpeedCpm
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
@@ -204,6 +206,7 @@ import           TamaTsuzura.Client.State.Helpers
     , canToggleZenMode
     , toggleZenModeState
     , hasBlockingModalOpen
+    , syncWritingStatsCache
     )
 import           TamaTsuzura.Client.Update.Core
     ( syncDisplaySettingsToDomAndEditor
@@ -229,9 +232,10 @@ handleClientPreferencesLoaded env tzOff ds = do
                 if st.prefsLocalLoaded || st.prefsServerLoaded || st.userPrefsMutationSeq > 0
                     then applySyncedDisplaySettings (extractSyncedDisplaySettings st.displaySettings) ds
                     else ds
-        in  st
+        in  syncWritingStatsCache st
                 { tzOffsetMinutes = tzOff
                 , displaySettings = effectiveDs
+                , exportOptions   = effectiveDs.lastExportOptions
                 }
     stAfter <- get
     let effDs :: DisplaySettings
@@ -518,6 +522,14 @@ handleSetVerticalParagraphIndent :: ClientEnv -> Bool -> Effect () () ClientStat
 handleSetVerticalParagraphIndent env enabled =
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { verticalParagraphIndent = enabled })
 
+-- | 'SetReadingSpeedCpm' アクションを処理する: 執筆統計の読了速度設定 (200〜1200 字/分) を更新し端末ローカルへ保存する (M67 Phase 3)
+handleSetReadingSpeedCpm :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleSetReadingSpeedCpm env rawSpeed = do
+    let clamped :: Int
+        clamped = sanitizeReadingSpeedCpm rawSpeed
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { readingSpeedCpm = clamped })
+    modify syncWritingStatsCache
+
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: Effect () () ClientState ClientAction
 handleToggleZenMode = do
@@ -552,22 +564,24 @@ handleToggleOutlinePanel = do
         let nextOpen :: Bool
             nextOpen = not st.outlinePanelOpen
         in  modify (\ s -> s
-                { outlinePanelOpen      = nextOpen
-                , hasCachedOutline      = nextOpen && s.hasCachedOutline
-                , cachedOutlineSource   = if nextOpen then s.cachedOutlineSource else ""
-                , cachedOutlineHeadings = if nextOpen then s.cachedOutlineHeadings else []
-                , headerMenuOpen        = False
-                , toolbarMenuOpen       = False
+                { outlinePanelOpen        = nextOpen
+                , hasCachedOutline        = nextOpen && s.hasCachedOutline
+                , cachedOutlineSource     = if nextOpen then s.cachedOutlineSource else ""
+                , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
+                , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
+                , headerMenuOpen          = False
+                , toolbarMenuOpen         = False
                 })
 
 -- | 'CloseOutlinePanel' アクションを処理する: ライブアウトラインパネルを閉じる
 handleCloseOutlinePanel :: Effect () () ClientState ClientAction
 handleCloseOutlinePanel =
     modify (\ s -> s
-        { outlinePanelOpen      = False
-        , hasCachedOutline      = False
-        , cachedOutlineSource   = ""
-        , cachedOutlineHeadings = []
+        { outlinePanelOpen        = False
+        , hasCachedOutline        = False
+        , cachedOutlineSource     = ""
+        , cachedOutlineHeadings   = []
+        , cachedOutlineCharCounts = []
         })
 
 -- | 'JumpToOutlineHeading' アクションを処理する: ライブアウトラインの指定見出し（1 始まりソース行番号, プレビューアンカー ID）へジャンプする

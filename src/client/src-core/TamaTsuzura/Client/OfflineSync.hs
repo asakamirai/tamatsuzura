@@ -115,6 +115,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedDocumentsWithFilter
     , filterCachedDocumentsByFilter
     , computeOfflineSearchMatches
+    , computeOfflineBacklinks
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , filterCachedSummariesByFilter
@@ -151,10 +152,10 @@ import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
 import           Data.Either                   (fromRight)
-import           Data.List                     (sortOn)
+import           Data.List                     (find, sortOn)
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
-import           Data.Maybe                    (fromMaybe, isNothing)
+import           Data.Maybe                    (fromMaybe, isNothing, mapMaybe)
 import           Data.Ord                      (Down(..))
 import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
@@ -165,7 +166,16 @@ import           Data.Time.Clock               (NominalDiffTime, UTCTime, addUTC
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
-import           TamaTsuzura.Client.EditorBridge (maxStoredWritingGoals, sanitizeWritingGoal)
+import           TamaTsuzura.Client.EditorBridge
+    ( defaultReadingSpeedCpm
+    , maxStoredWritingGoals
+    , sanitizeReadingSpeedCpm
+    , sanitizeWritingGoal
+    )
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportConversionOptions
+    , defaultExportConversionOptions
+    )
 import           TamaTsuzura.Client.Macro        (MacroStore, defaultMacroStore, encodeMacroStoreValue, parseMacroStoreValue)
 import           TamaTsuzura.Client.QuickPalette (maxRecentDocuments)
 import           TamaTsuzura.Client.Shortcuts
@@ -191,6 +201,14 @@ import           TamaTsuzura.Common.Api
     , matchesTagFilter
     )
 import           TamaTsuzura.Common.Auth       (UserId, UserProfile)
+import           TamaTsuzura.Common.DocLink
+    ( BacklinkItem(..)
+    , BacklinksResponse(..)
+    , ExtractedDocLink(..)
+    , extractDocumentLinksWithSnippets
+    , maxBacklinksPerQuery
+    , normalizeDocLinkTitle
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody
@@ -204,6 +222,7 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , emptyDocumentTitle
     , isFolderPrefixOf
+    , isTrashed
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
@@ -983,6 +1002,10 @@ data DisplaySettings = DisplaySettings
       -- ^ Markdown 段落内の単一改行を @\<br\>@ として描画するか (既定 'False' で CJK 文字間スペース抑止)
     , verticalParagraphIndent :: !Bool
       -- ^ 縦書きプレビュー時に各段落の先頭を 1 字下げ表示するか (端末ローカル設定、既定 'False')
+    , readingSpeedCpm         :: !Int
+      -- ^ 推定読了時間の算出速度 (文字/分、端末ローカル設定、@200..1200@、既定 @500@)
+    , lastExportOptions       :: !ExportConversionOptions
+      -- ^ 形式変換エクスポートモーダルで前回選択したオプション (端末ローカル設定)
     } deriving (Eq)
 
 -- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
@@ -1009,10 +1032,12 @@ defaultDisplaySettings = DisplaySettings
     , rememberDocViewMode     = True
     , markdownGfmBreaks       = False
     , verticalParagraphIndent = False
+    , readingSpeedCpm         = defaultReadingSpeedCpm
+    , lastExportOptions       = defaultExportConversionOptions
     }
 
 -- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
--- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶等の端末固有 8 項目は含めない。
+-- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶・読了速度・エクスポート設定等の端末固有項目は含めない。
 extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
 extractSyncedDisplaySettings ds = SyncedDisplaySettings
     { theme = case ds.theme of
@@ -1045,7 +1070,7 @@ extractSyncedDisplaySettings ds = SyncedDisplaySettings
     }
 
 -- | サーバまたはユーザー別 IndexedDB の端末共通 11 項目 ('SyncedDisplaySettings') を
--- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動 8 項目は一切変更しない。
+-- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動項目は一切変更しない。
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
 applySyncedDisplaySettings sd ds = DisplaySettings
     { theme = case sd.theme of
@@ -1085,9 +1110,11 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , rememberDocViewMode     = ds.rememberDocViewMode
     , markdownGfmBreaks       = ds.markdownGfmBreaks
     , verticalParagraphIndent = ds.verticalParagraphIndent
+    , readingSpeedCpm         = ds.readingSpeedCpm
+    , lastExportOptions       = ds.lastExportOptions
     }
 
--- | ログアウト・アカウント切替・401 失効時に、端末固有 8 項目を保持したまま
+-- | ログアウト・アカウント切替・401 失効時に、端末固有項目を保持したまま
 -- ユーザー固有の同期済み 11 項目だけを未ログイン時ゲスト基準設定へ安全に復元する。
 resetSyncedDisplayToBaseline :: DisplaySettings -> DisplaySettings -> DisplaySettings
 resetSyncedDisplayToBaseline guestBaseline =
@@ -1116,6 +1143,8 @@ instance ToJSON DisplaySettings where
         , "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
         , "markdownGfmBreaks"       Aeson..= ds.markdownGfmBreaks
         , "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
+        , "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
+        , "lastExportOptions"       Aeson..= ds.lastExportOptions
         ]
 
 instance FromJSON DisplaySettings where
@@ -1142,6 +1171,8 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "rememberDocViewMode"     Aeson..!= True
             <*> obj Aeson..:? "markdownGfmBreaks"       Aeson..!= False
             <*> obj Aeson..:? "verticalParagraphIndent" Aeson..!= False
+            <*> (sanitizeReadingSpeedCpm <$> (obj Aeson..:? "readingSpeedCpm" Aeson..!= defaultReadingSpeedCpm))
+            <*> obj Aeson..:? "lastExportOptions"       Aeson..!= defaultExportConversionOptions
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1161,7 +1192,7 @@ data UserExtensionPrefs = UserExtensionPrefs
     , commandParams     :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
     , customShortcuts   :: !CustomShortcutMap
-      -- ^ カスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
+      -- ^ カスタムショートカット設定マップ (標準 38 操作 + 拡張コマンド)
     , keyboardMacros    :: !MacroStore
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
     , writingGoals      :: !(Map DocumentId Int)
@@ -2419,6 +2450,51 @@ filterCachedDocumentsByFilter uid flt cachedDocs =
     in  sortDocumentSummaries flt.offlineSortOrder matched
 
 -- | メモリ上キャッシュ済み文書 ('CachedDocument') から、検索条件に一致した文書の本文スニペット・一致件数・先頭ヒット行を算出する。
+-- | オフラインキャッシュ済み文書一覧から指定対象文書へのバックリンク一覧を純粋に算出する (M67 Phase 3)。
+-- ゴミ箱内の参照元文書および自己参照は除外し、サーバ SQL と同一順（更新日時降順・ID 昇順）で
+-- 最大 'maxBacklinksPerQuery' 件を返す。
+computeOfflineBacklinks ::
+       DocumentId
+    -> DocumentTitle
+    -> [Document]
+    -> BacklinksResponse
+computeOfflineBacklinks targetDocId targetTitle docs =
+    let normTargetTitle :: Text
+        normTargetTitle = normalizeDocLinkTitle (toText targetTitle)
+
+        matched :: [BacklinkItem]
+        matched = mapMaybe (matchDoc normTargetTitle) docs
+
+        ordered :: [BacklinkItem]
+        ordered = take maxBacklinksPerQuery (sortOn (\ it -> (Down it.updatedAt, it.id)) matched)
+    in  BacklinksResponse
+            { backlinks = ordered
+            , total     = length ordered
+            }
+  where
+    matchDoc :: Text -> Document -> Maybe BacklinkItem
+    matchDoc normTitle doc
+        | isTrashed doc || doc.id == targetDocId = Nothing
+        | otherwise =
+            let links :: [(ExtractedDocLink, Text)]
+                links = extractDocumentLinksWithSnippets doc.format (toText doc.body)
+            in  case find (matchesTarget normTitle . fst) links of
+                    Nothing -> Nothing
+                    Just (_, snip) -> Just BacklinkItem
+                        { id        = doc.id
+                        , title     = doc.title
+                        , folder    = doc.folder
+                        , format    = doc.format
+                        , updatedAt = doc.updatedAt
+                        , snippet   = snip
+                        }
+
+    matchesTarget :: Text -> ExtractedDocLink -> Bool
+    matchesTarget _ (LinkByDocId linkedId) =
+        linkedId == targetDocId
+    matchesTarget normTitle (LinkByTitle rawTitle) =
+        not (Txt.null normTitle) && normalizeDocLinkTitle rawTitle == normTitle
+
 computeOfflineSearchMatches ::
        UserId
     -> OfflineDocumentFilter
@@ -2803,7 +2879,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500 })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -2811,7 +2887,7 @@ foreign import javascript unsafe
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500 })"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

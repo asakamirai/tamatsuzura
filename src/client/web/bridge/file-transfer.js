@@ -367,6 +367,114 @@ class TamaTsuzuraFileTransferBridge {
     return JSON.stringify({ ok: false, error: detail });
   }
 
+  async copyRichHtml(htmlContent, plainFallback) {
+    const html = typeof htmlContent === "string" ? htmlContent : String(htmlContent ?? "");
+    const plain = typeof plainFallback === "string" ? plainFallback : String(plainFallback ?? "");
+    let richErr = null;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.write === "function" &&
+      typeof ClipboardItem === "function" &&
+      typeof Blob === "function"
+    ) {
+      try {
+        const item = new ClipboardItem({
+          "text/html": new Blob([html], { type: "text/html" }),
+          "text/plain": new Blob([plain], { type: "text/plain" }),
+        });
+        await navigator.clipboard.write([item]);
+        return JSON.stringify({ ok: true });
+      } catch (err) {
+        richErr = err;
+      }
+    }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function" &&
+      typeof document.execCommand === "function"
+    ) {
+      let intercepted = false;
+      const onCopy = (e) => {
+        if (!e || !e.clipboardData || typeof e.clipboardData.setData !== "function") {
+          return;
+        }
+        e.preventDefault();
+        e.clipboardData.setData("text/html", html);
+        e.clipboardData.setData("text/plain", plain);
+        intercepted = true;
+      };
+      let tempEl = null;
+      const savedRanges = [];
+      const selection =
+        typeof window !== "undefined" && typeof window.getSelection === "function"
+          ? window.getSelection()
+          : null;
+      document.addEventListener("copy", onCopy, true);
+      try {
+        if (
+          selection &&
+          typeof document.createElement === "function" &&
+          typeof document.createRange === "function" &&
+          document.body &&
+          typeof document.body.appendChild === "function"
+        ) {
+          for (let i = 0; i < selection.rangeCount; i += 1) {
+            savedRanges.push(selection.getRangeAt(i).cloneRange());
+          }
+          tempEl = document.createElement("span");
+          tempEl.textContent = plain || " ";
+          tempEl.setAttribute("aria-hidden", "true");
+          tempEl.style.position = "fixed";
+          tempEl.style.left = "-9999px";
+          tempEl.style.top = "0";
+          tempEl.style.opacity = "0";
+          tempEl.style.userSelect = "text";
+          document.body.appendChild(tempEl);
+          const range = document.createRange();
+          range.selectNodeContents(tempEl);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        const copied = Boolean(document.execCommand("copy"));
+        if (copied && intercepted) {
+          return JSON.stringify({ ok: true });
+        }
+      } catch (err) {
+        richErr = richErr || err;
+      } finally {
+        document.removeEventListener("copy", onCopy, true);
+        if (tempEl && tempEl.parentNode) {
+          tempEl.parentNode.removeChild(tempEl);
+        }
+        if (selection && tempEl) {
+          try {
+            selection.removeAllRanges();
+            for (const r of savedRanges) {
+              selection.addRange(r);
+            }
+          } catch (_selErr) {
+            // Ignore selection restore errors
+          }
+        }
+      }
+    }
+    // Fall back to plain-text clipboard copy so the user still gets usable content
+    const plainResult = await this.copyText(plain);
+    try {
+      const parsed = JSON.parse(plainResult);
+      if (parsed && parsed.ok) {
+        return plainResult;
+      }
+    } catch (_parseErr) {
+      // Ignore parse failure
+    }
+    const detail = richErr && richErr.message
+      ? String(richErr.message)
+      : "Rich HTML clipboard copy failed";
+    return JSON.stringify({ ok: false, error: detail });
+  }
+
   async _readSingleTextFile(file, maxBytes) {
     const fileName = file && typeof file.name === "string" ? file.name : "";
     if (typeof maxBytes === "number" && maxBytes > 0 && file.size > maxBytes) {

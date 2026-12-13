@@ -12,8 +12,11 @@ import {
   computeTableDeleteColumn,
   computeTableDeleteRow,
   computeTableTabNavigation,
+  computeWikiLinkInsertion,
   countCodePoints,
+  filterDocLinkCandidates,
   findMarkdownTableAtLine,
+  findWikiLinkCompletionContext,
   isGfmTableDelimiterLine,
   isOffsetInsideInlineCode,
   parseGfmTableRowCells,
@@ -284,4 +287,47 @@ test("computeOrderedListRenumberChanges renumbers flat, nested, custom-start, an
     computeOrderedListRenumberChanges(fencedDoc, 2, { foldIndex: foldIdx }),
     []
   );
+});
+
+test("M67 Phase 3: wiki-link [[...]] completion context detection, candidate filtering, and safe insertion", () => {
+  const md = "前文 [[設定";
+  const doc = makeMockDoc(md);
+  const ctx = findWikiLinkCompletionContext(doc, md.length, "markdown", buildMarkdownFoldIndex(doc));
+  assert.deepEqual(ctx, {
+    from: 3,
+    to: md.length,
+    query: "設定",
+    hasClosingBrackets: false,
+  });
+
+  // Disabled in PlainText, inside inline code, and inside fenced code blocks
+  assert.equal(findWikiLinkCompletionContext(doc, md.length, "plain_text", null), null);
+  const inInlineCode = "コード `[[設定`";
+  const inInlineDoc = makeMockDoc(inInlineCode);
+  assert.equal(findWikiLinkCompletionContext(inInlineDoc, inInlineCode.length - 1, "markdown", null), null);
+  const inFence = "```md\n[[設定\n```";
+  const inFenceDoc = makeMockDoc(inFence);
+  assert.equal(findWikiLinkCompletionContext(inFenceDoc, 10, "markdown", buildMarkdownFoldIndex(inFenceDoc)), null);
+
+  // Detects existing closing ]] and avoids doubling brackets on insertion
+  const autoClosed = "参照 [[設定]]";
+  const autoClosedDoc = makeMockDoc(autoClosed);
+  const closedCtx = findWikiLinkCompletionContext(autoClosedDoc, 7, "markdown", null);
+  assert.equal(closedCtx.hasClosingBrackets, true);
+  const insClosed = computeWikiLinkInsertion(closedCtx, "世界観設定");
+  assert.equal(applyChangesToText(autoClosed, insClosed.changes), "参照 [[世界観設定]]");
+
+  // Unclosed [[ inserts closing ]]
+  const insOpen = computeWikiLinkInsertion(ctx, "世界観設定");
+  assert.equal(applyChangesToText(md, insOpen.changes), "前文 [[世界観設定]]");
+
+  // Candidate filtering excludes current doc and ranks prefix matches before substring/folder matches
+  const cands = [
+    { id: "cur", title: "設定メモ", folder: null },
+    { id: "d1", title: "世界観設定", folder: "小説" },
+    { id: "d2", title: "設定資料集", folder: "資料" },
+    { id: "d3", title: "キャラクター一覧", folder: "設定/人物" },
+  ];
+  const filtered = filterDocLinkCandidates(cands, "設定", "cur", 10);
+  assert.deepEqual(filtered.map((c) => c.id), ["d2", "d1", "d3"]);
 });

@@ -100,6 +100,9 @@ module TamaTsuzura.Client.State
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
+    , BacklinksState(..)
+    , emptyBacklinksState
+    , resetBacklinksState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -133,11 +136,13 @@ import           TamaTsuzura.Client.DraftStorage
     , browserDraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
-    ( EditorCommand(..)
+    ( DocLinkCandidate(..)
+    , EditorCommand(..)
     , EditorStats(..)
     , PendingEditorBody(..)
     , WritingStats(..)
     , consumePendingEditorBody
+    , defaultReadingSpeedCpm
     , dispatchEditorCommand
     , emptyEditorStats
     , emptyWritingStats
@@ -222,6 +227,9 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
     , defaultContextLines
+    )
+import           TamaTsuzura.Common.DocLink
+    ( BacklinkItem(..)
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -1712,6 +1720,8 @@ data ClientState = ClientState
       -- ^ 直近ブラウザ側オフラインブリッジへ同期したカーソル回収文脈 @(ownerId, docId)@ (@pagehide@ / @visibilitychange@ 同期回収用)
     , lastSyncedDocumentTitle      :: !(Maybe Text)
       -- ^ 直近ブラウザ側へ同期したタブタイトル (@document.title@、変化時のみ更新して毎打鍵の DOM 書き換えを抑止)
+    , lastSyncedDocLinkCandidates  :: ![DocLinkCandidate]
+      -- ^ 直近 CodeMirror 補完ブリッジへ同期した @[[文書タイトル]]@ 候補一覧 (M67 Phase 3)
     , previewDebounceSeq           :: !Int
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview             :: !Bool
@@ -1732,6 +1742,8 @@ data ClientState = ClientState
       -- ^ メモ化済みライブアウトラインの元本文テキスト
     , cachedOutlineHeadings        :: ![OutlineHeading]
       -- ^ メモ化済みライブアウトライン見出し一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
+    , cachedOutlineCharCounts      :: ![Int]
+      -- ^ メモ化済みライブアウトラインの各見出しセクション配下の実本文文字数 (M67 Phase 3)
     , storedDrafts                 :: !(Map DocumentId StoredDraft)
       -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
     , draftSyncState               :: !DraftSyncState
@@ -1826,6 +1838,10 @@ data ClientState = ClientState
       -- ^ 目標文字数入力の検証エラー文言
     , cachedWritingStatsSource     :: !Text
       -- ^ 'cachedWritingStats' の算出元となった本文スナップショット (同一本文での再計算を回避)
+    , cachedWritingStatsFormat     :: !DocumentFormat
+      -- ^ 'cachedWritingStats' の算出元となった文書形式 (Markdown / PlainText 切替時の再計算判定用, M67 Phase 3)
+    , cachedWritingStatsSpeed      :: !Int
+      -- ^ 'cachedWritingStats' の算出元となった読了速度 (字/分, M67 Phase 3)
     , cachedWritingStats           :: !WritingStats
       -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
     , writingStatsDebounceSeq      :: !Int
@@ -1913,7 +1929,7 @@ data ClientState = ClientState
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 38 操作 + 拡張コマンド)
     , macroStore                   :: !MacroStore
       -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , macroUiState                 :: !MacroUiState
@@ -2002,6 +2018,8 @@ data ClientState = ClientState
       -- ^ ユーザーの文書テンプレート一覧 (サーバ正本＋IndexedDB オフラインキャッシュ, M66 Phase 3)
     , templateModal                :: !TemplateModalState
       -- ^ 文書テンプレート選択・作成・編集モーダルの UI 状態 (M66 Phase 3)
+    , backlinksState               :: !BacklinksState
+      -- ^ 現在選択中ドキュメントのバックリンク一覧取得・表示状態 (M67 Phase 3)
     } deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -2069,6 +2087,7 @@ initialClientStateWithBase initBasePath exts =
             , lastSyncedDraftContextKey    = Nothing
             , lastSyncedCursorContextKey   = Nothing
             , lastSyncedDocumentTitle      = Nothing
+            , lastSyncedDocLinkCandidates  = []
             , previewDebounceSeq           = 0
             , hasCachedPreview             = False
             , cachedPreviewFormat          = FormatMarkdown
@@ -2079,6 +2098,7 @@ initialClientStateWithBase initBasePath exts =
             , hasCachedOutline             = False
             , cachedOutlineSource          = ""
             , cachedOutlineHeadings        = []
+            , cachedOutlineCharCounts      = []
             , storedDrafts                 = Map.empty
             , draftSyncState               = DraftSyncIdle
             , restoredDraftDocId           = Nothing
@@ -2126,6 +2146,8 @@ initialClientStateWithBase initBasePath exts =
             , goalInput                    = ""
             , goalInputError               = Nothing
             , cachedWritingStatsSource     = ""
+            , cachedWritingStatsFormat     = FormatMarkdown
+            , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
             , cachedWritingStats           = emptyWritingStats
             , writingStatsDebounceSeq      = 0
             , canUndo                      = False
@@ -2214,6 +2236,7 @@ initialClientStateWithBase initBasePath exts =
             , savedSearchNameInput         = ""
             , templates                    = []
             , templateModal                = emptyTemplateModalState
+            , backlinksState               = emptyBacklinksState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2485,6 +2508,39 @@ resetTemplateModalState tm = emptyTemplateModalState
     { tplRequestSeq = tm.tplRequestSeq + 1
     }
 
+-- | 現在選択中ドキュメントを参照している他文書（バックリンク）の取得・表示状態 (M67 Phase 3)。
+data BacklinksState = BacklinksState
+    { backlinksDocId     :: !(Maybe DocumentId)
+      -- ^ 現在のバックリンク一覧が対応している対象文書 ID
+    , backlinksLoading   :: !Bool
+      -- ^ @GET /api/documents/{id}/backlinks@ を取得中か
+    , backlinksItems     :: ![BacklinkItem]
+      -- ^ 取得またはオフラインキャッシュ算出したバックリンク一覧
+    , backlinksTotal     :: !Int
+      -- ^ バックリンク総件数
+    , backlinksFromCache :: !Bool
+      -- ^ オフラインキャッシュからローカル算出した結果か
+    , backlinksSeq       :: !Int
+      -- ^ バックリンク取得リクエスト世代番号 (古い非同期応答の破棄用)
+    } deriving (Eq)
+
+-- | 初期状態の 'BacklinksState'。
+emptyBacklinksState :: BacklinksState
+emptyBacklinksState = BacklinksState
+    { backlinksDocId     = Nothing
+    , backlinksLoading   = False
+    , backlinksItems     = []
+    , backlinksTotal     = 0
+    , backlinksFromCache = False
+    , backlinksSeq       = 0
+    }
+
+-- | 文書切替・認証切替時に世代番号を進めて 'BacklinksState' を安全初期化する。
+resetBacklinksState :: BacklinksState -> BacklinksState
+resetBacklinksState bs = emptyBacklinksState
+    { backlinksSeq = bs.backlinksSeq + 1
+    }
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show NoticePersistence
@@ -2527,5 +2583,6 @@ deriving instance Show BulkOrganizeAction
 deriving instance Show BulkOrganizeState
 deriving instance Show TemplateAction
 deriving instance Show TemplateModalState
+deriving instance Show BacklinksState
 #endif
 

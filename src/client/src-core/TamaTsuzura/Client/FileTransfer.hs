@@ -12,6 +12,16 @@ module TamaTsuzura.Client.FileTransfer
     , ExportBoutenOption(..)
     , ExportConversionOptions(..)
     , defaultExportConversionOptions
+    , ExportSiteWarningKind(..)
+    , collectExportSiteWarnings
+    , encodeExportTargetText
+    , decodeExportTargetText
+    , encodeExportBoutenOptionText
+    , decodeExportBoutenOptionText
+    , encodeHtmlBoutenStyleText
+    , decodeHtmlBoutenStyleText
+    , encodeHtmlWritingDirectionText
+    , decodeHtmlWritingDirectionText
     , ImportedFile(..)
     , FileImportError(..)
     , withImportFileName
@@ -32,6 +42,7 @@ module TamaTsuzura.Client.FileTransfer
     , buildConvertedExportFileName
     , buildConvertedExportSpec
     , buildConvertedExportSpecWithGfmBreaks
+    , buildConvertedRichHtmlPayload
     , buildBulkExportFileName
     , encodeBulkExportHeader
     , encodeBulkExportDocJson
@@ -55,7 +66,7 @@ module TamaTsuzura.Client.FileTransfer
     , fileDropSub
     ) where
 
-import           Data.Aeson                    (FromJSON(..))
+import           Data.Aeson                    (FromJSON(..), ToJSON(..), (.!=), (.:?), (.=))
 import qualified Data.Aeson                    as Aeson
 import           Data.Aeson.Types              (Parser)
 import qualified Data.ByteString.Lazy          as LazyBS
@@ -85,6 +96,8 @@ import           TamaTsuzura.Client.Markdown
     , HtmlWritingDirection(..)
     , parseMarkdown
     , renderBlocksAsNovelPlainText
+    , renderHtmlBodyFragmentWithOptions
+    , renderPlainTextAsHtmlBodyFragmentWithOptions
     , renderPlainTextAsHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
     )
@@ -100,9 +113,17 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
+    , MatchOutcome(..)
     , RubyConvertOptions(..)
     , RubyStyle(..)
+    , matchAozoraEscapeAt
+    , matchBoutenAt
+    , matchBraceRubyAt
+    , matchExplicitAozoraRubyAt
+    , matchKanjiShorthandRubyAt
+    , maxRubyBaseLength
     , normalizeRubyText
+    , stripRubyText
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
@@ -185,6 +206,193 @@ defaultExportConversionOptions = ExportConversionOptions
     , htmlWritingDirection = HtmlWritingHorizontal
     , stripMarkdown        = False
     }
+
+-- | 'ExportTarget' をシリアライズ／DOM @<select>@ 用キー文字列へ変換する。
+encodeExportTargetText :: ExportTarget -> Text
+encodeExportTargetText ExportOriginal      = "original"
+encodeExportTargetText ExportHtml          = "html"
+encodeExportTargetText ExportNarou         = "narou"
+encodeExportTargetText ExportKakuyomu      = "kakuyomu"
+encodeExportTargetText ExportAozora        = "aozora"
+encodeExportTargetText ExportPlainNoBouten = "plain_no_bouten"
+
+-- | キー文字列から 'ExportTarget' を安全に復元する（未知値は 'ExportHtml' へフォールバック）。
+decodeExportTargetText :: Text -> ExportTarget
+decodeExportTargetText "original"        = ExportOriginal
+decodeExportTargetText "html"            = ExportHtml
+decodeExportTargetText "narou"           = ExportNarou
+decodeExportTargetText "kakuyomu"        = ExportKakuyomu
+decodeExportTargetText "aozora"          = ExportAozora
+decodeExportTargetText "plain_no_bouten" = ExportPlainNoBouten
+decodeExportTargetText _                 = ExportHtml
+
+-- | 'ExportBoutenOption' をシリアライズ／DOM @<select>@ 用キー文字列へ変換する。
+encodeExportBoutenOptionText :: ExportBoutenOption -> Text
+encodeExportBoutenOptionText ExportBoutenPreset     = "preset"
+encodeExportBoutenOptionText ExportBoutenKakuyomu   = "kakuyomu"
+encodeExportBoutenOptionText ExportBoutenRubyDots   = "ruby_dots"
+encodeExportBoutenOptionText ExportBoutenAozoraNote = "aozora_note"
+encodeExportBoutenOptionText ExportBoutenStrip      = "strip"
+
+-- | キー文字列から 'ExportBoutenOption' を安全に復元する（未知値は 'ExportBoutenPreset' へフォールバック）。
+decodeExportBoutenOptionText :: Text -> ExportBoutenOption
+decodeExportBoutenOptionText "kakuyomu"    = ExportBoutenKakuyomu
+decodeExportBoutenOptionText "ruby_dots"   = ExportBoutenRubyDots
+decodeExportBoutenOptionText "aozora_note" = ExportBoutenAozoraNote
+decodeExportBoutenOptionText "strip"       = ExportBoutenStrip
+decodeExportBoutenOptionText _             = ExportBoutenPreset
+
+-- | 'HtmlBoutenStyle' をシリアライズ／DOM @<select>@ 用キー文字列へ変換する。
+encodeHtmlBoutenStyleText :: HtmlBoutenStyle -> Text
+encodeHtmlBoutenStyleText HtmlBoutenCss      = "css"
+encodeHtmlBoutenStyleText HtmlBoutenRubyDots = "ruby_dots"
+encodeHtmlBoutenStyleText HtmlBoutenStrip    = "strip"
+
+-- | キー文字列から 'HtmlBoutenStyle' を安全に復元する（未知値は 'HtmlBoutenCss' へフォールバック）。
+decodeHtmlBoutenStyleText :: Text -> HtmlBoutenStyle
+decodeHtmlBoutenStyleText "ruby_dots" = HtmlBoutenRubyDots
+decodeHtmlBoutenStyleText "strip"     = HtmlBoutenStrip
+decodeHtmlBoutenStyleText _           = HtmlBoutenCss
+
+-- | 'HtmlWritingDirection' をシリアライズ／DOM @<select>@ 用キー文字列へ変換する。
+encodeHtmlWritingDirectionText :: HtmlWritingDirection -> Text
+encodeHtmlWritingDirectionText HtmlWritingHorizontal = "horizontal"
+encodeHtmlWritingDirectionText HtmlWritingVertical   = "vertical"
+
+-- | キー文字列から 'HtmlWritingDirection' を安全に復元する（未知値は 'HtmlWritingHorizontal' へフォールバック）。
+decodeHtmlWritingDirectionText :: Text -> HtmlWritingDirection
+decodeHtmlWritingDirectionText "vertical" = HtmlWritingVertical
+decodeHtmlWritingDirectionText _          = HtmlWritingHorizontal
+
+instance ToJSON ExportConversionOptions where
+    toJSON opts = Aeson.object
+        [ "target"               .= encodeExportTargetText opts.target
+        , "boutenOption"         .= encodeExportBoutenOptionText opts.boutenOption
+        , "htmlBoutenStyle"      .= encodeHtmlBoutenStyleText opts.htmlBoutenStyle
+        , "htmlWritingDirection" .= encodeHtmlWritingDirectionText opts.htmlWritingDirection
+        , "stripMarkdown"        .= opts.stripMarkdown
+        ]
+
+instance FromJSON ExportConversionOptions where
+    parseJSON = Aeson.withObject "ExportConversionOptions" $ \ obj -> do
+        rawTarget   <- obj .:? "target"               .!= "html"
+        rawBouten   <- obj .:? "boutenOption"         .!= "preset"
+        rawHtmlB    <- obj .:? "htmlBoutenStyle"      .!= "css"
+        rawHtmlDir  <- obj .:? "htmlWritingDirection" .!= "horizontal"
+        stripMd     <- obj .:? "stripMarkdown"        .!= False
+        pure ExportConversionOptions
+            { target               = decodeExportTargetText rawTarget
+            , boutenOption         = decodeExportBoutenOptionText rawBouten
+            , htmlBoutenStyle      = decodeHtmlBoutenStyleText rawHtmlB
+            , htmlWritingDirection = decodeHtmlWritingDirectionText rawHtmlDir
+            , stripMarkdown        = stripMd
+            }
+
+-- | 外部小説投稿サイト向けの形式変換時に検出されるサイト固有制限・記法互換の注意種別 (M67 Phase 3)。
+data ExportSiteWarningKind
+    = WarnNarouRubyBaseTooLong !Int
+      -- ^ 小説家になろう: ルビ親文字が 10 文字を超える箇所数（上限 10 文字）
+    | WarnNarouRubyReadingTooLong !Int
+      -- ^ 小説家になろう: ルビ読みが 20 文字を超える箇所数（上限 20 文字）
+    | WarnNarouKakuyomuBoutenUnsupported !Int
+      -- ^ 小説家になろう: 未対応のカクヨム形式傍点 (@《《...》》@) が残存している箇所数
+    | WarnKakuyomuRubyBaseTooLong !Int
+      -- ^ カクヨム: ルビ親文字が 10 文字を超える箇所数（上限目安 10 文字）
+    | WarnKakuyomuRubyReadingTooLong !Int
+      -- ^ カクヨム: ルビ読みが 20 文字を超える箇所数（上限目安 20 文字）
+    | WarnAozoraRubyLongReading !Int
+      -- ^ 青空文庫: ルビ読みが 20 文字を超える箇所数
+    | WarnAozoraKakuyomuBoutenUnsupported !Int
+      -- ^ 青空文庫: カクヨム形式傍点 (@《《...》》@) が残存している箇所数
+    | WarnPlainNoBoutenMarkupRemains !Int
+      -- ^ 傍点非対応サイト向け出力: 傍点記法 (@《《...》》@) が残存している箇所数
+    | WarnLongBodyChars !Int !Int
+      -- ^ 変換後文字数がサイトの 1 話目安上限を超過 (現在文字数, 上限目安)
+    deriving (Eq)
+
+-- | 変換済み出力テキストを対象投稿サイトの仕様制限と照合し、注意喚起一覧を純粋に収集する (M67 Phase 3)。
+collectExportSiteWarnings :: ExportTarget -> Text -> [ExportSiteWarningKind]
+collectExportSiteWarnings ExportOriginal _ = []
+collectExportSiteWarnings ExportHtml _     = []
+collectExportSiteWarnings tgt convertedText =
+    let (longBaseCnt, longReadCnt, boutenCnt) = scanMetrics convertedText
+        totalChars :: Int
+        totalChars = Txt.length convertedText
+    in  case tgt of
+            ExportNarou ->
+                [ WarnNarouRubyBaseTooLong longBaseCnt           | longBaseCnt > 0 ]
+                    <> [ WarnNarouRubyReadingTooLong longReadCnt | longReadCnt > 0 ]
+                    <> [ WarnNarouKakuyomuBoutenUnsupported boutenCnt | boutenCnt > 0 ]
+                    <> [ WarnLongBodyChars totalChars 70000      | totalChars > 70000 ]
+            ExportKakuyomu ->
+                [ WarnKakuyomuRubyBaseTooLong longBaseCnt         | longBaseCnt > 0 ]
+                    <> [ WarnKakuyomuRubyReadingTooLong longReadCnt | longReadCnt > 0 ]
+                    <> [ WarnLongBodyChars totalChars 100000      | totalChars > 100000 ]
+            ExportAozora ->
+                [ WarnAozoraRubyLongReading longReadCnt              | longReadCnt > 0 ]
+                    <> [ WarnAozoraKakuyomuBoutenUnsupported boutenCnt | boutenCnt > 0 ]
+            ExportPlainNoBouten ->
+                [ WarnPlainNoBoutenMarkupRemains boutenCnt | boutenCnt > 0 ]
+  where
+    scanMetrics :: Text -> (Int, Int, Int)
+    scanMetrics txt =
+        foldl' scanLine (0, 0, 0) (Txt.splitOn "\n" txt)
+
+    scanLine :: (Int, Int, Int) -> Text -> (Int, Int, Int)
+    scanLine = goLine ""
+      where
+        recordRuby :: Text -> Text -> (Int, Int, Int) -> (Int, Int, Int)
+        recordRuby base reading (!lb, !lr, !bt) =
+            let lb' :: Int
+                lb' = if Txt.length base > 10 then lb + 1 else lb
+                lr' :: Int
+                lr' = if Txt.length reading > 20 then lr + 1 else lr
+            in  lb' `seq` lr' `seq` (lb', lr', bt)
+
+        goLine :: Text -> (Int, Int, Int) -> Text -> (Int, Int, Int)
+        goLine _ acc remTxt | Txt.null remTxt = acc
+        goLine pending (!lb, !lr, !bt) remTxt = case Txt.uncons remTxt of
+            Nothing -> (lb, lr, bt)
+            Just ('《', _)
+                | Txt.isPrefixOf "《《" remTxt ->
+                    case matchBoutenAt remTxt of
+                        MatchFound _ afterClose ->
+                            let bt' :: Int
+                                bt' = bt + 1
+                            in  bt' `seq` goLine "" (lb, lr, bt') afterClose
+                        _ ->
+                            goLine "" (lb, lr, bt) (Txt.drop 2 remTxt)
+                | otherwise ->
+                    case matchKanjiShorthandRubyAt pending remTxt of
+                        MatchFound (_, base, reading) afterClose ->
+                            goLine "" (recordRuby base reading (lb, lr, bt)) afterClose
+                        _ ->
+                            goLine "" (lb, lr, bt) (Txt.drop 1 remTxt)
+            Just (ch, rest)
+                | ch == '｜' || ch == '|' ->
+                    case matchAozoraEscapeAt remTxt of
+                        Just (_, afterEsc) ->
+                            goLine "" (lb, lr, bt) afterEsc
+                        Nothing ->
+                            case matchExplicitAozoraRubyAt remTxt of
+                                MatchFound (base, reading) afterClose ->
+                                    goLine "" (recordRuby base reading (lb, lr, bt)) afterClose
+                                _ ->
+                                    goLine "" (lb, lr, bt) rest
+                | ch == '{' ->
+                    case matchBraceRubyAt remTxt of
+                        MatchFound (base, reading) afterClose ->
+                            goLine "" (recordRuby base reading (lb, lr, bt)) afterClose
+                        _ ->
+                            goLine "" (lb, lr, bt) rest
+                | otherwise ->
+                    let (plain, more) = Txt.break isScanChar rest
+                        nextPending :: Text
+                        nextPending = Txt.takeEnd (maxRubyBaseLength + 1) (pending <> Txt.cons ch plain)
+                    in  goLine nextPending (lb, lr, bt) more
+
+        isScanChar :: Char -> Bool
+        isScanChar c = c == '《' || c == '｜' || c == '|' || c == '{'
 
 -- | ブラウザのファイル選択から読み込まれたテキストファイル。
 data ImportedFile = ImportedFile
@@ -319,6 +527,8 @@ data FileTransferClient = FileTransferClient
       -- ^ キャンセル・エラー時に進行中の ZIP ライタとバッファを解放する
     , copyText              :: !(Text -> IO (Either Text ()))
       -- ^ テキストをブラウザのクリップボードへコピーする
+    , copyRichHtml          :: !(Text -> Text -> IO (Either Text ()))
+      -- ^ HTML フラグメント (@text/html@) およびプレーンテキスト代替 (@text/plain@) をリッチテキストとしてクリップボードへコピーする (M67 Phase 3)
     }
 
 -- | ファイル選択ダイアログの @accept@ 属性値。
@@ -504,6 +714,37 @@ buildConvertedExportSpecWithGfmBreaks gfmBreaks titleInput body fmt opts = case 
                 , mimeType = "text/plain;charset=utf-8"
                 , content  = convertedText
                 }
+
+-- | HTML 出力形式のリッチテキストコピー (@text/html@ + @text/plain@ 代替) 用ペイロード @(htmlFragment, plainFallback)@ を構築する (M67 Phase 3)。
+buildConvertedRichHtmlPayload ::
+       Bool
+    -> DocumentBody
+    -> DocumentFormat
+    -> ExportConversionOptions
+    -> (Text, Text)
+buildConvertedRichHtmlPayload gfmBreaks body fmt opts =
+    let rawBody :: Text
+        rawBody = toText body
+
+        htmlFrag :: Text
+        htmlFrag = case fmt of
+            FormatMarkdown ->
+                renderHtmlBodyFragmentWithOptions
+                    opts.htmlBoutenStyle
+                    opts.htmlWritingDirection
+                    gfmBreaks
+                    (parseMarkdown rawBody)
+            FormatPlainText ->
+                renderPlainTextAsHtmlBodyFragmentWithOptions
+                    opts.htmlBoutenStyle
+                    opts.htmlWritingDirection
+                    rawBody
+
+        plainFallback :: Text
+        plainFallback = case fmt of
+            FormatMarkdown  -> renderBlocksAsNovelPlainText RubyAozoraAuto BoutenStrip (parseMarkdown rawBody)
+            FormatPlainText -> stripRubyText True rawBody
+    in  (htmlFrag, plainFallback)
 
 -- | 一括エクスポート用の日付付き JSON ファイル名を生成する。
 buildBulkExportFileName :: UTCTime -> Text
@@ -945,6 +1186,10 @@ foreign import javascript safe
     jsCopyText :: JSVal -> IO JSVal
 
 foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyRichHtml === 'function') { return await globalThis.__tamatsuzuraFiles.copyRichHtml($1, $2); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
+    jsCopyRichHtml :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.readImportSessionFile === 'function') { return await globalThis.__tamatsuzuraFiles.readImportSessionFile($1, $2, $3); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
     jsReadImportSessionFile :: Int -> Int -> Int -> IO JSVal
 
@@ -990,6 +1235,7 @@ browserFileTransferClient = FileTransferClient
     , finishZipExport       = finishZipExportBrowser
     , abortZipExport        = abortZipExportBrowser
     , copyText              = copyTextBrowser
+    , copyRichHtml          = copyRichHtmlBrowser
     }
 
 data BulkBeginJsPayload = BulkBeginJsPayload
@@ -1228,6 +1474,21 @@ copyTextBrowser _txt =
     pure (Left "Browser clipboard copy is only available in the WebAssembly runtime")
 #endif
 
+copyRichHtmlBrowser :: Text -> Text -> IO (Either Text ())
+#ifdef WASM
+copyRichHtmlBrowser htmlFrag plainFallback = do
+    htmlVal  <- toJSVal htmlFrag
+    plainVal <- toJSVal plainFallback
+    rawVal   <- jsCopyRichHtml htmlVal plainVal
+    mRawTxt  <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI copyRichHtml returned a non-string value"
+        Just rawTxt -> decodeOkResultJson "clipboard" "Rich HTML clipboard copy failed" rawTxt
+#else
+copyRichHtmlBrowser _htmlFrag _plainFallback =
+    pure (Left "Browser rich HTML clipboard copy is only available in the WebAssembly runtime")
+#endif
+
 -- | ブラウザのドラッグ＆ドロップ取り込みイベントを購読する Miso Subscription。
 fileDropSub :: (FileDropEvent -> action) -> Sub model action
 #ifdef WASM
@@ -1250,6 +1511,7 @@ deriving instance Show ExportSpec
 deriving instance Show ExportTarget
 deriving instance Show ExportBoutenOption
 deriving instance Show ExportConversionOptions
+deriving instance Show ExportSiteWarningKind
 deriving instance Show ImportedFile
 deriving instance Show FileImportError
 deriving instance Show FilePickResult

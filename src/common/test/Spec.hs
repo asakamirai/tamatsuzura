@@ -99,6 +99,18 @@ import           TamaTsuzura.Common.Auth
     , validateNewPassword
     , validateRegisterRequest
     )
+import           TamaTsuzura.Common.DocLink
+    ( BacklinkItem(..)
+    , BacklinksResponse(..)
+    , ExtractedDocLink(..)
+    , ParsedWikiLink(..)
+    , extractDocumentLinksWithSnippets
+    , extractInternalDocumentIdFromUrl
+    , maxBacklinkSnippetChars
+    , maxExtractedLinksPerDocument
+    , normalizeDocLinkTitle
+    , parseWikiLinkAt
+    )
 import           TamaTsuzura.Common.Diff
     ( DiffError(..)
     , DiffHunk(..)
@@ -3743,3 +3755,107 @@ spec = do
                     out :: Text
                     out = expandTemplateVariables tzOff utcMoment "{{title}}" txt
                 in  Txt.length out >= 0
+
+    describe "M67 Phase 3: TamaTsuzura.Common.DocLink (wiki-links, internal URLs, link extraction)" $ do
+        it "normalizes document link titles matching SQLite lower(trim(title)) semantics" $ do
+            normalizeDocLinkTitle "  Hello World  " `shouldBe` "hello world"
+            normalizeDocLinkTitle "  設定資料 Alpha  " `shouldBe` "設定資料 alpha"
+            normalizeDocLinkTitle "   " `shouldBe` ""
+
+        it "parses [[Title]], [[Title|Label]], [[Title#Heading]], and [[Title#Heading|Label]] while rejecting [[_TOC_]] and invalid forms" $ do
+            parseWikiLinkAt "[[世界観設定]]の続き"
+                `shouldBe` Just (ParsedWikiLink "世界観設定" Nothing Nothing, "の続き")
+            parseWikiLinkAt "[[世界観設定|世界観]]!"
+                `shouldBe` Just (ParsedWikiLink "世界観設定" Nothing (Just "世界観"), "!")
+            parseWikiLinkAt "[[世界観設定#年表]]"
+                `shouldBe` Just (ParsedWikiLink "世界観設定" (Just "年表") Nothing, "")
+            parseWikiLinkAt "[[世界観設定#年表|歴史年表]]です"
+                `shouldBe` Just (ParsedWikiLink "世界観設定" (Just "年表") (Just "歴史年表"), "です")
+            parseWikiLinkAt "[[_TOC_]]" `shouldBe` Nothing
+            parseWikiLinkAt "[[_toc_]]" `shouldBe` Nothing
+            parseWikiLinkAt "[[]]" `shouldBe` Nothing
+            parseWikiLinkAt "[[   ]]" `shouldBe` Nothing
+            parseWikiLinkAt "[[unclosed" `shouldBe` Nothing
+            parseWikiLinkAt "[[a\nb]]" `shouldBe` Nothing
+            parseWikiLinkAt "[[a[b]]]" `shouldBe` Nothing
+            parseWikiLinkAt ("[[" <> Txt.replicate (maxDocumentTitleLength + 1) "あ" <> "]]") `shouldBe` Nothing
+
+        it "extracts internal /documents/<id> URLs safely across base paths while rejecting external and protocol-relative URLs" $ do
+            doc1 <- either (fail . show) pure (mkDocumentId "doc-alpha-1")
+            extractInternalDocumentIdFromUrl "" "/documents/doc-alpha-1" `shouldBe` Just doc1
+            extractInternalDocumentIdFromUrl "/editor" "/editor/documents/doc-alpha-1" `shouldBe` Just doc1
+            extractInternalDocumentIdFromUrl "" "/documents/doc-alpha-1?view=preview#sec-1" `shouldBe` Just doc1
+            extractInternalDocumentIdFromUrl "" "//evil.example/documents/doc-alpha-1" `shouldBe` Nothing
+            extractInternalDocumentIdFromUrl "" "https://example.com/documents/doc-alpha-1" `shouldBe` Nothing
+            extractInternalDocumentIdFromUrl "" "javascript:/documents/doc-alpha-1" `shouldBe` Nothing
+            extractInternalDocumentIdFromUrl "" "/notes/doc-alpha-1" `shouldBe` Nothing
+
+        it "extracts links with snippets while skipping YAML frontmatter, code blocks, inline code, HTML comments, images, and PlainText" $ do
+            docInline <- either (fail . show) pure (mkDocumentId "doc-inline-1")
+            docRef <- either (fail . show) pure (mkDocumentId "doc-ref-2")
+            let md :: Text
+                md = Txt.unlines
+                    [ "---"
+                    , "title: Frontmatter [[IgnoredFM]]"
+                    , "---"
+                    , "本文から[[世界観設定]]および[詳細](/documents/doc-inline-1 \"desc\")を参照。"
+                    , "重複[[世界観設定|別名]]は無視し、コード `[[CodeWiki]]` と ![img](/documents/doc-img-9) も無視。"
+                    , "<!-- [[CommentWiki]] [c](/documents/doc-comment-8) -->"
+                    , "```markdown"
+                    , "[[FenceWiki]]"
+                    , "[fence](/documents/doc-fence-7)"
+                    , "```"
+                    , "[reflink]: /documents/doc-ref-2"
+                    ]
+                extracted :: [(ExtractedDocLink, Text)]
+                extracted = extractDocumentLinksWithSnippets FormatMarkdown md
+            map fst extracted `shouldBe`
+                [ LinkByTitle "世界観設定"
+                , LinkByDocId docInline
+                , LinkByDocId docRef
+                ]
+            all (\ (_, snip) -> not (Txt.null snip) && Txt.length snip <= maxBacklinkSnippetChars) extracted `shouldBe` True
+            extractDocumentLinksWithSnippets FormatPlainText md `shouldBe` []
+
+            -- Review-fix edge cases: chained comments after -->, unclosed <!-- preserves trailing links, invalid link title rejected
+            let edgeMd :: Text
+                edgeMd = Txt.unlines
+                    [ "<!-- first comment"
+                    , "--> <!-- [[HiddenChained]] --> [[AfterChained]]"
+                    , "[bad](/documents/doc-bad-title invalid-title)"
+                    , "[ok](/documents/doc-inline-1 'Valid Title')"
+                    , "<!-- unclosed comment without closing tag"
+                    , "[[StillVisibleAfterUnclosed]]"
+                    ]
+                edgeExtracted :: [(ExtractedDocLink, Text)]
+                edgeExtracted = extractDocumentLinksWithSnippets FormatMarkdown edgeMd
+            map fst edgeExtracted `shouldBe`
+                [ LinkByTitle "AfterChained"
+                , LinkByDocId docInline
+                , LinkByTitle "StillVisibleAfterUnclosed"
+                ]
+
+        it "round-trips BacklinkItem and BacklinksResponse JSON with snake_case updated_at" $ do
+            did <- either (fail . show) pure (mkDocumentId "doc-src-1")
+            ttl <- either (fail . show) pure (mkDocumentTitle "参照元文書")
+            fp  <- either (fail . show) pure (mkFolderPath "novel/notes")
+            let ts :: UTCTime
+                ts = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 3600)
+                item :: BacklinkItem
+                item = BacklinkItem did ttl (Just fp) FormatMarkdown ts "本文から[[対象]]を参照"
+                resp :: BacklinksResponse
+                resp = BacklinksResponse [item] 1
+                encoded :: Text
+                encoded = Txt.pack (show (Aeson.encode resp))
+            encoded `shouldSatisfy` Txt.isInfixOf "updated_at"
+            Aeson.decode (Aeson.encode resp) `shouldBe` Just resp
+
+        it "QuickCheck: extractDocumentLinksWithSnippets is bounded, deterministic, and empty for PlainText" $
+            property $ \ (rawStr :: String) ->
+                let txt :: Text
+                    txt = Txt.pack rawStr
+                    mdLinks :: [(ExtractedDocLink, Text)]
+                    mdLinks = extractDocumentLinksWithSnippets FormatMarkdown txt
+                in  null (extractDocumentLinksWithSnippets FormatPlainText txt)
+                        && length mdLinks <= maxExtractedLinksPerDocument
+                        && all (\ (_, snip) -> Txt.length snip <= maxBacklinkSnippetChars) mdLinks

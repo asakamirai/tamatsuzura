@@ -24,7 +24,8 @@ import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import           Miso.String                     (fromMisoString, ms)
 import           TamaTsuzura.Client.App
-    ( BulkOrganizeState(..)
+    ( BacklinksState(..)
+    , BulkOrganizeState(..)
     , ClientAction(..)
     , ClientState(..)
     , DiffBeforeSaveState(..)
@@ -44,6 +45,7 @@ import           TamaTsuzura.Client.App
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
     , isMobileBottomToolbarActive
+    , resolveWikiLinkTitleInState
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge
@@ -53,6 +55,10 @@ import           TamaTsuzura.Client.EditorBridge
     , ListFormatKind(..)
     , WritingStats(..)
     , computeGoalProgressPercent
+    , computeOutlineSectionCharCounts
+    , computeWritingStatsWithOptions
+    , extractUtf16RangeText
+    , sanitizeReadingSpeedCpm
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
@@ -73,6 +79,7 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.Macro        (MacroSlot(..), getActiveMacroSlot)
 import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
+    , InternalLinkConfig(..)
     , LocatedMarkdownBlock
     , MarkdownPreviewOptions(..)
     , OutlineHeading(..)
@@ -103,12 +110,14 @@ import           TamaTsuzura.Client.Shortcuts
     )
 import           TamaTsuzura.Client.View.Common
     ( disabledAttr
+    , displayTitle
     , formatSearchMatchCounter
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewPinIcon
     )
 import           TamaTsuzura.Client.View.Diff    (viewRevisionHistoryPanel)
+import           TamaTsuzura.Common.DocLink      (BacklinkItem(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentFormat(..)
@@ -1026,11 +1035,72 @@ viewMetadataPanel msgs state readOnly =
                     msgs.tagSuggestionsAriaLabel
                     (map viewTagChip tagSuggestions)
                 ]
+            , viewBacklinksSection msgs state.backlinksState
             ]
   where
     onFormatChange :: Text -> ClientAction
     onFormatChange raw =
         UpdateDraftFormat (fromRight FormatMarkdown (parseDocumentFormat raw))
+
+    viewBacklinksSection :: UiMessages -> BacklinksState -> View () () ClientState ClientAction
+    viewBacklinksSection m bl =
+        let toolsUi :: EditorToolsMessages
+            toolsUi = m.editorToolsUi
+        in  H.div_ [ HP.class_ "tt-field tt-field-wide tt-backlinks-section" ]
+                [ H.div_ [ HP.class_ "tt-backlinks-head" ]
+                    [ H.div_ [ HP.class_ "tt-backlinks-head-meta" ]
+                        ( [ H.span_ [ HP.class_ "tt-field-label tt-backlinks-title" ]
+                                [ text (ms toolsUi.backlinksSectionTitle) ]
+                          , H.span_ [ HP.class_ "tt-backlinks-count" ]
+                                [ text (ms (Txt.pack (show bl.backlinksTotal))) ]
+                          ]
+                            <> [ H.span_ [ HP.class_ "tt-backlinks-badge" ]
+                                    [ text (ms toolsUi.backlinksOfflineBadge) ]
+                               | bl.backlinksFromCache
+                               ]
+                        )
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-backlinks-refresh-btn"
+                          , HE.onClick RefreshDocumentBacklinks
+                          ] <> disabledAttr bl.backlinksLoading
+                        )
+                        [ text (ms toolsUi.backlinksRefreshLabel) ]
+                    ]
+                , if bl.backlinksLoading
+                    then H.p_ [ HP.class_ "tt-backlinks-status" ]
+                        [ text (ms toolsUi.backlinksLoading) ]
+                    else if null bl.backlinksItems
+                        then H.p_ [ HP.class_ "tt-backlinks-empty" ]
+                            [ text (ms toolsUi.backlinksEmpty) ]
+                        else H.ul_ [ HP.class_ "tt-backlinks-list" ]
+                            (map (viewBacklinkItem m) bl.backlinksItems)
+                ]
+
+    viewBacklinkItem :: UiMessages -> BacklinkItem -> View () () ClientState ClientAction
+    viewBacklinkItem m item =
+        H.li_ [ HP.class_ "tt-backlinks-item" ]
+            [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-backlinks-item-btn"
+                , textProp "data-backlink-doc-id" (ms (toText item.id))
+                , HE.onClick (OpenInternalDocumentLink item.id)
+                ]
+                ( [ H.div_ [ HP.class_ "tt-backlinks-item-head" ]
+                        ( H.span_ [ HP.class_ "tt-backlinks-item-title" ]
+                            [ text (ms (displayTitle m item.title)) ]
+                        : [ H.span_ [ HP.class_ "tt-backlinks-item-folder" ]
+                                [ text (ms (toText fp)) ]
+                          | Just fp <- [item.folder]
+                          ]
+                        )
+                  ]
+                    <> [ H.p_ [ HP.class_ "tt-backlinks-item-snippet" ]
+                            [ text (ms item.snippet) ]
+                       | not (Txt.null item.snippet)
+                       ]
+                )
+            ]
 
     viewSuggestionGroup :: Text -> Text -> [View () () ClientState ClientAction] -> View () () ClientState ClientAction
     viewSuggestionGroup cls ariaLabel items =
@@ -1497,14 +1567,22 @@ viewEditorWorkspace msgs state =
                                     else msgs.editorToolsUi.previewTaskMarkDoneAria
                             , onToggleTask = TogglePreviewTaskCheckbox
                             }
+                        internalLinkCfg :: InternalLinkConfig ClientAction
+                        internalLinkCfg = InternalLinkConfig
+                            { appBasePath   = toText state.appBasePath
+                            , resolveTitle  = resolveWikiLinkTitleInState state
+                            , onOpenDocId   = OpenInternalDocumentLink
+                            , onMissingLink = OpenWikiLinkTitle
+                            }
                         previewOpts :: MarkdownPreviewOptions ClientAction
                         previewOpts = defaultMarkdownPreviewOptions
-                            { mpoCodeCopy    = Just codeCopyCfg
-                            , mpoUseTcy      = isVerticalPreview
-                            , mpoGfmBreaks   = state.displaySettings.markdownGfmBreaks
-                            , mpoSearchSpec  = mPreviewSearch
-                            , mpoTaskToggle  = if canToggleTask then Just taskToggleCfg else Nothing
-                            , mpoAllHeadings = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+                            { mpoCodeCopy     = Just codeCopyCfg
+                            , mpoUseTcy       = isVerticalPreview
+                            , mpoGfmBreaks    = state.displaySettings.markdownGfmBreaks
+                            , mpoSearchSpec   = mPreviewSearch
+                            , mpoTaskToggle   = if canToggleTask then Just taskToggleCfg else Nothing
+                            , mpoAllHeadings  = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+                            , mpoInternalLink = Just internalLinkCfg
                             }
                     in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
                             ( renderLocatedMarkdownBlocksWithFullOptions previewOpts visibleBlocks
@@ -1563,7 +1641,7 @@ viewOutlinePanel msgs state =
                 , HP.aria_ "label" (ms toolsUi.outlinePanelAriaLabel)
                 ]
                 [ H.ul_ [ HP.class_ "tt-outline-list" ]
-                    (zipWith (viewOutlineItem activeIdx) [0 :: Int ..] headings)
+                    (zipWith3 (viewOutlineItem activeIdx) [0 :: Int ..] headings sectionCharCounts)
                 ]
         ]
   where
@@ -1578,11 +1656,18 @@ viewOutlinePanel msgs state =
         | state.hasCachedOutline = state.cachedOutlineHeadings
         | otherwise              = extractOutlineHeadingsFast rawBody
 
+    sectionCharCounts :: [Int]
+    sectionCharCounts
+        | state.hasCachedOutline && length state.cachedOutlineCharCounts == length headings =
+            state.cachedOutlineCharCounts
+        | otherwise =
+            computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
+
     activeIdx :: Maybe Int
     activeIdx = activeOutlineHeadingIndex state.editorStats.cursorLine headings
 
-    viewOutlineItem :: Maybe Int -> Int -> OutlineHeading -> View () () ClientState ClientAction
-    viewOutlineItem mActive idx heading =
+    viewOutlineItem :: Maybe Int -> Int -> OutlineHeading -> Int -> View () () ClientState ClientAction
+    viewOutlineItem mActive idx heading secChars =
         let isActive :: Bool
             isActive = mActive == Just idx
 
@@ -1598,6 +1683,9 @@ viewOutlinePanel msgs state =
             lineLabel :: Text
             lineLabel = toolsUi.outlineLinePrefix <> Txt.pack (show heading.sourceLine)
 
+            charLabel :: Text
+            charLabel = formatDecimalCount secChars <> toolsUi.outlineCharCountUnit
+
             btnClass :: Text
             btnClass =
                 "tt-outline-item tt-outline-level-"
@@ -1607,17 +1695,22 @@ viewOutlinePanel msgs state =
                 [ H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ (ms btnClass)
-                      , HP.title_ (ms (displayText <> " (" <> lineLabel <> ")"))
+                      , HP.title_ (ms (displayText <> " (" <> charLabel <> " / " <> lineLabel <> ")"))
                       , textProp "data-outline-line" (ms (Txt.pack (show heading.sourceLine)))
                       , textProp "data-outline-level" (ms (Txt.pack (show clampedLevel)))
+                      , textProp "data-outline-chars" (ms (Txt.pack (show secChars)))
                       , textProp "data-keep-editor-focus" "true"
                       , HE.onClick (JumpToOutlineHeading heading.sourceLine heading.anchorId)
                       ] <> [ HP.aria_ "current" "location" | isActive ]
                     )
                     [ H.span_ [ HP.class_ "tt-outline-item-text" ]
                         [ text (ms displayText) ]
-                    , H.span_ [ HP.class_ "tt-outline-item-line" ]
-                        [ text (ms lineLabel) ]
+                    , H.span_ [ HP.class_ "tt-outline-item-meta" ]
+                        [ H.span_ [ HP.class_ "tt-outline-item-chars" ]
+                            [ text (ms charLabel) ]
+                        , H.span_ [ HP.class_ "tt-outline-item-line" ]
+                            [ text (ms lineLabel) ]
+                        ]
                     ]
                 ]
 
@@ -1832,16 +1925,24 @@ viewWritingStatsPopover msgs state
                         [ text "×" ]
                     ]
                 , H.dl_ [ HP.class_ "tt-stats-grid" ]
-                    ( [ statRow "tt-stats-row tt-stats-row-selection" ui.statsRowSelection (formatCount stats.selectedCodePoints <> msgs.statsCharsUnit)
+                    ( [ statRow "tt-stats-row tt-stats-row-selection" ui.statsRowSelection selectionValueLabel
                       | stats.selectedCodePoints > 0
                       ]
                         <> [ statRow "tt-stats-row" ui.statsRowTotalChars (formatCount wStats.totalCodePoints <> msgs.statsCharsUnit)
                            , statRow "tt-stats-row" ui.statsRowNoSpaceChars (formatCount wStats.nonWhitespaceChars <> msgs.statsCharsUnit)
                            , statRow "tt-stats-row tt-stats-row-emphasis" ui.statsRowNetBodyChars (formatCount wStats.netBodyChars <> msgs.statsCharsUnit)
                            , statRow "tt-stats-row" ui.statsRowManuscript400 manuscriptLabel
-                           , statRow "tt-stats-row" ui.statsRowReadingTime readingTimeLabel
+                           , statRow "tt-stats-row tt-stats-row-kanji" ui.statsRowKanjiRatio kanjiRatioLabel
+                           , statRow "tt-stats-row tt-stats-row-dialogue" ui.statsRowDialogueRatio dialogueRatioLabel
+                           , statRow "tt-stats-row" readingTimeTermLabel readingTimeLabel
                            ]
                     )
+                , H.div_ [ HP.class_ "tt-stats-speed-row" ]
+                    [ H.span_ [ HP.class_ "tt-stats-speed-label" ]
+                        [ text (ms ui.statsSpeedLabel) ]
+                    , H.div_ [ HP.class_ "tt-stats-speed-presets" ]
+                        (map speedPresetBtn [400, 500, 600, 800])
+                    ]
                 , H.div_ [ HP.class_ "tt-stats-goal-section" ]
                     ( [ H.div_ [ HP.class_ "tt-stats-goal-head" ]
                             [ H.label_ [ HP.class_ "tt-stats-goal-label", HP.for_ "tt-stats-goal-input" ]
@@ -1910,8 +2011,68 @@ viewWritingStatsPopover msgs state
     wStats :: WritingStats
     wStats = state.cachedWritingStats
 
+    speedCpm :: Int
+    speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm
+
     mGoal :: Maybe Int
     mGoal = currentDocWritingGoal state
+
+    selectionValueLabel :: Text
+    selectionValueLabel =
+        let baseTxt :: Text
+            baseTxt = formatCount stats.selectedCodePoints <> msgs.statsCharsUnit
+        in  if stats.selectionCount <= 1 && stats.selectionEnd > stats.selectionStart
+                then
+                    let selText :: Text
+                        selText = extractUtf16RangeText (toText state.draft.body) stats.selectionStart stats.selectionEnd
+
+                        selStats :: WritingStats
+                        selStats = computeWritingStatsWithOptions state.draft.format speedCpm selText
+                    in  if selStats.manuscriptPages400 > 0
+                            then baseTxt
+                                <> ui.statsSelectionManuscriptPrefix
+                                <> formatCount selStats.manuscriptPages400
+                                <> ui.statsManuscriptPageUnit
+                                <> ui.statsSelectionManuscriptSuffix
+                            else baseTxt
+                else baseTxt
+
+    kanjiRatioLabel :: Text
+    kanjiRatioLabel =
+        Txt.pack (show wStats.kanjiRatioPercent)
+            <> "% ("
+            <> formatCount wStats.kanjiChars
+            <> msgs.statsCharsUnit
+            <> ")"
+
+    dialogueRatioLabel :: Text
+    dialogueRatioLabel =
+        Txt.pack (show wStats.dialogueRatioPercent)
+            <> "% ("
+            <> formatCount wStats.dialogueChars
+            <> msgs.statsCharsUnit
+            <> ")"
+
+    readingTimeTermLabel :: Text
+    readingTimeTermLabel =
+        ui.statsRowReadingTime
+            <> " ("
+            <> formatCount speedCpm
+            <> ui.statsSpeedUnit
+            <> ")"
+
+    speedPresetBtn :: Int -> View () () ClientState ClientAction
+    speedPresetBtn spd =
+        let isCur :: Bool
+            isCur = speedCpm == spd
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (if isCur then "tt-btn tt-btn-primary tt-btn-xs tt-stats-speed-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-stats-speed-btn")
+                , HP.aria_ "pressed" (if isCur then "true" else "false")
+                , textProp "data-reading-speed" (ms (Txt.pack (show spd)))
+                , HE.onClick (SetReadingSpeedCpm spd)
+                ]
+                [ text (ms (Txt.pack (show spd) <> ui.statsSpeedUnit)) ]
 
     statRow :: Text -> Text -> Text -> View () () ClientState ClientAction
     statRow rowCls labelTxt valueTxt =
@@ -1989,14 +2150,17 @@ viewWritingStatsPopover msgs state
             [ text (ms (formatCount n)) ]
 
     formatCount :: Int -> Text
-    formatCount n
-        | n < 0     = "-" <> formatNonNeg (abs n)
-        | otherwise = formatNonNeg n
+    formatCount = formatDecimalCount
 
+formatDecimalCount :: Int -> Text
+formatDecimalCount n
+    | n < 0     = "-" <> formatNonNeg (abs n)
+    | otherwise = formatNonNeg n
+  where
     formatNonNeg :: Int -> Text
-    formatNonNeg n =
+    formatNonNeg k =
         let digits :: Text
-            digits = Txt.pack (show n)
+            digits = Txt.pack (show k)
             revGroups :: Text -> [Text]
             revGroups s
                 | Txt.length s <= 3 = [s]

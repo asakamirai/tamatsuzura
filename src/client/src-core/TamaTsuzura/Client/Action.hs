@@ -17,6 +17,7 @@ module TamaTsuzura.Client.Action
     , mayAffectWritingStats
     , shouldCloseOverflowMenus
     , mayChangeSelectedDocument
+    , mayAffectDocLinkCandidates
     ) where
 
 import           Data.Map.Strict                 (Map)
@@ -143,6 +144,7 @@ import           TamaTsuzura.Common.Auth
     , UserId
     , UserProfile(..)
     )
+import           TamaTsuzura.Common.DocLink      (BacklinksResponse)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentFormat(..)
@@ -281,6 +283,8 @@ data ClientAction
       -- ^ Markdown 段落内単一改行の @\<br\>@ 反映 (GFM breaks) の ON/OFF 切替 (M67 Phase 1)
     | SetVerticalParagraphIndent !Bool
       -- ^ 縦書きプレビュー時の段落先頭 1 字下げオプションの ON/OFF 切替 (M67 Phase 2)
+    | SetReadingSpeedCpm !Int
+      -- ^ 執筆統計の推定読了時間算出に用いる読了速度 (200〜1200 字/分) を変更する (端末ローカル保存, M67 Phase 3)
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -739,6 +743,18 @@ data ClientAction
       -- ^ 形式変換エクスポートモーダルで選択した設定の変換結果をクリップボードへコピーする
     | ConvertedExportCopied !Int !(Either Text ())
       -- ^ 形式変換結果のクリップボードコピー完了結果受信 (認証世代番号, 成否)
+    | CopyConvertedRichHtml
+      -- ^ 形式変換エクスポートの HTML 出力をリッチテキスト (@text/html@ + プレーンテキスト) としてクリップボードへコピーする (M67 Phase 3)
+    | ConvertedRichHtmlCopied !Int !(Either Text ())
+      -- ^ リッチテキスト (HTML) のクリップボードコピー完了結果受信 (認証世代番号, 成否, M67 Phase 3)
+    | OpenInternalDocumentLink !DocumentId
+      -- ^ プレビュー内リンクまたはバックリンク一覧から対象文書へ SPA 遷移する (M67 Phase 3)
+    | OpenWikiLinkTitle !Text
+      -- ^ プレビュー内の @[[文書タイトル]]@ リンクを開く (一致文書へ遷移、未一致時は通知表示, M67 Phase 3)
+    | RefreshDocumentBacklinks
+      -- ^ 現在選択中文書のバックリンク一覧を再取得／再算出する (M67 Phase 3)
+    | BacklinksLoaded !Int !Int !DocumentId !(Either ApiClientError BacklinksResponse)
+      -- ^ @GET /api/documents/{id}/backlinks@ の結果受信 (認証世代, バックリンク世代, 対象文書 ID, 結果, M67 Phase 3)
     | ExportFinished !Text !(Either Text ())
       -- ^ エクスポート処理の結果受信 (ファイル名, 成否)
     | RequestImportDocument
@@ -1481,6 +1497,9 @@ requiresPendingBodyFlush action = case action of
     SaveFromDiffBeforeSave               -> True
     ExecuteConvertedExport               -> True
     CopyConvertedExport                  -> True
+    CopyConvertedRichHtml                -> True
+    OpenInternalDocumentLink{}           -> True
+    OpenWikiLinkTitle{}                  -> True
     RunExtensionCommand{}                -> True
     TogglePreviewTaskCheckbox{}          -> True
     UpdateDraftFormat{}                  -> True
@@ -1574,6 +1593,7 @@ mayAffectPreview action = case action of
     SetRememberDocViewMode{}              -> False
     SetMarkdownGfmBreaks{}                -> False
     SetVerticalParagraphIndent{}          -> False
+    SetReadingSpeedCpm{}                  -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
@@ -1629,6 +1649,10 @@ mayAffectPreview action = case action of
     ExecuteConvertedExport                -> False
     CopyConvertedExport                   -> False
     ConvertedExportCopied{}               -> False
+    CopyConvertedRichHtml                 -> False
+    ConvertedRichHtmlCopied{}             -> False
+    RefreshDocumentBacklinks              -> False
+    BacklinksLoaded{}                     -> False
     CancelBulkExport                      -> False
     BulkExportPageLoaded{}                -> False
     OfflineBulkExportLoaded{}             -> False
@@ -1834,6 +1858,10 @@ mayAffectWritingStats action = case action of
     ExecuteConvertedExport                         -> False
     CopyConvertedExport                            -> False
     ConvertedExportCopied{}                        -> False
+    CopyConvertedRichHtml                          -> False
+    ConvertedRichHtmlCopied{}                      -> False
+    RefreshDocumentBacklinks                       -> False
+    BacklinksLoaded{}                              -> False
     ExportFinished{}                               -> False
     OpenBackupZipModal                             -> False
     CloseBackupZipModal                            -> False
@@ -1942,6 +1970,8 @@ shouldCloseOverflowMenus action = case action of
     BulkOrganizeAct{}      -> True
     RequestOpenDocument{}  -> True
     RequestOpenSearchResult{} -> True
+    OpenInternalDocumentLink{} -> True
+    OpenWikiLinkTitle{}    -> True
     ReturnToList           -> True
     SaveCurrentDocument    -> True
     EditorUndoClicked      -> True
@@ -2076,6 +2106,7 @@ mayChangeSelectedDocument action = case action of
     SetRememberDocViewMode{}                  -> False
     SetMarkdownGfmBreaks{}                    -> False
     SetVerticalParagraphIndent{}              -> False
+    SetReadingSpeedCpm{}                      -> False
     DocViewModesLoaded{}                      -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
@@ -2165,6 +2196,10 @@ mayChangeSelectedDocument action = case action of
     ExecuteConvertedExport                    -> False
     CopyConvertedExport                       -> False
     ConvertedExportCopied{}                   -> False
+    CopyConvertedRichHtml                     -> False
+    ConvertedRichHtmlCopied{}                 -> False
+    RefreshDocumentBacklinks                  -> False
+    BacklinksLoaded{}                         -> False
     ExportFinished{}                          -> False
     DraftStorageEventReceived{}               -> False
     OfflineBodySearchFinished{}               -> False
@@ -2228,5 +2263,59 @@ mayChangeSelectedDocument action = case action of
     TemplatesLoaded{}                         -> False
     TemplateSaved{}                           -> False
     TemplateDeleted{}                         -> False
+    PendingBodySynced next _                  -> mayChangeSelectedDocument next
     _                                         -> True
+
+-- | 指定の 'ClientAction' が 'TamaTsuzura.Client.State.Helpers.buildDocLinkCandidatesForState' の
+-- 入力（認証セッション・文書一覧・軽量キャッシュ・クイックスイッチャー・選択中文書・未同期保存キュー）を
+-- 変化させ得るか判定する (M67 Phase 3)。
+-- 既定は 'False' とし、文書集合または認証状態に影響するアクションのみ 'CmdSyncDocLinkCandidates' 同期を評価する。
+mayAffectDocLinkCandidates :: ClientAction -> Bool
+mayAffectDocLinkCandidates act = case act of
+    AuthSessionChecked{}            -> True
+    OfflineAuthProfileLoaded{}      -> True
+    AuthSessionRevalidated{}        -> True
+    AuthSubmitted{}                 -> True
+    LoggedOut{}                     -> True
+    AllSessionsRevoked{}            -> True
+    VisibilityAuthChecked{}         -> True
+    DocumentsLoaded{}               -> True
+    MoreDocumentsLoaded{}           -> True
+    QuickSwitcherDocsLoaded{}       -> True
+    DocumentLoaded{}                -> True
+    SelectedDocumentRefreshed{}     -> True
+    CachedDocumentLoaded{}          -> True
+    DocumentCreated{}               -> True
+    LocalDocumentCreated{}          -> True
+    DocumentSaved{}                 -> True
+    PendingSavePersisted{}          -> True
+    DocumentDuplicated{}            -> True
+    LocalDocumentDuplicated{}       -> True
+    DocumentSoftDeleted{}           -> True
+    DocumentRestored{}              -> True
+    DocumentPermanentlyDeleted{}    -> True
+    DocumentImported{}              -> True
+    OfflineImportCreated{}          -> True
+    MultiImportFinished{}           -> True
+    MultiImportItemCompleted{}      -> True
+    MultiImportOfflineItemSaved{}   -> True
+    BackupRestoreItemCompleted{}    -> True
+    BackupRestoreOfflineItemSaved{} -> True
+    ZipRestoreItemCompleted{}       -> True
+    ZipRestoreOfflineItemSaved{}    -> True
+    BulkActionFinished{}            -> True
+    BulkRestoreAllTrashFinished{}   -> True
+    BulkEmptyTrashFinished{}        -> True
+    FolderMutationFinished{}        -> True
+    OfflineStoreLoaded{}            -> True
+    OfflineSummariesLoaded{}        -> True
+    TabPendingReloaded{}            -> True
+    TabDocReloaded{}                -> True
+    SyncItemCompleted{}             -> True
+    ConflictRecoveredAsNew{}        -> True
+    ConflictMergeSaved{}            -> True
+    OrphanDraftRecovered{}          -> True
+    RevisionRestored{}              -> True
+    PendingBodySynced next _        -> mayAffectDocLinkCandidates next
+    _                               -> False
 

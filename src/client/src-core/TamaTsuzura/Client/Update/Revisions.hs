@@ -114,6 +114,7 @@ import           TamaTsuzura.Client.Update.Core
     , cacheDocumentLocally
     , syncEditorFromCurrentState
     , loadRevisionListForDocument
+    , requestDocumentBacklinks
     )
 
 -- | 'ToggleRevisionHistory' アクションを処理する: リビジョン履歴パネルの開閉
@@ -479,6 +480,8 @@ handleRevisionRestored env seqNo docId eDoc =
                         syncEditorFromCurrentState env True
                         when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                             loadRevisionListForDocument env doc.id False
+                        when stAfter.metadataPanelOpen $
+                            requestDocumentBacklinks env doc
                 Left _ -> pure ()
 
 -- | 'ExpandRevisionBody' アクションを処理する: 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)

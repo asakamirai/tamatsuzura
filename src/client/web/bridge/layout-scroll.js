@@ -473,6 +473,23 @@ function normalizeDisplaySettings(raw) {
   const rememberDocViewMode = !(raw && raw.rememberDocViewMode === false);
   const markdownGfmBreaks = Boolean(raw && raw.markdownGfmBreaks === true);
   const verticalParagraphIndent = Boolean(raw && raw.verticalParagraphIndent === true);
+  const rawReadingSpeed = raw && typeof raw.readingSpeedCpm === "number" && Number.isFinite(raw.readingSpeedCpm)
+    ? Math.round(raw.readingSpeedCpm)
+    : 500;
+  const readingSpeedCpm = Math.min(1200, Math.max(200, rawReadingSpeed));
+  const rawExport = raw && typeof raw.lastExportOptions === "object" && raw.lastExportOptions !== null
+    ? raw.lastExportOptions
+    : null;
+  const validExportTargets = new Set(["original", "html", "narou", "kakuyomu", "aozora", "plain_no_bouten"]);
+  const validBoutenOpts = new Set(["preset", "kakuyomu", "ruby_dots", "aozora_note", "strip"]);
+  const validHtmlBouten = new Set(["css", "ruby_dots", "strip"]);
+  const lastExportOptions = {
+    target: rawExport && validExportTargets.has(rawExport.target) ? rawExport.target : "html",
+    boutenOption: rawExport && validBoutenOpts.has(rawExport.boutenOption) ? rawExport.boutenOption : "preset",
+    htmlBoutenStyle: rawExport && validHtmlBouten.has(rawExport.htmlBoutenStyle) ? rawExport.htmlBoutenStyle : "css",
+    htmlWritingDirection: rawExport && rawExport.htmlWritingDirection === "vertical" ? "vertical" : "horizontal",
+    stripMarkdown: Boolean(rawExport && rawExport.stripMarkdown === true),
+  };
   return {
     theme,
     fontSize,
@@ -495,6 +512,8 @@ function normalizeDisplaySettings(raw) {
     rememberDocViewMode,
     markdownGfmBreaks,
     verticalParagraphIndent,
+    readingSpeedCpm,
+    lastExportOptions,
   };
 }
 
@@ -527,10 +546,11 @@ function applyDisplaySettingsToDom(settings) {
   updateThemeColorMeta(normalized.theme);
 }
 
-// Classify a click on a document-list anchor (`a.tt-doc-select-btn[href]`):
+// Classify a click on an internal SPA document anchor (`a.tt-doc-select-btn[href]`,
+// `a.tt-md-internal-link[href]`, or `a.tt-md-wikilink-resolved[href]`):
 // - "spa": unmodified primary click -> prevent full-page navigation so Miso handles SPA open
 // - "native": modified or non-primary click -> let browser open new tab/window and stop propagation
-//   so Miso's body delegator does not fire RequestOpenDocument in the source tab
+//   so Miso's body delegator does not fire RequestOpenDocument / OpenInternalDocumentLink in the source tab
 // - "ignore": already prevented or explicit target/download link -> do not interfere
 function classifyDocumentLinkClick(event, anchor) {
   if (!event || !anchor || event.defaultPrevented) {
@@ -561,7 +581,7 @@ function findDocumentListAnchor(target) {
   if (!el || typeof el.closest !== "function") {
     return null;
   }
-  return el.closest("a.tt-doc-select-btn[href]");
+  return el.closest("a.tt-doc-select-btn[href], a.tt-md-internal-link[href], a.tt-md-wikilink-resolved[href]");
 }
 
 function extractPreviewAnchorTargetId(rawHref) {
@@ -1083,6 +1103,8 @@ function scrubSyncedDisplaySettingsToGuest() {
     rememberDocViewMode: current.rememberDocViewMode,
     markdownGfmBreaks: current.markdownGfmBreaks,
     verticalParagraphIndent: current.verticalParagraphIndent,
+    readingSpeedCpm: current.readingSpeedCpm,
+    lastExportOptions: current.lastExportOptions,
   });
   applyDisplaySettingsToDom(scrubbed);
   try {

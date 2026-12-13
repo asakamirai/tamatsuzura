@@ -115,14 +115,19 @@ module TamaTsuzura.Client.State.Helpers
     , mergeLoadedDocViewModes
     , clearSelectedDocumentState
     , isStickyRouteError
+    , buildDocLinkCandidatesForState
+    , resolveWikiLinkTitleInState
+    , computeOfflineBacklinksForState
     ) where
 
 import           Control.Applicative             ((<|>))
 import           Control.Monad                   (when)
 import           Data.Either                     (fromRight)
+import           Data.List                       (sortOn)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe, isJust, isNothing)
+import           Data.Ord                        (Down(..))
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -133,13 +138,17 @@ import           TamaTsuzura.Client.DraftStorage
     , StoredDraft(..)
     )
 import           TamaTsuzura.Client.EditorBridge
-    ( EditorSearchStatus(..)
+    ( DocLinkCandidate(..)
+    , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
     , ShortcutSyncPayload(..)
-    , computeWritingStats
+    , computeOutlineSectionCharCounts
+    , computeWritingStatsWithOptions
+    , defaultReadingSpeedCpm
     , emptyEditorStats
     , emptyWritingStats
+    , sanitizeReadingSpeedCpm
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -154,7 +163,7 @@ import           TamaTsuzura.Client.Macro
     )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
-    , OutlineHeading
+    , OutlineHeading(..)
     , PreviewSearchResult(..)
     , PreviewSearchSpec(..)
     , activeOutlineHeadingIndex
@@ -177,6 +186,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineDocumentFilter(..)
     , PendingSyncSave(..)
     , clampCursorOffsetToBody
+    , computeOfflineBacklinks
     , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
@@ -233,6 +243,10 @@ import           TamaTsuzura.Common.Diff
     , ParsedDiff(..)
     , generateDiffWithContext
     )
+import           TamaTsuzura.Common.DocLink
+    ( BacklinksResponse(..)
+    , normalizeDocLinkTitle
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -245,6 +259,7 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , emptyDocumentTitle
     , emptyTagSet
+    , isSummaryTrashed
     , isTrashed
     , mkDocumentTitle
     , mkFolderPath
@@ -315,6 +330,7 @@ import           TamaTsuzura.Client.State
     , emptyBulkOrganizeState
     , TemplateModalState(..)
     , resetTemplateModalState
+    , resetBacklinksState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
@@ -542,6 +558,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , hasCachedOutline             = False
     , cachedOutlineSource          = ""
     , cachedOutlineHeadings        = []
+    , cachedOutlineCharCounts      = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -588,6 +605,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , goalInput                    = ""
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
+    , cachedWritingStatsFormat     = FormatMarkdown
+    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
     , cachedWritingStats           = emptyWritingStats
     , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
@@ -653,6 +672,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , diffBeforeSave               = initialDiffBeforeSaveState
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
+    , backlinksState               = resetBacklinksState state.backlinksState
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -1512,14 +1532,19 @@ currentDocWritingGoal state =
 
 
 -- | 執筆統計詳細ポップオーバー展開中または現在文書に目標文字数が設定されている場合のみ、
--- 本文変更差分に応じて 'cachedWritingStats' を遅延再計算・メモ化する。
+-- 本文・フォーマット・読了速度の変更差分に応じて 'cachedWritingStats' を遅延再計算・メモ化する。
 syncWritingStatsCache :: ClientState -> ClientState
 syncWritingStatsCache state = case state.selectedDocument of
     Nothing ->
-        if Txt.null state.cachedWritingStatsSource && state.cachedWritingStats == emptyWritingStats
+        if Txt.null state.cachedWritingStatsSource
+            && state.cachedWritingStatsFormat == FormatMarkdown
+            && state.cachedWritingStatsSpeed == defaultReadingSpeedCpm
+            && state.cachedWritingStats == emptyWritingStats
             then state
             else state
                 { cachedWritingStatsSource = ""
+                , cachedWritingStatsFormat = FormatMarkdown
+                , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
                 , cachedWritingStats       = emptyWritingStats
                 }
     Just _
@@ -1528,23 +1553,37 @@ syncWritingStatsCache state = case state.selectedDocument of
         | otherwise ->
             let rawBody :: Text
                 rawBody = toText state.draft.body
+
+                curFmt :: DocumentFormat
+                curFmt = state.draft.format
+
+                speedCpm :: Int
+                speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm
             in  if rawBody == state.cachedWritingStatsSource
+                    && curFmt == state.cachedWritingStatsFormat
+                    && speedCpm == state.cachedWritingStatsSpeed
                     then state
                     else state
                         { cachedWritingStatsSource = rawBody
-                        , cachedWritingStats       = computeWritingStats rawBody
+                        , cachedWritingStatsFormat = curFmt
+                        , cachedWritingStatsSpeed  = speedCpm
+                        , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
                         }
 
 -- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
 invalidateOutlineCache :: ClientState -> ClientState
 invalidateOutlineCache state
-    | not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings =
+    | not state.hasCachedOutline
+        && Txt.null state.cachedOutlineSource
+        && null state.cachedOutlineHeadings
+        && null state.cachedOutlineCharCounts =
         state
     | otherwise =
         state
-            { hasCachedOutline      = False
-            , cachedOutlineSource   = ""
-            , cachedOutlineHeadings = []
+            { hasCachedOutline        = False
+            , cachedOutlineSource     = ""
+            , cachedOutlineHeadings   = []
+            , cachedOutlineCharCounts = []
             }
 
 -- | プレビュー表示中またはライブアウトライン表示中かつ本文・形式が変更された場合のみ、
@@ -1560,25 +1599,31 @@ syncPreviewCache state
             && not state.hasCachedOutline
             && Txt.null state.cachedOutlineSource
             && null state.cachedOutlineHeadings
+            && null state.cachedOutlineCharCounts
             then state
             else state
-                { hasCachedPreview      = False
-                , cachedPreviewFormat   = FormatMarkdown
-                , cachedPreviewSource   = ""
-                , cachedPreviewBlocks   = []
-                , hasCachedOutline      = False
-                , cachedOutlineSource   = ""
-                , cachedOutlineHeadings = []
+                { hasCachedPreview        = False
+                , cachedPreviewFormat     = FormatMarkdown
+                , cachedPreviewSource     = ""
+                , cachedPreviewBlocks     = []
+                , hasCachedOutline        = False
+                , cachedOutlineSource     = ""
+                , cachedOutlineHeadings   = []
+                , cachedOutlineCharCounts = []
                 }
     | state.draft.format /= FormatMarkdown =
         let clearedOutline :: ClientState
             clearedOutline =
-                if not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings
+                if not state.hasCachedOutline
+                    && Txt.null state.cachedOutlineSource
+                    && null state.cachedOutlineHeadings
+                    && null state.cachedOutlineCharCounts
                     then state
                     else state
-                        { hasCachedOutline      = False
-                        , cachedOutlineSource   = ""
-                        , cachedOutlineHeadings = []
+                        { hasCachedOutline        = False
+                        , cachedOutlineSource     = ""
+                        , cachedOutlineHeadings   = []
+                        , cachedOutlineCharCounts = []
                         }
         in  if previewStale
                 then clearedOutline
@@ -1599,10 +1644,14 @@ syncPreviewCache state
                     extractOutlineHeadings state.cachedPreviewBlocks
                 | otherwise =
                     extractOutlineHeadingsFast rawBody
+
+            charCounts :: [Int]
+            charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
         in  state
-                { hasCachedOutline      = True
-                , cachedOutlineSource   = rawBody
-                , cachedOutlineHeadings = headings
+                { hasCachedOutline        = True
+                , cachedOutlineSource     = rawBody
+                , cachedOutlineHeadings   = headings
+                , cachedOutlineCharCounts = charCounts
                 }
     | otherwise =
         let located :: [LocatedMarkdownBlock]
@@ -1616,11 +1665,18 @@ syncPreviewCache state
                 , cachedPreviewBlocks = located
                 }
         in  if outlineStale
-                then withPreview
-                    { hasCachedOutline      = True
-                    , cachedOutlineSource   = rawBody
-                    , cachedOutlineHeadings = extractOutlineHeadings located
-                    }
+                then
+                    let headings :: [OutlineHeading]
+                        headings = extractOutlineHeadings located
+
+                        charCounts :: [Int]
+                        charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
+                    in  withPreview
+                            { hasCachedOutline        = True
+                            , cachedOutlineSource     = rawBody
+                            , cachedOutlineHeadings   = headings
+                            , cachedOutlineCharCounts = charCounts
+                            }
                 else withPreview
   where
     rawBody :: Text
@@ -1919,6 +1975,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , hasCachedOutline             = False
     , cachedOutlineSource          = ""
     , cachedOutlineHeadings        = []
+    , cachedOutlineCharCounts      = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -1965,6 +2022,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , goalInput                    = ""
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
+    , cachedWritingStatsFormat     = FormatMarkdown
+    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
     , cachedWritingStats           = emptyWritingStats
     , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
@@ -2030,6 +2089,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , diffBeforeSave               = initialDiffBeforeSaveState
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
+    , backlinksState               = resetBacklinksState state.backlinksState
     }
 
 -- | 新たな認証セッション確立時にワークスペース上の旧ユーザー状態を初期化し、新セッションの実行準備を整える。
@@ -2110,6 +2170,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , hasCachedOutline             = False
     , cachedOutlineSource          = ""
     , cachedOutlineHeadings        = []
+    , cachedOutlineCharCounts      = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -2156,6 +2217,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , goalInput                    = ""
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
+    , cachedWritingStatsFormat     = FormatMarkdown
+    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
     , cachedWritingStats           = emptyWritingStats
     , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
@@ -2221,6 +2284,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , diffBeforeSave               = initialDiffBeforeSaveState
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
+    , backlinksState               = resetBacklinksState state.backlinksState
     }
 
 -- | IndexedDB から読み込んだドラフト一覧を、指定された所有ユーザー ID に一致するものだけに絞り込む。
@@ -2472,7 +2536,10 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , goalInput                = ""
     , goalInputError           = Nothing
     , cachedWritingStatsSource = ""
+    , cachedWritingStatsFormat = FormatMarkdown
+    , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
     , cachedWritingStats       = emptyWritingStats
+    , backlinksState           = resetBacklinksState s.backlinksState
     , previewDebounceSeq       = s.previewDebounceSeq + 1
     , writingStatsDebounceSeq  = s.writingStatsDebounceSeq + 1
     }
@@ -2543,4 +2610,104 @@ applyPendingSavesToBulkDocs uid pendingMap baseDocs =
     applyOne acc ps = case Map.lookup ps.docId acc of
         Just existing -> Map.insert ps.docId (overlayPendingSaveOnDocument ps existing) acc
         Nothing       -> Map.insert ps.docId (pendingSaveToDocument ps) acc
+
+-- | 現在の認証済みクライアント状態からアクティブ文書の最新サマリマップ（ID キー）を構築する。
+-- 未同期保存キュー・選択中文書・一覧サマリ・IndexedDB 軽量キャッシュ・クイックスイッチャー検索結果を
+-- 優先順で統合し、ゴミ箱文書は除外する (M67 Phase 3)。
+collectActiveLinkSummaryMap :: ClientState -> Map DocumentId (Text, Maybe FolderPath, UTCTime)
+collectActiveLinkSummaryMap state = case currentUserId state of
+    Nothing  -> Map.empty
+    Just uid ->
+        let fromQuick :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+            fromQuick = Map.fromList
+                [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
+                | sm <- state.quickSwitcherDocs
+                , not (isSummaryTrashed sm)
+                ]
+
+            fromCached :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+            fromCached = Map.fromList
+                [ (cs.summary.id, (toText cs.summary.title, cs.summary.folder, cs.summary.updatedAt))
+                | cs <- Map.elems state.cachedDocSummaries
+                , cs.ownerId == uid
+                , not (isSummaryTrashed cs.summary)
+                ]
+
+            fromList :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+            fromList = Map.fromList
+                [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
+                | sm <- state.documentSummaries
+                , not (isSummaryTrashed sm)
+                ]
+
+            fromSelected :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+            fromSelected = case state.selectedDocument of
+                Just doc | not (isTrashed doc) ->
+                    Map.singleton doc.id (toText doc.title, doc.folder, doc.updatedAt)
+                _ -> Map.empty
+
+            fromPending :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+            fromPending = Map.fromList
+                [ (ps.docId, (toText ps.title, ps.folder, ps.queuedAt))
+                | ps <- Map.elems state.pendingSaves
+                , ps.ownerId == uid
+                ]
+        in  Map.unions [fromPending, fromSelected, fromList, fromCached, fromQuick]
+
+-- | CodeMirror 6 の @[[文書タイトル]]@ 入力補完へ同期する文書候補一覧を純粋に構築する (M67 Phase 3)。
+-- 未ログイン時は空リストを返し、タイトルが空の文書は補完対象から除外する。
+buildDocLinkCandidatesForState :: ClientState -> [DocLinkCandidate]
+buildDocLinkCandidatesForState state =
+    let entries :: [(DocumentId, (Text, Maybe FolderPath, UTCTime))]
+        entries = Map.toList (collectActiveLinkSummaryMap state)
+
+        nonEmpty :: [(DocumentId, (Text, Maybe FolderPath, UTCTime))]
+        nonEmpty = filter (\ (_, (ttl, _, _)) -> not (Txt.null (Txt.strip ttl))) entries
+
+        ordered :: [(DocumentId, (Text, Maybe FolderPath, UTCTime))]
+        ordered = take 500 (sortOn (\ (did, (ttl, _, _)) -> (Txt.toCaseFold ttl, toText did)) nonEmpty)
+    in  [ DocLinkCandidate
+            { docId  = toText did
+            , title  = Txt.strip ttl
+            , folder = fmap toText mFolder
+            }
+        | (did, (ttl, mFolder, _)) <- ordered
+        ]
+
+-- | @[[文書タイトル]]@ のターゲットタイトルをクライアント保持中の稼働中文書から解決する (M67 Phase 3)。
+-- サーバ側 SQLite の @lower(trim(title))@ と同一の 'normalizeDocLinkTitle' で照合し、
+-- 同名文書が複数ある場合は更新日時降順・文書 ID 昇順で一意に選択する。
+resolveWikiLinkTitleInState :: ClientState -> Text -> Maybe DocumentId
+resolveWikiLinkTitleInState state rawTitle =
+    let targetNorm :: Text
+        targetNorm = normalizeDocLinkTitle rawTitle
+    in  if Txt.null targetNorm
+            then Nothing
+            else
+                let matches :: [(DocumentId, UTCTime)]
+                    matches =
+                        [ (did, updAt)
+                        | (did, (ttl, _, updAt)) <- Map.toList (collectActiveLinkSummaryMap state)
+                        , normalizeDocLinkTitle ttl == targetNorm
+                        ]
+                in  case sortOn (\ (did, updAt) -> (Down updAt, did)) matches of
+                        ((bestId, _) : _) -> Just bestId
+                        []                -> Nothing
+
+-- | オフライン時・ローカル仮文書向けに、クライアントのメモリ上キャッシュ文書と未同期保存キューから
+-- 対象文書へのバックリンク一覧を純粋に算出する (M67 Phase 3)。
+computeOfflineBacklinksForState :: Document -> ClientState -> BacklinksResponse
+computeOfflineBacklinksForState targetDoc state = case currentUserId state of
+    Nothing  -> BacklinksResponse { backlinks = [], total = 0 }
+    Just uid ->
+        let cachedOwned :: [Document]
+            cachedOwned =
+                [ cd.document
+                | cd <- Map.elems state.cachedDocuments
+                , cd.ownerId == uid
+                ]
+
+            mergedDocs :: [Document]
+            mergedDocs = applyPendingSavesToBulkDocs uid state.pendingSaves cachedOwned
+        in  computeOfflineBacklinks targetDoc.id targetDoc.title mergedDocs
 

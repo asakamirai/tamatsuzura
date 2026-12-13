@@ -2,7 +2,7 @@
 
 import { Annotation, EditorSelection, Prec } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
-import { defaultKeymap, historyKeymap, indentLess, indentMore, redo, undo } from "@codemirror/commands";
+import { defaultKeymap, historyKeymap, indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
 import {
   HighlightStyle,
   LanguageDescription,
@@ -21,6 +21,9 @@ import {
   collectRubyBoutenDecorationsForLine,
   computeOrderedListRenumberChanges,
   computeTableTabNavigation,
+  computeWikiLinkInsertion,
+  filterDocLinkCandidates,
+  findWikiLinkCompletionContext,
   isLineInsideMarkdownFence,
   parseOrderedListItem,
 } from "../editor-assist.js";
@@ -501,6 +504,239 @@ function buildMarkdownAssistKeymap(getFormat) {
   );
 }
 
+// =============================================================================
+// Wiki-Link (`[[文書タイトル]]`) Autocomplete Extension (M67 Phase 3)
+// =============================================================================
+
+function buildWikiLinkAutocompleteExt(getFormat, getCandidates, getCurrentDocId) {
+  let menuEl = null;
+  let currentCtx = null;
+  let currentItems = [];
+  let activeIndex = 0;
+  let dismissedAtFrom = null;
+
+  function hideMenu() {
+    currentCtx = null;
+    currentItems = [];
+    activeIndex = 0;
+    if (menuEl) {
+      menuEl.style.display = "none";
+      menuEl.textContent = "";
+    }
+  }
+
+  function ensureMenuEl(view) {
+    if (menuEl && menuEl.isConnected) {
+      return menuEl;
+    }
+    if (typeof document === "undefined" || !view || !view.dom) {
+      return null;
+    }
+    const ul = document.createElement("ul");
+    ul.className = "tt-wikilink-menu";
+    ul.setAttribute("role", "listbox");
+    ul.setAttribute("aria-label", "文書リンク候補");
+    ul.style.display = "none";
+    // Mount on document.body (outside .tt-app transform container during iOS virtual-keyboard
+    // adjustment) so position: fixed coordinates align accurately with view.coordsAtPos().
+    const host = document.body || view.dom;
+    host.appendChild(ul);
+    menuEl = ul;
+    return ul;
+  }
+
+  function applySelection(view, item) {
+    if (!view || !currentCtx || !item) {
+      return false;
+    }
+    const spec = computeWikiLinkInsertion(currentCtx, item.title);
+    if (!spec) {
+      return false;
+    }
+    dismissedAtFrom = null;
+    hideMenu();
+    view.dispatch({
+      changes: spec.changes,
+      selection: spec.selection,
+      scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
+    });
+    view.focus();
+    return true;
+  }
+
+  function renderMenu(view) {
+    const ul = ensureMenuEl(view);
+    if (!ul || !currentCtx || currentItems.length === 0) {
+      hideMenu();
+      return;
+    }
+    ul.textContent = "";
+    currentItems.forEach((item, idx) => {
+      const li = document.createElement("li");
+      li.className = idx === activeIndex
+        ? "tt-wikilink-option tt-wikilink-option-active"
+        : "tt-wikilink-option";
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", idx === activeIndex ? "true" : "false");
+      li.dataset.wikilinkIndex = String(idx);
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "tt-wikilink-option-title";
+      titleSpan.textContent = item.title;
+      li.appendChild(titleSpan);
+
+      if (item.folder) {
+        const folderSpan = document.createElement("span");
+        folderSpan.className = "tt-wikilink-option-folder";
+        folderSpan.textContent = item.folder;
+        li.appendChild(folderSpan);
+      }
+
+      li.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        applySelection(view, item);
+      });
+      ul.appendChild(li);
+    });
+
+    ul.style.display = "block";
+    const coords = view.coordsAtPos(currentCtx.from);
+    if (coords && typeof window !== "undefined") {
+      const vw = window.innerWidth || 800;
+      const vh = window.innerHeight || 600;
+      const menuWidth = Math.min(320, Math.max(200, vw - 24));
+      const left = Math.max(8, Math.min(coords.left, vw - menuWidth - 8));
+      const estHeight = Math.min(240, currentItems.length * 34 + 12);
+      const belowTop = coords.bottom + 4;
+      const top = belowTop + estHeight <= vh - 8
+        ? belowTop
+        : Math.max(8, coords.top - estHeight - 4);
+      ul.style.left = `${Math.round(left)}px`;
+      ul.style.top = `${Math.round(top)}px`;
+      ul.style.maxWidth = `${Math.round(menuWidth)}px`;
+    }
+  }
+
+  function refreshFromView(view) {
+    if (
+      !view ||
+      view.composing ||
+      view.state.readOnly ||
+      !view.hasFocus ||
+      getFormat() !== "markdown" ||
+      view.state.selection.ranges.length !== 1 ||
+      !view.state.selection.main.empty
+    ) {
+      dismissedAtFrom = null;
+      hideMenu();
+      return;
+    }
+    const head = view.state.selection.main.head;
+    const foldIndex = getMarkdownFoldIndex(view.state.doc);
+    const ctx = findWikiLinkCompletionContext(view.state.doc, head, getFormat(), foldIndex);
+    if (!ctx) {
+      dismissedAtFrom = null;
+      hideMenu();
+      return;
+    }
+    if (dismissedAtFrom !== null && dismissedAtFrom === ctx.from) {
+      hideMenu();
+      return;
+    }
+    dismissedAtFrom = null;
+    const candidates = typeof getCandidates === "function" ? getCandidates() : [];
+    const curDocId = typeof getCurrentDocId === "function" ? getCurrentDocId() : null;
+    const items = filterDocLinkCandidates(candidates, ctx.query, curDocId, 12);
+    if (items.length === 0) {
+      hideMenu();
+      return;
+    }
+    currentCtx = ctx;
+    currentItems = items;
+    if (activeIndex >= items.length) {
+      activeIndex = 0;
+    }
+    renderMenu(view);
+  }
+
+  const plugin = ViewPlugin.fromClass(
+    class {
+      update(update) {
+        if (update.docChanged || update.selectionSet || update.focusChanged || update.geometryChanged) {
+          refreshFromView(update.view);
+        }
+      }
+      destroy() {
+        hideMenu();
+        if (menuEl && menuEl.parentNode) {
+          menuEl.parentNode.removeChild(menuEl);
+        }
+        menuEl = null;
+      }
+    }
+  );
+
+  const menuKeymap = Prec.highest(
+    keymap.of([
+      {
+        key: "ArrowDown",
+        run: (view) => {
+          if (view.composing || !currentCtx || currentItems.length === 0) {
+            return false;
+          }
+          activeIndex = (activeIndex + 1) % currentItems.length;
+          renderMenu(view);
+          return true;
+        },
+      },
+      {
+        key: "ArrowUp",
+        run: (view) => {
+          if (view.composing || !currentCtx || currentItems.length === 0) {
+            return false;
+          }
+          activeIndex = (activeIndex - 1 + currentItems.length) % currentItems.length;
+          renderMenu(view);
+          return true;
+        },
+      },
+      {
+        key: "Enter",
+        run: (view) => {
+          if (view.composing || !currentCtx || currentItems.length === 0) {
+            return false;
+          }
+          return applySelection(view, currentItems[activeIndex] || currentItems[0]);
+        },
+      },
+      {
+        key: "Tab",
+        run: (view) => {
+          if (view.composing || !currentCtx || currentItems.length === 0) {
+            return false;
+          }
+          return applySelection(view, currentItems[activeIndex] || currentItems[0]);
+        },
+      },
+      {
+        key: "Escape",
+        run: (view) => {
+          if (view.composing || !currentCtx || currentItems.length === 0) {
+            return false;
+          }
+          dismissedAtFrom = currentCtx.from;
+          hideMenu();
+          return true;
+        },
+      },
+    ])
+  );
+
+  return [plugin, menuKeymap];
+}
+
 function countCodePointsInDoc(doc) {
   if (!doc) {
     return 0;
@@ -896,6 +1132,7 @@ export {
   buildMarkdownLanguageExt,
   buildRubyBoutenHighlightExt,
   buildSearchQueryObject,
+  buildWikiLinkAutocompleteExt,
   clampUtf16Offset,
   computeEditorStats,
   computeImeAutoCloseSpec,

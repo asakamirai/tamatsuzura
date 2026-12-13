@@ -543,3 +543,46 @@
 .tt-md-fn-backref:hover {
   text-decoration: underline;
 }
+
+/* M67 Phase 3: Inter-document links & wiki-links */
+.tt-md-internal-link,
+.tt-md-wikilink-resolved {
+  color: var(--tt-primary-text);
+  text-decoration: underline;
+  text-decoration-style: solid;
+  text-underline-offset: 0.16em;
+  cursor: pointer;
+}
+
+.tt-md-wikilink-resolved {
+  background: var(--tt-primary-soft, rgba(31, 95, 153, 0.08));
+  border-radius: 3px;
+  padding: 0 0.2em;
+}
+
+.tt-md-wikilink-unresolved {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0 0.15em;
+  margin: 0;
+  font: inherit;
+  line-height: inherit;
+  color: var(--tt-muted);
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+}
+
+.tt-md-wikilink-unresolved:hover {
+  color: var(--tt-text);
+}
+
+.tt-md-wikilink-unresolved:focus-visible,
+.tt-md-wikilink-resolved:focus-visible,
+.tt-md-internal-link:focus-visible {
+  outline: 2px solid var(--tt-focus-ring);
+  outline-offset: 1px;
+  border-radius: 3px;
+}

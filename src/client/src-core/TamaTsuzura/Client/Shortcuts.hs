@@ -611,7 +611,7 @@ effectivePrimaryKey platform customMap scId =
         (k : _) -> Just k
         []      -> Nothing
 
--- | 指定キーが他の操作（標準 37 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+-- | 指定キーが他の操作（標準 38 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
 findConflictingTargets ::
        ShortcutPlatform
     -> CustomShortcutMap

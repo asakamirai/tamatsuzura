@@ -107,6 +107,9 @@ module TamaTsuzura.Client.App
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
+    , BacklinksState(..)
+    , emptyBacklinksState
+    , resetBacklinksState
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -143,6 +146,9 @@ module TamaTsuzura.Client.App
     , buildShortcutSyncPayload
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
+    , buildDocLinkCandidatesForState
+    , resolveWikiLinkTitleInState
+    , computeOfflineBacklinksForState
     , buildPaletteCommands
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
@@ -194,6 +200,7 @@ module TamaTsuzura.Client.App
 
 import           Control.Monad                          (unless, when)
 import           Control.Monad.State.Class              (get)
+import           Data.Foldable                          (for_)
 import           Data.Maybe                             (isJust, isNothing)
 import           Data.Text                              (Text)
 import qualified Data.Text                              as Txt
@@ -205,7 +212,8 @@ import           TamaTsuzura.Client.DraftStorage
     , draftStorageEventsSub
     )
 import           TamaTsuzura.Client.EditorBridge
-    ( EditorCommand(..)
+    ( DocLinkCandidate
+    , EditorCommand(..)
     , EditorEvent(..)
     , editorEventsSub
     )
@@ -255,6 +263,7 @@ import           TamaTsuzura.Client.Action
     , mayAffectWritingStats
     , shouldCloseOverflowMenus
     , mayChangeSelectedDocument
+    , mayAffectDocLinkCandidates
     )
 import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
@@ -378,6 +387,9 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
+    , BacklinksState(..)
+    , emptyBacklinksState
+    , resetBacklinksState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -425,6 +437,9 @@ import           TamaTsuzura.Client.State.Helpers
     , buildShortcutSyncPayload
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
+    , buildDocLinkCandidatesForState
+    , resolveWikiLinkTitleInState
+    , computeOfflineBacklinksForState
     , dismissError
     , dismissNotice
     , setStatusNotice
@@ -450,6 +465,7 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import qualified TamaTsuzura.Client.Update.Auth         as UpdateAuth
 import qualified TamaTsuzura.Client.Update.BackupExport as UpdateBackup
+import qualified TamaTsuzura.Client.Update.Core         as UpdateCore
 import qualified TamaTsuzura.Client.Update.Display      as UpdateDisplay
 import qualified TamaTsuzura.Client.Update.Documents    as UpdateDocs
 import qualified TamaTsuzura.Client.Update.Editor       as UpdateEditor
@@ -483,7 +499,7 @@ updateClient env action = do
                     st0.editorViewMode /= ModePreview && stAfterDocCheck.editorViewMode == ModePreview
                 sameAuthSession :: Bool
                 sameAuthSession = st0.authSessionSeq == stAfterDocCheck.authSessionSeq
-            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $
+            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $ do
                 modify $ \ s ->
                     let nextGoalTxt :: Text
                         nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
@@ -494,7 +510,10 @@ updateClient env action = do
                             , statsPopoverOpen        = False
                             , goalInput               = nextGoalTxt
                             , goalInputError          = Nothing
+                            , backlinksState          = resetBacklinksState s.backlinksState
                             }
+                when stAfterDocCheck.metadataPanelOpen $
+                    for_ stAfterDocCheck.selectedDocument (UpdateCore.requestDocumentBacklinks env)
             when ( ( not (isEditorPaneVisible stAfterDocCheck)
                         || hasBlockingModalOpen stAfterDocCheck
                         || stAfterDocCheck.commandPaletteOpen
@@ -645,6 +664,12 @@ updateClient env action = do
     when (stFinal.lastSyncedDocumentTitle /= Just nextBrowserTitle) $ do
         modify (\ s -> s { lastSyncedDocumentTitle = Just nextBrowserTitle })
         io_ (env.setDocumentTitle nextBrowserTitle)
+    when (mayAffectDocLinkCandidates action) $ do
+        let nextDocLinkCandidates :: [DocLinkCandidate]
+            nextDocLinkCandidates = buildDocLinkCandidatesForState stFinal
+        when (stFinal.lastSyncedDocLinkCandidates /= nextDocLinkCandidates) $ do
+            modify (\ s -> s { lastSyncedDocLinkCandidates = nextDocLinkCandidates })
+            io_ (env.sendEditorCmd (CmdSyncDocLinkCandidates nextDocLinkCandidates))
 
 -- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ。
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
@@ -721,6 +746,8 @@ updateClientCore env action = case action of
         UpdateDisplay.handleSetMarkdownGfmBreaks env a1
     SetVerticalParagraphIndent a1 ->
         UpdateDisplay.handleSetVerticalParagraphIndent env a1
+    SetReadingSpeedCpm a1 ->
+        UpdateDisplay.handleSetReadingSpeedCpm env a1
     ToggleZenMode ->
         UpdateDisplay.handleToggleZenMode
     ExitZenMode ->
@@ -918,7 +945,7 @@ updateClientCore env action = case action of
     ToggleDraftTagSuggestion a1 ->
         UpdateDocs.handleToggleDraftTagSuggestion env a1
     ToggleMetadataPanel ->
-        UpdateDocs.handleToggleMetadataPanel
+        UpdateDocs.handleToggleMetadataPanel env
     SetEditorViewMode a1 ->
         UpdateDocs.handleSetEditorViewMode env a1
     SaveCurrentDocument ->
@@ -1164,21 +1191,33 @@ updateClientCore env action = case action of
     CloseExportModal ->
         UpdateBackup.handleCloseExportModal
     SetExportTarget a1 ->
-        UpdateBackup.handleSetExportTarget a1
+        UpdateBackup.handleSetExportTarget env a1
     SetExportBoutenOption a1 ->
-        UpdateBackup.handleSetExportBoutenOption a1
+        UpdateBackup.handleSetExportBoutenOption env a1
     SetExportHtmlBoutenStyle a1 ->
-        UpdateBackup.handleSetExportHtmlBoutenStyle a1
+        UpdateBackup.handleSetExportHtmlBoutenStyle env a1
     SetExportHtmlWritingDirection a1 ->
-        UpdateBackup.handleSetExportHtmlWritingDirection a1
+        UpdateBackup.handleSetExportHtmlWritingDirection env a1
     ToggleExportStripMarkdown ->
-        UpdateBackup.handleToggleExportStripMarkdown
+        UpdateBackup.handleToggleExportStripMarkdown env
     ExecuteConvertedExport ->
         UpdateBackup.handleExecuteConvertedExport env
     CopyConvertedExport ->
         UpdateBackup.handleCopyConvertedExport env
     ConvertedExportCopied a1 a2 ->
         UpdateBackup.handleConvertedExportCopied env a1 a2
+    CopyConvertedRichHtml ->
+        UpdateBackup.handleCopyConvertedRichHtml env
+    ConvertedRichHtmlCopied a1 a2 ->
+        UpdateBackup.handleConvertedRichHtmlCopied env a1 a2
+    OpenInternalDocumentLink a1 ->
+        UpdateDocs.handleOpenInternalDocumentLink env a1
+    OpenWikiLinkTitle a1 ->
+        UpdateDocs.handleOpenWikiLinkTitle env a1
+    RefreshDocumentBacklinks ->
+        UpdateDocs.handleRefreshDocumentBacklinks env
+    BacklinksLoaded a1 a2 a3 a4 ->
+        UpdateDocs.handleBacklinksLoaded env a1 a2 a3 a4
     ExportFinished a1 a2 ->
         UpdateBackup.handleExportFinished env a1 a2
     RequestImportDocument ->

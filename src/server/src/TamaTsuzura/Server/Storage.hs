@@ -44,6 +44,8 @@ module TamaTsuzura.Server.Storage
     , listTags
     , listTagsWithStatus
     , listFolders
+      -- * 文書間リンク・バックリンク照会 (M67 Phase 3, 所有者分離)
+    , listDocumentBacklinks
       -- * リビジョン履歴取得・復元 (所有者分離)
     , listDocumentRevisions
     , getDocumentRevision
@@ -148,6 +150,12 @@ import           TamaTsuzura.Common.Api
     , validateUpdateDocumentRequest
     )
 import           TamaTsuzura.Common.Auth             (UserId)
+import           TamaTsuzura.Common.DocLink
+    ( BacklinkItem(..)
+    , BacklinksResponse(..)
+    , maxBacklinksPerQuery
+    , normalizeDocLinkTitle
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -218,6 +226,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , inspectPragmas
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , syncDocumentLinksInTx
     , recalculateStorageUsageInTx
     , runImmediateTx
     , runReadTx
@@ -566,6 +575,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                 case eRev of
                                                     Left err -> pure (Left err)
                                                     Right _  -> do
+                                                        syncDocumentLinksInTx handle.connection ownerId docId newDoc.format newDoc.body
                                                         adjustUserStorageUsageInTx handle.connection ownerId initialAddedBytes 0 0
                                                         pure (Right newDoc)
 
@@ -915,6 +925,8 @@ updateDocumentAt handle ownerId docId now req =
                             "DELETE FROM document_tags WHERE document_id = ?"
                             (Only (toText docId))
                         insertDocumentTags handle.connection docId updatedDoc.tags
+                        when contentChanged $
+                            syncDocumentLinksInTx handle.connection ownerId docId updatedDoc.format updatedDoc.body
                         pure (Right updatedDoc)
 
     readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, Bool, RevisionNumber, UTCTime, UTCTime))
@@ -1261,9 +1273,99 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                             , toText docId
                             , toText ownerId
                             )
+                        syncDocumentLinksInTx handle.connection ownerId docId targetSummary.format targetBody
                         adjustUserStorageUsageInTx handle.connection ownerId totalDeltaBytes 0 0
                         -- 並行メタデータ更新による古い folder/tags 返却を防ぐため確定行を再取得する
                         fetchDocumentInTx handle.connection ownerId docId
+
+-- | 指定ユーザーが所有する対象文書へリンクしている稼働中他文書（バックリンク）一覧を取得する (M67 Phase 3)。
+-- 対象文書が存在しないか他ユーザー所有の場合は 'DocumentNotFound' を返す。
+-- ゴミ箱内の参照元文書および自己参照は除外し、更新日時降順・最大 'maxBacklinksPerQuery' 件を返す。
+listDocumentBacklinks ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> IO (Either StorageError BacklinksResponse)
+listDocumentBacklinks handle ownerId targetDocId =
+    runReadTx handle $ do
+        targetRows <- SQLite.query
+            handle.connection
+            "SELECT title FROM documents WHERE id = ? AND owner_id = ?"
+            (toText targetDocId, toText ownerId)
+            :: IO [Only Text]
+        case targetRows of
+            [] ->
+                pure (Left (DocumentNotFound targetDocId))
+            [Only rawTargetTitle] -> do
+                let normTitle :: Text
+                    normTitle = normalizeDocLinkTitle rawTargetTitle
+                rows <-
+                    if Txt.null normTitle
+                        then SQLite.query
+                            handle.connection
+                            "SELECT d.id, d.title, d.folder, d.format, d.updated_at, MIN(l.snippet)\
+                            \ FROM document_links l\
+                            \ INNER JOIN documents d ON d.id = l.source_doc_id\
+                            \ WHERE l.owner_id = ?\
+                            \   AND d.owner_id = ?\
+                            \   AND d.deleted_at IS NULL\
+                            \   AND d.id != ?\
+                            \   AND l.target_doc_id = ?\
+                            \ GROUP BY d.id\
+                            \ ORDER BY d.updated_at DESC, d.id ASC\
+                            \ LIMIT ?"
+                            ( toText ownerId
+                            , toText ownerId
+                            , toText targetDocId
+                            , toText targetDocId
+                            , maxBacklinksPerQuery
+                            )
+                            :: IO [(Text, Text, Maybe Text, Text, Text, Text)]
+                        else SQLite.query
+                            handle.connection
+                            "SELECT d.id, d.title, d.folder, d.format, d.updated_at, MIN(l.snippet)\
+                            \ FROM document_links l\
+                            \ INNER JOIN documents d ON d.id = l.source_doc_id\
+                            \ WHERE l.owner_id = ?\
+                            \   AND d.owner_id = ?\
+                            \   AND d.deleted_at IS NULL\
+                            \   AND d.id != ?\
+                            \   AND (l.target_doc_id = ? OR (l.target_title_norm IS NOT NULL AND l.target_title_norm = ?))\
+                            \ GROUP BY d.id\
+                            \ ORDER BY d.updated_at DESC, d.id ASC\
+                            \ LIMIT ?"
+                            ( toText ownerId
+                            , toText ownerId
+                            , toText targetDocId
+                            , toText targetDocId
+                            , normTitle
+                            , maxBacklinksPerQuery
+                            )
+                            :: IO [(Text, Text, Maybe Text, Text, Text, Text)]
+                pure $ do
+                    items <- traverse decodeBacklinkRow rows
+                    Right BacklinksResponse
+                        { backlinks = items
+                        , total     = length items
+                        }
+            _ ->
+                pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText targetDocId)))
+  where
+    decodeBacklinkRow :: (Text, Text, Maybe Text, Text, Text, Text) -> Either StorageError BacklinkItem
+    decodeBacklinkRow (rawId, rawTitle, mRawFolder, rawFormat, rawUpdatedAt, snip) = do
+        srcId    <- mapValidationToCorrupted "backlink.id" (mkDocumentId rawId)
+        srcTitle <- mapValidationToCorrupted "backlink.title" (mkDocumentTitle rawTitle)
+        mFolder  <- traverse (mapValidationToCorrupted "backlink.folder" . mkFolderPath) mRawFolder
+        srcFmt   <- mapValidationToCorrupted "backlink.format" (parseDocumentFormat rawFormat)
+        updAt    <- parseSqliteUtcTime rawUpdatedAt
+        Right BacklinkItem
+            { id        = srcId
+            , title     = srcTitle
+            , folder    = mFolder
+            , format    = srcFmt
+            , updatedAt = updAt
+            , snippet   = snip
+            }
 
 -- | 現在の UTC 時刻を用いて指定ユーザー所有の複数文書を一括更新・削除する (M66)。
 batchMutateDocuments ::

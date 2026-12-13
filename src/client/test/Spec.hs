@@ -41,6 +41,7 @@ import           TamaTsuzura.Client.Api
     , buildCreateDocumentRequest
     , buildDocumentListQueryString
     , buildGetCurrentUserRequest
+    , buildGetDocumentBacklinksRequest
     , buildGetDocumentRequest
     , buildGetRevisionRequest
     , buildGetSystemVersionRequest
@@ -117,6 +118,7 @@ import           TamaTsuzura.Client.App
     , AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
+    , BacklinksState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , MultiImportState(..)
@@ -190,6 +192,8 @@ import           TamaTsuzura.Client.App
     , buildPaletteCommands
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
+    , buildDocLinkCandidatesForState
+    , resolveWikiLinkTitleInState
     , buildShortcutSyncPayload
     , buildTagSuggestionItems
     , buildListQueryFromFilter
@@ -321,7 +325,8 @@ import           TamaTsuzura.Client.DraftStorage
     , latestStoredDraft
     )
 import           TamaTsuzura.Client.EditorBridge
-    ( EditorCommand(..)
+    ( DocLinkCandidate(..)
+    , EditorCommand(..)
     , EditorEvent(..)
     , EditorSearchParams(..)
     , EditorSearchStatus(..)
@@ -335,14 +340,18 @@ import           TamaTsuzura.Client.EditorBridge
     , TableEditOp(..)
     , WritingStats(..)
     , computeGoalProgressPercent
+    , computeOutlineSectionCharCounts
     , computeTextStats
     , computeWritingStats
+    , computeWritingStatsWithOptions
     , countCodePointsInUtf16Range
     , decodeEditorEventJson
     , decodePendingBodyJson
     , emptyEditorStats
     , emptyWritingStats
     , encodeEditorCommandJson
+    , extractNetProseText
+    , extractUtf16RangeText
     , maxStoredWritingGoals
     , parseWritingGoalInput
     )
@@ -371,6 +380,7 @@ import           TamaTsuzura.Client.FileTransfer
     ( BackupOrZipPickResult(..)
     , ExportBoutenOption(..)
     , ExportConversionOptions(..)
+    , ExportSiteWarningKind(..)
     , ExportSpec(..)
     , ExportTarget(..)
     , FileDropEvent(..)
@@ -383,8 +393,10 @@ import           TamaTsuzura.Client.FileTransfer
     , buildBulkExportSpec
     , buildConvertedExportFileName
     , buildConvertedExportSpec
+    , buildConvertedRichHtmlPayload
     , buildExportFileName
     , buildExportSpec
+    , collectExportSiteWarnings
     , decodeBackupOrZipPickResultJson
     , decodeBulkBeginJson
     , decodeExportResultJson
@@ -789,6 +801,7 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     )
 import           TamaTsuzura.Common.Diff              (DiffHunk(..), ParsedDiff(..), UnifiedDiff(..), emptyUnifiedDiff, generateUnifiedDiff)
+import           TamaTsuzura.Common.DocLink           (BacklinkItem(..), BacklinksResponse(..))
 import           TamaTsuzura.Common.InlineDiff        (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -4758,7 +4771,10 @@ spec = do
             sAfterLateRestore.restoringRevisionDoc `shouldBe` Nothing
             fmap (.id) sAfterLateRestore.selectedDocument `shouldBe` Just doc2.id
             cmdsAfterLate <- readIORef cmdRef
-            cmdsAfterLate `shouldBe` []
+            let isNonDocLinkSync :: EditorCommand -> Bool
+                isNonDocLinkSync CmdSyncDocLinkCandidates{} = False
+                isNonDocLinkSync _                          = True
+            filter isNonDocLinkSync cmdsAfterLate `shouldBe` []
 
             -- 401 Unauthorized on revision detail expires session
             (s401, _) <- runActionQueue env [SelectRevision initialRevisionNumber] s2
@@ -9822,7 +9838,8 @@ spec = do
             strippedNarouSpec.content `shouldSatisfy` (not . Txt.isInfixOf "# 第一章")
             strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "第一章\n\n漢字｜《かんじ》 と 東京《とうきょう》 と 強《・》調《・》 と 漢字｜《カッコ》"
             strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "{保護|ほご}"
-            strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "{コード保護|こーどほご} 《《保護》》"
+            -- M67 Phase 3: コードフェンス除去時にコードブロック内のリテラルな 《《 が小説サイトで誤解釈されないよう ｜《《 で保護する
+            strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "{コード保護|こーどほご} ｜《《保護》》"
 
             -- Direct renderBlocksAsNovelPlainText edge cases: open pipes, escaped angles/bouten, code boundary, incompatible base fallback
             resolveEffectiveBoutenMode ExportNarou ExportBoutenPreset `shouldBe` BoutenToRubyDots
@@ -10713,7 +10730,11 @@ spec = do
             sMetaRefreshed.canUndo `shouldBe` True
             sMetaRefreshed.canRedo `shouldBe` True
             sMetaRefreshed.editorStats `shouldBe` customStats
-            readIORef cmdRef `shouldReturn` []
+            metaCmds <- readIORef cmdRef
+            let isNonDocLinkSyncCmd :: EditorCommand -> Bool
+                isNonDocLinkSyncCmd CmdSyncDocLinkCandidates{} = False
+                isNonDocLinkSyncCmd _                          = True
+            filter isNonDocLinkSyncCmd metaCmds `shouldBe` []
 
             -- 6. Remote soft-delete removes doc from active list, decrements totalDocuments and serverListOffset, and syncs readOnly editor
             let sActiveList :: ClientState
@@ -14966,21 +14987,29 @@ spec = do
         it "computes Unicode code points, whitespace/ruby/bouten-excluded body counts, 20x20 manuscript pages, and reading time" $ do
             computeWritingStats "" `shouldBe` emptyWritingStats
             computeWritingStats "  \t\n\x3000" `shouldBe` WritingStats
-                { totalCodePoints    = 5
-                , nonWhitespaceChars = 0
-                , netBodyChars       = 0
-                , manuscriptLines20  = 0
-                , manuscriptPages400 = 0
-                , readingTimeMinutes = 0
+                { totalCodePoints      = 5
+                , nonWhitespaceChars   = 0
+                , netBodyChars         = 0
+                , manuscriptLines20    = 0
+                , manuscriptPages400   = 0
+                , readingTimeMinutes   = 0
+                , kanjiChars           = 0
+                , kanjiRatioPercent    = 0
+                , dialogueChars        = 0
+                , dialogueRatioPercent = 0
                 }
             -- Surrogate pairs (CJK Ext B 𠀋 and emoji 😀) count as 1 code point each
             computeWritingStats "𠀋😀\r\nあ" `shouldBe` WritingStats
-                { totalCodePoints    = 4
-                , nonWhitespaceChars = 3
-                , netBodyChars       = 3
-                , manuscriptLines20  = 2
-                , manuscriptPages400 = 1
-                , readingTimeMinutes = 1
+                { totalCodePoints      = 4
+                , nonWhitespaceChars   = 3
+                , netBodyChars         = 3
+                , manuscriptLines20    = 2
+                , manuscriptPages400   = 1
+                , readingTimeMinutes   = 1
+                , kanjiChars           = 1
+                , kanjiRatioPercent    = 33
+                , dialogueChars        = 0
+                , dialogueRatioPercent = 0
                 }
             -- Ruby readings & markers and bouten delimiters are excluded while bouten base words remain counted
             let rubySample :: Text
@@ -15113,7 +15142,7 @@ spec = do
 
             -- Cursor move must NOT trigger WritingStats recomputation when popover is closed and no goal is set
             let sentinelStats :: WritingStats
-                sentinelStats = WritingStats 99 99 99 9 9 9
+                sentinelStats = WritingStats 99 99 99 9 9 9 0 0 0 0
                 stWithSentinel :: ClientState
                 stWithSentinel = stOpen
                     { cachedWritingStatsSource = "stale-source"
@@ -15395,13 +15424,18 @@ spec = do
                     , lastError         = Just "stale-error"
                     }
 
-            -- Opening export modal renders the clipboard copy button alongside download
+            -- Opening export modal (default HTML target) renders both Rich HTML copy and HTML source copy buttons (M67 Phase 3)
             (stModalOpen, _) <- runActionQueue env [OpenExportModal] stDoc
             stModalOpen.exportModalOpen `shouldBe` True
             let modalHtml :: Text
                 modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stModalOpen (viewClient jaMessages stModalOpen)))
             modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-copy-btn"
-            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionCopyConvertedExport
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionCopyHtmlSource
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-copy-rich-btn"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionCopyRichHtml
+            let modalNarouHtml :: Text
+                modalNarouHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () (stModalOpen { exportOptions = stModalOpen.exportOptions { target = ExportNarou } }) (viewClient jaMessages (stModalOpen { exportOptions = stModalOpen.exportOptions { target = ExportNarou } }))))
+            modalNarouHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionCopyConvertedExport
 
             -- CopyConvertedExport flushes pending body, converts with selected target (Narou + stripMarkdown), closes modal, clears lastError, and shows toast
             let stPendingNarou :: ClientState
@@ -25800,6 +25834,336 @@ spec = do
                     isDisabledIn mdCmds cid `shouldBe` Just False
                     isDisabledIn plainCmds cid `shouldBe` Just True
 
+    describe "M67 Phase 3: Prose writing stats, export preview/warnings/rich HTML, wiki-links, and backlinks" $ do
+        it "strips Markdown syntax, frontmatter, URLs, HTML comments, and ruby/bouten in Markdown prose stats while preserving PlainText symbols" $ do
+            let mdSample :: Text
+                mdSample = Txt.unlines
+                    [ "---"
+                    , "title: 無視されるフロントマター"
+                    , "---"
+                    , "# 第一章"
+                    , "<!-- コメントは無視 -->"
+                    , "**重要**な[リンク](https://example.com/very/long/url)と｜東京《とうきょう》と《《秘密》》。"
+                    , "「こんにちは」と言った。"
+                    ]
+                mdStats :: WritingStats
+                mdStats = computeWritingStatsWithOptions FormatMarkdown 500 mdSample
+                -- Lines:
+                -- "第一章" (3)
+                -- "重要なリンクと東京と秘密。" (13)
+                -- "「こんにちは」と言った。" (12)
+                -- Total net prose = 28 chars
+            mdStats.netBodyChars `shouldBe` 28
+            mdStats.nonWhitespaceChars `shouldSatisfy` (> mdStats.netBodyChars)
+            mdStats.kanjiChars `shouldSatisfy` (> 0)
+            mdStats.kanjiRatioPercent `shouldSatisfy` (\ p -> p > 0 && p <= 100)
+            -- Dialogue: "「こんにちは」" = 7 chars -> round(700/28) = 25%
+            mdStats.dialogueChars `shouldBe` 7
+            mdStats.dialogueRatioPercent `shouldBe` 25
+
+            -- Unclosed bracket must NOT bleed across blank-line paragraphs
+            let unclosedSample :: Text
+                unclosedSample = "「閉じ忘れの段落\n\n次の地の文段落"
+                unclosedStats :: WritingStats
+                unclosedStats = computeWritingStatsWithOptions FormatMarkdown 500 unclosedSample
+            unclosedStats.dialogueChars `shouldBe` 0
+
+            -- Review-fix edge cases: mid-word foohttps:// is NOT stripped, unclosed <!-- preserves trailing prose
+            extractNetProseText FormatMarkdown "foohttps://example.com と https://example.com"
+                `shouldBe` "foohttps://example.com と "
+            extractNetProseText FormatMarkdown "前文\n<!-- 未閉鎖コメント\n本文が残る"
+                `shouldSatisfy` Txt.isInfixOf "本文が残る"
+
+            -- PlainText keeps Markdown markers like '#' and '**' while stripping ruby/bouten markup
+            let plainStats :: WritingStats
+                plainStats = computeWritingStatsWithOptions FormatPlainText 500 "# **文字**と｜漢《かん》"
+            -- "#**文字**と漢" = 9 chars
+            plainStats.netBodyChars `shouldBe` 9
+
+            -- Reading speed customization adjusts minutes
+            let body1000 :: Text
+                body1000 = Txt.replicate 1000 "あ"
+            (computeWritingStatsWithOptions FormatMarkdown 400 body1000).readingTimeMinutes `shouldBe` 3
+            (computeWritingStatsWithOptions FormatMarkdown 500 body1000).readingTimeMinutes `shouldBe` 2
+            (computeWritingStatsWithOptions FormatMarkdown 800 body1000).readingTimeMinutes `shouldBe` 2
+
+        it "QuickCheck: computeWritingStatsWithOptions satisfies strict monotonicity and percentage bounds" $
+            property $ \ (rawStr :: String) ->
+                let txt :: Text
+                    txt = Txt.pack rawStr
+                    stMd :: WritingStats
+                    stMd = computeWritingStatsWithOptions FormatMarkdown 500 txt
+                    stPt :: WritingStats
+                    stPt = computeWritingStatsWithOptions FormatPlainText 600 txt
+                in  0 <= stMd.netBodyChars
+                        && stMd.netBodyChars <= stMd.nonWhitespaceChars
+                        && stMd.nonWhitespaceChars <= stMd.totalCodePoints
+                        && stMd.kanjiRatioPercent >= 0 && stMd.kanjiRatioPercent <= 100
+                        && stMd.dialogueRatioPercent >= 0 && stMd.dialogueRatioPercent <= 100
+                        && 0 <= stPt.netBodyChars
+                        && stPt.netBodyChars <= stPt.nonWhitespaceChars
+                        && stPt.nonWhitespaceChars <= stPt.totalCodePoints
+
+        it "computes outline section character counts across nested headings and extracts UTF-16 selection slices safely" $ do
+            let docTxt :: Text
+                docTxt = Txt.unlines
+                    [ "# 第一章"
+                    , "導入の本文"
+                    , "## 第一節"
+                    , "節の本文十文字ほど。"
+                    , "# 第二章"
+                    , "二章本文"
+                    ]
+                hs :: [OutlineHeading]
+                hs = extractOutlineHeadingsFast docTxt
+                counts :: [Int]
+                counts = computeOutlineSectionCharCounts FormatMarkdown docTxt (map (\ h -> (h.level, h.sourceLine)) hs)
+            -- H1 (# 第一章) includes 導入の本文 (5) + 節の本文十文字ほど。 (10) = 15
+            -- H2 (## 第一節) includes 節の本文十文字ほど。 (10)
+            -- H1 (# 第二章) includes 二章本文 (4)
+            counts `shouldBe` [15, 10, 4]
+
+            -- Surrogate pair UTF-16 slice: "😀あいう" -> 😀 is 2 UTF-16 units, あ is index 2..3
+            extractUtf16RangeText "😀あいう" 0 2 `shouldBe` "😀"
+            extractUtf16RangeText "😀あいう" 2 4 `shouldBe` "あい"
+
+        it "protects 《 inside code blocks/inline code in novel export, detects site warnings, and generates clean rich HTML fragments" $ do
+            let mdCode :: Text
+                mdCode = Txt.unlines
+                    [ "本文の｜漢字《かんじ》と `foo《bar》`。"
+                    , ""
+                    , "```"
+                    , "x = a《b》 + 《《c》》"
+                    , "```"
+                    ]
+                narouSpec :: ExportSpec
+                narouSpec = buildConvertedExportSpec "test" (DocumentBody mdCode) FormatMarkdown defaultExportConversionOptions
+                    { target        = ExportNarou
+                    , stripMarkdown = True
+                    }
+            -- Inline code and fenced code 《 are escaped with ｜《 so Narou does not misparse them as ruby
+            narouSpec.content `shouldSatisfy` Txt.isInfixOf "foo｜《bar》"
+            narouSpec.content `shouldSatisfy` Txt.isInfixOf "x = a｜《b》"
+            narouSpec.content `shouldSatisfy` Txt.isInfixOf "｜《《c》》"
+
+            -- Site warnings: Narou base > 10, reading > 20, unsupported Kakuyomu bouten
+            let warnText :: Text
+                warnText = "｜一二三四五六七八九十一《よみ》と｜漢《あいうえおかきくけこさしすせそたちつてとな》と《《強調》》"
+                narouWarns :: [ExportSiteWarningKind]
+                narouWarns = collectExportSiteWarnings ExportNarou warnText
+            narouWarns `shouldContain` [WarnNarouRubyBaseTooLong 1]
+            narouWarns `shouldContain` [WarnNarouRubyReadingTooLong 1]
+            narouWarns `shouldContain` [WarnNarouKakuyomuBoutenUnsupported 1]
+            collectExportSiteWarnings ExportHtml warnText `shouldBe` []
+
+            -- Rich HTML body fragment contains semantic HTML without full document wrapper or script tags
+            let (htmlFrag, plainFallback) = buildConvertedRichHtmlPayload False (DocumentBody "# 見出し\n\n｜東京《とうきょう》の**物語**") FormatMarkdown defaultExportConversionOptions { target = ExportHtml }
+            htmlFrag `shouldSatisfy` Txt.isInfixOf "<h1"
+            htmlFrag `shouldSatisfy` Txt.isInfixOf "<ruby"
+            htmlFrag `shouldNotSatisfy` Txt.isInfixOf "<!DOCTYPE"
+            htmlFrag `shouldNotSatisfy` Txt.isInfixOf "<script"
+            plainFallback `shouldSatisfy` Txt.isInfixOf "東京"
+
+        it "persists readingSpeedCpm and lastExportOptions, copies rich HTML, and renders stats popover and export modal preview/warnings" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            richCopyRef <- newIORef ([] :: [(Text, Text)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (\ xs -> xs <> [ds])
+                        }
+                    , fileTransfer = baseEnv.fileTransfer
+                        { copyRichHtml = \ h p -> do
+                            modifyIORef' richCopyRef (\ xs -> xs <> [(h, p)])
+                            pure (Right ())
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m67-p3-stats" "統計テスト"
+            let richDoc :: Document
+                richDoc = withDocBody (DocumentBody "# 第一章\n「会話テスト」\n｜一二三四五六七八九十一《よみ》と《《傍点》》") doc
+                stInit :: ClientState
+                stInit = authBase
+                    { selectedDocument = Just richDoc
+                    , draft            = draftFromDocument richDoc
+                    , editorStats      = emptyEditorStats
+                        { lineCount           = 3
+                        , charCount           = 36
+                        , selectedCodePoints  = 7
+                        , selectionCount      = 1
+                        , selectionStart      = 6
+                        , selectionEnd        = 13
+                        }
+                    }
+            -- 1. Open stats popover and switch reading speed to 800 cpm
+            (stStats, _) <- runActionQueue env [ToggleStatsPopover, SetReadingSpeedCpm 800] stInit
+            stStats.displaySettings.readingSpeedCpm `shouldBe` 800
+            stStats.cachedWritingStatsSpeed `shouldBe` 800
+            let statsHtml :: Text
+                statsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStats (viewClient jaMessages stStats)))
+            statsHtml `shouldSatisfy` Txt.isInfixOf "800字/分"
+            statsHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-speed-row"
+            statsHtml `shouldSatisfy` Txt.isInfixOf "漢字率"
+            statsHtml `shouldSatisfy` Txt.isInfixOf "会話文比率"
+            statsHtml `shouldSatisfy` Txt.isInfixOf "原稿用紙"
+
+            -- 2. Export modal persists lastExportOptions, shows preview & site warnings, and supports CopyConvertedRichHtml
+            (stExpNarou, _) <- runActionQueue env [OpenExportModal, SetExportTarget ExportNarou, SetExportBoutenOption ExportBoutenKakuyomu] stStats
+            stExpNarou.exportOptions.target `shouldBe` ExportNarou
+            stExpNarou.displaySettings.lastExportOptions.target `shouldBe` ExportNarou
+            let expNarouHtml :: Text
+                expNarouHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpNarou (viewClient jaMessages stExpNarou)))
+            expNarouHtml `shouldSatisfy` Txt.isInfixOf "tt-export-preview\""
+            expNarouHtml `shouldSatisfy` Txt.isInfixOf "tt-export-preview-meta"
+            expNarouHtml `shouldSatisfy` Txt.isInfixOf "tt-export-preview-code"
+            expNarouHtml `shouldSatisfy` Txt.isInfixOf "tt-export-warnings"
+
+            -- Restoring via ClientPreferencesLoaded restores lastExportOptions & readingSpeedCpm
+            let persistedDs :: DisplaySettings
+                persistedDs = decodeDisplaySettingsJson (encodeDisplaySettingsJson stExpNarou.displaySettings)
+            persistedDs.readingSpeedCpm `shouldBe` 800
+            persistedDs.lastExportOptions.target `shouldBe` ExportNarou
+            (stReloaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 persistedDs] stInit
+            stReloaded.exportOptions.target `shouldBe` ExportNarou
+            stReloaded.displaySettings.readingSpeedCpm `shouldBe` 800
+
+            -- HTML target renders Rich HTML copy button and invokes copyRichHtml
+            (stExpHtml, _) <- runActionQueue env [OpenExportModal, SetExportTarget ExportHtml] stStats
+            let expHtmlModal :: Text
+                expHtmlModal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpHtml (viewClient jaMessages stExpHtml)))
+            expHtmlModal `shouldSatisfy` Txt.isInfixOf "tt-export-copy-rich-btn"
+            (stCopiedRich, _) <- runActionQueue env [CopyConvertedRichHtml] stExpHtml
+            statusNoticeMessage stCopiedRich `shouldBe` Just jaMessages.editorToolsUi.noticeRichHtmlCopied
+            richCopies <- readIORef richCopyRef
+            length richCopies `shouldBe` 1
+            savedDs <- readIORef savedDsRef
+            length savedDs `shouldSatisfy` (>= 3)
+
+        it "parses/renders [[WikiLinks]] and /documents/<id> SPA links, syncs candidates, and loads online & offline backlinks" $ do
+            docTarget <- mkSampleDocument "doc-m67-target" "世界観設定"
+            docSourceRaw <- mkSampleDocument "doc-m67-source" "第一章"
+            let docSource :: Document
+                docSource = withDocBody (DocumentBody ("詳しくは[[世界観設定]]と[IDリンク](/documents/" <> toText docTarget.id <> ")および[[未作成メモ]]を参照。")) docSourceRaw
+                sampleBacklinkResp :: BacklinksResponse
+                sampleBacklinkResp = BacklinksResponse
+                    { backlinks =
+                        [ BacklinkItem
+                            { id        = docSource.id
+                            , title     = docSource.title
+                            , folder    = docSource.folder
+                            , format    = docSource.format
+                            , updatedAt = docSource.updatedAt
+                            , snippet   = "詳しくは[[世界観設定]]を参照。"
+                            }
+                        ]
+                    , total = 1
+                    }
+            (env, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req ->
+                    if "/backlinks" `Txt.isSuffixOf` req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict sampleBacklinkResp)))
+                        else if toText docTarget.id `Txt.isSuffixOf` req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict docTarget)))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict docSource)))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            let summaries :: [DocumentSummary]
+                summaries = [toDocumentSummary docTarget, toDocumentSummary docSource]
+                stWithDocs :: ClientState
+                stWithDocs = authBase
+                    { documentSummaries = summaries
+                    , selectedDocument  = Just docSource
+                    , draft             = draftFromDocument docSource
+                    , editorViewMode    = ModePreview
+                    }
+            -- 1. Preview renders resolved wiki-link, /documents/<id> SPA link, and unresolved wiki-link button
+            let prevHtml :: Text
+                prevHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stWithDocs (viewClient jaMessages stWithDocs)))
+            prevHtml `shouldSatisfy` Txt.isInfixOf "tt-md-wikilink-resolved"
+            prevHtml `shouldSatisfy` Txt.isInfixOf "tt-md-internal-link"
+            prevHtml `shouldSatisfy` Txt.isInfixOf "tt-md-wikilink-unresolved"
+            prevHtml `shouldSatisfy` Txt.isInfixOf ("/documents/" <> toText docTarget.id)
+
+            -- 2. resolveWikiLinkTitleInState and buildDocLinkCandidatesForState
+            resolveWikiLinkTitleInState stWithDocs "  世界観設定 " `shouldBe` Just docTarget.id
+            resolveWikiLinkTitleInState stWithDocs "存在しない文書" `shouldBe` Nothing
+            map (.docId) (buildDocLinkCandidatesForState stWithDocs) `shouldContain` [toText docTarget.id, toText docSource.id]
+
+            -- 3. Unresolved wiki-link click shows notice; resolved click opens target doc and syncs DocLinkCandidates
+            (stMissing, _) <- runActionQueue env [OpenWikiLinkTitle "未作成メモ"] stWithDocs
+            statusNoticeMessage stMissing `shouldBe` Just (jaMessages.editorToolsUi.backlinksUnresolvedNoticePrefix <> "未作成メモ")
+
+            (stOpenedTarget, _) <- runActionQueue env [OpenWikiLinkTitle "世界観設定"] stWithDocs
+            fmap (.id) stOpenedTarget.selectedDocument `shouldBe` Just docTarget.id
+            cmdsAfterOpen <- readIORef cmdRef
+            let hasNonEmptyCandidates :: EditorCommand -> Bool
+                hasNonEmptyCandidates (CmdSyncDocLinkCandidates cs) = not (null cs)
+                hasNonEmptyCandidates _                             = False
+            any hasNonEmptyCandidates cmdsAfterOpen `shouldBe` True
+
+            -- 4. Opening metadata panel fetches online backlinks via GET /api/documents/{id}/backlinks
+            (stMetaOpen, _) <- runActionQueue env [ToggleMetadataPanel] stOpenedTarget
+            stMetaOpen.backlinksState.backlinksTotal `shouldBe` 1
+            stMetaOpen.backlinksState.backlinksFromCache `shouldBe` False
+            map (.id) stMetaOpen.backlinksState.backlinksItems `shouldBe` [docSource.id]
+            reqs <- readIORef reqRef
+            any (\ r -> r.method == MethodGet && ("/api/documents/" <> toText docTarget.id <> "/backlinks") `Txt.isSuffixOf` r.url) reqs `shouldBe` True
+            let metaHtml :: Text
+                metaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMetaOpen (viewClient jaMessages stMetaOpen)))
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-section"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-head-meta"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-item-btn"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-item-snippet"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "第一章"
+
+            -- SelectedDocumentRefreshed and PendingBodySynced trigger CmdSyncDocLinkCandidates when candidates change
+            docTargetRenamed <- mkSampleDocument "doc-m67-target" "世界観設定・改"
+            writeIORef cmdRef []
+            (stRefreshed, _) <- runActionQueue env
+                [ SelectedDocumentRefreshed stOpenedTarget.authSessionSeq stOpenedTarget.selectedRefreshSeq docTarget.id (Right docTargetRenamed) ]
+                stOpenedTarget
+            cmdsAfterRefresh <- readIORef cmdRef
+            let hasRenamedCandidate :: EditorCommand -> Bool
+                hasRenamedCandidate (CmdSyncDocLinkCandidates cs) = any (\ c -> c.title == "世界観設定・改") cs
+                hasRenamedCandidate _                             = False
+            any hasRenamedCandidate cmdsAfterRefresh `shouldBe` True
+
+            writeIORef cmdRef []
+            let stUnsyncedPending :: ClientState
+                stUnsyncedPending = stRefreshed { lastSyncedDocLinkCandidates = [] }
+            _ <- runActionQueue env
+                [ PendingBodySynced (DocumentLoaded stRefreshed.authSessionSeq docTarget.id (Right docTargetRenamed)) Nothing ]
+                stUnsyncedPending
+            cmdsAfterPending <- readIORef cmdRef
+            any hasRenamedCandidate cmdsAfterPending `shouldBe` True
+
+            -- 5. Offline backlinks fallback computes backlinks from cachedDocuments + pendingSaves
+            uid <- case currentUserProfile authBase of
+                Just prof -> pure prof.id
+                Nothing   -> expectationFailure "expected authenticated profile" >> fail "unauthenticated"
+            let stOffline :: ClientState
+                stOffline = stOpenedTarget
+                    { networkStatus   = NetworkOffline
+                    , cachedDocuments = Map.fromList
+                        [ (docSource.id, CachedDocument uid docSource sampleUtcTime)
+                        , (docTarget.id, CachedDocument uid docTarget sampleUtcTime)
+                        ]
+                    }
+            (stOfflineMeta, _) <- runActionQueue env [ToggleMetadataPanel] stOffline
+            stOfflineMeta.backlinksState.backlinksFromCache `shouldBe` True
+            stOfflineMeta.backlinksState.backlinksTotal `shouldBe` 1
+            map (.id) stOfflineMeta.backlinksState.backlinksItems `shouldBe` [docSource.id]
+
+            -- 6. buildGetDocumentBacklinksRequest builds expected URL path
+            (buildGetDocumentBacklinksRequest defaultApiBaseUrl docTarget.id).url
+                `shouldBe` ("/api/documents/" <> toText docTarget.id <> "/backlinks")
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -26081,6 +26445,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , finishZipExport = \ _ -> pure (Right ())
             , abortZipExport = \ _ -> pure ()
             , copyText = \ _ -> pure (Right ())
+            , copyRichHtml = \ _ _ -> pure (Right ())
             }
 
         env :: ClientEnv

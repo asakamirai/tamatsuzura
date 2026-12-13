@@ -12,14 +12,23 @@ module TamaTsuzura.Client.EditorBridge
     , computeTextStats
     , utf16TextLength
     , countCodePointsInUtf16Range
+    , extractUtf16RangeText
     , WritingStats(..)
     , emptyWritingStats
+    , defaultReadingSpeedCpm
+    , minReadingSpeedCpm
+    , maxReadingSpeedCpm
+    , sanitizeReadingSpeedCpm
+    , extractNetProseText
     , computeWritingStats
+    , computeWritingStatsWithOptions
+    , computeOutlineSectionCharCounts
     , maxWritingGoalChars
     , maxStoredWritingGoals
     , sanitizeWritingGoal
     , parseWritingGoalInput
     , computeGoalProgressPercent
+    , DocLinkCandidate(..)
     , EditorSyncPayload(..)
     , EditorSearchParams(..)
     , EditorSearchStatus(..)
@@ -51,8 +60,10 @@ import qualified Data.Aeson                  as Aeson
 import           Data.Aeson.Types            (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy        as LazyBS
 import qualified Data.Char                   as Char
+import qualified Data.IntMap.Strict          as IntMap
+import qualified Data.IntSet                 as IntSet
 import qualified Data.List                   as List
-import           Data.Maybe                  (fromMaybe, mapMaybe)
+import           Data.Maybe                  (catMaybes, fromMaybe, mapMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
@@ -68,9 +79,10 @@ import           TamaTsuzura.Client.Macro
     , sanitizeMacroSteps
     )
 import           TamaTsuzura.Client.Shortcuts (ShortcutSyncBinding(..))
-import           TamaTsuzura.Common.Document  (DocumentFormat)
-import           TamaTsuzura.Common.Ruby      (stripRubyText)
-import           TamaTsuzura.Common.Text      (ToText(..))
+import           TamaTsuzura.Common.DocLink  (ParsedWikiLink(..), parseWikiLinkAt)
+import           TamaTsuzura.Common.Document (DocumentFormat(..))
+import           TamaTsuzura.Common.Ruby     (isRubyKanjiChar, stripRubyText)
+import           TamaTsuzura.Common.Text     (ToText(..))
 import           TamaTsuzura.ExtensionApi     (CommandId(..), ExtensionId(..))
 #ifdef WASM
 import           GHC.Wasm.Prim               (JSVal)
@@ -174,6 +186,38 @@ countCodePointsInUtf16Range body anchorU16 headU16 =
                     nextAcc = if nextPos > fromU16 then acc + 1 else acc
                 in  nextPos `seq` nextAcc `seq` go fromU16 toU16 nextPos nextAcc more
 
+-- | LF 正規化後のテキストから指定 UTF-16 オフセット範囲 @[anchorU16, headU16)@ の部分文字列を安全に抽出する。
+-- 逆向き選択や範囲外オフセットは安全にクランプし、サロゲートペア境界に跨る文字も欠損せず含む。
+extractUtf16RangeText :: Text -> Int -> Int -> Text
+extractUtf16RangeText body anchorU16 headU16 =
+    let fromU16 :: Int
+        fromU16 = max 0 (min anchorU16 headU16)
+
+        toU16 :: Int
+        toU16 = max 0 (max anchorU16 headU16)
+    in  if toU16 <= fromU16
+            then ""
+            else
+                let normalized :: Text
+                    normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" body)
+                in  Txt.pack (reverse (goExtract fromU16 toU16 0 [] normalized))
+  where
+    goExtract :: Int -> Int -> Int -> [Char] -> Text -> [Char]
+    goExtract fromU16 toU16 !pos acc rest
+        | pos >= toU16 = acc
+        | otherwise = case Txt.uncons rest of
+            Nothing -> acc
+            Just (ch, more) ->
+                let w :: Int
+                    w = if Char.ord ch > 0xFFFF then 2 else 1
+
+                    nextPos :: Int
+                    nextPos = pos + w
+
+                    nextAcc :: [Char]
+                    nextAcc = if nextPos > fromU16 then ch : acc else acc
+                in  nextPos `seq` goExtract fromU16 toU16 nextPos nextAcc more
+
 -- | 生テキストから行数・文字数を純粋に算出する (エディタ未マウント時の初期表示・テスト用)。
 -- CodeMirror 6 の @doc.length@ と一致するよう改行コードを LF へ正規化した UTF-16 長と
 -- Unicode コードポイント基準の実文字数の双方を算出する。
@@ -198,35 +242,79 @@ computeTextStats body =
 
 -- | 執筆統計の詳細メトリクス（Unicode コードポイント基準）。
 data WritingStats = WritingStats
-    { totalCodePoints    :: !Int
+    { totalCodePoints      :: !Int
       -- ^ 改行を含む全文字数（LF 正規化後の Unicode コードポイント数、サロゲートペアを 1 文字として計上）
-    , nonWhitespaceChars :: !Int
+    , nonWhitespaceChars   :: !Int
       -- ^ 半角／全角スペース・タブ・改行等の空白文字を除いた文字数
-    , netBodyChars       :: !Int
-      -- ^ 'TamaTsuzura.Common.Ruby.stripRubyText' でルビ記法・読みおよび傍点記号 (@《《...》》@) を除外し、
-      -- 空白・改行を除いた純本文文字数（傍点対象語自体は本文文字として計上）
-    , manuscriptLines20  :: !Int
+    , netBodyChars         :: !Int
+      -- ^ Markdown 記法・URL・HTML コメント・ルビ読み／記号・傍点記号および空白・改行を除外した実本文文字数
+    , manuscriptLines20    :: !Int
       -- ^ 400 字詰め原稿用紙 (20 字 × 20 行) 基準の換算行数（純本文 0 文字時は 0）
-    , manuscriptPages400 :: !Int
+    , manuscriptPages400   :: !Int
       -- ^ 400 字詰め原稿用紙換算枚数（@ceiling (manuscriptLines20 / 20)@、純本文 0 文字時は 0）
-    , readingTimeMinutes :: !Int
-      -- ^ 推定読了時間（分、純本文文字数を 500 文字/分で切り上げ換算、0 文字時は 0）
+    , readingTimeMinutes   :: !Int
+      -- ^ 推定読了時間（分、純本文文字数を設定読了速度で切り上げ換算、0 文字時は 0）
+    , kanjiChars           :: !Int
+      -- ^ 実本文中の漢字文字数 ('isRubyKanjiChar' 基準)
+    , kanjiRatioPercent    :: !Int
+      -- ^ 漢字率 (0..100%、四捨五入、純本文 0 文字時は 0)
+    , dialogueChars        :: !Int
+      -- ^ 実本文中の会話文文字数（閉じられた @「…」@ / @『…』@ 内の空白除外文字数、鉤括弧含む）
+    , dialogueRatioPercent :: !Int
+      -- ^ 会話文比率 (0..100%、四捨五入、純本文 0 文字時は 0)
     } deriving (Eq)
 
 -- | 空文書時の初期執筆統計。
 emptyWritingStats :: WritingStats
 emptyWritingStats = WritingStats
-    { totalCodePoints    = 0
-    , nonWhitespaceChars = 0
-    , netBodyChars       = 0
-    , manuscriptLines20  = 0
-    , manuscriptPages400 = 0
-    , readingTimeMinutes = 0
+    { totalCodePoints      = 0
+    , nonWhitespaceChars   = 0
+    , netBodyChars         = 0
+    , manuscriptLines20    = 0
+    , manuscriptPages400   = 0
+    , readingTimeMinutes   = 0
+    , kanjiChars           = 0
+    , kanjiRatioPercent    = 0
+    , dialogueChars        = 0
+    , dialogueRatioPercent = 0
     }
 
--- | 生テキストから詳細な執筆統計（実文字数・空白除外・ルビ/傍点記号除外・400 字原稿用紙換算・読了時間）を算出する。
+-- | 既定の読了速度（日本語標準: 500 文字/分）。
+defaultReadingSpeedCpm :: Int
+defaultReadingSpeedCpm = 500
+
+-- | 読了速度の最小許可値（200 文字/分）。
+minReadingSpeedCpm :: Int
+minReadingSpeedCpm = 200
+
+-- | 読了速度の最大許可値（1,200 文字/分）。
+maxReadingSpeedCpm :: Int
+maxReadingSpeedCpm = 1200
+
+-- | 読了速度設定値を安全な許可範囲 (@minReadingSpeedCpm .. maxReadingSpeedCpm@) へクランプする。
+sanitizeReadingSpeedCpm :: Int -> Int
+sanitizeReadingSpeedCpm n = max minReadingSpeedCpm (min maxReadingSpeedCpm n)
+
+-- | 文書形式に応じて Markdown 記法・YAML Frontmatter・HTML コメント・URL・ルビ読み／傍点記号を
+-- 除外した実本文テキストを抽出する（'FormatPlainText' はルビ・傍点記号のみ除外）。
+-- 常に元テキストの部分文字列のみを残すため、空白除外文字数は決して増加しない。
+extractNetProseText :: DocumentFormat -> Text -> Text
+extractNetProseText fmt rawBody =
+    let normalized :: Text
+        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
+        proseLines :: [Maybe Text]
+        proseLines = extractNetProseLines fmt normalized
+    in  Txt.intercalate "\n" (catMaybes proseLines)
+
+-- | 生テキストから詳細な執筆統計（既定 Markdown・500 文字/分）を算出する。
 computeWritingStats :: Text -> WritingStats
-computeWritingStats body =
+computeWritingStats = computeWritingStatsWithOptions FormatMarkdown defaultReadingSpeedCpm
+
+-- | 文書形式および読了速度 (文字/分) を考慮して詳細な執筆統計を算出する (M67 Phase 3)。
+-- Markdown 文書では Frontmatter・HTML コメント・URL・見出し/引用/リスト/強調/リンク URL 等の記法を除外した
+-- 実本文文字数に基づき、原稿用紙換算・読了時間・漢字率・会話文比率を算出する。
+computeWritingStatsWithOptions :: DocumentFormat -> Int -> Text -> WritingStats
+computeWritingStatsWithOptions fmt rawSpeedCpm body =
     let normalized :: Text
         normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" body)
 
@@ -236,51 +324,783 @@ computeWritingStats body =
         noWs :: Int
         noWs = countNonWhitespace normalized
 
-        stripped :: Text
-        stripped = stripRubyText True normalized
+        trimmedForLines :: Text
+        trimmedForLines = fromMaybe normalized (Txt.stripSuffix "\n" normalized)
+
+        proseLinesMaybe :: [Maybe Text]
+        proseLinesMaybe =
+            if Txt.null trimmedForLines
+                then []
+                else extractNetProseLines fmt trimmedForLines
+
+        keptLines :: [Text]
+        keptLines = catMaybes proseLinesMaybe
 
         netBody :: Int
-        netBody = countNonWhitespace stripped
+        netBody = List.foldl' (\ acc ln -> acc + countNonWhitespace ln) 0 keptLines
 
         msLines :: Int
         msLines
             | netBody == 0 = 0
-            | otherwise    = List.foldl' (\ acc ln -> acc + lineToRows20 ln) 0 (splitLinesForManuscript stripped)
+            | otherwise    = List.foldl' (\ acc ln -> acc + lineToRows20 ln) 0 keptLines
 
         msPages :: Int
         msPages
             | msLines == 0 = 0
             | otherwise    = (msLines + 19) `div` 20
 
+        speedCpm :: Int
+        speedCpm = sanitizeReadingSpeedCpm rawSpeedCpm
+
         readMin :: Int
         readMin
             | netBody == 0 = 0
-            | otherwise    = (netBody + 499) `div` 500
+            | otherwise    = (netBody + speedCpm - 1) `div` speedCpm
+
+        kanjiCnt :: Int
+        kanjiCnt = List.foldl' (\ acc ln -> acc + countKanjiChars ln) 0 keptLines
+
+        kanjiPct :: Int
+        kanjiPct = computeRoundedPercent kanjiCnt netBody
+
+        dialogueCnt :: Int
+        dialogueCnt = countDialogueCharsInLines keptLines
+
+        dialoguePct :: Int
+        dialoguePct = computeRoundedPercent dialogueCnt netBody
     in  WritingStats
-            { totalCodePoints    = totalCp
-            , nonWhitespaceChars = noWs
-            , netBodyChars       = netBody
-            , manuscriptLines20  = msLines
-            , manuscriptPages400 = msPages
-            , readingTimeMinutes = readMin
+            { totalCodePoints      = totalCp
+            , nonWhitespaceChars   = noWs
+            , netBodyChars         = netBody
+            , manuscriptLines20    = msLines
+            , manuscriptPages400   = msPages
+            , readingTimeMinutes   = readMin
+            , kanjiChars           = kanjiCnt
+            , kanjiRatioPercent    = kanjiPct
+            , dialogueChars        = dialogueCnt
+            , dialogueRatioPercent = dialoguePct
             }
   where
-    countNonWhitespace :: Text -> Int
-    countNonWhitespace = Txt.foldl' (\ acc ch -> if Char.isSpace ch then acc else acc + 1) 0
-
-    splitLinesForManuscript :: Text -> [Text]
-    splitLinesForManuscript txt =
-        let trimmedTrailingNl :: Text
-            trimmedTrailingNl = fromMaybe txt (Txt.stripSuffix "\n" txt)
-        in  if Txt.null trimmedTrailingNl
-                then []
-                else Txt.splitOn "\n" trimmedTrailingNl
-
     lineToRows20 :: Text -> Int
     lineToRows20 ln =
         let len :: Int
             len = Txt.length ln
         in  if len == 0 then 1 else (len + 19) `div` 20
+
+    countKanjiChars :: Text -> Int
+    countKanjiChars = Txt.foldl' (\ acc ch -> if isRubyKanjiChar ch then acc + 1 else acc) 0
+
+    computeRoundedPercent :: Int -> Int -> Int
+    computeRoundedPercent part total
+        | total <= 0 = 0
+        | otherwise  =
+            let clampedPart :: Integer
+                clampedPart = toInteger (max 0 (min total part))
+                totalI :: Integer
+                totalI = toInteger total
+            in  fromInteger ((clampedPart * 100 + (totalI `div` 2)) `div` totalI)
+
+-- | アウトラインの各見出し @(level, 1始まり行番号)@ ごとに、その見出し直後から次の同格以上見出し直前までに
+-- 含まれる実本文文字数（見出し行自体を除く）を累積和で O(L + H) で算出する (M67 Phase 3)。
+computeOutlineSectionCharCounts :: DocumentFormat -> Text -> [(Int, Int)] -> [Int]
+computeOutlineSectionCharCounts _ _ [] = []
+computeOutlineSectionCharCounts fmt body headings =
+    let normalized :: Text
+        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" body)
+
+        proseLines :: [Maybe Text]
+        proseLines = extractNetProseLines fmt normalized
+
+        headingLineSet :: IntSet.IntSet
+        headingLineSet = IntSet.fromList (map snd headings)
+
+        totalLines :: Int
+        totalLines = length proseLines
+
+        prefixMap :: IntMap.IntMap Int
+        prefixMap = buildPrefix headingLineSet 1 0 (IntMap.singleton 0 0) proseLines
+
+        lookupPref :: Int -> Int
+        lookupPref idx =
+            let clamped :: Int
+                clamped = max 0 (min totalLines idx)
+            in  fromMaybe 0 (IntMap.lookup clamped prefixMap)
+
+        computeFor :: [(Int, Int)] -> [Int]
+        computeFor [] = []
+        computeFor ((lvl, startLn) : rest) =
+            let endLn :: Int
+                endLn = case List.find (\ (nextLvl, _) -> nextLvl <= lvl) rest of
+                    Just (_, nextStartLn) -> max startLn (nextStartLn - 1)
+                    Nothing               -> totalLines
+                cnt :: Int
+                cnt = max 0 (lookupPref endLn - lookupPref startLn)
+            in  cnt : computeFor rest
+    in  computeFor headings
+  where
+    buildPrefix :: IntSet.IntSet -> Int -> Int -> IntMap.IntMap Int -> [Maybe Text] -> IntMap.IntMap Int
+    buildPrefix _ !_ !_ acc [] = acc
+    buildPrefix hSet !lnNo !running acc (mLine : rest) =
+        let lineChars :: Int
+            lineChars
+                | IntSet.member lnNo hSet = 0
+                | otherwise               = maybe 0 countNonWhitespace mLine
+            nextRunning :: Int
+            nextRunning = running + lineChars
+            nextAcc :: IntMap.IntMap Int
+            nextAcc = IntMap.insert lnNo nextRunning acc
+        in  nextRunning `seq` buildPrefix hSet (lnNo + 1) nextRunning nextAcc rest
+
+countNonWhitespace :: Text -> Int
+countNonWhitespace = Txt.foldl' (\ acc ch -> if Char.isSpace ch then acc else acc + 1) 0
+
+-- | 実本文行リストから、段落内で正しく閉じられた @「…」@ / @『…』@ 会話文（空白除外、鉤括弧含む）の
+-- 総文字数を算出する。閉じ忘れの開き鉤括弧で文書末尾まで誤って会話文扱いされるのを防ぐため、
+-- 空行で区切られた段落ごとに閉じ鉤括弧までを確定計上する。
+countDialogueCharsInLines :: [Text] -> Int
+countDialogueCharsInLines = goPara 0
+  where
+    goPara :: Int -> [Text] -> Int
+    goPara !acc [] = acc
+    goPara !acc ls =
+        let (paraLines, afterPara) = break (Txt.null . Txt.strip) ls
+            restLines :: [Text]
+            restLines = dropWhile (Txt.null . Txt.strip) afterPara
+            paraTxt :: Text
+            paraTxt = Txt.intercalate "\n" paraLines
+            paraCnt :: Int
+            paraCnt = countDialogueInParagraph paraTxt
+            nextAcc :: Int
+            nextAcc = acc + paraCnt
+        in  nextAcc `seq` goPara nextAcc restLines
+
+    countDialogueInParagraph :: Text -> Int
+    countDialogueInParagraph = goScan 0 0 0
+      where
+        -- depth: 「 / 『 の入れ子深さ, pending: 現在の未確定会話文内非空白文字数, confirmed: 確定済み文字数
+        goScan :: Int -> Int -> Int -> Text -> Int
+        goScan !_ !_ !confirmed remTxt | Txt.null remTxt = confirmed
+        goScan !depth !pending !confirmed remTxt = case Txt.uncons remTxt of
+            Nothing -> confirmed
+            Just (ch, rest)
+                | ch == '「' || ch == '『' ->
+                    let nextDepth :: Int
+                        nextDepth = depth + 1
+                        nextPending :: Int
+                        nextPending = pending + 1
+                    in  nextDepth `seq` nextPending `seq` goScan nextDepth nextPending confirmed rest
+                | (ch == '」' || ch == '』') && depth > 0 ->
+                    let nextDepth :: Int
+                        nextDepth = depth - 1
+                        nextPending :: Int
+                        nextPending = pending + 1
+                    in  if nextDepth == 0
+                            then
+                                -- 「」単体の空括弧は会話文として数えない
+                                let added :: Int
+                                    added = if nextPending > 2 then nextPending else 0
+                                    nextConf :: Int
+                                    nextConf = confirmed + added
+                                in  nextConf `seq` goScan 0 0 nextConf rest
+                            else
+                                nextDepth `seq` nextPending `seq` goScan nextDepth nextPending confirmed rest
+                | depth > 0 ->
+                    let nextPending :: Int
+                        nextPending = if Char.isSpace ch then pending else pending + 1
+                    in  nextPending `seq` goScan depth nextPending confirmed rest
+                | otherwise ->
+                    goScan 0 0 confirmed rest
+
+data ProseFenceState = ProseFenceState
+    { pfChar   :: !Char
+    , pfLen    :: !Int
+    , pfIndent :: !Int
+    } deriving (Eq)
+
+-- | LF 正規化済みテキストを行単位で実本文へ変換する。
+-- 元テキストと 1 対 1 の行数を保ち、Frontmatter・HTML コメントのみ行・フェンス記号行・参照リンク定義行・
+-- 水平線・@[TOC]@・テーブル区切り行などは @Nothing@ として原稿用紙行数・文字数から除外する。
+extractNetProseLines :: DocumentFormat -> Text -> [Maybe Text]
+extractNetProseLines FormatPlainText normalized =
+    map Just (Txt.splitOn "\n" (stripRubyText True normalized))
+extractNetProseLines FormatMarkdown normalized =
+    let rawLines :: [Text]
+        rawLines = Txt.splitOn "\n" normalized
+
+        (fmNothingPrefix, bodyLines) = splitFrontmatterAsNothings rawLines
+        indexedBodyLines :: [(Int, Text)]
+        indexedBodyLines = zip [1 :: Int ..] bodyLines
+        lastCloseCommentLine :: Int
+        lastCloseCommentLine =
+            foldl' (\ best (ln, l) -> if "-->" `Txt.isInfixOf` l then ln else best) 0 indexedBodyLines
+    in  fmNothingPrefix <> scanLines lastCloseCommentLine Nothing False False indexedBodyLines
+  where
+    splitFrontmatterAsNothings :: [Text] -> ([Maybe Text], [Text])
+    splitFrontmatterAsNothings (firstL : rest)
+        | Txt.stripEnd firstL == "---" =
+            case break (\ l -> let s = Txt.stripEnd l in s == "---" || s == "...") rest of
+                (inner, _ : afterClose) ->
+                    let fmCount :: Int
+                        fmCount = 2 + length inner
+                    in  (replicate fmCount Nothing, afterClose)
+                _ -> ([], firstL : rest)
+    splitFrontmatterAsNothings ls = ([], ls)
+
+    scanLines :: Int -> Maybe ProseFenceState -> Bool -> Bool -> [(Int, Text)] -> [Maybe Text]
+    scanLines _ _ _ _ [] = []
+    scanLines lastCloseLn mFence inComment inTable ((ln, line) : rest)
+        | Just fence <- mFence =
+            if isProseFenceClose fence line
+                then Nothing : scanLines lastCloseLn Nothing False False rest
+                else Just line : scanLines lastCloseLn (Just fence) False False rest
+        | inComment =
+            let (_, closePart) = Txt.breakOn "-->" line
+            in  if Txt.null closePart
+                    then Nothing : scanLines lastCloseLn Nothing True False rest
+                    else
+                        let afterClose :: Text
+                            afterClose = Txt.drop 3 closePart
+                        in  if Txt.null (Txt.strip afterClose)
+                                then Nothing : scanLines lastCloseLn Nothing False False rest
+                                else
+                                    let (stillCmt, cleaned) = stripInlineHtmlComments (ln < lastCloseLn) afterClose
+                                    in  Just (stripMarkdownLineContent False cleaned) : scanLines lastCloseLn Nothing stillCmt False rest
+        | Just newFence <- parseProseFenceOpen line =
+            Nothing : scanLines lastCloseLn (Just newFence) False False rest
+        | isCommentOnlyLine line =
+            let afterOpen :: Text
+                afterOpen = Txt.drop 4 (Txt.stripStart line)
+                (_, closePart) = Txt.breakOn "-->" afterOpen
+            in  if Txt.null closePart
+                    then
+                        -- 末尾まで --> が存在しない未閉鎖コメントは Client.Markdown と同様に通常本文として扱う
+                        if ln < lastCloseLn
+                            then Nothing : scanLines lastCloseLn Nothing True False rest
+                            else Just (stripMarkdownLineContent False line) : scanLines lastCloseLn Nothing False False rest
+                    else
+                        let afterClose :: Text
+                            afterClose = Txt.drop 3 closePart
+                        in  if Txt.null (Txt.strip afterClose)
+                                then Nothing : scanLines lastCloseLn Nothing False False rest
+                                else
+                                    let (stillCmt, cleaned) = stripInlineHtmlComments (ln < lastCloseLn) afterClose
+                                    in  Just (stripMarkdownLineContent False cleaned) : scanLines lastCloseLn Nothing stillCmt False rest
+        | Txt.null (Txt.strip line) =
+            Just "" : scanLines lastCloseLn Nothing False False rest
+        | isTocLine line || isThematicBreakLine line || isRefLinkDefLine line =
+            Nothing : scanLines lastCloseLn Nothing False False rest
+        | isTableDelimiterLine line =
+            Nothing : scanLines lastCloseLn Nothing False True rest
+        | isTableHeaderStart line (map snd rest) =
+            let (stillCmt, cleaned) = stripInlineHtmlComments (ln < lastCloseLn) line
+            in  Just (stripMarkdownLineContent True cleaned) : scanLines lastCloseLn Nothing stillCmt True rest
+        | inTable && Txt.any (== '|') line =
+            let (stillCmt, cleaned) = stripInlineHtmlComments (ln < lastCloseLn) line
+            in  Just (stripMarkdownLineContent True cleaned) : scanLines lastCloseLn Nothing stillCmt True rest
+        | otherwise =
+            let (stillCmt, cleaned) = stripInlineHtmlComments (ln < lastCloseLn) line
+            in  case parseCalloutHeaderOnly cleaned of
+                    Just (Just customTitle) ->
+                        Just (stripMarkdownInline customTitle) : scanLines lastCloseLn Nothing stillCmt False rest
+                    Just Nothing ->
+                        Nothing : scanLines lastCloseLn Nothing stillCmt False rest
+                    Nothing ->
+                        Just (stripMarkdownLineContent False cleaned) : scanLines lastCloseLn Nothing stillCmt False rest
+
+    isCommentOnlyLine :: Text -> Bool
+    isCommentOnlyLine l = Txt.isPrefixOf "<!--" (Txt.stripStart l)
+
+    stripInlineHtmlComments :: Bool -> Text -> (Bool, Text)
+    stripInlineHtmlComments hasLaterClose = goCmt []
+      where
+        goCmt :: [Text] -> Text -> (Bool, Text)
+        goCmt acc remTxt
+            | Txt.null remTxt = (False, Txt.concat (reverse acc))
+            | otherwise =
+                let (beforeCmt, cmtRest) = Txt.breakOn "<!--" remTxt
+                in  if Txt.null cmtRest
+                        then (False, Txt.concat (reverse (beforeCmt : acc)))
+                        else if hasUnclosedBackticks beforeCmt
+                            then (False, Txt.concat (reverse (remTxt : acc)))
+                            else
+                                let afterOpen :: Text
+                                    afterOpen = Txt.drop 4 cmtRest
+                                    (_, closeRest) = Txt.breakOn "-->" afterOpen
+                                in  if Txt.null closeRest
+                                        then
+                                            if hasLaterClose
+                                                then (True, Txt.concat (reverse (beforeCmt : acc)))
+                                                else goCmt ("<!--" : beforeCmt : acc) afterOpen
+                                        else goCmt (beforeCmt : acc) (Txt.drop 3 closeRest)
+
+    hasUnclosedBackticks :: Text -> Bool
+    hasUnclosedBackticks = goBt
+      where
+        goBt :: Text -> Bool
+        goBt txt =
+            let (_, rest) = Txt.break (== '`') txt
+            in  not (Txt.null rest)
+                    && let (ticks, afterTicks) = Txt.span (== '`') rest
+                       in  maybe True (goBt . snd) (findClosingTicks (Txt.length ticks) afterTicks)
+
+    findClosingTicks :: Int -> Text -> Maybe (Text, Text)
+    findClosingTicks targetLen = scanBt []
+      where
+        scanBt :: [Text] -> Text -> Maybe (Text, Text)
+        scanBt acc remTxt =
+            let (plain, rest) = Txt.break (== '`') remTxt
+                acc1 :: [Text]
+                acc1 = if Txt.null plain then acc else plain : acc
+            in  if Txt.null rest
+                    then Nothing
+                    else
+                        let (run, afterRun) = Txt.span (== '`') rest
+                        in  if Txt.length run == targetLen
+                                then Just (Txt.concat (reverse acc1), afterRun)
+                                else scanBt (run : acc1) afterRun
+
+    isTocLine :: Text -> Bool
+    isTocLine l =
+        let u :: Text
+            u = Txt.toUpper (Txt.strip l)
+        in  u == "[TOC]" || u == "[[_TOC_]]"
+
+    isThematicBreakLine :: Text -> Bool
+    isThematicBreakLine l =
+        let s :: Text
+            s = Txt.filter (\ c -> c /= ' ' && c /= '\t') l
+        in  Txt.length s >= 3
+                && (Txt.all (== '-') s || Txt.all (== '*') s || Txt.all (== '_') s)
+
+    isRefLinkDefLine :: Text -> Bool
+    isRefLinkDefLine l =
+        let trimmed :: Text
+            trimmed = stripAsciiIndent3 l
+        in  case Txt.stripPrefix "[" trimmed of
+                Nothing -> False
+                Just afterOpen
+                    | Txt.isPrefixOf "^" afterOpen -> False
+                    | otherwise ->
+                        let (lbl, rest) = Txt.break (\ c -> c == ']' || c == '[' || c == '\n') (Txt.take 256 afterOpen)
+                        in  not (Txt.null (Txt.strip lbl)) && Txt.isPrefixOf "]:" rest
+
+    isTableDelimiterLine :: Text -> Bool
+    isTableDelimiterLine l =
+        let s :: Text
+            s = Txt.strip l
+        in  Txt.any (== '-') s
+                && Txt.any (== '|') s
+                && Txt.all (\ c -> c == '|' || c == '-' || c == ':' || c == ' ' || c == '\t') s
+
+    isTableHeaderStart :: Text -> [Text] -> Bool
+    isTableHeaderStart l (nextL : _) =
+        Txt.any (== '|') l && isTableDelimiterLine nextL
+    isTableHeaderStart _ [] = False
+
+    parseCalloutHeaderOnly :: Text -> Maybe (Maybe Text)
+    parseCalloutHeaderOnly l =
+        let stripped :: Text
+            stripped = stripBlockquotePrefixes l
+        in  if stripped == l
+                then Nothing
+                else case Txt.stripPrefix "[!" (Txt.strip stripped) of
+                    Nothing -> Nothing
+                    Just afterBang ->
+                        let (kindRaw, rest) = Txt.break (== ']') afterBang
+                        in  case Txt.stripPrefix "]" rest of
+                                Just afterClose
+                                    | Txt.toUpper kindRaw `elem` (["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] :: [Text]) ->
+                                        let custom :: Text
+                                            custom = Txt.strip afterClose
+                                        in  Just (if Txt.null custom then Nothing else Just custom)
+                                _ -> Nothing
+
+    stripMarkdownLineContent :: Bool -> Text -> Text
+    stripMarkdownLineContent isTableRow rawLine =
+        let withoutQuote :: Text
+            withoutQuote = stripBlockquotePrefixes rawLine
+
+            withoutBlockPrefix :: Text
+            withoutBlockPrefix =
+                stripListPrefix (stripHeadingPrefix withoutQuote)
+
+            withoutTablePipes :: Text
+            withoutTablePipes =
+                if isTableRow
+                    then stripTableRowPipes withoutBlockPrefix
+                    else withoutBlockPrefix
+        in  stripMarkdownInline withoutTablePipes
+
+    stripBlockquotePrefixes :: Text -> Text
+    stripBlockquotePrefixes t =
+        let s :: Text
+            s = stripAsciiIndent3 t
+        in  case Txt.stripPrefix ">" s of
+                Just rest ->
+                    let afterSp :: Text
+                        afterSp = fromMaybe rest (Txt.stripPrefix " " rest)
+                    in  stripBlockquotePrefixes afterSp
+                Nothing -> t
+
+    stripHeadingPrefix :: Text -> Text
+    stripHeadingPrefix t =
+        let s :: Text
+            s = stripAsciiIndent3 t
+            (hashes, afterHashes) = Txt.span (== '#') s
+            hLen :: Int
+            hLen = Txt.length hashes
+        in  if hLen >= 1 && hLen <= 6
+                then case Txt.uncons afterHashes of
+                    Nothing -> ""
+                    Just (c, _) | c == ' ' || c == '\t' ->
+                        let trimmedBody :: Text
+                            trimmedBody = Txt.dropWhile (\ x -> x == ' ' || x == '\t') afterHashes
+                        in  stripClosingAtxHashes trimmedBody
+                    _ -> t
+                else t
+      where
+        stripClosingAtxHashes :: Text -> Text
+        stripClosingAtxHashes txt =
+            let noEndSp :: Text
+                noEndSp = Txt.dropWhileEnd (\ x -> x == ' ' || x == '\t') txt
+                noHashes :: Text
+                noHashes = Txt.dropWhileEnd (== '#') noEndSp
+            in  if Txt.length noHashes == Txt.length noEndSp
+                    then txt
+                    else if Txt.null noHashes
+                        then ""
+                        else case Txt.unsnoc noHashes of
+                            Just (_, prevC) | prevC == ' ' || prevC == '\t' ->
+                                Txt.dropWhileEnd (\ x -> x == ' ' || x == '\t') noHashes
+                            _ -> txt
+
+    stripListPrefix :: Text -> Text
+    stripListPrefix t =
+        let s :: Text
+            s = Txt.dropWhile (\ c -> c == ' ' || c == '\t') t
+        in  case stripBullet s of
+                Just afterMarker -> stripTaskMarker afterMarker
+                Nothing          -> maybe t stripTaskMarker (stripOrdered s)
+      where
+        stripBullet :: Text -> Maybe Text
+        stripBullet txt = case Txt.uncons txt of
+            Just (c, rest) | c == '-' || c == '*' || c == '+' ->
+                case Txt.uncons rest of
+                    Just (sp, afterSp) | sp == ' ' || sp == '\t' ->
+                        Just (Txt.dropWhile (\ x -> x == ' ' || x == '\t') afterSp)
+                    _ -> Nothing
+            _ -> Nothing
+
+        stripOrdered :: Text -> Maybe Text
+        stripOrdered txt =
+            let (digits, afterDigits) = Txt.span Char.isDigit txt
+                dLen :: Int
+                dLen = Txt.length digits
+            in  if dLen >= 1 && dLen <= 9
+                    then case Txt.uncons afterDigits of
+                        Just (delim, rest) | delim == '.' || delim == ')' ->
+                            case Txt.uncons rest of
+                                Just (sp, afterSp) | sp == ' ' || sp == '\t' ->
+                                    Just (Txt.dropWhile (\ x -> x == ' ' || x == '\t') afterSp)
+                                _ -> Nothing
+                        _ -> Nothing
+                    else Nothing
+
+        stripTaskMarker :: Text -> Text
+        stripTaskMarker txt
+            | Just rest <- Txt.stripPrefix "[ ]" txt = dropLeadingTaskSpace rest
+            | Just rest <- Txt.stripPrefix "[x]" txt = dropLeadingTaskSpace rest
+            | Just rest <- Txt.stripPrefix "[X]" txt = dropLeadingTaskSpace rest
+            | otherwise                              = txt
+
+        dropLeadingTaskSpace :: Text -> Text
+        dropLeadingTaskSpace rest = case Txt.uncons rest of
+            Nothing -> ""
+            Just (sp, afterSp) | sp == ' ' || sp == '\t' ->
+                Txt.dropWhile (\ x -> x == ' ' || x == '\t') afterSp
+            _ -> rest
+
+    stripTableRowPipes :: Text -> Text
+    stripTableRowPipes row =
+        let trimmed :: Text
+            trimmed = Txt.dropWhile (\ c -> c == ' ' || c == '\t') row
+            noLead :: Text
+            noLead = fromMaybe trimmed (Txt.stripPrefix "|" trimmed)
+            noTrail :: Text
+            noTrail =
+                let endTrim :: Text
+                    endTrim = Txt.dropWhileEnd (\ c -> c == ' ' || c == '\t') noLead
+                in  fromMaybe endTrim (Txt.stripSuffix "|" endTrim)
+        in  goRow [] noTrail
+      where
+        goRow :: [Text] -> Text -> Text
+        goRow acc remTxt
+            | Txt.null remTxt = Txt.concat (reverse acc)
+            | otherwise = case Txt.uncons remTxt of
+                Nothing -> Txt.concat (reverse acc)
+                Just ('\\', rest) -> case Txt.uncons rest of
+                    Just ('|', afterPipe) -> goRow ("|" : acc) afterPipe
+                    Just (c, afterC)      -> goRow (Txt.pack ['\\', c] : acc) afterC
+                    Nothing               -> Txt.concat (reverse ("\\" : acc))
+                Just ('`', _) ->
+                    let (ticks, afterTicks) = Txt.span (== '`') remTxt
+                    in  case findClosingTicks (Txt.length ticks) afterTicks of
+                            Just (inner, afterCode) ->
+                                goRow ((ticks <> inner <> ticks) : acc) afterCode
+                            Nothing ->
+                                goRow (ticks : acc) afterTicks
+                Just ('|', rest) ->
+                    goRow (" " : acc) rest
+                Just (c, rest) ->
+                    let (plain, more) = Txt.break (\ x -> x == '\\' || x == '`' || x == '|') rest
+                    in  goRow (Txt.cons c plain : acc) more
+
+    -- インライン Markdown 記法（強調・取消線・リンク URL・画像 URL・Wiki リンク・脚注参照・裸 URL・
+    -- オートリンク・インラインコードのバッククォート）およびルビ／傍点記法を除去し、実本文のみ残す。
+    -- インラインコード内部の文字はそのまま保護し、ルビ除去の対象外とする。
+    stripMarkdownInline :: Text -> Text
+    stripMarkdownInline = go False [] []
+      where
+        flushProse :: [Text] -> [Text] -> [Text]
+        flushProse [] acc         = acc
+        flushProse pendingRev acc = stripRubyText True (Txt.concat (reverse pendingRev)) : acc
+
+        isAsciiAlphaNumChar :: Char -> Bool
+        isAsciiAlphaNumChar c = Char.isAscii c && Char.isAlphaNum c
+
+        lastChunkAsciiAlnum :: Char -> Text -> Bool
+        lastChunkAsciiAlnum ch plain = case Txt.unsnoc plain of
+            Just (_, lastCh) -> isAsciiAlphaNumChar lastCh
+            Nothing          -> isAsciiAlphaNumChar ch
+
+        go :: Bool -> [Text] -> [Text] -> Text -> Text
+        go _ pendingRev acc remTxt
+            | Txt.null remTxt = Txt.concat (reverse (flushProse pendingRev acc))
+        go prevAsciiAlnum pendingRev acc remTxt = case Txt.uncons remTxt of
+            Nothing -> Txt.concat (reverse (flushProse pendingRev acc))
+            Just ('\\', afterSlash) ->
+                case Txt.uncons afterSlash of
+                    Just (escCh, afterEsc)
+                        | Char.isAscii escCh && (Char.isPunctuation escCh || Char.isSymbol escCh) ->
+                            go False (Txt.singleton escCh : pendingRev) acc afterEsc
+                        | escCh == '｜' || escCh == '《' || escCh == '》' ->
+                            go False (Txt.singleton escCh : pendingRev) acc afterEsc
+                    _ ->
+                        go False ("\\" : pendingRev) acc afterSlash
+            Just ('`', _) ->
+                let (ticks, afterTicks) = Txt.span (== '`') remTxt
+                in  case findClosingTicks (Txt.length ticks) afterTicks of
+                        Just (codeInner, afterCode) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (codeInner : acc1) afterCode
+                        Nothing ->
+                            go False (ticks : pendingRev) acc afterTicks
+            Just ('!', afterBang)
+                | Txt.isPrefixOf "[" afterBang ->
+                    case parseMarkdownLinkOrRef (Txt.drop 1 afterBang) of
+                        Just (altTxt, afterImg) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline altTxt : acc1) afterImg
+                        Nothing ->
+                            go False ("!" : pendingRev) acc afterBang
+                | otherwise ->
+                    go False ("!" : pendingRev) acc afterBang
+            Just ('[', _)
+                | Txt.isPrefixOf "[[" remTxt ->
+                    case parseWikiLinkAt remTxt of
+                        Just (wl, afterWl) ->
+                            let label :: Text
+                                label = fromMaybe wl.wikiTargetTitle wl.wikiDisplayLabel
+                                acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripRubyText True label : acc1) afterWl
+                        Nothing ->
+                            go False ("[[" : pendingRev) acc (Txt.drop 2 remTxt)
+                | Txt.isPrefixOf "[^" remTxt ->
+                    case parseFootnoteRefSpan remTxt of
+                        Just afterFn -> go False pendingRev acc afterFn
+                        Nothing      -> go False ("[^" : pendingRev) acc (Txt.drop 2 remTxt)
+                | otherwise ->
+                    case parseMarkdownLinkOrRef (Txt.drop 1 remTxt) of
+                        Just (lblTxt, afterLink) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline lblTxt : acc1) afterLink
+                        Nothing ->
+                            go False ("[" : pendingRev) acc (Txt.drop 1 remTxt)
+            Just ('<', afterLt) ->
+                case parseAutolinkSpan afterLt of
+                    Just afterGt -> go False pendingRev acc afterGt
+                    Nothing      -> go False ("<" : pendingRev) acc afterLt
+            Just ('h', _)
+                | not prevAsciiAlnum && (Txt.isPrefixOf "https://" remTxt || Txt.isPrefixOf "http://" remTxt) ->
+                    let (_, afterUrl) = Txt.break isBareUrlStop remTxt
+                    in  go False pendingRev acc afterUrl
+            Just ('*', _)
+                | Txt.isPrefixOf "**" remTxt ->
+                    case findPairedDelim "**" (Txt.drop 2 remTxt) of
+                        Just (inner, afterClose) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline inner : acc1) afterClose
+                        Nothing ->
+                            go False ("**" : pendingRev) acc (Txt.drop 2 remTxt)
+                | otherwise ->
+                    case findPairedDelim "*" (Txt.drop 1 remTxt) of
+                        Just (inner, afterClose) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline inner : acc1) afterClose
+                        Nothing ->
+                            go False ("*" : pendingRev) acc (Txt.drop 1 remTxt)
+            Just ('~', _)
+                | Txt.isPrefixOf "~~" remTxt ->
+                    case findPairedDelim "~~" (Txt.drop 2 remTxt) of
+                        Just (inner, afterClose) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline inner : acc1) afterClose
+                        Nothing ->
+                            go False ("~~" : pendingRev) acc (Txt.drop 2 remTxt)
+                | otherwise ->
+                    go False ("~" : pendingRev) acc (Txt.drop 1 remTxt)
+            Just ('_', _)
+                | Txt.isPrefixOf "__" remTxt ->
+                    case findPairedDelim "__" (Txt.drop 2 remTxt) of
+                        Just (inner, afterClose) ->
+                            let acc1 :: [Text]
+                                acc1 = flushProse pendingRev acc
+                            in  go False [] (stripMarkdownInline inner : acc1) afterClose
+                        Nothing ->
+                            go False ("__" : pendingRev) acc (Txt.drop 2 remTxt)
+                | otherwise ->
+                    go False ("_" : pendingRev) acc (Txt.drop 1 remTxt)
+            Just (ch, rest) ->
+                let (plain, more) = Txt.break isProseInlineSpecial rest
+                in  go (lastChunkAsciiAlnum ch plain) (Txt.cons ch plain : pendingRev) acc more
+
+    isProseInlineSpecial :: Char -> Bool
+    isProseInlineSpecial c =
+        c == '\\' || c == '`' || c == '!' || c == '[' || c == '<' || c == 'h' || c == '*' || c == '~' || c == '_'
+
+    isBareUrlStop :: Char -> Bool
+    isBareUrlStop c =
+        Char.isSpace c
+            || c == '<' || c == '>' || c == '"' || c == '\'' || c == ')' || c == ']'
+            || c == '」' || c == '』' || c == '）' || c == '】' || c == '、' || c == '。'
+
+    parseFootnoteRefSpan :: Text -> Maybe Text
+    parseFootnoteRefSpan raw = case Txt.stripPrefix "[^" raw of
+        Nothing -> Nothing
+        Just afterOpen ->
+            let (lbl, rest) = Txt.break (\ c -> c == ']' || c == '[' || Char.isSpace c || Char.isControl c) (Txt.take 65 afterOpen)
+            in  if Txt.length lbl >= 1 && Txt.length lbl <= 64 && Txt.isPrefixOf "]" rest
+                    then Just (Txt.drop (Txt.length lbl + 1) afterOpen)
+                    else Nothing
+
+    parseAutolinkSpan :: Text -> Maybe Text
+    parseAutolinkSpan afterLt =
+        let (inside, rest) = Txt.break (\ c -> c == '>' || Char.isSpace c || c == '<') (Txt.take 512 afterLt)
+            lower :: Text
+            lower = Txt.toLower inside
+        in  if (Txt.isPrefixOf "https://" lower || Txt.isPrefixOf "http://" lower || Txt.isPrefixOf "mailto:" lower)
+                && Txt.isPrefixOf ">" rest
+                then Just (Txt.drop (Txt.length inside + 1) afterLt)
+                else Nothing
+
+    parseMarkdownLinkOrRef :: Text -> Maybe (Text, Text)
+    parseMarkdownLinkOrRef afterOpenBracket = do
+        (lbl, afterClose) <- splitBalancedLbl afterOpenBracket
+        case Txt.uncons afterClose of
+            Just ('(', afterParen) -> do
+                afterDest <- skipLinkParens afterParen
+                Just (lbl, afterDest)
+            Just ('[', afterRefOpen) -> do
+                (_, afterRefClose) <- splitBalancedLbl afterRefOpen
+                Just (lbl, afterRefClose)
+            _ -> Nothing
+      where
+        splitBalancedLbl :: Text -> Maybe (Text, Text)
+        splitBalancedLbl = goLbl (0 :: Int) (0 :: Int) []
+          where
+            goLbl :: Int -> Int -> [Char] -> Text -> Maybe (Text, Text)
+            goLbl !depth !n acc remTxt
+                | n > 512 = Nothing
+                | otherwise = case Txt.uncons remTxt of
+                    Nothing -> Nothing
+                    Just ('\\', r1) -> case Txt.uncons r1 of
+                        Just (c, r2) -> goLbl depth (n + 2) (c : '\\' : acc) r2
+                        Nothing      -> Nothing
+                    Just ('[', r1) -> goLbl (depth + 1) (n + 1) ('[' : acc) r1
+                    Just (']', r1)
+                        | depth == 0 -> Just (Txt.pack (reverse acc), r1)
+                        | otherwise  -> goLbl (depth - 1) (n + 1) (']' : acc) r1
+                    Just (c, r1) -> goLbl depth (n + 1) (c : acc) r1
+
+        skipLinkParens :: Text -> Maybe Text
+        skipLinkParens = goP (0 :: Int) (0 :: Int)
+          where
+            goP :: Int -> Int -> Text -> Maybe Text
+            goP !depth !n remTxt
+                | n > 1024 = Nothing
+                | otherwise = case Txt.uncons remTxt of
+                    Nothing -> Nothing
+                    Just ('\\', r1) -> case Txt.uncons r1 of
+                        Just (_, r2) -> goP depth (n + 2) r2
+                        Nothing      -> Nothing
+                    Just ('(', r1) -> goP (depth + 1) (n + 1) r1
+                    Just (')', r1)
+                        | depth == 0 -> Just r1
+                        | otherwise  -> goP (depth - 1) (n + 1) r1
+                    Just (_, r1) -> goP depth (n + 1) r1
+
+    findPairedDelim :: Text -> Text -> Maybe (Text, Text)
+    findPairedDelim delim afterOpen =
+        let (inside, rest) = Txt.breakOn delim (Txt.take 512 afterOpen)
+        in  if not (Txt.null inside) && not (Txt.null rest) && not (Txt.isPrefixOf " " inside) && not (Txt.isSuffixOf " " inside)
+                then Just (inside, Txt.drop (Txt.length delim) (Txt.drop (Txt.length inside) afterOpen))
+                else Nothing
+
+    stripAsciiIndent3 :: Text -> Text
+    stripAsciiIndent3 = goSp (3 :: Int)
+      where
+        goSp :: Int -> Text -> Text
+        goSp 0 s = s
+        goSp n s = case Txt.stripPrefix " " s of
+            Just r  -> goSp (n - 1) r
+            Nothing -> s
+
+    measureProseIndent :: Text -> (Int, Text)
+    measureProseIndent = goInd 0
+      where
+        goInd :: Int -> Text -> (Int, Text)
+        goInd !acc s = case Txt.uncons s of
+            Just (' ', r)  -> goInd (acc + 1) r
+            Just ('\t', r) -> goInd (acc + (4 - (acc `mod` 4))) r
+            _              -> (acc, s)
+
+    parseProseFenceOpen :: Text -> Maybe ProseFenceState
+    parseProseFenceOpen l =
+        let (ind, stripped) = measureProseIndent l
+        in  case Txt.uncons stripped of
+                Just (ch, _) | ch == '`' || ch == '~' ->
+                    let (ticks, info) = Txt.span (== ch) stripped
+                        len :: Int
+                        len = Txt.length ticks
+                    in  if len >= 3 && not (ch == '`' && Txt.any (== '`') info)
+                            then Just ProseFenceState { pfChar = ch, pfLen = len, pfIndent = ind }
+                            else Nothing
+                _ -> Nothing
+
+    isProseFenceClose :: ProseFenceState -> Text -> Bool
+    isProseFenceClose fence l =
+        let (ind, stripped) = measureProseIndent l
+            (ticks, rest) = Txt.span (== fence.pfChar) stripped
+        in  ind <= fence.pfIndent + 3
+                && Txt.length ticks >= fence.pfLen
+                && Txt.all (\ c -> c == ' ' || c == '\t') rest
 
 -- | 文書ごとの目標文字数の上限値。
 maxWritingGoalChars :: Int
@@ -327,6 +1147,16 @@ computeGoalProgressPercent currentChars goalChars
         let pct :: Integer
             pct = (toInteger (max 0 currentChars) * 100) `div` toInteger goalChars
         in  fromInteger (min (toInteger (maxBound :: Int)) pct)
+
+-- | CodeMirror の @[[文書タイトル]]@ 補完ポップアップへ同期する候補文書情報 (M67 Phase 3)。
+data DocLinkCandidate = DocLinkCandidate
+    { docId  :: !Text
+      -- ^ 文書 ID
+    , title  :: !Text
+      -- ^ 文書タイトル
+    , folder :: !(Maybe Text)
+      -- ^ フォルダパス (ルート文書は 'Nothing')
+    } deriving (Eq)
 
 -- | CodeMirror 6 へ文書状態を一括同期するためのペイロード。
 data EditorSyncPayload = EditorSyncPayload
@@ -583,6 +1413,8 @@ data EditorCommand
       -- ^ プレビューペイン内の指定見出しアンカー ID (@tt-md-h-...@) へスクロールする
     | CmdScrollActivePreviewMatch
       -- ^ プレビュー内検索で強調表示中のアクティブ一致要素 (@[data-preview-match-active="true"]@) へスクロールする
+    | CmdSyncDocLinkCandidates ![DocLinkCandidate]
+      -- ^ CodeMirror の @[[文書タイトル]]@ オートコンプリート候補文書一覧を同期する (M67 Phase 3)
     deriving (Eq)
 
 instance ToJSON EditorCommand where
@@ -775,6 +1607,17 @@ instance ToJSON EditorCommand where
     toJSON CmdScrollActivePreviewMatch = Aeson.object
         [ "type" Aeson..= ("scrollActivePreviewMatch" :: Text)
         ]
+    toJSON (CmdSyncDocLinkCandidates candidates) = Aeson.object
+        [ "type"       Aeson..= ("syncDocLinkCandidates" :: Text)
+        , "candidates" Aeson..= map encodeCandidate candidates
+        ]
+      where
+        encodeCandidate :: DocLinkCandidate -> Aeson.Value
+        encodeCandidate c = Aeson.object
+            [ "id"     Aeson..= c.docId
+            , "title"  Aeson..= c.title
+            , "folder" Aeson..= c.folder
+            ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -857,6 +1700,7 @@ data EditorEvent
 #ifndef WASM
 deriving instance Show EditorStats
 deriving instance Show WritingStats
+deriving instance Show DocLinkCandidate
 deriving instance Show EditorSyncPayload
 deriving instance Show EditorSearchParams
 deriving instance Show EditorSearchStatus

@@ -24,6 +24,7 @@ library
     TamaTsuzura.Common.Api
     TamaTsuzura.Common.Auth
     TamaTsuzura.Common.Diff
+    TamaTsuzura.Common.DocLink
     TamaTsuzura.Common.Document
     TamaTsuzura.Common.InlineDiff
     TamaTsuzura.Common.Merge

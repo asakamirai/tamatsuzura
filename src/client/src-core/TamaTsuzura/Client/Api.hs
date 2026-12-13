@@ -59,6 +59,7 @@ module TamaTsuzura.Client.Api
     , buildSoftDeleteDocumentRequest
     , buildRestoreDocumentRequest
     , buildPermanentDeleteDocumentRequest
+    , buildGetDocumentBacklinksRequest
     , buildBatchMutateDocumentsRequest
     , buildListTagsRequest
     , buildListTagsRequestWithStatus
@@ -104,6 +105,7 @@ module TamaTsuzura.Client.Api
     , softDeleteDocument
     , restoreDocument
     , permanentDeleteDocument
+    , getDocumentBacklinks
     , batchMutateDocuments
     , listTags
     , listTagsWithStatus
@@ -187,6 +189,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
+import           TamaTsuzura.Common.DocLink    (BacklinksResponse)
 import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkDocumentId, tagSetToList)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
@@ -912,6 +915,15 @@ buildDeleteFolderRequest base csrf req = HttpRequest
     , body    = Just (encodeJsonBody req)
     }
 
+-- | @GET /api/documents/{id}/backlinks@ (バックリンク一覧取得) のリクエストを構築する (M67 Phase 3)。
+buildGetDocumentBacklinksRequest :: ApiBaseUrl -> DocumentId -> HttpRequest
+buildGetDocumentBacklinksRequest base docId = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base ("/api/documents/" <> percentEncodeQueryComponent (toText docId) <> "/backlinks")
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
 -- | @GET /api/templates@ (文書テンプレート一覧取得) のリクエストを構築する (M66 Phase 3)。
 buildListTemplatesRequest :: ApiBaseUrl -> HttpRequest
 buildListTemplatesRequest base = HttpRequest
@@ -1337,6 +1349,11 @@ deleteTemplate client csrf tplId =
         client
         (buildDeleteTemplateRequest client.baseUrl csrf tplId)
         parseNoContentResponse
+
+-- | 文書へのバックリンク一覧 (@GET /api/documents/{id}/backlinks@) を取得する (M67 Phase 3)。
+getDocumentBacklinks :: ApiClient -> DocumentId -> IO (Either ApiClientError BacklinksResponse)
+getDocumentBacklinks client docId =
+    executeRequest client (buildGetDocumentBacklinksRequest client.baseUrl docId) (parseJsonResponse 200)
 
 -- | 文書のリビジョン履歴サマリ一覧 (@GET /api/documents/{id}/revisions@) を取得する。
 listDocumentRevisions ::

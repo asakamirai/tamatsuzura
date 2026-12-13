@@ -6,6 +6,8 @@
 
 module TamaTsuzura.Common.Text
     ( ToText(..)
+    , ParsedWikiLink(..)
+    , parseWikiLinkAtWithMax
     , slugifyHeading
     , assignUniqueSlug
     , headingAnchorPrefix
@@ -19,6 +21,7 @@ import           Data.IntMap.Strict      (IntMap)
 import qualified Data.IntMap.Strict      as IntMap
 import           Data.IntSet             (IntSet)
 import qualified Data.IntSet             as IntSet
+import           Data.Maybe              (fromMaybe)
 import           Data.Set                (Set)
 import qualified Data.Set                as Set
 import           Data.Text               (Text)
@@ -45,6 +48,84 @@ class ToText a where
 
 instance ToText Text where
     toText = id
+
+-- | @[[文書タイトル#見出し|表示名]]@ 記法の解析結果。
+data ParsedWikiLink = ParsedWikiLink
+    { wikiTargetTitle  :: !Text
+      -- ^ 参照先の文書タイトル（前後空白除去済み、非空）
+    , wikiAnchor       :: !(Maybe Text)
+      -- ^ 任意の見出しアンカー部（@#見出し@ 指定時）
+    , wikiDisplayLabel :: !(Maybe Text)
+      -- ^ 任意の表示ラベル（@|表示名@ 指定時）
+    } deriving (Eq, Show)
+
+-- | 先頭が @[[@ で始まるテキストから Wiki リンク (@[[タイトル]]@ / @[[タイトル|表示名]]@ /
+-- @[[タイトル#見出し|表示名]]@) を指定最大タイトル文字数上限のもとで 1 件解析する。
+-- @[[_TOC_]]@ マーカー、空タイトル、ネストした @[@/@]@、改行・制御文字、上限超のタイトルは拒否し、
+-- 上限窓走査により O(1) 時間で完結する。
+parseWikiLinkAtWithMax :: Int -> Text -> Maybe (ParsedWikiLink, Text)
+parseWikiLinkAtWithMax maxTitleLen raw = case Txt.stripPrefix "[[" raw of
+    Nothing -> Nothing
+    Just afterOpen ->
+        let -- タイトル + アンカー + ラベルの上限走査窓で O(1) を保証する
+            maxInner :: Int
+            maxInner = maxTitleLen * 2 + 64
+
+            window :: Text
+            window = Txt.take (maxInner + 2) afterOpen
+
+            (inner, restInWindow) = Txt.breakOn "]]" window
+        in  if Txt.null restInWindow
+                then Nothing
+                else
+                    let afterClose :: Text
+                        afterClose = Txt.drop (Txt.length inner + 2) afterOpen
+
+                        hasForbiddenChar :: Bool
+                        hasForbiddenChar = Txt.any isForbiddenWikiChar inner
+                    in  if hasForbiddenChar || Txt.null (Txt.strip inner)
+                            then Nothing
+                            else
+                                let upperTrim :: Text
+                                    upperTrim = Txt.toUpper (Txt.strip inner)
+                                in  if upperTrim == "_TOC_"
+                                        then Nothing
+                                        else parseInnerParts inner afterClose
+  where
+    isForbiddenWikiChar :: Char -> Bool
+    isForbiddenWikiChar ch =
+        ch == '\n' || ch == '\r' || ch == '[' || ch == ']' || Char.isControl ch
+
+    parseInnerParts :: Text -> Text -> Maybe (ParsedWikiLink, Text)
+    parseInnerParts inner afterClose =
+        let (targetPart, mLabelPart) = case Txt.break (== '|') inner of
+                (t, rest) -> case Txt.uncons rest of
+                    Just ('|', lblRaw) ->
+                        let lbl :: Text
+                            lbl = Txt.strip lblRaw
+                        in  (t, if Txt.null lbl then Nothing else Just lbl)
+                    _ -> (t, Nothing)
+
+            (titleRaw, mAnchorPart) = case Txt.break (== '#') targetPart of
+                (t, rest) -> case Txt.uncons rest of
+                    Just ('#', ancRaw) ->
+                        let anc :: Text
+                            anc = Txt.strip ancRaw
+                        in  (t, if Txt.null anc then Nothing else Just anc)
+                    _ -> (t, Nothing)
+
+            cleanTitle :: Text
+            cleanTitle = Txt.strip titleRaw
+        in  if Txt.null cleanTitle || Txt.length cleanTitle > maxTitleLen
+                then Nothing
+                else Just
+                    ( ParsedWikiLink
+                        { wikiTargetTitle  = cleanTitle
+                        , wikiAnchor       = mAnchorPart
+                        , wikiDisplayLabel = mLabelPart
+                        }
+                    , afterClose
+                    )
 
 -- | Markdown 見出しテキストから決定的な URL アンカー用スラッグを生成する。
 -- TOC 生成拡張と Markdown プレビューレンダラ双方で同一の ID を生成するために共通化する。
@@ -230,14 +311,20 @@ stripInlineMarkdownForSlug = stripWithLinks True
                             go allowLinks scan' False "" (pushChunk pending "!" acc) rest
         Just ('[', rest)
             | allowLinks ->
-                let (scan', mParsed) = parseBracketAndParen scan txt
-                in  case mParsed of
-                        Just (labelTxt, after) ->
-                            let rendered :: Text
-                                rendered = stripWithLinks False labelTxt
-                            in  go allowLinks scan' False "" (pushChunk pending rendered acc) after
-                        Nothing ->
-                            go allowLinks scan' False "" (pushChunk pending "[" acc) rest
+                case parseWikiLinkAtWithMax 255 txt of
+                    Just (wl, afterWl) ->
+                        let displayTxt :: Text
+                            displayTxt = fromMaybe wl.wikiTargetTitle wl.wikiDisplayLabel
+                        in  go allowLinks scan False "" (pushChunk pending displayTxt acc) afterWl
+                    Nothing ->
+                        let (scan', mParsed) = parseBracketAndParen scan txt
+                        in  case mParsed of
+                                Just (labelTxt, after) ->
+                                    let rendered :: Text
+                                        rendered = stripWithLinks False labelTxt
+                                    in  go allowLinks scan' False "" (pushChunk pending rendered acc) after
+                                Nothing ->
+                                    go allowLinks scan' False "" (pushChunk pending "[" acc) rest
         Just ('`', _) ->
             let (ticks, afterTicks) = Txt.span (== '`') txt
                 tickLen :: Int

@@ -859,11 +859,11 @@ describe("M34 Phase 2: Document list link capture click classification", () => {
     assert.equal(classifyDocumentLinkClick(makeClickEvent().event, null), "ignore");
   });
 
-  it("calls preventDefault only on spa clicks and stopPropagation only on native clicks, including text-node targets", () => {
+  it("calls preventDefault only on spa clicks and stopPropagation only on native clicks, including text-node targets and preview internal/wiki links", () => {
     const anchor = makeAnchor();
     const childEl = {
       closest(selector) {
-        return selector === "a.tt-doc-select-btn[href]" ? anchor : null;
+        return selector.includes("a.tt-doc-select-btn[href]") ? anchor : null;
       },
     };
     const textNode = { parentElement: childEl };
@@ -883,6 +883,23 @@ describe("M34 Phase 2: Document list link capture click classification", () => {
       const nativeClick = makeClickEvent({ target: childEl, ...override });
       handleDocumentListLinkClick(nativeClick.event);
       assert.deepEqual(nativeClick.calls, { preventDefault: 0, stopPropagation: 1 });
+    }
+
+    // M67 Phase 3: preview internal links and resolved wiki-links share the same SPA vs Cmd/Ctrl+Click classification
+    for (const previewSel of ["a.tt-md-internal-link[href]", "a.tt-md-wikilink-resolved[href]"]) {
+      const previewAnchor = makeAnchor();
+      const previewTarget = {
+        closest(selector) {
+          return selector.includes(previewSel) ? previewAnchor : null;
+        },
+      };
+      const spaPreview = makeClickEvent({ target: previewTarget });
+      handleDocumentListLinkClick(spaPreview.event);
+      assert.deepEqual(spaPreview.calls, { preventDefault: 1, stopPropagation: 0 });
+
+      const nativePreview = makeClickEvent({ target: previewTarget, metaKey: true });
+      handleDocumentListLinkClick(nativePreview.event);
+      assert.deepEqual(nativePreview.calls, { preventDefault: 0, stopPropagation: 1 });
     }
 
     // Non-matching element (e.g. local-* <button> or unrelated link) -> untouched
@@ -3848,6 +3865,104 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       resetSharedDbStateForTest();
       globalThis.indexedDB = prevIndexedDb;
       globalThis.IDBKeyRange = prevIdbKeyRange;
+    }
+  });
+});
+
+describe("M67 Phase 3: readingSpeedCpm, lastExportOptions normalization, and copyRichHtml bridge", () => {
+  it("normalizes and clamps readingSpeedCpm (200..1200) and lastExportOptions across guest scrubbing", () => {
+    const def = normalizeDisplaySettings({});
+    assert.equal(def.readingSpeedCpm, 500);
+    assert.deepEqual(def.lastExportOptions, {
+      target: "html",
+      boutenOption: "preset",
+      htmlBoutenStyle: "css",
+      htmlWritingDirection: "horizontal",
+      stripMarkdown: false,
+    });
+
+    const clampedLow = normalizeDisplaySettings({ readingSpeedCpm: 50 });
+    assert.equal(clampedLow.readingSpeedCpm, 200);
+    const clampedHigh = normalizeDisplaySettings({ readingSpeedCpm: 9999 });
+    assert.equal(clampedHigh.readingSpeedCpm, 1200);
+
+    const custom = normalizeDisplaySettings({
+      readingSpeedCpm: 600,
+      lastExportOptions: {
+        target: "narou",
+        boutenOption: "ruby_dots",
+        htmlBoutenStyle: "strip",
+        htmlWritingDirection: "vertical",
+        stripMarkdown: true,
+      },
+    });
+    assert.equal(custom.readingSpeedCpm, 600);
+    assert.deepEqual(custom.lastExportOptions, {
+      target: "narou",
+      boutenOption: "ruby_dots",
+      htmlBoutenStyle: "strip",
+      htmlWritingDirection: "vertical",
+      stripMarkdown: true,
+    });
+
+    // Invalid enum strings safely fall back to defaults
+    const invalid = normalizeDisplaySettings({
+      lastExportOptions: {
+        target: "bogus",
+        boutenOption: "bogus",
+        htmlBoutenStyle: "bogus",
+        htmlWritingDirection: "bogus",
+        stripMarkdown: "yes",
+      },
+    });
+    assert.deepEqual(invalid.lastExportOptions, def.lastExportOptions);
+  });
+
+  it("copyRichHtml writes text/html + text/plain via ClipboardItem when supported and falls back to plain text otherwise", async () => {
+    const prevNavigator = globalThis.navigator;
+    const prevClipboardItem = globalThis.ClipboardItem;
+    const prevBlob = globalThis.Blob;
+    const prevDocument = globalThis.document;
+    const writtenItems = [];
+    const writtenTexts = [];
+    try {
+      class MockClipboardItem {
+        constructor(data) {
+          this.data = data;
+        }
+      }
+      globalThis.ClipboardItem = MockClipboardItem;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            async write(items) {
+              writtenItems.push(...items);
+            },
+            async writeText(txt) {
+              writtenTexts.push(txt);
+            },
+          },
+        },
+      });
+      const ft = new TamaTsuzuraFileTransferBridge();
+      const res1 = JSON.parse(await ft.copyRichHtml("<p>本文</p>", "本文"));
+      assert.equal(res1.ok, true);
+      assert.equal(writtenItems.length, 1);
+      assert.ok("text/html" in writtenItems[0].data);
+      assert.ok("text/plain" in writtenItems[0].data);
+
+      // Without ClipboardItem / document.execCommand, gracefully falls back to clipboard.writeText(plainFallback)
+      globalThis.ClipboardItem = undefined;
+      globalThis.document = undefined;
+      const res2 = JSON.parse(await ft.copyRichHtml("<p>フォールバック</p>", "フォールバック"));
+      assert.equal(res2.ok, true);
+      assert.deepEqual(writtenTexts, ["フォールバック"]);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator });
+      globalThis.ClipboardItem = prevClipboardItem;
+      globalThis.Blob = prevBlob;
+      globalThis.document = prevDocument;
     }
   });
 });

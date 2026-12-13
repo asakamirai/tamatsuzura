@@ -34,6 +34,7 @@ module TamaTsuzura.Client.I18n
     , formatRegisterApiError
     , formatValidationError
     , formatFileImportError
+    , formatExportSiteWarning
     , formatBackupParseError
     , formatBackupEntryIssue
     ) where
@@ -48,7 +49,10 @@ import           TamaTsuzura.Client.BackupZip
     , BackupEntryIssue(..)
     , BackupParseError(..)
     )
-import           TamaTsuzura.Client.FileTransfer (FileImportError(..))
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportSiteWarningKind(..)
+    , FileImportError(..)
+    )
 import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
 import           TamaTsuzura.Common.Document     (DocumentFormat(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
@@ -1561,11 +1565,23 @@ data WritingStatsMessages = WritingStatsMessages
     , statsRowNoSpaceChars       :: !Text
       -- ^ 詳細行: 空白・改行を除く文字数
     , statsRowNetBodyChars       :: !Text
-      -- ^ 詳細行: ルビ・傍点記号を除いた純本文文字数
+      -- ^ 詳細行: Markdown 記法・ルビ・傍点記号を除いた実本文文字数
     , statsRowManuscript400      :: !Text
       -- ^ 詳細行: 400 字詰め原稿用紙換算
+    , statsRowKanjiRatio         :: !Text
+      -- ^ 詳細行: 漢字率 (M67 Phase 3)
+    , statsRowDialogueRatio      :: !Text
+      -- ^ 詳細行: 会話文比率 (M67 Phase 3)
     , statsRowReadingTime        :: !Text
-      -- ^ 詳細行: 推定読了時間
+      -- ^ 詳細行: 推定読了時間（見出し接頭辞。後ろに速度表示を付与する）
+    , statsSpeedLabel            :: !Text
+      -- ^ 読了速度プリセット選択のラベル (M67 Phase 3)
+    , statsSpeedUnit             :: !Text
+      -- ^ 読了速度の単位 (例: "字/分")
+    , statsSelectionManuscriptPrefix :: !Text
+      -- ^ 選択範囲の原稿用紙換算の前置括弧 (M67 Phase 3)
+    , statsSelectionManuscriptSuffix :: !Text
+      -- ^ 選択範囲の原稿用紙換算の後置括弧 (M67 Phase 3)
     , statsManuscriptPageUnit    :: !Text
       -- ^ 原稿用紙換算枚数の単位
     , statsManuscriptLinesPrefix :: !Text
@@ -1623,6 +1639,8 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 空見出し (# のみ) に表示する代替タイトル
     , outlineLinePrefix              :: !Text
       -- ^ 行番号バッジ接頭辞 (例: "L")
+    , outlineCharCountUnit           :: !Text
+      -- ^ ライブアウトライン章別文字数の単位 (例: "字", M67 Phase 3)
     , shortcutLabelToggleOutline     :: !Text
       -- ^ ショートカット一覧モーダル用のアウトライン開閉操作名
     , displayAdvancedToggle          :: !Text
@@ -1765,6 +1783,32 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 編集／分割／プレビュー切替タブリストの aria-label
     , tablistRevisionDetailAria       :: !Text
       -- ^ リビジョン履歴詳細タブリストの aria-label
+    , backlinksSectionTitle           :: !Text
+      -- ^ 整理パネル内のバックリンクセクション見出し (M67 Phase 3)
+    , backlinksLoading                :: !Text
+      -- ^ バックリンク一覧取得中メッセージ (M67 Phase 3)
+    , backlinksEmpty                  :: !Text
+      -- ^ バックリンク 0 件時の案内メッセージ (M67 Phase 3)
+    , backlinksOfflineBadge           :: !Text
+      -- ^ オフラインキャッシュ算出バックリンクを示すバッジ (M67 Phase 3)
+    , backlinksRefreshLabel           :: !Text
+      -- ^ バックリンク再読込ボタンラベル (M67 Phase 3)
+    , backlinksUnresolvedNoticePrefix :: !Text
+      -- ^ 未作成の @[[文書タイトル]]@ クリック時の通知接頭辞 (M67 Phase 3)
+    , exportPreviewHeading            :: !Text
+      -- ^ 形式変換モーダル内の変換結果プレビュー見出し (M67 Phase 3)
+    , exportPreviewTruncatedPrefix    :: !Text
+      -- ^ 変換結果プレビュー切り詰め表示の前置文言 (M67 Phase 3)
+    , exportPreviewTruncatedSuffix    :: !Text
+      -- ^ 変換結果プレビュー切り詰め表示の後置文言 (M67 Phase 3)
+    , exportWarningsHeading           :: !Text
+      -- ^ 形式変換モーダル内の投稿サイト互換チェック警告見出し (M67 Phase 3)
+    , actionCopyRichHtml              :: !Text
+      -- ^ スタンドアロン HTML 出力時のリッチテキストコピーボタンラベル (M67 Phase 3)
+    , actionCopyHtmlSource            :: !Text
+      -- ^ スタンドアロン HTML 出力時の HTML ソースコピーボタンラベル (M67 Phase 3)
+    , noticeRichHtmlCopied            :: !Text
+      -- ^ リッチテキスト (HTML) コピー完了通知 (M67 Phase 3)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -3449,9 +3493,15 @@ jaMessages = UiMessages
         , statsRowSelection          = "選択中"
         , statsRowTotalChars         = "総文字数（改行含む）"
         , statsRowNoSpaceChars       = "空白・改行を除く"
-        , statsRowNetBodyChars       = "本文（ルビ・傍点記号除く）"
+        , statsRowNetBodyChars       = "本文（記法・ルビ記号除く）"
         , statsRowManuscript400      = "400字原稿用紙 (20×20)"
-        , statsRowReadingTime        = "推定読了時間 (500字/分)"
+        , statsRowKanjiRatio         = "漢字率"
+        , statsRowDialogueRatio      = "会話文比率"
+        , statsRowReadingTime        = "推定読了時間"
+        , statsSpeedLabel            = "読了速度"
+        , statsSpeedUnit             = "字/分"
+        , statsSelectionManuscriptPrefix = "（原稿用紙 "
+        , statsSelectionManuscriptSuffix = "）"
         , statsManuscriptPageUnit    = "枚"
         , statsManuscriptLinesPrefix = "（"
         , statsManuscriptLinesSuffix = "行）"
@@ -3463,7 +3513,7 @@ jaMessages = UiMessages
         , statsGoalClear             = "解除"
         , statsGoalInvalidError      = "目標文字数は 1〜10,000,000 の整数で入力してください。"
         , statsGoalAchieved          = "達成"
-        , statsGoalBasisNote         = "本文文字数（ルビ・傍点記号除く）基準"
+        , statsGoalBasisNote         = "実本文文字数（記法・ルビ記号除く）基準"
         }
     , editorToolsUi = EditorToolsMessages
         { displayInvisiblesLabel         = "不可視文字"
@@ -3480,6 +3530,7 @@ jaMessages = UiMessages
         , outlineEmptyHint               = "見出し（# 〜 ######）がありません。"
         , outlineUntitledHeading         = "(見出しなし)"
         , outlineLinePrefix              = "L"
+        , outlineCharCountUnit           = "字"
         , shortcutLabelToggleOutline     = "アウトラインパネルの開閉"
         , displayAdvancedToggle          = "詳細設定"
         , displayFontFamilyLabel         = "書体"
@@ -3551,6 +3602,19 @@ jaMessages = UiMessages
         , tablistStatusAria               = "文書一覧の切替"
         , tablistEditorModeAria           = "表示モードの切替"
         , tablistRevisionDetailAria       = "履歴詳細の表示切替"
+        , backlinksSectionTitle           = "バックリンク（この文書へのリンク）"
+        , backlinksLoading                = "バックリンクを読み込み中..."
+        , backlinksEmpty                  = "この文書を参照している文書はまだありません。"
+        , backlinksOfflineBadge           = "オフラインキャッシュ"
+        , backlinksRefreshLabel           = "再読込"
+        , backlinksUnresolvedNoticePrefix = "リンク先の文書が見つかりません: "
+        , exportPreviewHeading            = "変換結果プレビュー"
+        , exportPreviewTruncatedPrefix    = "（先頭 "
+        , exportPreviewTruncatedSuffix    = " 文字を表示中）"
+        , exportWarningsHeading           = "投稿サイト互換チェック"
+        , actionCopyRichHtml              = "リッチテキストをコピー (HTML)"
+        , actionCopyHtmlSource            = "HTML ソースをコピー"
+        , noticeRichHtmlCopied            = "リッチテキスト (HTML) をクリップボードへコピーしました。"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"
@@ -4309,6 +4373,28 @@ formatFileImportError msgs err = case err of
         formatValidationError msgs vErr
     ImportReadFailed detail ->
         msgs.errImportFailedPrefix <> " (" <> detail <> ")"
+
+-- | 外部投稿サイト向け形式変換の互換警告種別をユーザー向けの日本語メッセージへ整形する (M67 Phase 3)。
+formatExportSiteWarning :: UiMessages -> ExportSiteWarningKind -> Text
+formatExportSiteWarning _msgs warn = case warn of
+    WarnNarouRubyBaseTooLong cnt ->
+        "小説家になろうのルビ親文字上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+    WarnNarouRubyReadingTooLong cnt ->
+        "小説家になろうのルビ読み上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+    WarnNarouKakuyomuBoutenUnsupported cnt ->
+        "小説家になろう非対応のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。傍点変換を「1文字ルビ展開」または「除去」にすることを推奨します。"
+    WarnKakuyomuRubyBaseTooLong cnt ->
+        "カクヨムのルビ親文字目安上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+    WarnKakuyomuRubyReadingTooLong cnt ->
+        "カクヨムのルビ読み目安上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+    WarnAozoraRubyLongReading cnt ->
+        "ルビ読みが 20 文字を超える長い箇所が " <> Txt.pack (show cnt) <> " 件あります（組版崩れにご注意ください）。"
+    WarnAozoraKakuyomuBoutenUnsupported cnt ->
+        "青空文庫形式では非標準のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
+    WarnPlainNoBoutenMarkupRemains cnt ->
+        "傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
+    WarnLongBodyChars actual limit ->
+        "変換後の本文が " <> Txt.pack (show actual) <> " 文字あります（対象サイトの 1 話目安上限 " <> Txt.pack (show limit) <> " 文字を超過）。"
 
 -- | 'BackupParseError' をユーザー向けの表示文言へ整形する。
 formatBackupParseError :: BackupZipUiMessages -> BackupParseError -> Text

@@ -66,6 +66,7 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
+import           TamaTsuzura.Common.DocLink        (BacklinkItem(..), BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -155,6 +156,7 @@ import           TamaTsuzura.Server.Storage
     , getUserStorageUsage
     , inMemoryStorageConfig
     , inspectStoragePragmas
+    , listDocumentBacklinks
     , listDocuments
     , listFolders
     , listTags
@@ -217,6 +219,7 @@ storageSpec = do
     m65SearchAndFiltersSpec
     m66BatchAndFolderTagSpec
     m66TemplatesSpec
+    m67BacklinksSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -2869,6 +2872,139 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
 
             -- Oversized body (> 64 KiB) fails validation
             mkTemplateBody (Txt.replicate (maxTemplateBodyBytes + 1) "a") `shouldSatisfy` isLeft
+
+m67BacklinksSpec :: Spec
+m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migration, and owner-isolated backlinks" $ do
+    it "migrates v12 databases to v13 losslessly and backfills document_links for existing Markdown documents" $
+        withTempDbPath "migrate-v12-to-v13.sqlite3" $ \ v12Path -> do
+            v12Str <- OS.decodeFS v12Path
+            SQLite.withConnection v12Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT, password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL, body TEXT NOT NULL, format TEXT NOT NULL,\
+                    \ folder TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,\
+                    \ client_request_id TEXT, storage_bytes INTEGER NOT NULL DEFAULT 0)"
+                SQLite.execute_ conn
+                    "CREATE TABLE auth_rate_limits (\
+                    \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                    \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_templates (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,\
+                    \ name TEXT NOT NULL, title_template TEXT NOT NULL, body_template TEXT NOT NULL,\
+                    \ format TEXT NOT NULL, folder TEXT, tags_json TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v12-a', 'v12_alice', 'Alice', 'dummyhash', '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z')"
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v12-tgt', 'user-v12-a', '世界観設定', '# 世界観\n本文', 'markdown', NULL, 0, 1, '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z', NULL, NULL, 20)"
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v12-src', 'user-v12-a', '第一章', '詳しくは[[世界観設定]]を参照。', 'markdown', 'novel', 0, 1, '2026-12-14T00:01:00.000000Z', '2026-12-14T00:01:00.000000Z', NULL, NULL, 30)"
+                SQLite.execute_ conn "PRAGMA user_version = 12"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v12Path
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v12-a")
+            tgtId <- mustRight (mkDocumentId "doc-v12-tgt")
+            srcId <- mustRight (mkDocumentId "doc-v12-src")
+            bl <- mustRight =<< withStorage cfg (\ h -> listDocumentBacklinks h alice tgtId)
+            bl.total `shouldBe` 1
+            map (.id) bl.backlinks `shouldBe` [srcId]
+            map (.snippet) bl.backlinks `shouldSatisfy` all (Txt.isInfixOf "世界観設定")
+
+            -- Deleting source document cascades document_links removal via ON DELETE CASCADE
+            SQLite.withConnection v12Str $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                SQLite.execute_ conn "DELETE FROM documents WHERE id = 'doc-v12-src'"
+            linkRows <- SQLite.withConnection v12Str $ \ conn ->
+                SQLite.query_ conn "SELECT COUNT(*) FROM document_links" :: IO [Only Int]
+            linkRows `shouldBe` [Only 0]
+
+    it "tracks wiki-links and /documents/<id> links across create, update, trash, restore, revision restore, and enforces owner isolation" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "user-m67-bl-a" "m67_bl_alice"
+            bob   <- seedUser storage "user-m67-bl-b" "m67_bl_bob"
+
+            let t1 = utcAt 2026 12 14 10 0 0 0
+                t2 = utcAt 2026 12 14 10 1 0 0
+                t3 = utcAt 2026 12 14 10 2 0 0
+                t4 = utcAt 2026 12 14 10 3 0 0
+                t5 = utcAt 2026 12 14 10 4 0 0
+                t6 = utcAt 2026 12 14 10 5 0 0
+
+            tgt <- seedDoc storage alice "doc-bl-target" t1 "World Lore" "Self [[World Lore]] should not appear." Nothing []
+            srcWiki <- seedDoc storage alice "doc-bl-wiki" t2 "Chapter 1" "See [[world lore|Lore]] and [[World Lore#Timeline]]!" (Just "novel") []
+            srcUrl <- seedDoc storage alice "doc-bl-url" t3 "Chapter 2" ("Read [details](/documents/" <> toText tgt.id <> ") now.") Nothing []
+            srcPlain <- seedDoc storage alice "doc-bl-plain" t3 "Plain Note" "[[World Lore]] is ignored in plain text" Nothing []
+            _ <- mustRight =<< updateDocumentAt storage alice srcPlain.id t3 UpdateDocumentRequest
+                { title = srcPlain.title
+                , body = srcPlain.body
+                , format = FormatPlainText
+                , folder = Nothing
+                , tags = emptyTagSet
+                , isPinned = Nothing
+                , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
+                }
+            _bobSrc <- seedDoc storage bob "doc-bl-bob" t4 "Bob Chapter" ("[[World Lore]] [x](/documents/" <> toText tgt.id <> ")") Nothing []
+
+            -- Initial backlinks: srcUrl (t3, newer) then srcWiki (t2); excludes self, plain_text, and Bob
+            bl1 <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            bl1.total `shouldBe` 2
+            map (.id) bl1.backlinks `shouldBe` [srcUrl.id, srcWiki.id]
+
+            -- Bob requesting Alice's target document gets DocumentNotFound
+            eBob <- listDocumentBacklinks storage bob tgt.id
+            eBob `shouldBe` Left (DocumentNotFound tgt.id)
+
+            -- Soft-deleting srcUrl hides it from backlinks; restoring brings it back
+            _ <- mustRight =<< softDeleteDocumentAt storage alice srcUrl.id t4
+            blTrash <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            map (.id) blTrash.backlinks `shouldBe` [srcWiki.id]
+
+            _ <- mustRight =<< restoreDocument storage alice srcUrl.id
+            blRestored <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            map (.id) blRestored.backlinks `shouldBe` [srcUrl.id, srcWiki.id]
+
+            -- Updating srcWiki to remove the link drops it; restoring rev 1 brings it back!
+            _ <- mustRight =<< updateDocumentAt storage alice srcWiki.id t5 UpdateDocumentRequest
+                { title = srcWiki.title
+                , body = DocumentBody "No links here anymore."
+                , format = FormatMarkdown
+                , folder = srcWiki.folder
+                , tags = srcWiki.tags
+                , isPinned = Nothing
+                , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
+                }
+            blAfterEdit <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            map (.id) blAfterEdit.backlinks `shouldBe` [srcUrl.id]
+
+            rev1 <- mustRight (mkRevisionNumber 1)
+            _ <- mustRight =<< restoreDocumentRevisionAt storage alice srcWiki.id rev1 t6 defaultRestoreRevisionRequest
+            blAfterRevRestore <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            map (.id) blAfterRevRestore.backlinks `shouldBe` [srcWiki.id, srcUrl.id]
+
+            -- Permanent delete of source document cascades document_links removal
+            _ <- mustRight =<< softDeleteDocumentAt storage alice srcWiki.id t6
+            () <- mustRight =<< permanentDeleteDocument storage alice srcWiki.id
+            blAfterPermDel <- mustRight =<< listDocumentBacklinks storage alice tgt.id
+            map (.id) blAfterPermDel.backlinks `shouldBe` [srcUrl.id]
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

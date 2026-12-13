@@ -376,6 +376,9 @@ export const commandDispatchMethods = {
       case "syncShortcuts":
         this.syncShortcuts(cmd);
         break;
+      case "syncDocLinkCandidates":
+        this.docLinkCandidates = Array.isArray(cmd.candidates) ? cmd.candidates : [];
+        break;
       case "setShortcutRecording":
         this.isRecordingShortcut = Boolean(cmd.recording);
         break;

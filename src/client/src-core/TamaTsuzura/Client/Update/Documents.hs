@@ -40,6 +40,10 @@ module TamaTsuzura.Client.Update.Documents
     , handleLocalDocumentDuplicated
     , handleRequestOpenDocument
     , handleRequestOpenSearchResult
+    , handleOpenInternalDocumentLink
+    , handleOpenWikiLinkTitle
+    , handleRefreshDocumentBacklinks
+    , handleBacklinksLoaded
     , handleSelectedDocumentRefreshed
     , handleDocumentLoaded
     , handleRequestCreateDocument
@@ -134,7 +138,8 @@ import           TamaTsuzura.Client.FolderTree
     , toggleCollapsedFolder
     )
 import           TamaTsuzura.Client.I18n
-    ( OrganizeUiMessages(..)
+    ( EditorToolsMessages(..)
+    , OrganizeUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
@@ -227,6 +232,7 @@ import           TamaTsuzura.Common.Search
     , SearchTerm(..)
     , parseSearchQueryText
     )
+import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
@@ -278,6 +284,7 @@ import           TamaTsuzura.Client.State
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , TemplateModalState(..)
+    , BacklinksState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -317,6 +324,8 @@ import           TamaTsuzura.Client.State.Helpers
     , normalizeViewMode
     , syncPreviewSearchStatus
     , clearSelectedDocumentState
+    , resolveWikiLinkTitleInState
+    , computeOfflineBacklinksForState
     )
 import           TamaTsuzura.Client.Update.Core
     ( syncBrowserUrl
@@ -346,6 +355,7 @@ import           TamaTsuzura.Client.Update.Core
     , applyPendingSearchJumpIfMatched
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
+    , requestDocumentBacklinks
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -1034,6 +1044,70 @@ handleRequestOpenSearchResult env docId = do
 handleRequestOpenDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleRequestOpenDocument env = requestOpenDocumentWithJump env Nothing
 
+-- | 'OpenInternalDocumentLink' アクションを処理する: プレビュー内リンクまたはバックリンク項目から対象文書へ SPA 遷移する (M67 Phase 3)
+handleOpenInternalDocumentLink :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleOpenInternalDocumentLink = handleRequestOpenDocument
+
+-- | 'OpenWikiLinkTitle' アクションを処理する: @[[文書タイトル]]@ リンクを現在保持中の文書一覧から解決して開く (M67 Phase 3)
+handleOpenWikiLinkTitle :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleOpenWikiLinkTitle env rawTitle = do
+    st <- get
+    case resolveWikiLinkTitleInState st rawTitle of
+        Just targetId ->
+            handleRequestOpenDocument env targetId
+        Nothing ->
+            modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
+
+-- | 'RefreshDocumentBacklinks' アクションを処理する: 現在選択中文書のバックリンク一覧を再取得・再算出する (M67 Phase 3)
+handleRefreshDocumentBacklinks :: ClientEnv -> Effect () () ClientState ClientAction
+handleRefreshDocumentBacklinks env = do
+    st <- get
+    for_ st.selectedDocument (requestDocumentBacklinks env)
+
+-- | 'BacklinksLoaded' アクションを処理する: @GET /api/documents/{id}/backlinks@ の結果受信 (M67 Phase 3)
+handleBacklinksLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> DocumentId
+    -> Either ApiClientError BacklinksResponse
+    -> Effect () () ClientState ClientAction
+handleBacklinksLoaded env seqNo blSeq targetId eRes =
+    guardAuthResponse env seqNo eRes $ do
+        st <- get
+        when (st.backlinksState.backlinksSeq == blSeq && fmap (.id) st.selectedDocument == Just targetId) $
+            case eRes of
+                Right resp ->
+                    modify $ \ s -> s
+                        { backlinksState = s.backlinksState
+                            { backlinksDocId     = Just targetId
+                            , backlinksLoading   = False
+                            , backlinksItems     = resp.backlinks
+                            , backlinksTotal     = resp.total
+                            , backlinksFromCache = False
+                            }
+                        }
+                Left err
+                    | isNetworkError err, Just curDoc <- st.selectedDocument ->
+                        let fallback :: BacklinksResponse
+                            fallback = computeOfflineBacklinksForState curDoc st
+                        in  modify $ \ s -> s
+                                { backlinksState = s.backlinksState
+                                    { backlinksDocId     = Just targetId
+                                    , backlinksLoading   = False
+                                    , backlinksItems     = fallback.backlinks
+                                    , backlinksTotal     = fallback.total
+                                    , backlinksFromCache = True
+                                    }
+                                }
+                    | otherwise ->
+                        modify $ \ s -> s
+                            { backlinksState = s.backlinksState
+                                { backlinksDocId   = Just targetId
+                                , backlinksLoading = False
+                                }
+                            }
+
 requestOpenDocumentWithJump :: ClientEnv -> Maybe PendingSearchJump -> DocumentId -> Effect () () ClientState ClientAction
 requestOpenDocumentWithJump env mJump docId = do
     modify (\ s -> s { pendingSearchJump = mJump })
@@ -1663,9 +1737,23 @@ handleToggleDraftTagSuggestion env tg = do
         _ -> pure ()
 
 -- | 'ToggleMetadataPanel' アクションを処理する: 整理メタデータパネルの開閉
-handleToggleMetadataPanel :: Effect () () ClientState ClientAction
-handleToggleMetadataPanel =
-    modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+-- パネルを開いた際、選択中文書のバックリンクが未取得またはオフラインキャッシュからのオンライン復帰済みであれば最新を取得する (M67 Phase 3)。
+handleToggleMetadataPanel :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleMetadataPanel env = do
+    stBefore <- get
+    let nextOpen :: Bool
+        nextOpen = not stBefore.metadataPanelOpen
+    modify (\ st -> st { metadataPanelOpen = nextOpen, headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+    when nextOpen $
+        for_ stBefore.selectedDocument $ \ doc ->
+            let needsFetch :: Bool
+                needsFetch =
+                    stBefore.backlinksState.backlinksDocId /= Just doc.id
+                        || (stBefore.backlinksState.backlinksFromCache
+                                && stBefore.networkStatus == NetworkOnline
+                                && isJust (currentAuthSession stBefore)
+                                && not (isLocalDocumentId doc.id))
+            in  when needsFetch (requestDocumentBacklinks env doc)
 
 -- | 'SetEditorViewMode' アクションを処理する: 編集 / 分割 / プレビューモードの切替
 -- プレーンテキスト文書や狭幅ビューポートでの 'ModeSplit' 抑止による一時フォールバックでは記憶値を上書きせず、
@@ -1989,6 +2077,8 @@ handleDocumentSaved env seqNo docId eDoc =
                             io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                         when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                             loadRevisionListForDocument env doc.id False
+                        when (stAfter.metadataPanelOpen && fmap (.id) stAfter.selectedDocument == Just doc.id) $
+                            requestDocumentBacklinks env doc
                         reloadTagsAndFolders env
                         flushDirtyCursorsToServer env
                         case (stBefore.savingDocument, stBefore.pendingNavAfterSave) of

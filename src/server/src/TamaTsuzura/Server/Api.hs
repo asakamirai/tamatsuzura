@@ -134,6 +134,7 @@ import           TamaTsuzura.Common.Auth
     , UserProfile
     )
 import           TamaTsuzura.Common.Diff          (defaultContextLines)
+import           TamaTsuzura.Common.DocLink       (BacklinksResponse)
 import           TamaTsuzura.Common.Document
     ( Document
     , DocumentFormat
@@ -350,6 +351,9 @@ type DocumentByIdApi
       :<|> "permanent"
         :> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
+      :<|> "backlinks"
+        :> SessionAuth
+        :> Get '[JSON] BacklinksResponse
       :<|> "revisions"
         :> DocumentRevisionsApi
 

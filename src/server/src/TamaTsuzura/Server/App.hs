@@ -102,6 +102,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
+import           TamaTsuzura.Common.DocLink       (BacklinksResponse)
 import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkTag)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
@@ -770,6 +771,7 @@ documentByIdHandlers storageRunner rawId =
         :<|> handleSoftDeleteDocument storageRunner rawId
         :<|> handleRestoreDocument storageRunner rawId
         :<|> handlePermanentDeleteDocument storageRunner rawId
+        :<|> handleListDocumentBacklinks storageRunner rawId
         :<|> documentRevisionsHandlers storageRunner rawId
 
 documentRevisionsHandlers :: StorageRunner -> Text -> Server DocumentRevisionsApi
@@ -1300,6 +1302,17 @@ handlePermanentDeleteDocument storageRunner rawId csrfSession = do
     docId <- parseIdOrThrow rawId
     () <- runStorage storageRunner (\ handle -> Storage.permanentDeleteDocument handle ownerId docId)
     pure NoContent
+
+handleListDocumentBacklinks ::
+       StorageRunner
+    -> Text
+    -> SessionAuthContext
+    -> Handler BacklinksResponse
+handleListDocumentBacklinks storageRunner rawId authCtx = do
+    let ownerId :: UserId
+        ownerId = authCtx.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    runStorage storageRunner (\ handle -> Storage.listDocumentBacklinks handle ownerId docId)
 
 handleListDocumentRevisions ::
        StorageRunner

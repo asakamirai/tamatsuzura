@@ -1229,3 +1229,121 @@ export function computeOrderedListRenumberChanges(doc, aroundLineNumber, options
 
   return changes;
 }
+
+// =============================================================================
+// 5. Wiki-Link (`[[文書タイトル]]`) Autocomplete Pure Helpers (M67 Phase 3)
+// =============================================================================
+
+export function findWikiLinkCompletionContext(doc, cursorPos, format = "markdown", foldIndex = null) {
+  if (!doc || format !== "markdown") {
+    return null;
+  }
+  const safePos = Math.max(0, Math.min(doc.length, cursorPos));
+  const line = doc.lineAt(safePos);
+  if (isLineInsideMarkdownFence(line.number, foldIndex)) {
+    return null;
+  }
+  const offsetInLine = safePos - line.from;
+  if (offsetInLine < 2) {
+    return null;
+  }
+  if (isOffsetInsideInlineCode(line.text, offsetInLine)) {
+    return null;
+  }
+  const beforeCursor = line.text.slice(0, offsetInLine);
+  const openIdx = beforeCursor.lastIndexOf("[[");
+  if (openIdx < 0) {
+    return null;
+  }
+  // Ignore escaped \[[
+  if (openIdx > 0 && beforeCursor[openIdx - 1] === "\\") {
+    return null;
+  }
+  const query = beforeCursor.slice(openIdx + 2);
+  // Cancel if already closed, contains nested brackets, pipe/hash (alias/anchor), or exceeds title cap
+  if (
+    query.includes("]") ||
+    query.includes("[") ||
+    query.includes("|") ||
+    query.includes("#") ||
+    query.length > 200
+  ) {
+    return null;
+  }
+  // Avoid triggering inside inline code even if [[ started inside an inline code span
+  if (isOffsetInsideInlineCode(line.text, openIdx)) {
+    return null;
+  }
+  const afterCursor = line.text.slice(offsetInLine);
+  const hasClosingBrackets = afterCursor.startsWith("]]");
+  return {
+    from: line.from + openIdx,
+    to: safePos + (hasClosingBrackets ? 2 : 0),
+    query,
+    hasClosingBrackets,
+  };
+}
+
+export function filterDocLinkCandidates(candidates, query, currentDocId = null, limit = 12) {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return [];
+  }
+  const normQuery = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const seenTitles = new Set();
+  const scored = [];
+  for (const raw of candidates) {
+    if (!raw || typeof raw.title !== "string") {
+      continue;
+    }
+    const title = raw.title.trim();
+    if (!title) {
+      continue;
+    }
+    const id = typeof raw.id === "string" ? raw.id : "";
+    if (currentDocId && id === currentDocId) {
+      continue;
+    }
+    const lowerTitle = title.toLowerCase();
+    const folder = typeof raw.folder === "string" && raw.folder.trim() ? raw.folder.trim() : null;
+    const lowerFolder = folder ? folder.toLowerCase() : "";
+    if (normQuery) {
+      const inTitle = lowerTitle.includes(normQuery);
+      const inFolder = lowerFolder.includes(normQuery);
+      if (!inTitle && !inFolder) {
+        continue;
+      }
+    }
+    const dedupKey = `${lowerTitle}\0${folder || ""}`;
+    if (seenTitles.has(dedupKey)) {
+      continue;
+    }
+    seenTitles.add(dedupKey);
+    let rank = 2;
+    if (!normQuery) {
+      rank = 1;
+    } else if (lowerTitle === normQuery) {
+      rank = 0;
+    } else if (lowerTitle.startsWith(normQuery)) {
+      rank = 1;
+    }
+    scored.push({ id, title, folder, rank });
+  }
+  scored.sort((a, b) => a.rank - b.rank);
+  return scored.slice(0, Math.max(1, limit)).map(({ id, title, folder }) => ({ id, title, folder }));
+}
+
+export function computeWikiLinkInsertion(ctx, title) {
+  if (!ctx || typeof title !== "string") {
+    return null;
+  }
+  const cleanTitle = title.trim();
+  if (!cleanTitle) {
+    return null;
+  }
+  const insert = `[[${cleanTitle}]]`;
+  const caret = ctx.from + insert.length;
+  return {
+    changes: [{ from: ctx.from, to: ctx.to, insert }],
+    selection: { anchor: caret, head: caret },
+  };
+}

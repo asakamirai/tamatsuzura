@@ -58,6 +58,7 @@ module TamaTsuzura.Client.Update.Core
     , syncEditorWithSelection
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
+    , requestDocumentBacklinks
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -83,6 +84,7 @@ import           TamaTsuzura.Client.Api
     , fetchHealth
     , getCurrentUser
     , getDocument
+    , getDocumentBacklinks
     , isAuthMismatchError
     , isUnauthorizedError
     , listDocumentRevisions
@@ -169,6 +171,7 @@ import           TamaTsuzura.Common.Auth
     , UserId
     , UserProfile(..)
     )
+import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -233,6 +236,7 @@ import           TamaTsuzura.Client.State
     , BackupZipModalState(..)
     , MultiImportState(..)
     , TemplateModalState(..)
+    , BacklinksState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -259,6 +263,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setAutoDismissNotice
     , syncPreviewSearchStatus
     , isStickyRouteError
+    , computeOfflineBacklinksForState
     )
 
 -- | 現在のルート状態（認証画面・一覧・文書詳細・ゴミ箱）に応じてブラウザの履歴 URL を同期する。
@@ -1663,3 +1668,38 @@ loadRevisionListForDocument env docId isAppend = do
                     }
                 }
             withAuthedApi env (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisions api docId Nothing mOffset)
+
+-- | 指定文書へのバックリンク一覧をサーバ API (@GET /api/documents/{id}/backlinks@) または
+-- オフラインキャッシュから取得／算出する (M67 Phase 3)。
+requestDocumentBacklinks :: ClientEnv -> Document -> Effect () () ClientState ClientAction
+requestDocumentBacklinks env doc = do
+    st <- get
+    let authSeq :: Int
+        authSeq = st.authSessionSeq
+
+        nextBlSeq :: Int
+        nextBlSeq = st.backlinksState.backlinksSeq + 1
+    case currentAuthSession st of
+        Just _ | st.networkStatus == NetworkOnline && not (isLocalDocumentId doc.id) -> do
+            modify $ \ s -> s
+                { backlinksState = s.backlinksState
+                    { backlinksDocId     = Just doc.id
+                    , backlinksLoading   = True
+                    , backlinksFromCache = False
+                    , backlinksSeq       = nextBlSeq
+                    }
+                }
+            withAuthedApi env (\ api -> BacklinksLoaded authSeq nextBlSeq doc.id <$> getDocumentBacklinks api doc.id)
+        _ ->
+            let resp :: BacklinksResponse
+                resp = computeOfflineBacklinksForState doc st
+            in  modify $ \ s -> s
+                    { backlinksState = BacklinksState
+                        { backlinksDocId     = Just doc.id
+                        , backlinksLoading   = False
+                        , backlinksItems     = resp.backlinks
+                        , backlinksTotal     = resp.total
+                        , backlinksFromCache = True
+                        , backlinksSeq       = nextBlSeq
+                        }
+                    }

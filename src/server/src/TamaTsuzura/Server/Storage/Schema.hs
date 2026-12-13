@@ -38,10 +38,13 @@ module TamaTsuzura.Server.Storage.Schema
     , recalculateStorageUsageInTx
       -- * FTS5 全文検索インデックス再構築
     , rebuildFtsIndexInTx
+      -- * 文書間リンク索引同期・再構築 (M67 Phase 3)
+    , syncDocumentLinksInTx
+    , rebuildDocumentLinksIndexInTx
     ) where
 
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
-import           Control.Monad                      (unless, void, when)
+import           Control.Monad                      (forM_, unless, void, when)
 import           Data.Bifunctor                     (first)
 import           Data.Int                           (Int64)
 import           Data.Text                          (Text)
@@ -60,6 +63,17 @@ import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath, (</>))
 import qualified System.OsPath                      as OS
 import           TamaTsuzura.Common.Auth            (UserId)
+import           TamaTsuzura.Common.DocLink
+    ( ExtractedDocLink(..)
+    , extractDocumentLinksWithSnippets
+    , normalizeDocLinkTitle
+    )
+import           TamaTsuzura.Common.Document
+    ( DocumentBody
+    , DocumentFormat
+    , DocumentId
+    , parseDocumentFormat
+    )
 import           TamaTsuzura.Common.Search          (normalizeSearchText)
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode
@@ -103,9 +117,10 @@ data StorageHandle = StorageHandle
 -- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加し、
 -- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加し、
 -- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加し、
--- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加した。
+-- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加し、
+-- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 12
+currentSchemaVersion = 13
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -175,7 +190,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@11@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@12@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -185,7 +200,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 11) ->
+            | version == 0 || (version >= 4 && version <= 12) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -203,6 +218,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -212,6 +228,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -220,6 +237,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
@@ -227,24 +245,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == 11 -> do
                                 migrateV11ToV12 conn
+                                migrateV12ToV13 conn
+                                pure (Right ())
+                            | rechecked == 12 -> do
+                                migrateV12ToV13 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -640,6 +666,62 @@ rebuildFtsIndexInTx conn = do
         [Only n] -> n
         _        -> 0
 
+-- | 単一文書の @document_links@ 索引行を現在の形式・本文から原子的に差し替える (M67 Phase 3)。
+syncDocumentLinksInTx ::
+       SQLite.Connection
+    -> UserId
+    -> DocumentId
+    -> DocumentFormat
+    -> DocumentBody
+    -> IO ()
+syncDocumentLinksInTx conn ownerId docId fmt body =
+    syncDocumentLinksRawInTx conn (toText ownerId) (toText docId) fmt (toText body)
+
+syncDocumentLinksRawInTx ::
+       SQLite.Connection
+    -> Text
+    -> Text
+    -> DocumentFormat
+    -> Text
+    -> IO ()
+syncDocumentLinksRawInTx conn ownerTxt docTxt fmt bodyTxt = do
+    SQLite.execute
+        conn
+        "DELETE FROM document_links WHERE source_doc_id = ?"
+        (Only docTxt)
+    let links :: [(ExtractedDocLink, Text)]
+        links = extractDocumentLinksWithSnippets fmt bodyTxt
+    forM_ links $ \ (linkTarget, snip) -> case linkTarget of
+        LinkByDocId targetDocId ->
+            SQLite.execute
+                conn
+                "INSERT INTO document_links (source_doc_id, owner_id, target_doc_id, target_title_norm, snippet)\
+                \ VALUES (?, ?, ?, NULL, ?)"
+                (docTxt, ownerTxt, toText targetDocId, snip)
+        LinkByTitle targetTitle ->
+            let normTitle :: Text
+                normTitle = normalizeDocLinkTitle targetTitle
+            in  unless (Txt.null normTitle) $
+                    SQLite.execute
+                        conn
+                        "INSERT INTO document_links (source_doc_id, owner_id, target_doc_id, target_title_norm, snippet)\
+                        \ VALUES (?, ?, NULL, ?, ?)"
+                        (docTxt, ownerTxt, normTitle, snip)
+
+-- | 全文書の @document_links@ 索引を @documents@ テーブルから無損失再構築する (M67 Phase 3)。
+rebuildDocumentLinksIndexInTx :: SQLite.Connection -> IO Int
+rebuildDocumentLinksIndexInTx conn = do
+    SQLite.execute_ conn "DELETE FROM document_links"
+    rows <- SQLite.query_
+        conn
+        "SELECT id, owner_id, format, body FROM documents ORDER BY id ASC"
+        :: IO [(Text, Text, Text, Text)]
+    forM_ rows $ \ (docTxt, ownerTxt, rawFmt, bodyTxt) ->
+        case parseDocumentFormat rawFmt of
+            Right fmt -> syncDocumentLinksRawInTx conn ownerTxt docTxt fmt bodyTxt
+            Left _    -> pure ()
+    pure (length rows)
+
 applyInitialSchema :: SQLite.Connection -> IO ()
 applyInitialSchema conn = do
     SQLite.execute_ conn createUsersTableSql
@@ -670,6 +752,10 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
     SQLite.execute_ conn createDocumentTemplatesTableSql
     SQLite.execute_ conn createDocumentTemplatesOwnerUpdatedIndexSql
+    SQLite.execute_ conn createDocumentLinksTableSql
+    SQLite.execute_ conn createDocumentLinksOwnerTargetIdIndexSql
+    SQLite.execute_ conn createDocumentLinksOwnerTargetTitleIndexSql
+    SQLite.execute_ conn createDocumentLinksSourceIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -747,6 +833,46 @@ migrateV11ToV12 conn = do
     SQLite.execute_ conn createDocumentTemplatesTableSql
     SQLite.execute_ conn createDocumentTemplatesOwnerUpdatedIndexSql
     SQLite.execute_ conn "PRAGMA user_version = 12"
+
+-- | v12 スキーマから v13 スキーマへ文書間リンク索引テーブル (@document_links@) および
+-- バックリンク検索インデックスを追加し、既存全文書のリンク索引を構築する (M67 Phase 3)。
+migrateV12ToV13 :: SQLite.Connection -> IO ()
+migrateV12ToV13 conn = do
+    SQLite.execute_ conn createDocumentLinksTableSql
+    SQLite.execute_ conn createDocumentLinksOwnerTargetIdIndexSql
+    SQLite.execute_ conn createDocumentLinksOwnerTargetTitleIndexSql
+    SQLite.execute_ conn createDocumentLinksSourceIndexSql
+    void (rebuildDocumentLinksIndexInTx conn)
+    SQLite.execute_ conn "PRAGMA user_version = 13"
+
+createDocumentLinksTableSql :: SQLite.Query
+createDocumentLinksTableSql =
+    "CREATE TABLE IF NOT EXISTS document_links (\
+    \ source_doc_id TEXT NOT NULL,\
+    \ owner_id TEXT NOT NULL,\
+    \ target_doc_id TEXT,\
+    \ target_title_norm TEXT,\
+    \ snippet TEXT NOT NULL DEFAULT '',\
+    \ FOREIGN KEY (source_doc_id) REFERENCES documents(id) ON DELETE CASCADE,\
+    \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE\
+    \)"
+
+createDocumentLinksOwnerTargetIdIndexSql :: SQLite.Query
+createDocumentLinksOwnerTargetIdIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_links_owner_target_id\
+    \ ON document_links (owner_id, target_doc_id)\
+    \ WHERE target_doc_id IS NOT NULL"
+
+createDocumentLinksOwnerTargetTitleIndexSql :: SQLite.Query
+createDocumentLinksOwnerTargetTitleIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_links_owner_target_title\
+    \ ON document_links (owner_id, target_title_norm)\
+    \ WHERE target_title_norm IS NOT NULL"
+
+createDocumentLinksSourceIndexSql :: SQLite.Query
+createDocumentLinksSourceIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_links_source\
+    \ ON document_links (source_doc_id)"
 
 createDocumentTemplatesTableSql :: SQLite.Query
 createDocumentTemplatesTableSql =

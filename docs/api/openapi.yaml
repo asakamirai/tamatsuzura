@@ -912,6 +912,40 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
 
+  /api/documents/{id}/backlinks:
+    parameters:
+      - $ref: '#/components/parameters/DocumentIdPath'
+
+    get:
+      tags:
+        - documents
+      summary: List active documents linking to the specified document (backlinks)
+      description: |
+        Returns active (non-trashed) documents owned by the authenticated user that reference
+        the specified document via either a wiki-link (`[[title]]` / `[[title|label]]` / `[[title#heading]]`,
+        matched case-insensitively on ASCII via `lower(trim(title))`) or an internal document link (`/documents/{id}`).
+        Self-references and trashed source documents are excluded. Results are ordered by `updated_at` descending
+        (tie-broken by `id` ascending) and capped at 200 items.
+      operationId: listDocumentBacklinks
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Backlinks list retrieved
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacklinksResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/documents/{id}/revisions:
     parameters:
       - $ref: '#/components/parameters/DocumentIdPath'
@@ -1901,6 +1935,51 @@ components:
           format: date-time
           nullable: true
           example: null
+
+    BacklinkItem:
+      type: object
+      required:
+        - id
+        - title
+        - folder
+        - format
+        - updated_at
+        - snippet
+      properties:
+        id:
+          $ref: '#/components/schemas/DocumentId'
+        title:
+          $ref: '#/components/schemas/DocumentTitle'
+        folder:
+          $ref: '#/components/schemas/NullableFolderPath'
+        format:
+          $ref: '#/components/schemas/DocumentFormat'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2026-11-20T06:00:00Z'
+        snippet:
+          type: string
+          maxLength: 160
+          description: Excerpt line surrounding the first link occurrence in the referencing document
+          example: '詳細は [[設定メモ]] を参照してください。'
+
+    BacklinksResponse:
+      type: object
+      required:
+        - backlinks
+        - total
+      properties:
+        backlinks:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/BacklinkItem'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 200
+          example: 2
 
     Document:
       type: object

@@ -62,6 +62,8 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleExecuteConvertedExport
     , handleCopyConvertedExport
     , handleConvertedExportCopied
+    , handleCopyConvertedRichHtml
+    , handleConvertedRichHtmlCopied
     , handleExportFinished
     , handleRequestImportDocument
     , handleImportFilePicked
@@ -129,6 +131,7 @@ import           TamaTsuzura.Client.FileTransfer
     , ImportedFile(..)
     , ZipEntryReadResult(..)
     , buildConvertedExportSpecWithGfmBreaks
+    , buildConvertedRichHtmlPayload
     , buildExportSpec
     , filePickToBackupOrZipPick
     , prepareImportedDocumentRequestWithFrontmatter
@@ -139,6 +142,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , UiMessages(..)
     , formatApiClientError
     , formatBackupParseError
@@ -2074,30 +2078,48 @@ handleCloseExportModal :: Effect () () ClientState ClientAction
 handleCloseExportModal =
     modify (\ s -> s { exportModalOpen = False })
 
+-- | 形式変換オプションを更新し、端末ローカルの 'DisplaySettings.lastExportOptions' へ永続化する (M67 Phase 3)。
+updateExportOptionsAndPersist ::
+       ClientEnv
+    -> (ExportConversionOptions -> ExportConversionOptions)
+    -> Effect () () ClientState ClientAction
+updateExportOptionsAndPersist env f = do
+    st <- get
+    let nextOpts :: ExportConversionOptions
+        nextOpts = f st.exportOptions
+
+        nextDs :: DisplaySettings
+        nextDs = st.displaySettings { lastExportOptions = nextOpts }
+    modify $ \ s -> s
+        { exportOptions   = nextOpts
+        , displaySettings = nextDs
+        }
+    io_ (env.offlineStore.saveDisplaySettings nextDs)
+
 -- | 'SetExportTarget' アクションを処理する: 形式変換エクスポートの出力形式ターゲットを変更する
-handleSetExportTarget :: ExportTarget -> Effect () () ClientState ClientAction
-handleSetExportTarget tgt =
-    modify (\ s -> s { exportOptions = s.exportOptions { target = tgt } })
+handleSetExportTarget :: ClientEnv -> ExportTarget -> Effect () () ClientState ClientAction
+handleSetExportTarget env tgt =
+    updateExportOptionsAndPersist env (\ opts -> opts { target = tgt })
 
 -- | 'SetExportBoutenOption' アクションを処理する: 外部小説サイト向けテキスト出力時の傍点変換オプションを変更する
-handleSetExportBoutenOption :: ExportBoutenOption -> Effect () () ClientState ClientAction
-handleSetExportBoutenOption bOpt =
-    modify (\ s -> s { exportOptions = s.exportOptions { boutenOption = bOpt } })
+handleSetExportBoutenOption :: ClientEnv -> ExportBoutenOption -> Effect () () ClientState ClientAction
+handleSetExportBoutenOption env bOpt =
+    updateExportOptionsAndPersist env (\ opts -> opts { boutenOption = bOpt })
 
 -- | 'SetExportHtmlBoutenStyle' アクションを処理する: HTML 出力時の傍点表現スタイルを変更する
-handleSetExportHtmlBoutenStyle :: HtmlBoutenStyle -> Effect () () ClientState ClientAction
-handleSetExportHtmlBoutenStyle hStyle =
-    modify (\ s -> s { exportOptions = s.exportOptions { htmlBoutenStyle = hStyle } })
+handleSetExportHtmlBoutenStyle :: ClientEnv -> HtmlBoutenStyle -> Effect () () ClientState ClientAction
+handleSetExportHtmlBoutenStyle env hStyle =
+    updateExportOptionsAndPersist env (\ opts -> opts { htmlBoutenStyle = hStyle })
 
 -- | 'SetExportHtmlWritingDirection' アクションを処理する: スタンドアロン HTML 出力時の書字方向 (横書き / 縦書き) を変更する
-handleSetExportHtmlWritingDirection :: HtmlWritingDirection -> Effect () () ClientState ClientAction
-handleSetExportHtmlWritingDirection hDir =
-    modify (\ s -> s { exportOptions = s.exportOptions { htmlWritingDirection = hDir } })
+handleSetExportHtmlWritingDirection :: ClientEnv -> HtmlWritingDirection -> Effect () () ClientState ClientAction
+handleSetExportHtmlWritingDirection env hDir =
+    updateExportOptionsAndPersist env (\ opts -> opts { htmlWritingDirection = hDir })
 
 -- | 'ToggleExportStripMarkdown' アクションを処理する: 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
-handleToggleExportStripMarkdown :: Effect () () ClientState ClientAction
-handleToggleExportStripMarkdown =
-    modify (\ s -> s { exportOptions = s.exportOptions { stripMarkdown = not s.exportOptions.stripMarkdown } })
+handleToggleExportStripMarkdown :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleExportStripMarkdown env =
+    updateExportOptionsAndPersist env (\ opts -> opts { stripMarkdown = not opts.stripMarkdown })
 
 -- | 'ExecuteConvertedExport' アクションを処理する: 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
 handleExecuteConvertedExport :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2130,6 +2152,30 @@ handleConvertedExportCopied env seqNo eRes = do
     when (seqNo == st.authSessionSeq) $ case eRes of
         Right () ->
             modify $ \ s -> setAutoDismissNotice env.messages.noticeConvertedExportCopied s
+                { lastError = Nothing
+                }
+        Left errTxt ->
+            modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
+
+-- | 'CopyConvertedRichHtml' アクションを処理する: スタンドアロン HTML 出力をリッチテキスト (@text/html@) としてクリップボードへコピーする (M67 Phase 3)
+handleCopyConvertedRichHtml :: ClientEnv -> Effect () () ClientState ClientAction
+handleCopyConvertedRichHtml env = do
+    st <- get
+    case st.selectedDocument of
+        Nothing -> pure ()
+        Just _  -> do
+            let (htmlFrag, plainFallback) =
+                    buildConvertedRichHtmlPayload st.displaySettings.markdownGfmBreaks st.draft.body st.draft.format st.exportOptions
+            modify (\ s -> s { exportModalOpen = False })
+            io (ConvertedRichHtmlCopied st.authSessionSeq <$> env.fileTransfer.copyRichHtml htmlFrag plainFallback)
+
+-- | 'ConvertedRichHtmlCopied' アクションを処理する: リッチテキスト (HTML) コピー完了結果受信 (認証世代番号, 成否, M67 Phase 3)
+handleConvertedRichHtmlCopied :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
+handleConvertedRichHtmlCopied env seqNo eRes = do
+    st <- get
+    when (seqNo == st.authSessionSeq) $ case eRes of
+        Right () ->
+            modify $ \ s -> setAutoDismissNotice env.messages.editorToolsUi.noticeRichHtmlCopied s
                 { lastError = Nothing
                 }
         Left errTxt ->

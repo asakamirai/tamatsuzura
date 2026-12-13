@@ -28,6 +28,7 @@ module TamaTsuzura.Client.Markdown
       -- * 純粋パーサ・アウトライン抽出・Miso レンダラ
     , CodeBlockCopyConfig(..)
     , TaskToggleConfig(..)
+    , InternalLinkConfig(..)
     , MarkdownPreviewOptions(..)
     , defaultMarkdownPreviewOptions
     , parseMarkdown
@@ -58,8 +59,10 @@ module TamaTsuzura.Client.Markdown
     , renderStandaloneHtmlDocument
     , renderStandaloneHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
+    , renderHtmlBodyFragmentWithOptions
     , renderPlainTextAsHtmlDocument
     , renderPlainTextAsHtmlDocumentWithLayout
+    , renderPlainTextAsHtmlBodyFragmentWithOptions
     , renderBlocksAsNovelPlainText
     ) where
 
@@ -77,6 +80,7 @@ import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import           Data.Word                        (Word8)
 import           Miso                             (Attribute, View, text)
+import qualified Miso.Event                       as ME
 import qualified Miso.Html.Element                as H
 import qualified Miso.Html.Event                  as HE
 import qualified Miso.Html.Property               as HP
@@ -87,6 +91,12 @@ import           TamaTsuzura.Client.CodeHighlight
     , codeTokenClassName
     , tokenizeCodeBlock
     )
+import           TamaTsuzura.Common.DocLink
+    ( ParsedWikiLink(..)
+    , extractInternalDocumentIdFromUrl
+    , parseWikiLinkAt
+    )
+import           TamaTsuzura.Common.Document      (DocumentId)
 import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
     , MatchOutcome(..)
@@ -228,6 +238,8 @@ data MarkdownInline
       -- ^ 傍点 (強調本文)
     | InlineFootnoteRef !Text !Int !Int
       -- ^ 脚注参照 (元のラベル, 出現順の 1 始まり番号, 同一ラベルの 1 始まり出現回数)
+    | InlineWikiLink !Text !(Maybe Text) !(Maybe Text)
+      -- ^ 文書間 Wiki リンク (参照先タイトル, 任意見出しアンカー, 任意表示ラベル)
     | InlineSoftBreak
       -- ^ 段落内の通常改行
     | InlineHardBreak
@@ -2442,31 +2454,38 @@ parseInlinesWithEnv pEnv allowLinks src = mergeAdjacentText (go initScan False 0
             | allowLinks && ch == '[' ->
                 if IntSet.member pos scan.unmatchedOpens
                     then flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
-                    else case parseFootnoteRef pEnv.footnoteKeys txt of
-                        Just (fnLbl, afterFn) ->
+                    else case parseWikiLinkAt txt of
+                        Just (wl, afterWl) ->
                             let consumed :: Int
-                                consumed = Txt.length txt - Txt.length afterFn
-                            in  flushPending pending (InlineFootnoteRef fnLbl 0 0 : go scan False (pos + consumed) "" afterFn)
-                        Nothing ->
-                            case parseBracketAndParen txt of
-                                Just (labelText, urlRaw, mTitle, afterLink) ->
-                                    let consumed :: Int
-                                        consumed = Txt.length txt - Txt.length afterLink
-                                        labelNodes :: [MarkdownInline]
-                                        labelNodes = parseInlinesWithEnv pEnv False labelText
-                                    in  case mkSafeUrl urlRaw of
-                                            Just safeUrl -> flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
-                                            Nothing      -> flushPending pending (labelNodes <> go scan False (pos + consumed) "" afterLink)
-                                Nothing ->
-                                    case parseReferenceBracket pEnv.refLinks txt of
-                                        Just (labelText, safeUrl, mTitle, afterLink) ->
-                                            let consumed :: Int
-                                                consumed = Txt.length txt - Txt.length afterLink
-                                                labelNodes :: [MarkdownInline]
-                                                labelNodes = parseInlinesWithEnv pEnv False labelText
-                                            in  flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
-                                        Nothing ->
-                                            flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
+                                consumed = Txt.length txt - Txt.length afterWl
+                            in  flushPending pending
+                                    (InlineWikiLink wl.wikiTargetTitle wl.wikiAnchor wl.wikiDisplayLabel
+                                        : go scan False (pos + consumed) "" afterWl)
+                        Nothing -> case parseFootnoteRef pEnv.footnoteKeys txt of
+                            Just (fnLbl, afterFn) ->
+                                let consumed :: Int
+                                    consumed = Txt.length txt - Txt.length afterFn
+                                in  flushPending pending (InlineFootnoteRef fnLbl 0 0 : go scan False (pos + consumed) "" afterFn)
+                            Nothing ->
+                                case parseBracketAndParen txt of
+                                    Just (labelText, urlRaw, mTitle, afterLink) ->
+                                        let consumed :: Int
+                                            consumed = Txt.length txt - Txt.length afterLink
+                                            labelNodes :: [MarkdownInline]
+                                            labelNodes = parseInlinesWithEnv pEnv False labelText
+                                        in  case mkSafeUrl urlRaw of
+                                                Just safeUrl -> flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
+                                                Nothing      -> flushPending pending (labelNodes <> go scan False (pos + consumed) "" afterLink)
+                                    Nothing ->
+                                        case parseReferenceBracket pEnv.refLinks txt of
+                                            Just (labelText, safeUrl, mTitle, afterLink) ->
+                                                let consumed :: Int
+                                                    consumed = Txt.length txt - Txt.length afterLink
+                                                    labelNodes :: [MarkdownInline]
+                                                    labelNodes = parseInlinesWithEnv pEnv False labelText
+                                                in  flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
+                                            Nothing ->
+                                                flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
             | Txt.isPrefixOf "***" txt ->
                 flushPending pending (handleDelim scan pos "***" False (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWithEnv pEnv allowLinks inner)]))
             | Txt.isPrefixOf "___" txt && not prevWord ->
@@ -3012,31 +3031,47 @@ data TaskToggleConfig action = TaskToggleConfig
       -- ^ 対象タスクリスト項目の 1 始まりソース行番号を受け取る Miso アクション生成関数
     }
 
--- | Markdown プレビュー描画の詳細オプション集約型 (M67 Phase 1)。
+-- | プレビュー上の文書間リンク (@/documents/<id>@ および @[[文書タイトル]]@) の
+-- SPA 遷移・解決設定 (M67 Phase 3)。
+data InternalLinkConfig action = InternalLinkConfig
+    { appBasePath   :: !Text
+      -- ^ アプリベースパス (@""@ または @"/editor"@ 等)
+    , resolveTitle  :: !(Text -> Maybe DocumentId)
+      -- ^ @[[文書タイトル]]@ のタイトル文字列から既存文書 ID を解決する関数
+    , onOpenDocId   :: !(DocumentId -> action)
+      -- ^ アプリ内文書リンククリック時の SPA 遷移アクション生成関数
+    , onMissingLink :: !(Text -> action)
+      -- ^ 未一致の @[[文書タイトル]]@ クリック時のアクション生成関数
+    }
+
+-- | Markdown プレビュー描画の詳細オプション集約型 (M67 Phase 1 / Phase 3)。
 data MarkdownPreviewOptions action = MarkdownPreviewOptions
-    { mpoCodeCopy    :: !(Maybe (CodeBlockCopyConfig action))
+    { mpoCodeCopy     :: !(Maybe (CodeBlockCopyConfig action))
       -- ^ フェンスコードブロックの言語表示・コピーボタン設定
-    , mpoUseTcy      :: !Bool
+    , mpoUseTcy       :: !Bool
       -- ^ 縦書き向け縦中横 (@tt-md-tcy@) を有効化するか
-    , mpoGfmBreaks   :: !Bool
+    , mpoGfmBreaks    :: !Bool
       -- ^ 段落内の単一改行 ('InlineSoftBreak') を @\<br\>@ として描画するか
-    , mpoSearchSpec  :: !(Maybe PreviewSearchSpec)
+    , mpoSearchSpec   :: !(Maybe PreviewSearchSpec)
       -- ^ プレビュー内検索ハイライト条件
-    , mpoTaskToggle  :: !(Maybe (TaskToggleConfig action))
+    , mpoTaskToggle   :: !(Maybe (TaskToggleConfig action))
       -- ^ タスクリストチェックボックス直接トグル設定 ('Nothing' で読み取り専用)
-    , mpoAllHeadings :: !(Maybe [OutlineHeading])
+    , mpoAllHeadings  :: !(Maybe [OutlineHeading])
       -- ^ 文書全体の見出し一覧 (@[TOC]@ 描画用。250 ブロック制限時でも全文見出しを一覧化するため)
+    , mpoInternalLink :: !(Maybe (InternalLinkConfig action))
+      -- ^ アプリ内文書リンク・@[[文書タイトル]]@ の SPA 遷移ハンドラ設定
     }
 
 -- | 既定の Markdown プレビュー描画オプション（横書き・コピー無効・タスク読み取り専用・GFM 改行無効）。
 defaultMarkdownPreviewOptions :: MarkdownPreviewOptions action
 defaultMarkdownPreviewOptions = MarkdownPreviewOptions
-    { mpoCodeCopy    = Nothing
-    , mpoUseTcy      = False
-    , mpoGfmBreaks   = False
-    , mpoSearchSpec  = Nothing
-    , mpoTaskToggle  = Nothing
-    , mpoAllHeadings = Nothing
+    { mpoCodeCopy     = Nothing
+    , mpoUseTcy       = False
+    , mpoGfmBreaks    = False
+    , mpoSearchSpec   = Nothing
+    , mpoTaskToggle   = Nothing
+    , mpoAllHeadings  = Nothing
+    , mpoInternalLink = Nothing
     }
 
 -- | コールアウト種別に対応する CSS クラス識別子 (@note@ / @tip@ / @important@ / @warning@ / @caution@) を返す。
@@ -3082,9 +3117,10 @@ lastVisibleInlineChar (InlineEmph xs)       = lastVisibleCharInList xs
 lastVisibleInlineChar (InlineStrong xs)     = lastVisibleCharInList xs
 lastVisibleInlineChar (InlineStrike xs)     = lastVisibleCharInList xs
 lastVisibleInlineChar (InlineLink _ _ xs)   = lastVisibleCharInList xs
-lastVisibleInlineChar (InlineRuby base _)   = snd <$> Txt.unsnoc base
-lastVisibleInlineChar (InlineBouten body)   = snd <$> Txt.unsnoc body
-lastVisibleInlineChar _                     = Nothing
+lastVisibleInlineChar (InlineRuby base _)       = snd <$> Txt.unsnoc base
+lastVisibleInlineChar (InlineBouten body)       = snd <$> Txt.unsnoc body
+lastVisibleInlineChar (InlineWikiLink t _ mLbl) = snd <$> Txt.unsnoc (fromMaybe t mLbl)
+lastVisibleInlineChar _                         = Nothing
 
 lastVisibleCharInList :: [MarkdownInline] -> Maybe Char
 lastVisibleCharInList = foldl' step Nothing
@@ -3114,9 +3150,10 @@ firstVisibleInlineChar (InlineEmph xs)       = firstVisibleCharInList xs
 firstVisibleInlineChar (InlineStrong xs)     = firstVisibleCharInList xs
 firstVisibleInlineChar (InlineStrike xs)     = firstVisibleCharInList xs
 firstVisibleInlineChar (InlineLink _ _ xs)   = firstVisibleCharInList xs
-firstVisibleInlineChar (InlineRuby base _)   = fst <$> Txt.uncons base
-firstVisibleInlineChar (InlineBouten body)   = fst <$> Txt.uncons body
-firstVisibleInlineChar _                     = Nothing
+firstVisibleInlineChar (InlineRuby base _)       = fst <$> Txt.uncons base
+firstVisibleInlineChar (InlineBouten body)       = fst <$> Txt.uncons body
+firstVisibleInlineChar (InlineWikiLink t _ mLbl) = fst <$> Txt.uncons (fromMaybe t mLbl)
+firstVisibleInlineChar _                         = Nothing
 
 -- | Markdown の @#...@ ページ内アンカーリンクを、見出し DOM @id@ 生成規約
 -- ('slugifyHeading' + 'toHeadingAnchorId') に一致するよう正規化する。
@@ -3493,7 +3530,8 @@ countInlinesMatches spec !cnt !capped (inl : rest)
                     in  countTextMatches spec cb capb readT
                 InlineBouten body        -> countTextMatches spec cnt capped body
                 InlineFootnoteRef{}      -> (cnt, capped)
-                InlineSoftBreak        -> (cnt, capped)
+                InlineWikiLink t _ mLbl  -> countTextMatches spec cnt capped (fromMaybe t mLbl)
+                InlineSoftBreak          -> (cnt, capped)
                 InlineHardBreak        -> (cnt, capped)
         in  countInlinesMatches spec c1 cap1 rest
 
@@ -3676,7 +3714,7 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdHeading level inlines)
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
         headingAttrs :: [Attribute model action]
         headingAttrs = HP.id_ (ms (toHeadingAnchorId uniqueSlug)) : extraAttrs
-        (children, nextCnt) = renderInlinesWithSearch opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt inlines
+        (children, nextCnt) = renderInlinesWithSearch opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt inlines
         viewNode :: View context props model action
         viewNode = case level of
             1 -> H.h1_ headingAttrs children
@@ -3687,7 +3725,7 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdHeading level inlines)
             _ -> H.h6_ headingAttrs children
     in  (viewNode, nextUsed, nextCnt)
 renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdParagraph inlines) =
-    let (children, nextCnt) = renderInlinesWithSearch opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt inlines
+    let (children, nextCnt) = renderInlinesWithSearch opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt inlines
         pAttrs :: [Attribute model action]
         pAttrs =
             if startsWithNoIndentMark inlines
@@ -3775,7 +3813,7 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdTable aligns headers r
     renderHeaderCells _ !c [] = ([], c)
     renderHeaderCells [] !c _ = ([], c)
     renderHeaderCells (al : als) !c (cell : rest) =
-        let (cellViews, c1) = renderInlinesWithSearch False opts.mpoGfmBreaks False spec c cell
+        let (cellViews, c1) = renderInlinesWithSearch opts.mpoInternalLink False opts.mpoGfmBreaks False spec c cell
             (moreViews, c2) = renderHeaderCells als c1 rest
         in  (H.th_ (tableAlignClassAttr al) cellViews : moreViews, c2)
 
@@ -3790,7 +3828,7 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdTable aligns headers r
     renderBodyCells _ !c [] = ([], c)
     renderBodyCells [] !c _ = ([], c)
     renderBodyCells (al : als) !c (cell : rest) =
-        let (cellViews, c1) = renderInlinesWithSearch False opts.mpoGfmBreaks False spec c cell
+        let (cellViews, c1) = renderInlinesWithSearch opts.mpoInternalLink False opts.mpoGfmBreaks False spec c cell
             (moreViews, c2) = renderBodyCells als c1 rest
         in  (H.td_ (tableAlignClassAttr al) cellViews : moreViews, c2)
 
@@ -3845,7 +3883,7 @@ renderListItemsWithSearch ::
     -> ([View context props model action], Int)
 renderListItemsWithSearch _ _ _ !cnt [] = ([], cnt)
 renderListItemsWithSearch opts tocHeadings spec !cnt (item : rest) =
-    let (inlineViews, c1) = renderInlinesWithSearch opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt item.content
+    let (inlineViews, c1) = renderInlinesWithSearch opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False spec cnt item.content
         (childViews, _, c2) = renderBlocksWithSearch opts tocHeadings spec Set.empty c1 item.children
         itemNode :: View context props model action
         itemNode = case item.taskChecked of
@@ -3864,14 +3902,16 @@ renderListItemsWithSearch opts tocHeadings spec !cnt (item : rest) =
     in  (itemNode : moreNodes, c3)
 
 renderInlinesWithSearch ::
-       Bool
+       forall context props model action.
+       Maybe (InternalLinkConfig action)
+    -> Bool
     -> Bool
     -> Bool
     -> PreviewSearchSpec
     -> Int
     -> [MarkdownInline]
     -> ([View context props model action], Int)
-renderInlinesWithSearch useTcy gfmBreaks insideLink spec = go Nothing
+renderInlinesWithSearch mIntLink useTcy gfmBreaks insideLink spec = go Nothing
   where
     go :: Maybe Char -> Int -> [MarkdownInline] -> ([View context props model action], Int)
     go _ !c [] = ([], c)
@@ -3884,55 +3924,43 @@ renderInlinesWithSearch useTcy gfmBreaks insideLink spec = go Nothing
             (moreViews, c2) = go Nothing c rest
         in  (breakViews <> moreViews, c2)
     go _ !c (inl : rest) =
-        let (views, c1) = renderInlineOneWithSearch useTcy gfmBreaks insideLink spec c inl
+        let (views, c1) = renderInlineOneWithSearch mIntLink useTcy gfmBreaks insideLink spec c inl
             nextPrev :: Maybe Char
             nextPrev = lastVisibleInlineChar inl
             (moreViews, c2) = go nextPrev c1 rest
         in  (views <> moreViews, c2)
 
 renderInlineOneWithSearch ::
-       Bool
+       Maybe (InternalLinkConfig action)
+    -> Bool
     -> Bool
     -> Bool
     -> PreviewSearchSpec
     -> Int
     -> MarkdownInline
     -> ([View context props model action], Int)
-renderInlineOneWithSearch useTcy _ _ spec !cnt (InlineText txt) =
+renderInlineOneWithSearch _ useTcy _ _ spec !cnt (InlineText txt) =
     renderTextWithSearch useTcy spec cnt txt
-renderInlineOneWithSearch _ _ _ spec !cnt (InlineCode codeText) =
+renderInlineOneWithSearch _ _ _ _ spec !cnt (InlineCode codeText) =
     let (nodes, c1) = renderTextWithSearch False spec cnt codeText
     in  ([ H.code_ [ HP.class_ "tt-md-inline-code" ] nodes ], c1)
-renderInlineOneWithSearch useTcy gfmBreaks insideLink spec !cnt (InlineEmph inlines) =
-    let (nodes, c1) = renderInlinesWithSearch useTcy gfmBreaks insideLink spec cnt inlines
+renderInlineOneWithSearch mIntLink useTcy gfmBreaks insideLink spec !cnt (InlineEmph inlines) =
+    let (nodes, c1) = renderInlinesWithSearch mIntLink useTcy gfmBreaks insideLink spec cnt inlines
     in  ([ H.em_ [] nodes ], c1)
-renderInlineOneWithSearch useTcy gfmBreaks insideLink spec !cnt (InlineStrong inlines) =
-    let (nodes, c1) = renderInlinesWithSearch useTcy gfmBreaks insideLink spec cnt inlines
+renderInlineOneWithSearch mIntLink useTcy gfmBreaks insideLink spec !cnt (InlineStrong inlines) =
+    let (nodes, c1) = renderInlinesWithSearch mIntLink useTcy gfmBreaks insideLink spec cnt inlines
     in  ([ H.strong_ [] nodes ], c1)
-renderInlineOneWithSearch useTcy gfmBreaks insideLink spec !cnt (InlineStrike inlines) =
-    let (nodes, c1) = renderInlinesWithSearch useTcy gfmBreaks insideLink spec cnt inlines
+renderInlineOneWithSearch mIntLink useTcy gfmBreaks insideLink spec !cnt (InlineStrike inlines) =
+    let (nodes, c1) = renderInlinesWithSearch mIntLink useTcy gfmBreaks insideLink spec cnt inlines
     in  ([ H.del_ [] nodes ], c1)
-renderInlineOneWithSearch useTcy gfmBreaks _ spec !cnt (InlineLink safeUrl mTitle labelInlines) =
+renderInlineOneWithSearch mIntLink useTcy gfmBreaks _ spec !cnt (InlineLink safeUrl mTitle labelInlines) =
     let rawHref :: Text
         rawHref = toText safeUrl
-        hrefTxt :: Text
-        hrefTxt = normalizeAnchorHref rawHref
-        openInNewTab :: Bool
-        openInNewTab =
-            not (Txt.isPrefixOf "#" hrefTxt)
-                && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
-        linkTargetAttrs :: [Attribute model action]
-        linkTargetAttrs =
-            if openInNewTab
-                then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
-                else []
-        titleAttrs :: [Attribute model action]
-        titleAttrs = [ HP.title_ (ms t) | Just t <- [mTitle], not (Txt.null t) ]
-        (nodes, c1) = renderInlinesWithSearch useTcy gfmBreaks True spec cnt labelInlines
-    in  ([ H.a_ ([ HP.href_ (ms hrefTxt) ] <> titleAttrs <> linkTargetAttrs) nodes ], c1)
-renderInlineOneWithSearch useTcy gfmBreaks insideLink _ !cnt img@InlineImage{} =
-    ([ renderInlineWith useTcy gfmBreaks insideLink img ], cnt)
-renderInlineOneWithSearch useTcy _ _ spec !cnt (InlineRuby base reading) =
+        (nodes, c1) = renderInlinesWithSearch mIntLink useTcy gfmBreaks True spec cnt labelInlines
+    in  ([ renderPreviewLinkNode mIntLink rawHref mTitle nodes ], c1)
+renderInlineOneWithSearch mIntLink useTcy gfmBreaks insideLink _ !cnt img@InlineImage{} =
+    ([ renderInlineWith mIntLink useTcy gfmBreaks insideLink img ], cnt)
+renderInlineOneWithSearch _ useTcy _ _ spec !cnt (InlineRuby base reading) =
     let (baseNodes, c1)    = renderTextWithSearch useTcy spec cnt base
         (readingNodes, c2) = renderTextWithSearch False spec c1 reading
     in  ( [ H.nodeHtml "ruby" [ HP.class_ "tt-md-ruby" ]
@@ -3945,14 +3973,19 @@ renderInlineOneWithSearch useTcy _ _ spec !cnt (InlineRuby base reading) =
           ]
         , c2
         )
-renderInlineOneWithSearch useTcy _ _ spec !cnt (InlineBouten body) =
+renderInlineOneWithSearch _ useTcy _ _ spec !cnt (InlineBouten body) =
     let (nodes, c1) = renderTextWithSearch useTcy spec cnt body
     in  ([ H.span_ [ HP.class_ "tt-md-bouten" ] nodes ], c1)
-renderInlineOneWithSearch _ _ _ _ !cnt (InlineFootnoteRef _ fnIdx fnOcc) =
+renderInlineOneWithSearch _ _ _ _ _ !cnt (InlineFootnoteRef _ fnIdx fnOcc) =
     ([ renderFootnoteRefView fnIdx fnOcc ], cnt)
-renderInlineOneWithSearch _ gfmBreaks _ _ !cnt InlineSoftBreak =
+renderInlineOneWithSearch mIntLink useTcy _ _ spec !cnt (InlineWikiLink targetTitle _ mLabel) =
+    let displayTxt :: Text
+        displayTxt = fromMaybe targetTitle mLabel
+        (nodes, c1) = renderTextWithSearch useTcy spec cnt displayTxt
+    in  ([ renderPreviewWikiLinkNode mIntLink targetTitle nodes ], c1)
+renderInlineOneWithSearch _ _ gfmBreaks _ _ !cnt InlineSoftBreak =
     (if gfmBreaks then [ H.br_ [] ] else [ text " " ], cnt)
-renderInlineOneWithSearch _ _ _ _ !cnt InlineHardBreak =
+renderInlineOneWithSearch _ _ _ _ _ !cnt InlineHardBreak =
     ([ H.br_ [] ], cnt)
 
 footnoteRefAnchorId :: Int -> Int -> Text
@@ -4069,7 +4102,7 @@ renderBlockWithSlugs opts _ extraAttrs used (MdHeading level inlines) =
         headingAttrs = HP.id_ (ms (toHeadingAnchorId uniqueSlug)) : extraAttrs
 
         children :: [View context props model action]
-        children = renderInlineList opts.mpoUseTcy opts.mpoGfmBreaks False inlines
+        children = renderInlineList opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False inlines
 
         viewNode :: View context props model action
         viewNode = case level of
@@ -4088,7 +4121,7 @@ renderBlockWithSlugs opts tocHeadings extraAttrs used (MdCallout kind titleTxt i
         calloutCls :: Text
         calloutCls = "tt-md-callout tt-md-callout-" <> calloutKindSlug kind
         titleNodes :: [View context props model action]
-        titleNodes = renderInlineViews opts.mpoUseTcy opts.mpoGfmBreaks False (InlineText titleTxt)
+        titleNodes = renderInlineViews opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False (InlineText titleTxt)
     in  ( H.div_ (HP.class_ (ms calloutCls) : MP.textProp "role" "note" : extraAttrs)
             [ H.div_ [ HP.class_ "tt-md-callout-title" ] titleNodes
             , H.div_ [ HP.class_ "tt-md-callout-body" ] innerViews
@@ -4114,8 +4147,9 @@ inlinesPlainText = Txt.concat . map go
     go (InlineImage _ _ alt)   = alt
     go (InlineRuby base _)     = base
     go (InlineBouten body)   = body
-    go InlineFootnoteRef{}   = ""
-    go InlineSoftBreak         = " "
+    go InlineFootnoteRef{}         = ""
+    go (InlineWikiLink t _ mLabel) = fromMaybe t mLabel
+    go InlineSoftBreak             = " "
     go InlineHardBreak         = " "
 
 renderBlock ::
@@ -4143,7 +4177,7 @@ renderBlock opts _ extraAttrs (MdParagraph inlines) =
             if startsWithNoIndentMark inlines
                 then HP.class_ "tt-md-p-noindent" : extraAttrs
                 else extraAttrs
-    in  H.p_ pAttrs (renderInlineList opts.mpoUseTcy opts.mpoGfmBreaks False inlines)
+    in  H.p_ pAttrs (renderInlineList opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False inlines)
 renderBlock opts _ extraAttrs (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
@@ -4207,7 +4241,7 @@ renderBlock opts _ extraAttrs (MdTable aligns headers rows) =
 
     renderHeaderCell :: TableAlign -> [MarkdownInline] -> View context props model action
     renderHeaderCell align cellInlines =
-        H.th_ (alignClassAttr align) (renderInlineList False opts.mpoGfmBreaks False cellInlines)
+        H.th_ (alignClassAttr align) (renderInlineList opts.mpoInternalLink False opts.mpoGfmBreaks False cellInlines)
 
     renderBodyRow :: [TableAlign] -> [[MarkdownInline]] -> View context props model action
     renderBodyRow colAligns cells =
@@ -4215,7 +4249,7 @@ renderBlock opts _ extraAttrs (MdTable aligns headers rows) =
 
     renderBodyCell :: TableAlign -> [MarkdownInline] -> View context props model action
     renderBodyCell align cellInlines =
-        H.td_ (alignClassAttr align) (renderInlineList False opts.mpoGfmBreaks False cellInlines)
+        H.td_ (alignClassAttr align) (renderInlineList opts.mpoInternalLink False opts.mpoGfmBreaks False cellInlines)
 
     alignClassAttr :: TableAlign -> [Attribute model action]
     alignClassAttr AlignDefault = []
@@ -4269,7 +4303,7 @@ renderListItem ::
     -> View context props model action
 renderListItem opts tocHeadings item =
     let inlineViews :: [View context props model action]
-        inlineViews = renderInlineList opts.mpoUseTcy opts.mpoGfmBreaks False item.content
+        inlineViews = renderInlineList opts.mpoInternalLink opts.mpoUseTcy opts.mpoGfmBreaks False item.content
 
         childViews :: [View context props model action]
         childViews = map (renderBlock opts tocHeadings []) item.children
@@ -4287,8 +4321,87 @@ renderListItem opts tocHeadings item =
                         : (contentViews <> childViews)
                         )
 
-renderInlineList :: Bool -> Bool -> Bool -> [MarkdownInline] -> [View context props model action]
-renderInlineList useTcy gfmBreaks insideLink = go Nothing
+renderPreviewLinkNode ::
+       Maybe (InternalLinkConfig action)
+    -> Text
+    -> Maybe Text
+    -> [View context props model action]
+    -> View context props model action
+renderPreviewLinkNode mIntLink rawHref mTitle childNodes =
+    let titleAttrs :: [Attribute model action]
+        titleAttrs = [ HP.title_ (ms t) | Just t <- [mTitle], not (Txt.null t) ]
+    in  case mIntLink of
+            Just cfg
+                | Just targetDocId <- extractInternalDocumentIdFromUrl cfg.appBasePath rawHref ->
+                    let spaHref :: Text
+                        spaHref = cfg.appBasePath <> "/documents/" <> toText targetDocId
+                    in  H.a_
+                            ( [ HP.href_ (ms spaHref)
+                              , HP.class_ "tt-md-internal-link"
+                              , MP.textProp "data-doc-link-id" (ms (toText targetDocId))
+                              , ME.onWithOptions ME.BUBBLE ME.preventDefault "click" ME.emptyDecoder (\ () _ _ -> cfg.onOpenDocId targetDocId)
+                              ]
+                                <> titleAttrs
+                            )
+                            childNodes
+            _ ->
+                let hrefTxt :: Text
+                    hrefTxt = normalizeAnchorHref rawHref
+                    openInNewTab :: Bool
+                    openInNewTab =
+                        not (Txt.isPrefixOf "#" hrefTxt)
+                            && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
+                    linkTargetAttrs :: [Attribute model action]
+                    linkTargetAttrs =
+                        if openInNewTab
+                            then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
+                            else []
+                in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> titleAttrs <> linkTargetAttrs) childNodes
+
+renderPreviewWikiLinkNode ::
+       Maybe (InternalLinkConfig action)
+    -> Text
+    -> [View context props model action]
+    -> View context props model action
+renderPreviewWikiLinkNode mIntLink targetTitle childNodes = case mIntLink of
+    Just cfg -> case cfg.resolveTitle targetTitle of
+        Just targetDocId ->
+            let spaHref :: Text
+                spaHref = cfg.appBasePath <> "/documents/" <> toText targetDocId
+            in  H.a_
+                    [ HP.href_ (ms spaHref)
+                    , HP.class_ "tt-md-wikilink tt-md-wikilink-resolved"
+                    , MP.textProp "data-wikilink-title" (ms targetTitle)
+                    , MP.textProp "data-doc-link-id" (ms (toText targetDocId))
+                    , HP.title_ (ms targetTitle)
+                    , ME.onWithOptions ME.BUBBLE ME.preventDefault "click" ME.emptyDecoder (\ () _ _ -> cfg.onOpenDocId targetDocId)
+                    ]
+                    childNodes
+        Nothing ->
+            H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-md-wikilink tt-md-wikilink-unresolved"
+                , MP.textProp "data-wikilink-title" (ms targetTitle)
+                , HP.title_ (ms ("未一致の文書リンク: " <> targetTitle))
+                , HE.onClick (cfg.onMissingLink targetTitle)
+                ]
+                childNodes
+    Nothing ->
+        H.span_
+            [ HP.class_ "tt-md-wikilink"
+            , MP.textProp "data-wikilink-title" (ms targetTitle)
+            ]
+            childNodes
+
+renderInlineList ::
+       forall context props model action.
+       Maybe (InternalLinkConfig action)
+    -> Bool
+    -> Bool
+    -> Bool
+    -> [MarkdownInline]
+    -> [View context props model action]
+renderInlineList mIntLink useTcy gfmBreaks insideLink = go Nothing
   where
     go :: Maybe Char -> [MarkdownInline] -> [View context props model action]
     go _ [] = []
@@ -4300,54 +4413,50 @@ renderInlineList useTcy gfmBreaks insideLink = go Nothing
                 | otherwise = [ text " " ]
         in  breakViews <> go Nothing rest
     go _ (inl : rest) =
-        renderInlineViews useTcy gfmBreaks insideLink inl <> go (lastVisibleInlineChar inl) rest
+        renderInlineViews mIntLink useTcy gfmBreaks insideLink inl <> go (lastVisibleInlineChar inl) rest
 
-renderInlineViews :: Bool -> Bool -> Bool -> MarkdownInline -> [View context props model action]
-renderInlineViews useTcy _ _ (InlineText txt)
+renderInlineViews ::
+       Maybe (InternalLinkConfig action)
+    -> Bool
+    -> Bool
+    -> Bool
+    -> MarkdownInline
+    -> [View context props model action]
+renderInlineViews _ useTcy _ _ (InlineText txt)
     | not useTcy = [ text (ms txt) ]
     | otherwise  = map renderTcyPart (splitTateChuYoko txt)
   where
     renderTcyPart :: (Bool, Text) -> View context props model action
     renderTcyPart (True, chunk)  = H.span_ [ HP.class_ "tt-md-tcy" ] [ text (ms chunk) ]
     renderTcyPart (False, chunk) = text (ms chunk)
-renderInlineViews useTcy gfmBreaks insideLink other =
-    [ renderInlineWith useTcy gfmBreaks insideLink other ]
+renderInlineViews mIntLink useTcy gfmBreaks insideLink other =
+    [ renderInlineWith mIntLink useTcy gfmBreaks insideLink other ]
 
-renderInlineWith :: Bool -> Bool -> Bool -> MarkdownInline -> View context props model action
-renderInlineWith _ _ _ (InlineText txt) =
+renderInlineWith ::
+       forall context props model action.
+       Maybe (InternalLinkConfig action)
+    -> Bool
+    -> Bool
+    -> Bool
+    -> MarkdownInline
+    -> View context props model action
+renderInlineWith _ _ _ _ (InlineText txt) =
     text (ms txt)
-renderInlineWith _ _ _ (InlineCode codeText) =
+renderInlineWith _ _ _ _ (InlineCode codeText) =
     H.code_ [ HP.class_ "tt-md-inline-code" ] [ text (ms codeText) ]
-renderInlineWith useTcy gfmBreaks insideLink (InlineEmph inlines) =
-    H.em_ [] (renderInlineList useTcy gfmBreaks insideLink inlines)
-renderInlineWith useTcy gfmBreaks insideLink (InlineStrong inlines) =
-    H.strong_ [] (renderInlineList useTcy gfmBreaks insideLink inlines)
-renderInlineWith useTcy gfmBreaks insideLink (InlineStrike inlines) =
-    H.del_ [] (renderInlineList useTcy gfmBreaks insideLink inlines)
-renderInlineWith useTcy gfmBreaks _ (InlineLink safeUrl mTitle labelInlines) =
-    let rawHref :: Text
-        rawHref = toText safeUrl
-
-        hrefTxt :: Text
-        hrefTxt = normalizeAnchorHref rawHref
-
-        -- フラグメントアンカー (#...) と mailto: 以外はすべて別タブで開き、
-        -- 相対パスリンクによる同一タブ SPA 離脱（未保存状態の喪失等）を防止する。
-        openInNewTab :: Bool
-        openInNewTab =
-            not (Txt.isPrefixOf "#" hrefTxt)
-                && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
-
-        linkTargetAttrs :: [Attribute model action]
-        linkTargetAttrs =
-            if openInNewTab
-                then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
-                else []
-
-        titleAttrs :: [Attribute model action]
-        titleAttrs = [ HP.title_ (ms t) | Just t <- [mTitle], not (Txt.null t) ]
-    in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> titleAttrs <> linkTargetAttrs) (renderInlineList useTcy gfmBreaks True labelInlines)
-renderInlineWith _ _ insideLink (InlineImage safeUrl mTitle altText) =
+renderInlineWith mIntLink useTcy gfmBreaks insideLink (InlineEmph inlines) =
+    H.em_ [] (renderInlineList mIntLink useTcy gfmBreaks insideLink inlines)
+renderInlineWith mIntLink useTcy gfmBreaks insideLink (InlineStrong inlines) =
+    H.strong_ [] (renderInlineList mIntLink useTcy gfmBreaks insideLink inlines)
+renderInlineWith mIntLink useTcy gfmBreaks insideLink (InlineStrike inlines) =
+    H.del_ [] (renderInlineList mIntLink useTcy gfmBreaks insideLink inlines)
+renderInlineWith mIntLink useTcy gfmBreaks _ (InlineLink safeUrl mTitle labelInlines) =
+    renderPreviewLinkNode
+        mIntLink
+        (toText safeUrl)
+        mTitle
+        (renderInlineList mIntLink useTcy gfmBreaks True labelInlines)
+renderInlineWith _ _ _ insideLink (InlineImage safeUrl mTitle altText) =
     let srcTxt :: Text
         srcTxt = toText safeUrl
 
@@ -4380,22 +4489,31 @@ renderInlineWith _ _ insideLink (InlineImage safeUrl mTitle altText) =
                         [ text (ms (if Txt.null altText then srcTxt else altText)) ]
                     ]
             else imgNode
-renderInlineWith useTcy gfmBreaks _ (InlineRuby base reading) =
+renderInlineWith mIntLink useTcy gfmBreaks _ (InlineRuby base reading) =
     H.nodeHtml "ruby" [ HP.class_ "tt-md-ruby" ]
-        ( (if useTcy then renderInlineViews True gfmBreaks False (InlineText base) else [ text (ms base) ])
+        ( (if useTcy then renderInlineViews mIntLink True gfmBreaks False (InlineText base) else [ text (ms base) ])
             <> [ H.nodeHtml "rp" [] [ text "（" ]
                , H.nodeHtml "rt" [] [ text (ms reading) ]
                , H.nodeHtml "rp" [] [ text "）" ]
                ]
         )
-renderInlineWith useTcy gfmBreaks _ (InlineBouten body) =
+renderInlineWith mIntLink useTcy gfmBreaks _ (InlineBouten body) =
     H.span_ [ HP.class_ "tt-md-bouten" ]
-        (if useTcy then renderInlineViews True gfmBreaks False (InlineText body) else [ text (ms body) ])
-renderInlineWith _ _ _ (InlineFootnoteRef _ fnIdx fnOcc) =
+        (if useTcy then renderInlineViews mIntLink True gfmBreaks False (InlineText body) else [ text (ms body) ])
+renderInlineWith _ _ _ _ (InlineFootnoteRef _ fnIdx fnOcc) =
     renderFootnoteRefView fnIdx fnOcc
-renderInlineWith _ gfmBreaks _ InlineSoftBreak =
+renderInlineWith mIntLink useTcy gfmBreaks _ (InlineWikiLink targetTitle _ mLabel) =
+    let displayTxt :: Text
+        displayTxt = fromMaybe targetTitle mLabel
+        labelNodes :: [View context props model action]
+        labelNodes =
+            if useTcy
+                then renderInlineViews mIntLink True gfmBreaks False (InlineText displayTxt)
+                else [ text (ms displayTxt) ]
+    in  renderPreviewWikiLinkNode mIntLink targetTitle labelNodes
+renderInlineWith _ _ gfmBreaks _ InlineSoftBreak =
     if gfmBreaks then H.br_ [] else text " "
-renderInlineWith _ _ _ InlineHardBreak =
+renderInlineWith _ _ _ _ InlineHardBreak =
     H.br_ []
 
 isExternalUrl :: Text -> Bool
@@ -4437,9 +4555,10 @@ startsWithNoIndentMark = maybe False isNoIndentChar . firstLeadingChar
         InlineStrike xs     -> firstOrRest xs rest
         InlineLink _ _ xs   -> firstOrRest xs rest
         InlineCode txt      -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons txt)
-        InlineImage{}       -> Just '\xFFFC'
-        InlineFootnoteRef{} -> Nothing
-        InlineSoftBreak     -> firstLeadingChar rest
+        InlineImage{}              -> Just '\xFFFC'
+        InlineFootnoteRef{}        -> Nothing
+        InlineWikiLink t _ mLabel  -> maybe (firstLeadingChar rest) (Just . fst) (Txt.uncons (fromMaybe t mLabel))
+        InlineSoftBreak            -> firstLeadingChar rest
         InlineHardBreak     -> firstLeadingChar rest
 
     firstOrRest :: [MarkdownInline] -> [MarkdownInline] -> Maybe Char
@@ -4600,15 +4719,23 @@ renderStandaloneHtmlDocumentWithOptions ::
     -> [MarkdownBlock]
     -> Text
 renderStandaloneHtmlDocumentWithOptions docTitle boutenStyle writingDir gfmBreaks blocks =
+    wrapStandaloneHtmlDocument writingDir docTitle (renderHtmlBodyFragmentWithOptions boutenStyle writingDir gfmBreaks blocks)
+
+-- | リッチテキストコピー (@text/html@) 等に向けて、Markdown ブロック AST を
+-- @\<html\>@/@\<script\>@ を含まない安全な HTML フラグメントへシリアライズする (M67 Phase 3)。
+renderHtmlBodyFragmentWithOptions ::
+       HtmlBoutenStyle
+    -> HtmlWritingDirection
+    -> Bool
+    -> [MarkdownBlock]
+    -> Text
+renderHtmlBodyFragmentWithOptions boutenStyle writingDir gfmBreaks blocks =
     let useTcy :: Bool
         useTcy = writingDir == HtmlWritingVertical
 
         tocHeadings :: [OutlineHeading]
         tocHeadings = extractOutlineHeadings (map (LocatedMarkdownBlock 1 1) blocks)
-
-        bodyHtml :: Text
-        bodyHtml = Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle useTcy gfmBreaks tocHeadings Set.empty blocks))
-    in  wrapStandaloneHtmlDocument writingDir docTitle bodyHtml
+    in  Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle useTcy gfmBreaks tocHeadings Set.empty blocks))
 
 -- | プレーンテキスト文書内のルビ・傍点記法のみを解釈し、安全なスタンドアロン HTML5 文書へ変換する。
 -- 空行で段落を分割し、段落内の改行は @<br>@ として保持する。
@@ -4624,6 +4751,16 @@ renderPlainTextAsHtmlDocumentWithLayout ::
     -> Text
     -> Text
 renderPlainTextAsHtmlDocumentWithLayout docTitle boutenStyle writingDir rawBody =
+    wrapStandaloneHtmlDocument writingDir docTitle (renderPlainTextAsHtmlBodyFragmentWithOptions boutenStyle writingDir rawBody)
+
+-- | リッチテキストコピー (@text/html@) 等に向けて、プレーンテキスト文書（ルビ・傍点対応）を
+-- 安全な HTML フラグメントへシリアライズする (M67 Phase 3)。
+renderPlainTextAsHtmlBodyFragmentWithOptions ::
+       HtmlBoutenStyle
+    -> HtmlWritingDirection
+    -> Text
+    -> Text
+renderPlainTextAsHtmlBodyFragmentWithOptions boutenStyle writingDir rawBody =
     let useTcy :: Bool
         useTcy = writingDir == HtmlWritingVertical
 
@@ -4636,10 +4773,7 @@ renderPlainTextAsHtmlDocumentWithLayout docTitle boutenStyle writingDir rawBody 
         renderParagraph :: [Text] -> Text
         renderParagraph pLines =
             "<p>" <> Txt.intercalate "<br>\n" (map (renderPlainLineAsHtml boutenStyle useTcy) pLines) <> "</p>\n"
-
-        bodyHtml :: Text
-        bodyHtml = Txt.concat (map renderParagraph paragraphs)
-    in  wrapStandaloneHtmlDocument writingDir docTitle bodyHtml
+    in  Txt.concat (map renderParagraph paragraphs)
   where
     splitNonEmptyParagraphs :: [Text] -> [[Text]]
     splitNonEmptyParagraphs [] = []
@@ -5173,6 +5307,10 @@ renderHtmlInline _ _ _ (InlineFootnoteRef _ fnIdx fnOcc) =
     let idxTxt :: Text
         idxTxt = Txt.pack (show fnIdx)
     in  "<sup id=\"" <> footnoteRefAnchorId fnIdx fnOcc <> "\" class=\"tt-md-fn-ref\"><a class=\"tt-md-fn-link\" href=\"#tt-md-fn-" <> idxTxt <> "\">[" <> idxTxt <> "]</a></sup>"
+renderHtmlInline _ useTcy _ (InlineWikiLink targetTitle _ mLabel) =
+    let displayTxt :: Text
+        displayTxt = fromMaybe targetTitle mLabel
+    in  "<span class=\"tt-md-wikilink\">" <> escapeHtmlTextWithTcy useTcy displayTxt <> "</span>"
 renderHtmlInline _ _ gfmBreaks InlineSoftBreak =
     if gfmBreaks then "<br>\n" else " "
 renderHtmlInline _ _ _ InlineHardBreak =
@@ -5194,7 +5332,12 @@ renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
     renderNovelBlock (MdFrontmatter _)            = ""
     renderNovelBlock (MdHeading _ inlines)        = renderNovelInlines inlines
     renderNovelBlock (MdParagraph inlines)        = renderNovelInlines inlines
-    renderNovelBlock (MdCodeBlock _ codeBody)     = codeBody
+    renderNovelBlock (MdCodeBlock _ codeBody)     =
+        -- 外部小説サイト向けプレーンテキスト出力ではコードフェンスが除去されるため、
+        -- コードブロック内のリテラルな '《' / '《《' が意図せずルビ・傍点化されないよう行ごとに保護する (M67 Phase 3)。
+        if isAozoraFamily
+            then Txt.intercalate "\n" (map (\ ln -> let (outLn, _, _) = emitEscapedNovelCodeText False Nothing ln in outLn) (Txt.splitOn "\n" codeBody))
+            else codeBody
     renderNovelBlock (MdBlockQuote innerBlocks)   = Txt.intercalate "\n\n" (filter (not . Txt.null) (map renderNovelBlock innerBlocks))
     renderNovelBlock (MdCallout _ _ innerBlocks)  = Txt.intercalate "\n\n" (filter (not . Txt.null) (map renderNovelBlock innerBlocks))
     renderNovelBlock (MdUnorderedList items)      = Txt.intercalate "\n" (map renderNovelListItem items)
@@ -5269,6 +5412,40 @@ renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
                                     outAngle = if needsEscape then "｜《" else "《"
                                 in  goEsc (outAngle : acc1) (Just '《') False (Txt.drop 1 rest)
 
+    -- コードブロック／インラインコード内の '《' / '《《' は、直前が英数字や記号であっても
+    -- 小説投稿サイト側でルビ・傍点として誤解釈される恐れがあるため、
+    -- 直前が既に '｜' でない限りすべて '｜《' / '｜《《' で明示エスケープする (M67 Phase 3)。
+    emitEscapedNovelCodeText :: Bool -> Maybe Char -> Text -> (Text, Maybe Char, Bool)
+    emitEscapedNovelCodeText openPipe0 mPrev0 rawTxt
+        | not isAozoraFamily =
+            (rawTxt, maybe mPrev0 (Just . snd) (Txt.unsnoc rawTxt), updateOpenPipeForRaw openPipe0 rawTxt)
+        | otherwise =
+            let (revChunks, finalPrev, finalPipe) = goCodeEsc [] mPrev0 openPipe0 rawTxt
+            in  (Txt.concat (reverse revChunks), finalPrev, finalPipe)
+      where
+        goCodeEsc :: [Text] -> Maybe Char -> Bool -> Text -> ([Text], Maybe Char, Bool)
+        goCodeEsc acc mPrev openPipe remTxt
+            | Txt.null remTxt = (acc, mPrev, openPipe)
+            | otherwise =
+                let (plain, rest) = Txt.break (== '《') remTxt
+                    acc1 :: [Text]
+                    acc1 = if Txt.null plain then acc else plain : acc
+                    mPrev1 :: Maybe Char
+                    mPrev1 = maybe mPrev (Just . snd) (Txt.unsnoc plain)
+                    openPipe1 :: Bool
+                    openPipe1 = updateOpenPipeForRaw openPipe plain
+                in  if Txt.null rest
+                        then (acc1, mPrev1, openPipe1)
+                        else if Txt.isPrefixOf "《《" rest
+                            then
+                                let outDouble :: Text
+                                    outDouble = if mPrev1 == Just '｜' then "《《" else "｜《《"
+                                in  goCodeEsc (outDouble : acc1) (Just '《') False (Txt.drop 2 rest)
+                            else
+                                let outAngle :: Text
+                                    outAngle = if mPrev1 == Just '｜' then "《" else "｜《"
+                                in  goCodeEsc (outAngle : acc1) (Just '《') False (Txt.drop 1 rest)
+
     renderNovelInlines :: [MarkdownInline] -> Text
     renderNovelInlines inlines =
         let (revChunks, _, _) = goInlines inlines ([], Nothing, False)
@@ -5283,7 +5460,9 @@ renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
                     let (outTxt, mPrev', openPipe') = emitEscapedNovelText openPipe mPrev txt
                     in  (outTxt : acc, mPrev', openPipe')
                 InlineCode codeTxt ->
-                    (codeTxt : acc, maybe mPrev (Just . snd) (Txt.unsnoc codeTxt), updateOpenPipeForRaw openPipe codeTxt)
+                    -- バッククォート除去後にコード内リテラル '《' / '《《' が外部小説サイトでルビ・傍点誤爆するのを防ぐ (M67 Phase 3)
+                    let (outTxt, mPrev', openPipe') = emitEscapedNovelCodeText openPipe mPrev codeTxt
+                    in  (outTxt : acc, mPrev', openPipe')
                 InlineEmph inner ->
                     goInlines inner (acc, mPrev, openPipe)
                 InlineStrong inner ->
@@ -5320,6 +5499,9 @@ renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
                     let marker :: Text
                         marker = "※" <> Txt.pack (show fnIdx)
                     in  (marker : acc, maybe mPrev (Just . snd) (Txt.unsnoc marker), False)
+                InlineWikiLink targetTitle _ mLabel ->
+                    let (outTxt, mPrev', openPipe') = emitEscapedNovelText openPipe mPrev (fromMaybe targetTitle mLabel)
+                    in  (outTxt : acc, mPrev', openPipe')
                 InlineSoftBreak ->
                     ("\n" : acc, Just '\n', False)
                 InlineHardBreak ->

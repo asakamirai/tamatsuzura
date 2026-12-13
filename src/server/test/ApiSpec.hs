@@ -59,6 +59,7 @@ import           TamaTsuzura.Common.Api
     , listOffsetValue
     )
 import           TamaTsuzura.Common.Auth            (AuthSessionResponse(..))
+import           TamaTsuzura.Common.DocLink         (BacklinkItem(..), BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentFormat(..)
@@ -1031,6 +1032,62 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     WaiTest.assertStatus 200 resBatchPerm
                     batchPerm <- liftDecode resBatchPerm :: WaiTest.Session DocumentBatchResponse
                     liftEq batchPerm.affectedCount 2
+                )
+                app
+
+    it "serves owner-isolated GET /api/documents/{id}/backlinks with wiki-links and /documents/<id> references (M67 Phase 3)" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m67_bl_alice") app
+            bob   <- WaiTest.runSession (registerTestUser "m67_bl_bob") app
+            let aliceRead :: Http.RequestHeaders
+                aliceRead = [(Http.hCookie, alice.cookie)]
+                aliceWrite :: Http.RequestHeaders
+                aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+                bobRead :: Http.RequestHeaders
+                bobRead = [(Http.hCookie, bob.cookie)]
+                bobWrite :: Http.RequestHeaders
+                bobWrite = [(Http.hCookie, bob.cookie), (csrfHeaderName, bob.csrf)]
+            WaiTest.runSession
+                (do
+                    -- Unauthenticated request returns 401
+                    resUnauth <- sendJsonRequest Http.methodGet "/api/documents/doc-any/backlinks" [] Nothing
+                    WaiTest.assertStatus 401 resUnauth
+
+                    resTgt <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("登場人物表" :: Text)
+                        , "body"  Aeson..= ("主人公のメモ" :: Text)
+                        ]
+                    WaiTest.assertStatus 201 resTgt
+                    tgt <- liftDecode resTgt :: WaiTest.Session Document
+
+                    resSrc <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("第1話" :: Text)
+                        , "body"  Aeson..= ("詳細は[[登場人物表]]を参照。" :: Text)
+                        ]
+                    WaiTest.assertStatus 201 resSrc
+                    src <- liftDecode resSrc :: WaiTest.Session Document
+
+                    -- Bob creates a doc with the same wiki-link (must not appear in Alice's backlinks)
+                    resBobSrc <- sendJsonRequest Http.methodPost "/api/documents" bobWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("ボブの第1話" :: Text)
+                        , "body"  Aeson..= ("[[登場人物表]]" :: Text)
+                        ]
+                    WaiTest.assertStatus 201 resBobSrc
+
+                    -- Alice sees her own backlink
+                    resBl <- sendJsonRequest Http.methodGet ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tgt.id) <> "/backlinks") aliceRead Nothing
+                    WaiTest.assertStatus 200 resBl
+                    bl <- liftDecode resBl :: WaiTest.Session BacklinksResponse
+                    liftEq bl.total 1
+                    liftEq (map (.id) bl.backlinks) [src.id]
+
+                    -- Bob cannot inspect Alice's document backlinks (404)
+                    resBobBl <- sendJsonRequest Http.methodGet ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tgt.id) <> "/backlinks") bobRead Nothing
+                    WaiTest.assertStatus 404 resBobBl
+
+                    -- Missing document returns 404
+                    resMissing <- sendJsonRequest Http.methodGet "/api/documents/nonexistent-id-404/backlinks" aliceRead Nothing
+                    WaiTest.assertStatus 404 resMissing
                 )
                 app
 

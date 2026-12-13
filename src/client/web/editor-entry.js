@@ -58,6 +58,7 @@ import {
   buildMarkdownLanguageExt,
   buildRubyBoutenHighlightExt,
   buildSearchQueryObject,
+  buildWikiLinkAutocompleteExt,
   clampUtf16Offset,
   computeEditorStats,
   computeImeAutoCloseSpec,
@@ -145,6 +146,7 @@ class TamaTsuzuraEditorManager {
     this.typewriterRafId = 0;
     this.shortcutDispatchMap = buildDispatchMap(buildDefaultShortcutBindings(isMacPlatform));
     this.activeGuardKeys = buildDefaultGuardKeys(isMacPlatform);
+    this.docLinkCandidates = [];
     this.isRecordingShortcut = false;
     this.macroRecording = false;
     this.macroRecordingId = 0;
@@ -981,6 +983,11 @@ class TamaTsuzuraEditorManager {
       this.editableCompartment.of(EditorView.editable.of(!readOnly)),
       this.placeholderCompartment.of(placeholderText ? placeholder(placeholderText) : []),
       guardKeymap,
+      buildWikiLinkAutocompleteExt(
+        () => self.currentFormat,
+        () => self.docLinkCandidates,
+        () => self.currentDocId
+      ),
       buildMarkdownAssistKeymap(() => self.currentFormat),
       keymap.of([...filteredDefaultKeymap, ...filteredHistoryKeymap, ...filteredSearchKeymap, indentWithTab]),
       suppressNativeHistoryKeymap,

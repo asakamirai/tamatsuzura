@@ -500,12 +500,13 @@ handleEditorEventReceived dispatch env evt = case evt of
             let nextOpen :: Bool
                 nextOpen = not st.outlinePanelOpen
             in  modify (\ s -> s
-                    { outlinePanelOpen      = nextOpen
-                    , hasCachedOutline      = nextOpen && s.hasCachedOutline
-                    , cachedOutlineSource   = if nextOpen then s.cachedOutlineSource else ""
-                    , cachedOutlineHeadings = if nextOpen then s.cachedOutlineHeadings else []
-                    , headerMenuOpen        = False
-                    , toolbarMenuOpen       = False
+                    { outlinePanelOpen        = nextOpen
+                    , hasCachedOutline        = nextOpen && s.hasCachedOutline
+                    , cachedOutlineSource     = if nextOpen then s.cachedOutlineSource else ""
+                    , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
+                    , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
+                    , headerMenuOpen          = False
+                    , toolbarMenuOpen         = False
                     })
     EvtToggleZenMode -> do
         st <- get
