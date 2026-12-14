@@ -42,6 +42,7 @@ import           TamaTsuzura.Server.Storage
     , StorageTarget(..)
     , backupDatabase
     , purgeTrashedDocuments
+    , purgeTrashedDocumentsByUserRetention
     , recalculateStorageUsage
     , withStorage
     )
@@ -89,6 +90,8 @@ data AdminCommand
       -- ^ 期限切れレート制限レコードの一括掃除
     | AdminPurgeTrash !Int
       -- ^ 指定日数以上ゴミ箱にある文書の完全削除 (0 で全ゴミ箱文書削除)
+    | AdminPurgeTrashByUserRetention
+      -- ^ 各ユーザーの @trash_retention_days@ 設定に基づく期限切れゴミ箱文書の完全削除
     | AdminRecalculateStorage
       -- ^ 全文書および全ユーザーのストレージ使用バイトカウンタを再集計して整合性を修復する
     | AdminBackup !String
@@ -117,7 +120,7 @@ adminUsageText = Txt.unlines
     , "  unlock-ip         --ip <addr|cidr>"
     , "  purge-sessions"
     , "  purge-rate-limits"
-    , "  purge-trash         [--older-than-days <0..3650>] (default: 30)"
+    , "  purge-trash         [--older-than-days <0..3650> | --user-retention] (default: --older-than-days 30)"
     , "  recalculate-storage"
     , "  backup              --output <path> (writes file with 0600 permissions)"
     , ""
@@ -157,7 +160,7 @@ parseAdminArgs rawArgs = do
         ("purge-rate-limits" : extra : _) ->
             Left ("Unexpected argument for purge-rate-limits: " <> Txt.pack extra)
         ("purge-trash" : subArgs) -> do
-            cmd <- parsePurgeTrash subArgs Nothing
+            cmd <- parsePurgeTrash subArgs Nothing False
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         ["recalculate-storage"] ->
             Right AdminOptions { dbPathOverride = mDbPath, command = AdminRecalculateStorage }
@@ -272,16 +275,26 @@ parseAdminArgs rawArgs = do
     parseUnlockIp (flag : _) _ =
         Left ("Unknown or incomplete option for unlock-ip: " <> Txt.pack flag)
 
-    parsePurgeTrash :: [String] -> Maybe Int -> Either Text AdminCommand
-    parsePurgeTrash [] Nothing     = Right (AdminPurgeTrash 30)
-    parsePurgeTrash [] (Just days) = Right (AdminPurgeTrash days)
-    parsePurgeTrash ("--older-than-days" : _ : _) (Just _) =
+    parsePurgeTrash :: [String] -> Maybe Int -> Bool -> Either Text AdminCommand
+    parsePurgeTrash [] Nothing False     = Right (AdminPurgeTrash 30)
+    parsePurgeTrash [] (Just days) False = Right (AdminPurgeTrash days)
+    parsePurgeTrash [] Nothing True      = Right AdminPurgeTrashByUserRetention
+    parsePurgeTrash [] (Just _) True     = Left "Cannot specify both --older-than-days and --user-retention"
+    parsePurgeTrash ("--user-retention" : _) (Just _) _ =
+        Left "Cannot specify both --older-than-days and --user-retention"
+    parsePurgeTrash ("--user-retention" : _) Nothing True =
+        Left "Duplicate option: --user-retention"
+    parsePurgeTrash ("--user-retention" : xs) Nothing False =
+        parsePurgeTrash xs Nothing True
+    parsePurgeTrash ("--older-than-days" : _ : _) _ True =
+        Left "Cannot specify both --older-than-days and --user-retention"
+    parsePurgeTrash ("--older-than-days" : _ : _) (Just _) False =
         Left "Duplicate option: --older-than-days"
-    parsePurgeTrash ("--older-than-days" : rawDays : xs) Nothing =
+    parsePurgeTrash ("--older-than-days" : rawDays : xs) Nothing False =
         case readMaybe rawDays :: Maybe Int of
-            Just d | d >= 0 && d <= 3650 -> parsePurgeTrash xs (Just d)
+            Just d | d >= 0 && d <= 3650 -> parsePurgeTrash xs (Just d) False
             _                            -> Left "--older-than-days must be an integer between 0 and 3650"
-    parsePurgeTrash (flag : _) _ =
+    parsePurgeTrash (flag : _) _ _ =
         Left ("Unknown or incomplete option for purge-trash: " <> Txt.pack flag)
 
     parseBackup :: [String] -> Maybe String -> Either Text AdminCommand
@@ -443,6 +456,16 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
                             <> " trashed document(s) (older-than-days="
                             <> Txt.pack (show olderThanDays)
                             <> ")"
+                        )
+        AdminPurgeTrashByUserRetention -> do
+            eRes <- withStorage storageCfg purgeTrashedDocumentsByUserRetention
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right count ->
+                    Right
+                        ( "Purged "
+                            <> Txt.pack (show count)
+                            <> " trashed document(s) (mode=user-retention)"
                         )
         AdminRecalculateStorage -> do
             eRes <- withStorage storageCfg recalculateStorageUsage

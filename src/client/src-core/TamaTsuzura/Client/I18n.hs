@@ -22,6 +22,7 @@ module TamaTsuzura.Client.I18n
     , DiffUiMessages(..)
     , PrefsSyncUiMessages(..)
     , TemplateUiMessages(..)
+    , AccountStorageUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -62,8 +63,18 @@ module TamaTsuzura.Client.I18n
     , formatRestoreIssuesMore
     , formatReadingTime
     , formatManuscriptPages
+    , formatStorageBytes
+    , formatStorageDocsRatio
+    , formatStorageBytesBreakdown
+    , formatStorageRevisionLimit
+    , formatLocalCacheSummary
+    , formatBrowserStorageEstimate
+    , formatTrashRetentionSavedNotice
+    , formatTrashRetentionCustomLabel
+    , formatTrashRemainingBadge
     ) where
 
+import           Data.Int                        (Int64)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
@@ -1287,6 +1298,8 @@ data UiMessages = UiMessages
       -- ^ 設定マルチ端末同期ステータス・端末分離トグル・マクロ／ショートカット JSON 入出力 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , templateUi                     :: !TemplateUiMessages
       -- ^ 文書テンプレート管理・変数展開新規作成 UI 用分割文言 (M66 Phase 3)
+    , accountStorageUi               :: !AccountStorageUiMessages
+      -- ^ ストレージ使用量・クォータ・ローカルキャッシュ・ゴミ箱自動削除 UI 用分割文言 (M71 Phase 1)
     } deriving (Eq)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -3181,6 +3194,68 @@ data TemplateUiMessages = TemplateUiMessages
       -- ^ テンプレート ID 不正エラー
     } deriving (Eq)
 
+-- | アカウント設定モーダルのストレージ使用量・ローカルキャッシュ・ゴミ箱自動期限削除 UI 用分割文言 (M71 Phase 1)。
+data AccountStorageUiMessages = AccountStorageUiMessages
+    { storageSectionTitle          :: !Text
+      -- ^ ストレージ使用量・クォータセクション見出し
+    , storageLoading               :: !Text
+      -- ^ ストレージ使用量取得中表示
+    , storageRefreshAction         :: !Text
+      -- ^ 使用量再読込ボタンラベル
+    , storageDocsLabel             :: !Text
+      -- ^ 文書数プログレスバーラベル
+    , storageBytesLabel            :: !Text
+      -- ^ サーバ保存容量プログレスバーラベル
+    , storageRevisionsLimitLabel   :: !Text
+      -- ^ 1 文書あたりリビジョン上限ラベル
+    , storageQuotaWarning80        :: !Text
+      -- ^ クォータ使用率 80% 超過時の注意バナー文言
+    , storageQuotaDanger95         :: !Text
+      -- ^ クォータ使用率 95% 以上到達時の警告バナー文言
+    , localCacheTitle              :: !Text
+      -- ^ IndexedDB ローカルキャッシュカード見出し
+    , localCacheLoading            :: !Text
+      -- ^ ローカルキャッシュ集計中表示
+    , localCacheSafeNote           :: !Text
+      -- ^ 手動クリア時に未保存ドラフト・未同期キュー・競合退避が保護される注記
+    , localCacheClearAction        :: !Text
+      -- ^ ローカルキャッシュ手動クリアボタンラベル
+    , localCacheClearing           :: !Text
+      -- ^ ローカルキャッシュクリア実行中ラベル
+    , localCacheClearConfirm       :: !Text
+      -- ^ ローカルキャッシュ手動クリア二段階確認ボタンラベル
+    , localCacheOfflineHint        :: !Text
+      -- ^ オフライン時はローカルキャッシュ手動クリアを無効化する案内
+    , noticeLocalCacheCleared      :: !Text
+      -- ^ ローカルキャッシュクリア完了通知
+    , trashRetentionSectionTitle   :: !Text
+      -- ^ ゴミ箱自動期限削除セクション見出し
+    , trashRetentionDesc           :: !Text
+      -- ^ ゴミ箱自動期限削除の説明文言
+    , trashRetentionGroupAria      :: !Text
+      -- ^ ゴミ箱保持期間セグメントグループの @aria-label@
+    , trashRetentionOff            :: !Text
+      -- ^ 保持期間: 無効ラベル
+    , trashRetention7Days          :: !Text
+      -- ^ 保持期間: 7 日ラベル
+    , trashRetention30Days         :: !Text
+      -- ^ 保持期間: 30 日ラベル
+    , trashRetention90Days         :: !Text
+      -- ^ 保持期間: 90 日ラベル
+    , trashRetentionWarning        :: !Text
+      -- ^ 有効化保存時に期限超過済みゴミ箱文書が即時削除される旨の注意文言
+    , trashRetentionSaveAction     :: !Text
+      -- ^ 保持期間設定保存ボタンラベル
+    , trashRetentionSaving         :: !Text
+      -- ^ 保持期間設定保存中ラベル
+    , noticeTrashRetentionSavedOff :: !Text
+      -- ^ ゴミ箱自動期限削除を無効化したときの完了通知
+    , trashExpiryBadgeToday        :: !Text
+      -- ^ 残り日数が 0 日 (本日中に期限切れ) のゴミ箱バッジ文言
+    , valTrashRetentionOutOfRange  :: !Text
+      -- ^ 保持日数範囲外バリデーションエラー文言
+    } deriving (Eq)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show UiMessages
@@ -3195,6 +3270,7 @@ deriving instance Show BackupZipUiMessages
 deriving instance Show DiffUiMessages
 deriving instance Show PrefsSyncUiMessages
 deriving instance Show TemplateUiMessages
+deriving instance Show AccountStorageUiMessages
 #endif
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -4714,6 +4790,37 @@ jaMessages = UiMessages
         , valTemplateBodyTooLarge        = "テンプレート本文がサイズ上限 (64 KiB) を超えています。"
         , valTemplateIdInvalid           = "テンプレート ID の形式が不正です"
         }
+    , accountStorageUi               = AccountStorageUiMessages
+        { storageSectionTitle          = "ストレージ使用量・クォータ"
+        , storageLoading               = "使用量を読み込み中..."
+        , storageRefreshAction         = "再読込"
+        , storageDocsLabel             = "文書数"
+        , storageBytesLabel            = "サーバ保存容量"
+        , storageRevisionsLimitLabel   = "1 文書あたりの履歴上限"
+        , storageQuotaWarning80        = "使用量が上限の 80% を超えています。不要な文書の削除やゴミ箱の整理をおすすめします。"
+        , storageQuotaDanger95         = "使用量が上限の 95% 以上に達しています。新規作成・保存ができなくなる前に容量を空けてください。"
+        , localCacheTitle              = "ブラウザローカルキャッシュ (IndexedDB)"
+        , localCacheLoading            = "ローカルキャッシュを集計中..."
+        , localCacheSafeNote           = "※ 手動クリアで消去されるのはオフライン閲覧用の文書キャッシュのみです。未保存ドラフト・未同期キュー・競合退避は保護されます。"
+        , localCacheClearAction        = "ローカルキャッシュをクリア"
+        , localCacheClearing           = "キャッシュをクリア中..."
+        , localCacheClearConfirm       = "キャッシュ消去を確定"
+        , localCacheOfflineHint        = "※ オフライン中のため、オフライン閲覧用キャッシュの手動クリアはオンライン復帰後に実行してください。"
+        , noticeLocalCacheCleared      = "ブラウザのローカル文書キャッシュをクリアしました（未保存ドラフト・未同期キューは保護されています）。"
+        , trashRetentionSectionTitle   = "ゴミ箱の自動期限削除"
+        , trashRetentionDesc           = "ゴミ箱へ移動してから指定日数が経過した文書を自動的に完全削除します（ゴミ箱閲覧時・新規作成時・定期メンテ時に反映）。"
+        , trashRetentionGroupAria      = "ゴミ箱自動削除の保持期間"
+        , trashRetentionOff            = "無効"
+        , trashRetention7Days          = "7日"
+        , trashRetention30Days         = "30日"
+        , trashRetention90Days         = "90日"
+        , trashRetentionWarning        = "※ 有効化して保存すると、すでに保持期限を過ぎているゴミ箱内の文書は即座に完全削除されます。"
+        , trashRetentionSaveAction     = "保持期間を保存"
+        , trashRetentionSaving         = "保存中..."
+        , noticeTrashRetentionSavedOff = "ゴミ箱の自動期限削除を無効にしました。"
+        , trashExpiryBadgeToday        = "本日中に期限切れ"
+        , valTrashRetentionOutOfRange  = "ゴミ箱の保持日数は 1〜3650 日の範囲で指定してください"
+        }
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
@@ -5095,6 +5202,8 @@ formatValidationError msgs err = case err of
         withDetail msgs.templateUi.valTemplateTitleControlChar
     TemplateBodyTooLarge{} ->
         msgs.templateUi.valTemplateBodyTooLarge
+    TrashRetentionDaysOutOfRange{} ->
+        msgs.accountStorageUi.valTrashRetentionOutOfRange
     EmptyRevisionNote ->
         withDetail msgs.diffUi.valRevisionNoteEmpty
     RevisionNoteTooLong actual limit ->
@@ -5498,3 +5607,139 @@ formatManuscriptPages msgs pagesTxt lineCount
         let sUi :: WritingStatsMessages
             sUi = msgs.writingStatsUi
         in  pagesTxt <> sUi.statsManuscriptPageUnit <> sUi.statsManuscriptLinesPrefix <> Txt.pack (show lineCount) <> sUi.statsManuscriptLinesSuffix
+
+-- | バイト数を人間が読みやすい単位 (B / KiB / MiB / GiB) へ整形する。
+formatStorageBytes :: Int64 -> Text
+formatStorageBytes rawBytes
+    | clamped < 1024 = Txt.pack (show clamped) <> " B"
+    | clamped < 1024 * 1024 = formatScaledTenths clamped 1024 <> " KiB"
+    | clamped < 1024 * 1024 * 1024 = formatScaledTenths clamped (1024 * 1024) <> " MiB"
+    | otherwise = formatScaledHundredths clamped (1024 * 1024 * 1024) <> " GiB"
+  where
+    clamped :: Int64
+    clamped = max 0 rawBytes
+
+    formatScaledTenths :: Int64 -> Int64 -> Text
+    formatScaledTenths n unit =
+        let tenths :: Integer
+            tenths = (toInteger n * 10 + toInteger unit `div` 2) `div` toInteger unit
+            whole :: Integer
+            frac :: Integer
+            (whole, frac) = tenths `divMod` 10
+        in  Txt.pack (show whole) <> "." <> Txt.pack (show frac)
+
+    formatScaledHundredths :: Int64 -> Int64 -> Text
+    formatScaledHundredths n unit =
+        let hundredths :: Integer
+            hundredths = (toInteger n * 100 + toInteger unit `div` 2) `div` toInteger unit
+            whole :: Integer
+            frac :: Integer
+            (whole, frac) = hundredths `divMod` 100
+            fracTxt :: Text
+            fracTxt = if frac < 10 then "0" <> Txt.pack (show frac) else Txt.pack (show frac)
+        in  Txt.pack (show whole) <> "." <> fracTxt
+
+-- | 文書数クォータの使用状況 (稼働中＋ゴミ箱 / 上限) を整形する。
+formatStorageDocsRatio :: UiMessages -> Int -> Int -> Int -> Text
+formatStorageDocsRatio msgs activeDocs trashedDocs maxDocs
+    | isEnglishMessages msgs =
+        Txt.pack (show totalDocs)
+            <> " / "
+            <> Txt.pack (show maxDocs)
+            <> " docs ("
+            <> Txt.pack (show activeDocs)
+            <> " active, "
+            <> Txt.pack (show trashedDocs)
+            <> " in Trash)"
+    | otherwise =
+        Txt.pack (show totalDocs)
+            <> " / "
+            <> Txt.pack (show maxDocs)
+            <> " 件（稼働中 "
+            <> Txt.pack (show activeDocs)
+            <> "・ゴミ箱 "
+            <> Txt.pack (show trashedDocs)
+            <> "）"
+  where
+    totalDocs :: Int
+    totalDocs = activeDocs + trashedDocs
+
+-- | サーバ保存容量の内訳 (稼働中 / ゴミ箱 / 同期設定) を整形する。
+formatStorageBytesBreakdown :: UiMessages -> Int64 -> Int64 -> Int64 -> Text
+formatStorageBytesBreakdown msgs activeB trashedB prefsB
+    | isEnglishMessages msgs =
+        "Breakdown: Active "
+            <> formatStorageBytes activeB
+            <> " / Trash "
+            <> formatStorageBytes trashedB
+            <> " / Preferences "
+            <> formatStorageBytes prefsB
+    | otherwise =
+        "内訳: 稼働中 "
+            <> formatStorageBytes activeB
+            <> " / ゴミ箱 "
+            <> formatStorageBytes trashedB
+            <> " / 設定 "
+            <> formatStorageBytes prefsB
+
+-- | 1 文書あたりの最大リビジョン履歴件数上限を整形する。
+formatStorageRevisionLimit :: UiMessages -> Int -> Text
+formatStorageRevisionLimit msgs maxRevs
+    | isEnglishMessages msgs = "Up to " <> formatCountEn maxRevs "revision" "revisions" <> " / doc"
+    | otherwise              = "最大 " <> Txt.pack (show maxRevs) <> " 件 / 文書"
+
+-- | IndexedDB ローカルキャッシュ件数・容量と保護対象件数の要約を整形する。
+formatLocalCacheSummary :: UiMessages -> Int -> Int64 -> Int -> Int -> Int -> Text
+formatLocalCacheSummary msgs cachedCnt cachedB draftCnt pendingCnt conflictCnt
+    | isEnglishMessages msgs =
+        "Cached: "
+            <> formatCountEn cachedCnt "doc" "docs"
+            <> " ("
+            <> formatStorageBytes cachedB
+            <> ") / Protected: "
+            <> formatCountEn draftCnt "draft" "drafts"
+            <> ", "
+            <> Txt.pack (show pendingCnt)
+            <> " pending, "
+            <> formatCountEn conflictCnt "conflict" "conflicts"
+    | otherwise =
+        "キャッシュ済み: "
+            <> Txt.pack (show cachedCnt)
+            <> " 件（"
+            <> formatStorageBytes cachedB
+            <> "） / 保護中: ドラフト "
+            <> Txt.pack (show draftCnt)
+            <> "・未同期 "
+            <> Txt.pack (show pendingCnt)
+            <> "・競合 "
+            <> Txt.pack (show conflictCnt)
+
+-- | ブラウザ @StorageManager.estimate()@ によるオリジン全体使用量・上限を整形する。
+formatBrowserStorageEstimate :: UiMessages -> Int64 -> Int64 -> Text
+formatBrowserStorageEstimate msgs usageB quotaB
+    | isEnglishMessages msgs =
+        "Browser origin estimate: " <> formatStorageBytes usageB <> " / " <> formatStorageBytes quotaB
+    | otherwise =
+        "ブラウザ全体割当（参考）: " <> formatStorageBytes usageB <> " / " <> formatStorageBytes quotaB
+
+-- | ゴミ箱自動期限削除設定保存時の完了通知を整形する。
+formatTrashRetentionSavedNotice :: UiMessages -> Maybe Int -> Text
+formatTrashRetentionSavedNotice msgs Nothing = msgs.accountStorageUi.noticeTrashRetentionSavedOff
+formatTrashRetentionSavedNotice msgs (Just days)
+    | isEnglishMessages msgs =
+        "Automatic Trash deletion set to " <> formatCountEn days "day" "days" <> "."
+    | otherwise =
+        "ゴミ箱の自動期限削除を " <> Txt.pack (show days) <> " 日後に設定しました。"
+
+-- | プリセット以外のカスタム保持日数が設定されている場合のラベルを整形する。
+formatTrashRetentionCustomLabel :: UiMessages -> Int -> Text
+formatTrashRetentionCustomLabel msgs days
+    | isEnglishMessages msgs = "Custom: " <> formatCountEn days "day" "days"
+    | otherwise              = "カスタム: " <> Txt.pack (show days) <> "日"
+
+-- | ゴミ箱文書一覧行に表示する自動削除までの残り日数バッジ文言を整形する。
+formatTrashRemainingBadge :: UiMessages -> Int -> Text
+formatTrashRemainingBadge msgs daysLeft
+    | daysLeft <= 0          = msgs.accountStorageUi.trashExpiryBadgeToday
+    | isEnglishMessages msgs = formatCountEn daysLeft "day" "days" <> " left"
+    | otherwise              = "あと" <> Txt.pack (show daysLeft) <> "日で削除"

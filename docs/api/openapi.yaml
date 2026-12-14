@@ -318,6 +318,78 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/auth/storage-usage:
+    get:
+      tags:
+        - auth
+      summary: Retrieve authenticated user's storage usage, quotas, and trash auto-delete setting
+      description: |
+        Returns the authenticated user's active/trashed document counts, O(1) storage byte breakdown
+        (active documents, trashed documents, synced preferences, and total), server-configured quota limits
+        (maximum documents, maximum total storage bytes, maximum revisions per document), and the user's
+        trash auto-delete retention setting (`trash_retention_days`, or `null` when disabled).
+        When `trash_retention_days` is enabled and expired trashed documents exist, lazily purges expired
+        trash before computing the summary; acquires no SQLite write lock when no expired trash exists.
+      operationId: getStorageUsage
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Current storage usage, quotas, and trash retention setting
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageUsageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/auth/trash-retention:
+    put:
+      tags:
+        - auth
+      summary: Update per-user trash auto-delete retention period
+      description: |
+        Updates the authenticated user's `trash_retention_days` setting (`null` to disable auto-deletion,
+        or an integer `1..3650` days). When enabled, immediately purges trashed documents belonging to
+        the user whose `deleted_at` is at or before `now - trash_retention_days * 86400s` inside the same
+        transaction, and returns the updated `StorageUsageResponse`.
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: updateTrashRetention
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTrashRetentionRequest'
+      responses:
+        '200':
+          description: Trash retention setting updated and refreshed storage usage returned
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageUsageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/auth/preferences:
     get:
       tags:
@@ -1870,6 +1942,91 @@ components:
           minimum: 0
           description: Number of invalidated session rows
           example: 2
+
+    StorageUsageResponse:
+      type: object
+      required:
+        - active_documents
+        - trashed_documents
+        - max_documents_per_user
+        - active_bytes
+        - trashed_bytes
+        - preferences_bytes
+        - total_bytes
+        - max_total_storage_bytes_per_user
+        - max_revisions_per_document
+        - trash_retention_days
+      properties:
+        active_documents:
+          type: integer
+          minimum: 0
+          description: Number of non-trashed documents owned by the user
+          example: 42
+        trashed_documents:
+          type: integer
+          minimum: 0
+          description: Number of trashed documents owned by the user
+          example: 3
+        max_documents_per_user:
+          type: integer
+          minimum: 1
+          description: Server-configured maximum total documents (active + trashed) per user
+          example: 2000
+        active_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total UTF-8 bytes used by active documents and their revision histories
+          example: 524288
+        trashed_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total UTF-8 bytes used by trashed documents and their revision histories
+          example: 65536
+        preferences_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: UTF-8 bytes used by the user's synced preferences JSON
+          example: 2048
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total storage bytes counted against the per-user quota (active + trashed + preferences)
+          example: 591872
+        max_total_storage_bytes_per_user:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Server-configured maximum total storage bytes per user
+          example: 104857600
+        max_revisions_per_document:
+          type: integer
+          minimum: 1
+          description: Server-configured maximum revision history entries per document
+          example: 1000
+        trash_retention_days:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 3650
+          description: Per-user automatic trash expiration period in days, or `null` when disabled
+          example: 30
+
+    UpdateTrashRetentionRequest:
+      type: object
+      required:
+        - trash_retention_days
+      properties:
+        trash_retention_days:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 3650
+          description: Trash auto-delete retention period in days (`1..3650`), or `null` to disable auto-deletion
+          example: 30
 
     AuthSessionResponse:
       type: object

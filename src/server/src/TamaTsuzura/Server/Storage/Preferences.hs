@@ -51,6 +51,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , formatSqliteUtcTime
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , purgeExpiredTrashIfConfiguredInTx
     , setUserPreferencesBytesInTx
     , truncateToMicros
     , userStorageBytesInTx
@@ -154,7 +155,14 @@ upsertUserPreferencesAt handle uid now req =
                                 _ -> do
                                     let deltaBytes :: Int64
                                         deltaBytes = fromIntegral newBytes - oldBytes
-                                    eQuota <- checkPreferencesQuotaInTx handle.connection handle.quotas uid deltaBytes
+                                    eQuotaInitial <- checkPreferencesQuotaInTx handle.connection handle.quotas uid deltaBytes
+                                    eQuota <- case eQuotaInitial of
+                                        Left UserQuotaExceeded{} | deltaBytes > 0 -> do
+                                            purgedCnt <- purgeExpiredTrashIfConfiguredInTx handle.connection uid now
+                                            if purgedCnt > 0
+                                                then checkPreferencesQuotaInTx handle.connection handle.quotas uid deltaBytes
+                                                else pure eQuotaInitial
+                                        other -> pure other
                                     case eQuota of
                                         Left quotaErr -> pure (Left quotaErr)
                                         Right () -> do

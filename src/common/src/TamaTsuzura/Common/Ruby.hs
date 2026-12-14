@@ -81,6 +81,8 @@ isRubyEscapeChar :: Char -> Bool
 isRubyEscapeChar ch = ch == '｜' || ch == '《' || ch == '》'
 
 -- | 明示開始青空ルビ (@｜親《ルビ》@ / @|親《ルビ》@) の親文字として有効か検証する。
+-- 末尾が奇数個のバックスラッシュ (@\\@) で終わる親文字は直後の @《@ がエスケープ列 (@\\《@) となるため
+-- 親文字として拒否し、行内スキャナの @\\《@ エスケープ処理との対称性およびべき等性を保証する。
 isValidAozoraBase :: Text -> Bool
 isValidAozoraBase base =
     let len :: Int
@@ -89,6 +91,10 @@ isValidAozoraBase base =
             && len <= maxRubyBaseLength
             && not (Txt.all Char.isSpace base)
             && not (Txt.any isForbiddenAozoraBaseChar base)
+            && not (endsWithOddBackslashes base)
+
+endsWithOddBackslashes :: Text -> Bool
+endsWithOddBackslashes = odd . Txt.length . Txt.takeWhileEnd (== '\\')
 
 -- | 青空ルビの読み部分 (@《ルビ》@ の内側) として有効か検証する。
 isValidAozoraReading :: Text -> Bool

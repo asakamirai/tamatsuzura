@@ -34,6 +34,8 @@ module TamaTsuzura.Common.Validation
     , contentHashHexLength
     , minDiffContextLines
     , maxDiffContextLines
+    , minTrashRetentionDays
+    , maxTrashRetentionDays
       -- * バリデーションエラー型
     , ValidationError(..)
     , validationErrorField
@@ -175,6 +177,14 @@ maxDiffContextLines = 50
 contentHashHexLength :: Int
 contentHashHexLength = 64
 
+-- | ゴミ箱自動期限削除の保持日数の最小値 (1 日)。
+minTrashRetentionDays :: Int
+minTrashRetentionDays = 1
+
+-- | ゴミ箱自動期限削除の保持日数の最大値 (3650 日 = 約 10 年)。
+maxTrashRetentionDays :: Int
+maxTrashRetentionDays = 3650
+
 -- | 共通ドメイン型および API 入力パラメータの検証失敗理由。
 -- 例外ではなく戻り値 ('Either') として扱うため、呼び出し側が機械的にエラー分類できる ADT として定義する。
 data ValidationError
@@ -302,6 +312,8 @@ data ValidationError
       -- ^ テンプレートのタイトル雛形に制御文字が含まれている
     | TemplateBodyTooLarge !Int !Int
       -- ^ テンプレートの本文雛形が上限バイト数を超えている (実際値, 上限)
+    | TrashRetentionDaysOutOfRange !Int !Int !Int
+      -- ^ ゴミ箱の自動期限削除保持日数が許容範囲外である (実際値, 下限, 上限)
     deriving (Eq)
 
 instance ToText ValidationError where
@@ -429,6 +441,8 @@ instance ToText ValidationError where
         "Template title pattern must not contain control characters"
     toText (TemplateBodyTooLarge actual limit) =
         "Template body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
+    toText (TrashRetentionDaysOutOfRange actual low high) =
+        "Trash retention days " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
 
 instance Show ValidationError where
     show = Txt.unpack . toText
@@ -500,6 +514,7 @@ validationErrorField TemplateNameContainsControlChar  = "name"
 validationErrorField TemplateTitleTooLong{}           = "title_template"
 validationErrorField TemplateTitleContainsControlChar = "title_template"
 validationErrorField TemplateBodyTooLarge{}           = "body_template"
+validationErrorField TrashRetentionDaysOutOfRange{}   = "trash_retention_days"
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

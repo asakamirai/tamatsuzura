@@ -25,6 +25,8 @@ module TamaTsuzura.Client.State
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , computeQuotaPercent
+    , computeTrashRemainingDays
     , ServerVersionLoadState(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
@@ -120,7 +122,7 @@ import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
-import           Data.Time.Clock                 (UTCTime, getCurrentTime)
+import           Data.Time.Clock                 (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
@@ -185,6 +187,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
     , EditorViewMode(..)
+    , LocalCacheUsage(..)
     , NetworkStatus(..)
     , OfflineDocumentFilter(..)
     , OfflineStore(..)
@@ -226,6 +229,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , StorageUsageResponse(..)
     , UserId
     , UserProfile(..)
     )
@@ -538,6 +542,26 @@ data AccountSettingsState = AccountSettingsState
       -- ^ @POST /api/auth/sessions/revoke-all@ 送信中か
     , confirmRevokeAll        :: !Bool
       -- ^ 全端末ログアウトの二段階確認表示中か
+    , isLoadingStorageUsage   :: !Bool
+      -- ^ @GET /api/auth/storage-usage@ 取得中か (M71 Phase 1)
+    , storageUsage            :: !(Maybe StorageUsageResponse)
+      -- ^ 最後に取得したストレージ使用量・クォータ・ゴミ箱保持期間サマリ
+    , storageUsageError       :: !(Maybe Text)
+      -- ^ ストレージ使用量取得時のエラーメッセージ
+    , isLoadingLocalCache     :: !Bool
+      -- ^ IndexedDB ローカルキャッシュ使用量集計中か
+    , localCacheUsage         :: !(Maybe LocalCacheUsage)
+      -- ^ 最後に集計したブラウザローカルキャッシュ使用量サマリ
+    , localCacheError         :: !(Maybe Text)
+      -- ^ ローカルキャッシュ集計・クリア時のエラーメッセージ
+    , confirmClearLocalCache  :: !Bool
+      -- ^ ローカルキャッシュ手動クリアの二段階確認表示中か
+    , isClearingLocalCache    :: !Bool
+      -- ^ IndexedDB ローカルキャッシュクリア実行中か
+    , trashRetentionDraft     :: !(Maybe Int)
+      -- ^ ゴミ箱自動期限削除設定フォームで選択中の保持日数 ('Nothing' は無効)
+    , isSavingTrashRetention  :: !Bool
+      -- ^ @PUT /api/auth/trash-retention@ 送信中か
     , panelError              :: !(Maybe Text)
       -- ^ アカウント設定モーダル内のエラーメッセージ
     } deriving (Eq)
@@ -565,6 +589,26 @@ instance Show AccountSettingsState where
             <> show acc.isRevokingSessions
             <> ", confirmRevokeAll = "
             <> show acc.confirmRevokeAll
+            <> ", isLoadingStorageUsage = "
+            <> show acc.isLoadingStorageUsage
+            <> ", storageUsage = "
+            <> show acc.storageUsage
+            <> ", storageUsageError = "
+            <> show acc.storageUsageError
+            <> ", isLoadingLocalCache = "
+            <> show acc.isLoadingLocalCache
+            <> ", localCacheUsage = "
+            <> show acc.localCacheUsage
+            <> ", localCacheError = "
+            <> show acc.localCacheError
+            <> ", confirmClearLocalCache = "
+            <> show acc.confirmClearLocalCache
+            <> ", isClearingLocalCache = "
+            <> show acc.isClearingLocalCache
+            <> ", trashRetentionDraft = "
+            <> show acc.trashRetentionDraft
+            <> ", isSavingTrashRetention = "
+            <> show acc.isSavingTrashRetention
             <> ", panelError = "
             <> show acc.panelError
             <> "}"
@@ -585,6 +629,16 @@ emptyAccountSettingsState = AccountSettingsState
     , isChangingPassword      = False
     , isRevokingSessions      = False
     , confirmRevokeAll        = False
+    , isLoadingStorageUsage   = False
+    , storageUsage            = Nothing
+    , storageUsageError       = Nothing
+    , isLoadingLocalCache     = False
+    , localCacheUsage         = Nothing
+    , localCacheError         = Nothing
+    , confirmClearLocalCache  = False
+    , isClearingLocalCache    = False
+    , trashRetentionDraft     = Nothing
+    , isSavingTrashRetention  = False
     , panelError              = Nothing
     }
 
@@ -685,10 +739,37 @@ emptyVersionInfoModalState = VersionInfoModalState
     , fetchSeq               = 0
     }
 
--- | アカウント設定モーダル内でいずれかの変更 API リクエストが進行中かを返す。
+-- | アカウント設定モーダル内でいずれかの変更 API・ローカルキャッシュ消去が進行中かを返す。
 isAccountSettingsBusy :: AccountSettingsState -> Bool
 isAccountSettingsBusy acc =
-    acc.isSavingProfile || acc.isChangingPassword || acc.isRevokingSessions
+    acc.isSavingProfile
+        || acc.isChangingPassword
+        || acc.isRevokingSessions
+        || acc.isClearingLocalCache
+        || acc.isSavingTrashRetention
+
+-- | 使用量と上限から 0〜100 の使用率 (%) を整数精度で算出する (80% 警告判定と完全一致)。
+computeQuotaPercent :: Integer -> Integer -> Int
+computeQuotaPercent used limit
+    | limit <= 0 || used <= 0 = 0
+    | used >= limit           = 100
+    | otherwise               = fromInteger ((used * 100) `div` limit)
+
+-- | ゴミ箱移動日時・保持日数・現在時刻から自動完全削除までの残り日数 (@0..max 1 retentionDays@、切り上げ) を純粋に算出する。
+-- クライアント・サーバ間の軽微な時刻ずれや @StatusAll@ での論理削除直後でも保持日数を上回る値にならないよう上限をクランプする。
+computeTrashRemainingDays :: UTCTime -> Int -> UTCTime -> Int
+computeTrashRemainingDays deletedAt retentionDays nowUtc =
+    let safeDays :: Int
+        safeDays = max 1 retentionDays
+
+        expiresAt :: UTCTime
+        expiresAt = addUTCTime (fromIntegral safeDays * 86400) deletedAt
+
+        remainingSec :: NominalDiffTime
+        remainingSec = diffUTCTime expiresAt nowUtc
+    in  if remainingSec <= 0
+            then 0
+            else min safeDays (ceiling (remainingSec / 86400))
 
 -- | 既定の空ログインフォーム状態。
 emptyAuthFormState :: AuthFormState
@@ -2139,7 +2220,11 @@ data ClientState = ClientState
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
-      -- ^ アカウント設定モーダル (表示名・パスワード・全端末セッション管理) の状態
+      -- ^ アカウント設定モーダル (表示名・パスワード・ストレージ使用量・ゴミ箱保持期間・全端末セッション管理) の状態
+    , trashRetentionDays           :: !(Maybe Int)
+      -- ^ 認証済みユーザーのゴミ箱自動期限削除保持日数 (サイドバーの残り日数バッジ表示用、M71 Phase 1)
+    , trashNowUtc                  :: !(Maybe UTCTime)
+      -- ^ ゴミ箱残り日数表示の基準 UTC 時刻 (ストレージ使用量取得またはゴミ箱タブ遷移時に更新)
     , exportModalOpen              :: !Bool
       -- ^ 形式変換エクスポートモーダルを開いているか
     , shortcutsModalOpen           :: !Bool
@@ -2394,6 +2479,8 @@ initialClientStateWithBase initBasePath exts =
             , prefsSyncStatus              = PrefsSyncIdle
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
+            , trashRetentionDays           = Nothing
+            , trashNowUtc                  = Nothing
             , exportModalOpen              = False
             , shortcutsModalOpen           = False
             , shortcutEditor               = emptyShortcutEditorState

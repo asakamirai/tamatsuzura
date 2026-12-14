@@ -45,6 +45,7 @@ import           TamaTsuzura.Client.Api
     , buildGetDocumentBacklinksRequest
     , buildGetDocumentRequest
     , buildGetRevisionRequest
+    , buildGetStorageUsageRequest
     , buildGetSystemVersionRequest
     , buildGetUserPreferencesRequest
     , buildHealthRequest
@@ -77,6 +78,7 @@ import           TamaTsuzura.Client.Api
     , buildSetDocumentPinnedRequest
     , buildSoftDeleteDocumentRequest
     , buildUpdateDocumentRequest
+    , buildUpdateTrashRetentionRequest
     , buildUpdateUserPreferencesRequest
     , buildUpsertUserCursorPositionsRequest
     , compareDocumentRevisions
@@ -216,6 +218,8 @@ import           TamaTsuzura.Client.App
     , validateRevisionMetaInputs
     , canUseSideBySideDiff
     , computeBrowserTitle
+    , computeQuotaPercent
+    , computeTrashRemainingDays
     , currentAuthSession
     , currentUserProfile
     , currentUserId
@@ -498,6 +502,9 @@ import           TamaTsuzura.Client.I18n
     , formatRegisterApiError
     , formatRestoreIssuesMore
     , formatSearchHitCount
+    , formatStorageBytes
+    , formatStorageDocsRatio
+    , formatTrashRemainingBadge
     , formatValidationError
     , isEnglishMessages
     , jaMessages
@@ -528,6 +535,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ExtQuickBarMode(..)
     , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
+    , LocalCacheUsage(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , OfflineBodySearchResult(..)
@@ -562,6 +570,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeDisplaySettingsJson
     , decodeDocumentCursorPositionListJson
     , decodeDocumentViewModeListJson
+    , decodeLocalCacheUsageJson
     , decodeOfflineBodySearchJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
@@ -858,6 +867,8 @@ import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , CsrfToken
     , LoginRequest(..)
+    , StorageUsageResponse(..)
+    , UpdateTrashRetentionRequest(..)
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
     , UserId
@@ -6935,7 +6946,23 @@ spec = do
 
         it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
             authBase <- mkAuthenticatedState
-            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing)))))
+            let mockStorage200 :: StorageUsageResponse
+                mockStorage200 = StorageUsageResponse
+                    { activeDocuments             = 0
+                    , trashedDocuments            = 0
+                    , maxDocumentsPerUser         = 2000
+                    , activeBytes                 = 0
+                    , trashedBytes                = 0
+                    , preferencesBytes            = 0
+                    , totalBytes                  = 0
+                    , maxTotalStorageBytesPerUser = 104857600
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+            (env, _, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodGet && req.url == "/api/auth/storage-usage"
+                    then pure (Right (mkHttpResponse 200 (encodeStrict mockStorage200)))
+                    else pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing))))
 
             -- Show redacts password inputs
             (sTyped, _) <- runActionQueue env
@@ -28610,6 +28637,218 @@ spec = do
             enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"目次\""
             enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"脚注\""
             enHtml `shouldNotSatisfy` Txt.isInfixOf "未作成リンク:"
+
+    describe "M71 Phase 1 (Storage Usage, Local Cache Clear, Trash Auto-Expiration)" $ do
+        it "builds storage-usage and trash-retention requests, decodes LocalCacheUsage, and formats JA/EN helpers" $ do
+            csrf <- mkSampleCsrfToken
+            let reqUsage :: HttpRequest
+                reqUsage = buildGetStorageUsageRequest defaultApiBaseUrl
+            reqUsage.method `shouldBe` MethodGet
+            reqUsage.url `shouldBe` "/api/auth/storage-usage"
+
+            reqRet <- expectRight (buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 30)))
+            reqRet.method `shouldBe` MethodPut
+            reqRet.url `shouldBe` "/api/auth/trash-retention"
+            lookup csrfHeaderName reqRet.headers `shouldBe` Just (toText csrf)
+            buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 0)) `shouldSatisfy` isLeftEither
+            buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 3651)) `shouldSatisfy` isLeftEither
+
+            let rawLocalJson :: Text
+                rawLocalJson = "{\"ok\":true,\"cachedDocCount\":4,\"cachedBytes\":4096,\"draftCount\":2,\"pendingSaveCount\":1,\"conflictCount\":0,\"browserUsageBytes\":20480,\"browserQuotaBytes\":10485760}"
+            decodedLocal <- expectRight (decodeLocalCacheUsageJson rawLocalJson)
+            decodedLocal.cachedDocCount `shouldBe` 4
+            decodedLocal.cachedBytes `shouldBe` 4096
+            decodedLocal.draftCount `shouldBe` 2
+            decodedLocal.pendingSaveCount `shouldBe` 1
+            decodedLocal.browserUsageBytes `shouldBe` Just 20480
+            decodedLocal.browserQuotaBytes `shouldBe` Just 10485760
+            decodeLocalCacheUsageJson "{\"ok\":false,\"error\":\"idb failed\"}" `shouldSatisfy` isLeftEither
+
+            computeQuotaPercent 0 100 `shouldBe` 0
+            computeQuotaPercent 79 100 `shouldBe` 79
+            computeQuotaPercent 80 100 `shouldBe` 80
+            computeQuotaPercent 95 100 `shouldBe` 95
+            computeQuotaPercent 150 100 `shouldBe` 100
+
+            let tDel :: UTCTime
+                tDel = sampleUtcTime
+                tDay3 :: UTCTime
+                tDay3 = addUTCTime (3 * 86400) tDel
+                tDay6Half :: UTCTime
+                tDay6Half = addUTCTime (6 * 86400 + 43200) tDel
+                tExpired :: UTCTime
+                tExpired = addUTCTime (7 * 86400) tDel
+            computeTrashRemainingDays tDel 7 tDel `shouldBe` 7
+            -- Clock skew (nowUtc slightly earlier than deletedAt) is clamped to retentionDays
+            computeTrashRemainingDays tDel 7 (addUTCTime (-3600) tDel) `shouldBe` 7
+            computeTrashRemainingDays tDel 7 tDay3 `shouldBe` 4
+            computeTrashRemainingDays tDel 7 tDay6Half `shouldBe` 1
+            computeTrashRemainingDays tDel 7 tExpired `shouldBe` 0
+
+            formatStorageBytes 512 `shouldBe` "512 B"
+            formatStorageBytes 2048 `shouldBe` "2.0 KiB"
+            formatStorageBytes (3 * 1024 * 1024) `shouldBe` "3.0 MiB"
+            formatStorageDocsRatio jaMessages 12 3 2000 `shouldBe` "15 / 2000 件（稼働中 12・ゴミ箱 3）"
+            formatStorageDocsRatio enMessages 12 3 2000 `shouldBe` "15 / 2000 docs (12 active, 3 in Trash)"
+            formatTrashRemainingBadge jaMessages 5 `shouldBe` "あと5日で削除"
+            formatTrashRemainingBadge enMessages 5 `shouldBe` "5 days left"
+            formatTrashRemainingBadge enMessages 1 `shouldBe` "1 day left"
+            formatTrashRemainingBadge jaMessages 0 `shouldBe` "本日中に期限切れ"
+            formatTrashRemainingBadge enMessages 0 `shouldBe` "Expires today"
+
+        it "fetches storage usage and local cache on Account modal open, warns at >=80%, clears local cache while preserving drafts/pending, and updates trash retention with list badges" $ do
+            authBase <- mkAuthenticatedState
+            docActive <- mkSampleDocument "doc-m71-act" "Active Doc"
+            docTrashed <- withDocDeletedAt (Just sampleUtcTime) <$> mkSampleDocument "doc-m71-trash" "Trashed Doc"
+            let nowTwoDaysLater :: UTCTime
+                nowTwoDaysLater = addUTCTime (5 * 86400) sampleUtcTime
+                usage85 :: StorageUsageResponse
+                usage85 = StorageUsageResponse
+                    { activeDocuments             = 80
+                    , trashedDocuments            = 5
+                    , maxDocumentsPerUser         = 100
+                    , activeBytes                 = 800000
+                    , trashedBytes                = 50000
+                    , preferencesBytes            = 2000
+                    , totalBytes                  = 852000
+                    , maxTotalStorageBytesPerUser = 1000000
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+                usageSaved7 :: StorageUsageResponse
+                usageSaved7 = StorageUsageResponse
+                    { activeDocuments             = usage85.activeDocuments
+                    , trashedDocuments            = usage85.trashedDocuments
+                    , maxDocumentsPerUser         = usage85.maxDocumentsPerUser
+                    , activeBytes                 = usage85.activeBytes
+                    , trashedBytes                = usage85.trashedBytes
+                    , preferencesBytes            = usage85.preferencesBytes
+                    , totalBytes                  = usage85.totalBytes
+                    , maxTotalStorageBytesPerUser = usage85.maxTotalStorageBytesPerUser
+                    , maxRevisionsPerDocument     = usage85.maxRevisionsPerDocument
+                    , trashRetentionDays          = Just 7
+                    }
+                mockLocalUsage :: LocalCacheUsage
+                mockLocalUsage = LocalCacheUsage
+                    { cachedDocCount    = 3
+                    , cachedBytes       = 12288
+                    , draftCount        = 1
+                    , pendingSaveCount  = 1
+                    , conflictCount     = 0
+                    , browserUsageBytes = Just 65536
+                    , browserQuotaBytes = Just 104857600
+                    }
+
+            clearedRef <- newIORef (0 :: Int)
+            let routerHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                routerHandler req
+                    | req.method == MethodGet && req.url == "/api/auth/storage-usage" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict usage85)))
+                    | req.method == MethodPut && req.url == "/api/auth/trash-retention" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict usageSaved7)))
+                    | otherwise =
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docTrashed] 1))))
+
+            (baseEnv, reqRef, _) <- mkMockClientEnv routerHandler
+            let env :: ClientEnv
+                env = baseEnv
+                    { getCurrentUtcTime = pure nowTwoDaysLater
+                    , offlineStore = noopOfflineStore
+                        { readLocalCacheUsage = \ _ -> do
+                            cnt <- readIORef clearedRef
+                            pure $ Right $
+                                if cnt > 0
+                                    then mockLocalUsage { cachedDocCount = 0, cachedBytes = 0 }
+                                    else mockLocalUsage
+                        , clearUserCachedDocsChecked = \ _ -> do
+                            modifyIORef' clearedRef (+ 1)
+                            pure (Right ())
+                        }
+                    }
+
+            aliceUid <- mkSampleUserId "user-alice"
+            let sampleDraft :: StoredDraft
+                sampleDraft = StoredDraft
+                    { docId         = docActive.id
+                    , ownerId       = Just aliceUid
+                    , titleInput    = "Unsent Draft"
+                    , body          = DocumentBody "Protected unsent draft body"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docActive.updatedAt
+                    , savedAt       = sampleUtcTime
+                    }
+                samplePending :: PendingSyncSave
+                samplePending = PendingSyncSave
+                    { docId         = docActive.id
+                    , ownerId       = aliceUid
+                    , title         = docActive.title
+                    , body          = docActive.body
+                    , format        = docActive.format
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = docActive.revision
+                    , baseUpdatedAt = Just docActive.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                seededState :: ClientState
+                seededState = authBase
+                    { selectedDocument   = Just docActive
+                    , cachedDocuments    = Map.singleton docActive.id (CachedDocument aliceUid docActive sampleUtcTime)
+                    , cachedDocSummaries = Map.singleton docActive.id (toCachedDocumentSummary (CachedDocument aliceUid docActive sampleUtcTime))
+                    , storedDrafts       = Map.singleton docActive.id sampleDraft
+                    , pendingSaves       = Map.singleton docActive.id samplePending
+                    , documentSummaries  = [toDocumentSummary docTrashed]
+                    , filterState        = withFilterStatus StatusTrashed defaultFilterState
+                    }
+
+            -- 1. Opening Account Settings fetches storage usage + local cache usage and renders 80% warning + revision limit
+            (stOpened, _) <- runActionQueue env [ToggleAccountSettings] seededState
+            stOpened.accountSettings.accountModalOpen `shouldBe` True
+            stOpened.accountSettings.storageUsage `shouldBe` Just usage85
+            stOpened.accountSettings.localCacheUsage `shouldBe` Just mockLocalUsage
+            let modalHtmlJa :: Text
+                modalHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpened (viewClient jaMessages stOpened)))
+                modalHtmlEn :: Text
+                modalHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpened (viewClient enMessages stOpened)))
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "tt-storage-quota-warning"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "85 / 100 件（稼働中 80・ゴミ箱 5）"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "最大 1000 件 / 文書"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "キャッシュ済み: 3 件"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "Storage Usage & Quotas"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "85 / 100 docs (80 active, 5 in Trash)"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "Up to 1000 revisions / doc"
+
+            -- 2. Confirming local cache clear wipes cachedDocuments/cachedDocSummaries while preserving storedDrafts, pendingSaves & selectedDocument
+            (stCleared, _) <- runActionQueue env [RequestClearLocalCache, ConfirmClearLocalCache] stOpened
+            clearedCount <- readIORef clearedRef
+            clearedCount `shouldBe` 1
+            Map.null stCleared.cachedDocuments `shouldBe` True
+            Map.null stCleared.cachedDocSummaries `shouldBe` True
+            Map.member docActive.id stCleared.storedDrafts `shouldBe` True
+            Map.member docActive.id stCleared.pendingSaves `shouldBe` True
+            stCleared.selectedDocument `shouldBe` Just docActive
+            fmap (.cachedDocCount) stCleared.accountSettings.localCacheUsage `shouldBe` Just 0
+
+            -- 3. Selecting 7-day trash retention and saving updates state and renders remaining-days badge (2 days left -> soon warning!)
+            (stSavedRet, _) <- runActionQueue env [SelectTrashRetentionDays (Just 7), SubmitTrashRetention] stCleared
+            stSavedRet.trashRetentionDays `shouldBe` Just 7
+            stSavedRet.accountSettings.trashRetentionDraft `shouldBe` Just 7
+            reqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/trash-retention") reqs `shouldBe` True
+            let listHtmlJa :: Text
+                listHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSavedRet (viewClient jaMessages stSavedRet)))
+                listHtmlEn :: Text
+                listHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSavedRet (viewClient enMessages stSavedRet)))
+            listHtmlJa `shouldSatisfy` Txt.isInfixOf "tt-doc-trash-expiry-soon"
+            listHtmlJa `shouldSatisfy` Txt.isInfixOf "あと2日で削除"
+            listHtmlEn `shouldSatisfy` Txt.isInfixOf "2 days left"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

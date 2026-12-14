@@ -72,6 +72,7 @@ import           TamaTsuzura.Server.Storage
     , purgeTrashedDocumentsAt
     , runStorageWith
     , softDeleteDocumentAt
+    , updateUserTrashRetentionAt
     , withRequestStorage
     , withStorage
     )
@@ -633,6 +634,11 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             parseAdminArgs ["purge-trash", "--older-than-days", "7"]
                 `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeTrash 7 }
             parseAdminArgs ["purge-trash", "--older-than-days", "9999"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-trash", "--user-retention"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeTrashByUserRetention }
+            parseAdminArgs ["purge-trash", "--user-retention", "--user-retention"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-trash", "--user-retention", "--older-than-days", "7"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-trash", "--older-than-days", "7", "--user-retention"] `shouldSatisfy` isLeft
 
             _ <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "m17-secret-pass-1\n")
                 (AdminCreateUser "m17_admin_u" (Just "M17 Admin") PasswordFromStdin)
@@ -772,6 +778,12 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             purgedAllMsg `shouldBe` "Purged 1 trashed document(s) (older-than-days=0)"
             -- Active document must NOT be touched by purge-trash
             _ <- mustRight =<< withStorage cfg (\ h -> getDocument h u17.profile.id activeDoc.id)
+            -- M71 Phase 1: purge-trash --user-retention respects per-user trash_retention_days
+            oldForRetDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h u17.profile.id defaultCreateDocumentRequest)
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h u17.profile.id oldForRetDoc.id tOld)
+            _ <- mustRight =<< withStorage cfg (\ h -> updateUserTrashRetentionAt h u17.profile.id (Just 7) tOld)
+            purgedUserRetMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminPurgeTrashByUserRetention
+            purgedUserRetMsg `shouldBe` "Purged 1 trashed document(s) (mode=user-retention)"
 
             -- delete-user cleans remaining rate-limit records
             mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])

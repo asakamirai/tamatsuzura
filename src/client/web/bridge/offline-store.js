@@ -1480,6 +1480,113 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
+  async readLocalCacheUsage(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return JSON.stringify({
+        ok: true,
+        cachedDocCount: 0,
+        cachedBytes: 0,
+        draftCount: 0,
+        pendingSaveCount: 0,
+        conflictCount: 0,
+        browserUsageBytes: null,
+        browserQuotaBytes: null,
+      });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
+      const counts = await new Promise((resolve, reject) => {
+        let cachedDocCount = 0;
+        let cachedBytes = 0;
+        let draftCount = 0;
+        let pendingSaveCount = 0;
+        let conflictCount = 0;
+        const stores = [CACHED_DOCS_STORE, DRAFTS_STORE, PENDING_SAVES_STORE, SYNC_CONFLICTS_STORE];
+        const tx = db.transaction(stores, "readonly");
+
+        const scanStore = (storeName, onRecord) => {
+          const store = tx.objectStore(storeName);
+          const req = range !== undefined ? store.openCursor(range) : store.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              return;
+            }
+            const val = cursor.value;
+            const matchesOwner =
+              (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
+              (val && val.ownerId === ownerId);
+            if (matchesOwner) {
+              onRecord(val);
+            }
+            cursor.continue();
+          };
+          req.onerror = () =>
+            reject(req.error || new Error(`IndexedDB cursor read failed (${storeName})`));
+        };
+
+        scanStore(CACHED_DOCS_STORE, (val) => {
+          cachedDocCount += 1;
+          if (val && typeof val.bodyBytes === "number" && Number.isFinite(val.bodyBytes) && val.bodyBytes >= 0) {
+            cachedBytes += Math.floor(val.bodyBytes);
+          } else {
+            cachedBytes += estimateCachedDocBytes(val);
+          }
+        });
+        scanStore(DRAFTS_STORE, () => {
+          draftCount += 1;
+        });
+        scanStore(PENDING_SAVES_STORE, () => {
+          pendingSaveCount += 1;
+        });
+        scanStore(SYNC_CONFLICTS_STORE, () => {
+          conflictCount += 1;
+        });
+
+        tx.oncomplete = () =>
+          resolve({ cachedDocCount, cachedBytes, draftCount, pendingSaveCount, conflictCount });
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (local cache usage)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (local cache usage)"));
+      });
+
+      let browserUsageBytes = null;
+      let browserQuotaBytes = null;
+      try {
+        if (
+          typeof navigator !== "undefined" &&
+          navigator.storage &&
+          typeof navigator.storage.estimate === "function"
+        ) {
+          const est = await navigator.storage.estimate();
+          if (est && typeof est.usage === "number" && Number.isFinite(est.usage) && est.usage >= 0) {
+            browserUsageBytes = Math.floor(est.usage);
+          }
+          if (est && typeof est.quota === "number" && Number.isFinite(est.quota) && est.quota >= 0) {
+            browserQuotaBytes = Math.floor(est.quota);
+          }
+        }
+      } catch (_estErr) {
+        // StorageManager.estimate() may be unavailable or restricted in private/Safari modes.
+      }
+
+      return JSON.stringify({
+        ok: true,
+        cachedDocCount: counts.cachedDocCount,
+        cachedBytes: counts.cachedBytes,
+        draftCount: counts.draftCount,
+        pendingSaveCount: counts.pendingSaveCount,
+        conflictCount: counts.conflictCount,
+        browserUsageBytes,
+        browserQuotaBytes,
+      });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to read local cache usage:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
   async clearUserOfflineData(ownerId) {
     if (!isNonEmptyString(ownerId)) {
       return JSON.stringify({ ok: true });

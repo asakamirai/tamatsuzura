@@ -131,7 +131,9 @@ import           TamaTsuzura.Common.Auth
     , LoginRequest
     , RegisterRequest
     , RevokeSessionsResponse
+    , StorageUsageResponse
     , UpdateProfileRequest
+    , UpdateTrashRetentionRequest
     , UserProfile
     )
 import           TamaTsuzura.Common.Diff          (defaultContextLines)
@@ -288,6 +290,13 @@ type AuthApi
         :> SessionCsrfAuth
         :> IsSecure
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
+      :<|> "storage-usage"
+        :> SessionAuth
+        :> Get '[JSON] StorageUsageResponse
+      :<|> "trash-retention"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateTrashRetentionRequest
+        :> Put '[JSON] StorageUsageResponse
       :<|> "preferences"
         :> AuthPreferencesApi
 

@@ -29,6 +29,8 @@ module TamaTsuzura.Client.App
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , computeQuotaPercent
+    , computeTrashRemainingDays
     , AuthState(..)
     , currentAuthSession
     , currentUserProfile
@@ -345,6 +347,8 @@ import           TamaTsuzura.Client.State
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , computeQuotaPercent
+    , computeTrashRemainingDays
     , ServerVersionLoadState(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
@@ -1529,7 +1533,7 @@ updateClientCore env action = case action of
     CloseConflictMerge ->
         UpdateOffline.handleCloseConflictMerge
     ToggleAccountSettings ->
-        UpdateAuth.handleToggleAccountSettings
+        UpdateAuth.handleToggleAccountSettings env
     InputAccountDisplayName a1 ->
         UpdateAuth.handleInputAccountDisplayName a1
     SubmitAccountProfile ->
@@ -1560,6 +1564,26 @@ updateClientCore env action = case action of
         UpdateAuth.handleConfirmRevokeAllSessions env
     AllSessionsRevoked a1 a2 ->
         UpdateAuth.handleAllSessionsRevoked env a1 a2
+    RefreshStorageUsage ->
+        UpdateAuth.handleRefreshStorageUsage env
+    StorageUsageLoaded a1 a2 a3 ->
+        UpdateAuth.handleStorageUsageLoaded env a1 a2 a3
+    LocalCacheUsageLoaded a1 a2 ->
+        UpdateAuth.handleLocalCacheUsageLoaded a1 a2
+    RequestClearLocalCache ->
+        UpdateAuth.handleRequestClearLocalCache
+    CancelClearLocalCache ->
+        UpdateAuth.handleCancelClearLocalCache
+    ConfirmClearLocalCache ->
+        UpdateAuth.handleConfirmClearLocalCache env
+    LocalCacheCleared a1 a2 ->
+        UpdateAuth.handleLocalCacheCleared env a1 a2
+    SelectTrashRetentionDays a1 ->
+        UpdateAuth.handleSelectTrashRetentionDays a1
+    SubmitTrashRetention ->
+        UpdateAuth.handleSubmitTrashRetention env
+    TrashRetentionSaved a1 a2 a3 ->
+        UpdateAuth.handleTrashRetentionSaved env a1 a2 a3
     TabBecameVisible ->
         UpdateAuth.handleTabBecameVisible env
     TabBecameHidden ->

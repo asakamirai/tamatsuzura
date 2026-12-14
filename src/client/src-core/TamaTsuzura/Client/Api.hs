@@ -46,6 +46,8 @@ module TamaTsuzura.Client.Api
     , buildUpdateProfileRequest
     , buildChangePasswordRequest
     , buildRevokeAllSessionsRequest
+    , buildGetStorageUsageRequest
+    , buildUpdateTrashRetentionRequest
     , buildGetUserPreferencesRequest
     , buildUpdateUserPreferencesRequest
     , buildListUserCursorPositionsRequest
@@ -93,6 +95,8 @@ module TamaTsuzura.Client.Api
     , updateUserProfile
     , changeUserPassword
     , revokeAllSessions
+    , fetchStorageUsage
+    , updateTrashRetention
     , fetchUserPreferences
     , updateUserPreferences
     , fetchUserCursorPositions
@@ -190,11 +194,14 @@ import           TamaTsuzura.Common.Auth
     , LoginRequest
     , RegisterRequest
     , RevokeSessionsResponse
+    , StorageUsageResponse
     , UpdateProfileRequest
+    , UpdateTrashRetentionRequest
     , UserId
     , UserProfile
     , validateChangePasswordRequest
     , validateRegisterRequest
+    , validateUpdateTrashRetentionRequest
     )
 import           TamaTsuzura.Common.DocLink    (BacklinksResponse)
 import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkDocumentId, tagSetToList)
@@ -655,6 +662,30 @@ buildRevokeAllSessionsRequest base csrf = HttpRequest
     , headers = withCsrfHeader csrf acceptJsonHeaders
     , body    = Nothing
     }
+
+-- | @GET /api/auth/storage-usage@ のリクエストを構築する。
+buildGetStorageUsageRequest :: ApiBaseUrl -> HttpRequest
+buildGetStorageUsageRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/auth/storage-usage"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @PUT /api/auth/trash-retention@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
+buildUpdateTrashRetentionRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> UpdateTrashRetentionRequest
+    -> Either ValidationError HttpRequest
+buildUpdateTrashRetentionRequest base csrf req = do
+    validated <- validateUpdateTrashRetentionRequest req
+    Right HttpRequest
+        { method  = MethodPut
+        , url     = endpointUrl base "/api/auth/trash-retention"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
 
 -- | @GET /api/auth/preferences@ のリクエストを構築する。
 buildGetUserPreferencesRequest :: ApiBaseUrl -> HttpRequest
@@ -1182,6 +1213,22 @@ changeUserPassword client csrf req =
 revokeAllSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeSessionsResponse)
 revokeAllSessions client csrf =
     executeRequest client (buildRevokeAllSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
+
+-- | ストレージ使用量・クォータ・ゴミ箱保持期間設定 (@GET /api/auth/storage-usage@) を取得する。
+fetchStorageUsage :: ApiClient -> IO (Either ApiClientError StorageUsageResponse)
+fetchStorageUsage client =
+    executeRequest client (buildGetStorageUsageRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | ゴミ箱自動期限削除の保持期間 (@PUT /api/auth/trash-retention@) を更新する。
+updateTrashRetention ::
+       ApiClient
+    -> CsrfToken
+    -> UpdateTrashRetentionRequest
+    -> IO (Either ApiClientError StorageUsageResponse)
+updateTrashRetention client csrf req =
+    case buildUpdateTrashRetentionRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
 
 -- | サーバ同期済みユーザー設定 (@GET /api/auth/preferences@) を取得する。
 fetchUserPreferences :: ApiClient -> IO (Either ApiClientError UserPreferencesResponse)

@@ -58,6 +58,7 @@ import {
   isSplitScrollSyncActive,
   isTextEntryElement,
   isVerticalWheelListenerAttached,
+  openTamatsuzuraDb,
   normalizeDisplaySettings,
   ownerDocKeyRange,
   readBrowserLocale,
@@ -4501,5 +4502,123 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
         ':root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom {'
       )
     );
+  });
+
+  it("M71 Phase 1 readLocalCacheUsage aggregates per-owner cache bytes/counts and clearUserCachedDocs preserves drafts/pending/conflicts", async () => {
+    const fakeIdb = createFakeIndexedDb();
+    const prevIndexedDb = globalThis.indexedDB;
+    const prevNavigator = globalThis.navigator;
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = fakeIdb;
+    const bridge = new TamaTsuzuraOfflineStoreBridge();
+    try {
+      // Seed Alice cached doc + draft + pending save + conflict, and Bob cached doc
+      const aliceDoc = {
+        docId: "doc-a1",
+        ownerId: "user-alice",
+        document: {
+          id: "doc-a1",
+          title: "Alice Cached",
+          body: "Hello local cache body",
+          format: "markdown",
+          folder: null,
+          tags: [],
+          is_pinned: false,
+          revision: 1,
+          created_at: "2026-12-14T00:00:00Z",
+          updated_at: "2026-12-14T00:00:00Z",
+          deleted_at: null,
+        },
+        cachedAt: "2026-12-14T00:00:00Z",
+      };
+      const bobDoc = {
+        docId: "doc-b1",
+        ownerId: "user-bob",
+        document: {
+          ...aliceDoc.document,
+          id: "doc-b1",
+          title: "Bob Cached",
+          body: "Bob secret body text",
+        },
+        cachedAt: "2026-12-14T00:00:00Z",
+      };
+      assert.equal(JSON.parse(await bridge.putCachedDocument(JSON.stringify(aliceDoc))).ok, true);
+      assert.equal(JSON.parse(await bridge.putCachedDocument(JSON.stringify(bobDoc))).ok, true);
+      assert.equal(
+        JSON.parse(
+          await bridge.putPendingSave(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-a1",
+              queuedAt: "2026-12-14T00:01:00Z",
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putSyncConflict(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-a2",
+              detectedAt: "2026-12-14T00:02:00Z",
+            })
+          )
+        ).ok,
+        true
+      );
+      // Seed a draft directly into DRAFTS_STORE for Alice
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([DRAFTS_STORE], "readwrite");
+        tx.objectStore(DRAFTS_STORE).put({
+          ownerId: "user-alice",
+          docId: "doc-a1",
+          title: "Unsent draft",
+          body: "Unsent text",
+          updatedAt: "2026-12-14T00:03:00Z",
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      const usageBefore = JSON.parse(await bridge.readLocalCacheUsage("user-alice"));
+      assert.equal(usageBefore.ok, true);
+      assert.equal(usageBefore.cachedDocCount, 1);
+      assert.ok(usageBefore.cachedBytes > 0);
+      assert.equal(usageBefore.draftCount, 1);
+      assert.equal(usageBefore.pendingSaveCount, 1);
+      assert.equal(usageBefore.conflictCount, 1);
+
+      // Clearing Alice's cached docs wipes only cached_docs / cached_doc_bodies for Alice
+      // while preserving drafts, pending_saves, sync_conflicts, and Bob's cached docs.
+      assert.equal(JSON.parse(await bridge.clearUserCachedDocs("user-alice")).ok, true);
+      const usageAfter = JSON.parse(await bridge.readLocalCacheUsage("user-alice"));
+      assert.equal(usageAfter.ok, true);
+      assert.equal(usageAfter.cachedDocCount, 0);
+      assert.equal(usageAfter.cachedBytes, 0);
+      assert.equal(usageAfter.draftCount, 1);
+      assert.equal(usageAfter.pendingSaveCount, 1);
+      assert.equal(usageAfter.conflictCount, 1);
+
+      const bobUsage = JSON.parse(await bridge.readLocalCacheUsage("user-bob"));
+      assert.equal(bobUsage.ok, true);
+      assert.equal(bobUsage.cachedDocCount, 1);
+      assert.ok(bobUsage.cachedBytes > 0);
+    } finally {
+      bridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+      if (prevNavigator === undefined) {
+        delete globalThis.navigator;
+      } else {
+        Object.defineProperty(globalThis, "navigator", {
+          value: prevNavigator,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 });

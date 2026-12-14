@@ -96,11 +96,14 @@ import           TamaTsuzura.Common.Auth
     , LoginRequest(..)
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
+    , StorageUsageResponse
     , UpdateProfileRequest(..)
+    , UpdateTrashRetentionRequest(..)
     , UserId
     , UserProfile(..)
     , validateChangePasswordRequest
     , validateRegisterRequest
+    , validateUpdateTrashRetentionRequest
     )
 import           TamaTsuzura.Common.DocLink       (BacklinksResponse)
 import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkTag)
@@ -726,6 +729,8 @@ authHandlers authCfg storageRunner authUserIdRef =
         :<|> handleUpdateProfile storageRunner
         :<|> handleChangePassword authCfg storageRunner
         :<|> handleRevokeAllSessions authCfg storageRunner
+        :<|> handleGetStorageUsage storageRunner
+        :<|> handleUpdateTrashRetention storageRunner
         :<|> authPreferencesHandlers storageRunner
 
 authPreferencesHandlers :: StorageRunner -> Server AuthPreferencesApi
@@ -1115,6 +1120,30 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
         { revokedCount = count
         }
+
+handleGetStorageUsage ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Handler StorageUsageResponse
+handleGetStorageUsage storageRunner authCtx =
+    runStorage storageRunner (`Storage.getUserStorageUsageSummary` authCtx.authenticated.user.id)
+
+handleUpdateTrashRetention ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> UpdateTrashRetentionRequest
+    -> Handler StorageUsageResponse
+handleUpdateTrashRetention storageRunner csrfSession req = do
+    validatedReq <-
+        either
+            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
+            pure
+            (validateUpdateTrashRetentionRequest req)
+    runStorage storageRunner $ \ handle ->
+        Storage.updateUserTrashRetention
+            handle
+            csrfSession.authenticated.user.id
+            validatedReq.trashRetentionDays
 
 handleGetUserPreferences ::
        StorageRunner

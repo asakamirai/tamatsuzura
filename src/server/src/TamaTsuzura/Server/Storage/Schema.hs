@@ -36,6 +36,11 @@ module TamaTsuzura.Server.Storage.Schema
     , adjustUserStorageUsageRawInTx
     , setUserPreferencesBytesInTx
     , recalculateStorageUsageInTx
+      -- * ゴミ箱自動期限削除トランザクション補助 (M71 Phase 1)
+    , trashRetentionCutoffSql
+    , readUserTrashRetentionInTx
+    , purgeExpiredTrashForRawOwnerWithDaysInTx
+    , purgeExpiredTrashIfConfiguredInTx
       -- * FTS5 全文検索インデックス再構築
     , rebuildFtsIndexInTx
       -- * 文書間リンク索引同期・再構築 (M67 Phase 3)
@@ -51,6 +56,7 @@ import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import           Data.Time.Clock
     ( UTCTime(..)
+    , addUTCTime
     , diffTimeToPicoseconds
     , picosecondsToDiffTime
     )
@@ -62,7 +68,7 @@ import qualified Database.SQLite.Simple             as SQLite
 import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath, (</>))
 import qualified System.OsPath                      as OS
-import           TamaTsuzura.Common.Auth            (UserId)
+import           TamaTsuzura.Common.Auth            (UserId, validateTrashRetentionDays)
 import           TamaTsuzura.Common.Diff
     ( UnifiedDiff(..)
     , countUnifiedDiffLines
@@ -124,9 +130,10 @@ data StorageHandle = StorageHandle
 -- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加し、
 -- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加し、
 -- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加し、
--- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加した。
+-- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加し、
+-- v15 でユーザー別ゴミ箱自動期限削除保持日数 (@users.trash_retention_days@) を追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 14
+currentSchemaVersion = 15
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -196,7 +203,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@13@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@14@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -206,7 +213,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 13) ->
+            | version == 0 || (version >= 4 && version <= 14) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -226,6 +233,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -237,6 +245,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -247,6 +256,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
@@ -256,6 +266,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
@@ -264,6 +275,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
@@ -271,24 +283,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 11 -> do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 12 -> do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == 13 -> do
                                 migrateV13ToV14 conn
+                                migrateV14ToV15 conn
+                                pure (Right ())
+                            | rechecked == 14 -> do
+                                migrateV14ToV15 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -663,6 +683,62 @@ recalculateStorageUsageInTx conn = do
         , driftedDocumentCount = driftedDocs
         }
 
+-- | ゴミ箱保持日数および基準 UTC 時刻から、削除対象となる @deleted_at <= cutoff@ の SQLite 文字列を算出する。
+trashRetentionCutoffSql :: Int -> UTCTime -> Text
+trashRetentionCutoffSql days now =
+    formatSqliteUtcTime (truncateToMicros (addUTCTime (negate (fromIntegral days * 86400)) now))
+
+-- | トランザクション内で指定ユーザーの @users.trash_retention_days@ を読み取り検証する。
+readUserTrashRetentionInTx :: SQLite.Connection -> UserId -> IO (Either StorageError (Maybe Int))
+readUserTrashRetentionInTx conn ownerId = do
+    rows <- SQLite.query
+        conn
+        "SELECT trash_retention_days FROM users WHERE id = ? LIMIT 1"
+        (Only (toText ownerId))
+        :: IO [Only (Maybe Int)]
+    pure $ case rows of
+        [] -> Left (UserNotFound ownerId)
+        (Only mDays : _) ->
+            mapValidationToCorrupted "trash_retention_days" (validateTrashRetentionDays mDays)
+
+-- | 生の @owner_id@ テキスト・検証済み保持日数・基準時刻で期限切れゴミ箱文書を完全削除し、
+-- @user_storage_usage.trashed_bytes@ を差分減算したうえで削除件数を返す。
+purgeExpiredTrashForRawOwnerWithDaysInTx :: SQLite.Connection -> Text -> Int -> UTCTime -> IO Int
+purgeExpiredTrashForRawOwnerWithDaysInTx conn rawOwnerId days now = do
+    let cutoffSql :: Text
+        cutoffSql = trashRetentionCutoffSql days now
+    freedRows <- SQLite.query
+        conn
+        "SELECT COALESCE(SUM(storage_bytes), 0)\
+        \ FROM documents\
+        \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?"
+        (rawOwnerId, cutoffSql)
+        :: IO [Only Int64]
+    let freedBytes :: Int64
+        freedBytes = case freedRows of
+            [Only b] -> b
+            _        -> 0
+    SQLite.execute
+        conn
+        "DELETE FROM documents\
+        \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?"
+        (rawOwnerId, cutoffSql)
+    deletedCount <- SQLite.changes conn
+    when (freedBytes > 0) $
+        adjustUserStorageUsageRawInTx conn rawOwnerId 0 (negate freedBytes) 0
+    pure deletedCount
+
+-- | 対象ユーザーに @trash_retention_days@ が有効化されていれば期限切れゴミ箱を遅延パージし、削除件数を返す。
+-- 書き込みトランザクション内で容量クォータ超過時の再試行パスとして共有する。
+purgeExpiredTrashIfConfiguredInTx :: SQLite.Connection -> UserId -> UTCTime -> IO Int
+purgeExpiredTrashIfConfiguredInTx conn ownerId now = do
+    eRet <- readUserTrashRetentionInTx conn ownerId
+    case eRet of
+        Right (Just days) ->
+            purgeExpiredTrashForRawOwnerWithDaysInTx conn (toText ownerId) days now
+        _ ->
+            pure 0
+
 -- | 全文書の FTS5 検索インデックス (@document_fts_map@ および @documents_fts@) を
 -- @documents@ テーブルから一貫した状態で再構築し、索引化した文書件数を返す。
 rebuildFtsIndexInTx :: SQLite.Connection -> IO Int
@@ -923,6 +999,18 @@ migrateV13ToV14 conn = do
 
     SQLite.execute_ conn "PRAGMA user_version = 14"
 
+-- | v14 スキーマから v15 スキーマへ @users@ テーブルのゴミ箱自動期限削除保持日数列
+-- (@trash_retention_days@) を追加する (M71 Phase 1)。
+migrateV14ToV15 :: SQLite.Connection -> IO ()
+migrateV14ToV15 conn = do
+    hasRetentionCol <- hasTableColumn conn "users" "trash_retention_days"
+    unless hasRetentionCol $
+        SQLite.execute_
+            conn
+            "ALTER TABLE users ADD COLUMN trash_retention_days INTEGER\
+            \ CHECK (trash_retention_days IS NULL OR (trash_retention_days >= 1 AND trash_retention_days <= 3650))"
+    SQLite.execute_ conn "PRAGMA user_version = 15"
+
 createDocumentLinksTableSql :: SQLite.Query
 createDocumentLinksTableSql =
     "CREATE TABLE IF NOT EXISTS document_links (\
@@ -1162,7 +1250,8 @@ createUsersTableSql =
     \ display_name TEXT,\
     \ password_hash TEXT NOT NULL,\
     \ created_at TEXT NOT NULL,\
-    \ updated_at TEXT NOT NULL\
+    \ updated_at TEXT NOT NULL,\
+    \ trash_retention_days INTEGER CHECK (trash_retention_days IS NULL OR (trash_retention_days >= 1 AND trash_retention_days <= 3650))\
     \)"
 
 createSessionsTableSql :: SQLite.Query

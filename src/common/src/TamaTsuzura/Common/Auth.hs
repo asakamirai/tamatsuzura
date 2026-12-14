@@ -30,12 +30,17 @@ module TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , RevokeSessionsResponse(..)
     , AuthSessionResponse(..)
+    , StorageUsageResponse(..)
+    , UpdateTrashRetentionRequest(..)
+    , validateTrashRetentionDays
+    , validateUpdateTrashRetentionRequest
     ) where
 
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
 import           Data.Bits                     (xor, (.|.))
 import qualified Data.Char                     as Char
+import           Data.Int                      (Int64)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
@@ -46,10 +51,12 @@ import           TamaTsuzura.Common.Validation
     , maxCsrfTokenLength
     , maxDisplayNameLength
     , maxPasswordBytes
+    , maxTrashRetentionDays
     , maxUserIdLength
     , maxUsernameLength
     , minCsrfTokenLength
     , minPasswordLength
+    , minTrashRetentionDays
     , minUsernameLength
     )
 
@@ -425,6 +432,111 @@ instance FromJSON RevokeSessionsResponse where
             else pure RevokeSessionsResponse
                 { revokedCount = cnt
                 }
+
+-- | ゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で 'minTrashRetentionDays'〜'maxTrashRetentionDays' 日) を検証する。
+validateTrashRetentionDays :: Maybe Int -> Either ValidationError (Maybe Int)
+validateTrashRetentionDays Nothing = Right Nothing
+validateTrashRetentionDays (Just days)
+    | days < minTrashRetentionDays || days > maxTrashRetentionDays =
+        Left (TrashRetentionDaysOutOfRange days minTrashRetentionDays maxTrashRetentionDays)
+    | otherwise =
+        Right (Just days)
+
+-- | ストレージ使用量・クォータ・ゴミ箱保持期間応答 DTO (@GET /api/auth/storage-usage@ / @PUT /api/auth/trash-retention@)。
+data StorageUsageResponse = StorageUsageResponse
+    { activeDocuments             :: !Int
+      -- ^ 稼働中文書件数 (0 以上)
+    , trashedDocuments            :: !Int
+      -- ^ ゴミ箱内文書件数 (0 以上)
+    , maxDocumentsPerUser         :: !Int
+      -- ^ ユーザーあたりの総文書件数上限 (1 以上)
+    , activeBytes                 :: !Int64
+      -- ^ 稼働中文書および履歴の合計使用バイト数 (0 以上)
+    , trashedBytes                :: !Int64
+      -- ^ ゴミ箱内文書および履歴の合計使用バイト数 (0 以上)
+    , preferencesBytes            :: !Int64
+      -- ^ ユーザー同期設定 JSON の使用バイト数 (0 以上)
+    , totalBytes                  :: !Int64
+      -- ^ ユーザー総使用バイト数 (稼働中＋ゴミ箱＋設定、0 以上)
+    , maxTotalStorageBytesPerUser :: !Int64
+      -- ^ ユーザーあたりの総容量クォータ上限 (バイト、1 以上)
+    , maxRevisionsPerDocument     :: !Int
+      -- ^ 1 文書あたりの最大リビジョン件数上限 (1 以上)
+    , trashRetentionDays          :: !(Maybe Int)
+      -- ^ ゴミ箱の自動期限削除保持日数 ('Nothing' は自動削除無効、'Just' は 1〜3650 日)
+    } deriving (Eq, Show)
+
+instance ToJSON StorageUsageResponse where
+    toJSON res = Aeson.object
+        [ "active_documents"                 Aeson..= res.activeDocuments
+        , "trashed_documents"                Aeson..= res.trashedDocuments
+        , "max_documents_per_user"           Aeson..= res.maxDocumentsPerUser
+        , "active_bytes"                     Aeson..= res.activeBytes
+        , "trashed_bytes"                    Aeson..= res.trashedBytes
+        , "preferences_bytes"                Aeson..= res.preferencesBytes
+        , "total_bytes"                      Aeson..= res.totalBytes
+        , "max_total_storage_bytes_per_user" Aeson..= res.maxTotalStorageBytesPerUser
+        , "max_revisions_per_document"       Aeson..= res.maxRevisionsPerDocument
+        , "trash_retention_days"             Aeson..= res.trashRetentionDays
+        ]
+
+instance FromJSON StorageUsageResponse where
+    parseJSON = Aeson.withObject "StorageUsageResponse" $ \ obj -> do
+        activeDocs  <- obj Aeson..:  "active_documents"
+        trashedDocs <- obj Aeson..:  "trashed_documents"
+        maxDocs     <- obj Aeson..:  "max_documents_per_user"
+        activeB     <- obj Aeson..:  "active_bytes"
+        trashedB    <- obj Aeson..:  "trashed_bytes"
+        prefsB      <- obj Aeson..:  "preferences_bytes"
+        totalB      <- obj Aeson..:  "total_bytes"
+        maxBytes    <- obj Aeson..:  "max_total_storage_bytes_per_user"
+        maxRevs     <- obj Aeson..:  "max_revisions_per_document"
+        mRetention  <- obj Aeson..:? "trash_retention_days"
+        if activeDocs < 0 || trashedDocs < 0 || activeB < 0 || trashedB < 0 || prefsB < 0 || totalB < 0
+            then fail "storage usage counts and bytes must be non-negative"
+            else if maxDocs < 1 || maxBytes < 1 || maxRevs < 1
+                then fail "storage quota limits must be positive"
+                else case validateTrashRetentionDays mRetention of
+                    Left err -> fail (Txt.unpack (toText err))
+                    Right validRetention -> pure StorageUsageResponse
+                        { activeDocuments             = activeDocs
+                        , trashedDocuments            = trashedDocs
+                        , maxDocumentsPerUser         = maxDocs
+                        , activeBytes                 = activeB
+                        , trashedBytes                = trashedB
+                        , preferencesBytes            = prefsB
+                        , totalBytes                  = totalB
+                        , maxTotalStorageBytesPerUser = maxBytes
+                        , maxRevisionsPerDocument     = maxRevs
+                        , trashRetentionDays          = validRetention
+                        }
+
+-- | ゴミ箱自動期限削除の保持期間更新 API (@PUT /api/auth/trash-retention@) のリクエスト DTO。
+-- @trash_retention_days@ を @null@ にすると自動削除を無効化する。
+newtype UpdateTrashRetentionRequest = UpdateTrashRetentionRequest
+    { trashRetentionDays :: Maybe Int
+      -- ^ 保持日数 ('Nothing' で無効、'Just' は 1〜3650 日)
+    } deriving (Eq, Show)
+
+instance ToJSON UpdateTrashRetentionRequest where
+    toJSON req = Aeson.object
+        [ "trash_retention_days" Aeson..= req.trashRetentionDays
+        ]
+
+instance FromJSON UpdateTrashRetentionRequest where
+    parseJSON = Aeson.withObject "UpdateTrashRetentionRequest" $ \ obj ->
+        UpdateTrashRetentionRequest
+            <$> obj Aeson..: "trash_retention_days"
+
+-- | ゴミ箱保持期間更新リクエストの保持日数範囲を検証する。
+validateUpdateTrashRetentionRequest ::
+       UpdateTrashRetentionRequest
+    -> Either ValidationError UpdateTrashRetentionRequest
+validateUpdateTrashRetentionRequest req = do
+    validDays <- validateTrashRetentionDays req.trashRetentionDays
+    Right UpdateTrashRetentionRequest
+        { trashRetentionDays = validDays
+        }
 
 isUrlSafeAsc :: Char -> Bool
 isUrlSafeAsc ch =

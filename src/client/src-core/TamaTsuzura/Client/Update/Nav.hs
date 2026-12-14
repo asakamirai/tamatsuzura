@@ -27,6 +27,7 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( createDocument
     , fetchHealth
+    , fetchStorageUsage
     , fetchUserCursorPositions
     , fetchUserPreferences
     , getCurrentUser
@@ -519,6 +520,9 @@ loadAuthenticatedWorkspace env = do
                     modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
                     withAuthedApi env (fmap (ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
                     withAuthedApi env (fmap (ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
+                    withAuthedApi env $ \ api -> do
+                        now <- env.getCurrentUtcTime
+                        StorageUsageLoaded authSeq now <$> fetchStorageUsage api
 
 -- | 未保存変更の確認を経た遷移要求 ('PendingNavigation') を実際の文書切替・作成・複製・ログアウト等へ実行する。
 executeNavigation :: ClientEnv -> PendingNavigation -> Effect () () ClientState ClientAction
@@ -565,8 +569,14 @@ executeNavigation env nav = case nav of
         syncBrowserUrl env HistoryPush RouteHome
         reloadDocumentsForCurrentFilter env
         stAfterStatus <- get
-        when (stAfterStatus.networkStatus == NetworkOnline && isJust (currentAuthSession stAfterStatus)) $
+        when (stAfterStatus.networkStatus == NetworkOnline && isJust (currentAuthSession stAfterStatus)) $ do
             reloadTagsAndFolders env
+            when (nextStatus == StatusTrashed || nextStatus == StatusAll) $ do
+                let seqNo :: Int
+                    seqNo = stAfterStatus.authSessionSeq
+                withAuthedApi env $ \ api -> do
+                    now <- env.getCurrentUtcTime
+                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
     NavDuplicateDocument docId ->
         executeDuplicateDocument env docId
     NavForkFromRevision docId detail ->

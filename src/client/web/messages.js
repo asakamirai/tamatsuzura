@@ -2,8 +2,8 @@
 // Host deployments or custom locale loaders may override individual keys via
 // globalThis.__TAMATSUZURA_BOOT_MESSAGES__ before index.js executes.
 
-const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings_v1";
-const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings_v1";
+const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
+const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings";
 
 export const BOOT_MESSAGES = Object.freeze({
   bootPhaseStartingApp: "TamaTsuzura を起動しています...",

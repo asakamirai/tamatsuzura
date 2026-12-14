@@ -83,7 +83,9 @@ import           TamaTsuzura.Common.Auth
     , Password
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
+    , StorageUsageResponse(..)
     , UpdateProfileRequest(..)
+    , UpdateTrashRetentionRequest(..)
     , UserId
     , UserProfile(..)
     , Username
@@ -98,6 +100,8 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateNewPassword
     , validateRegisterRequest
+    , validateTrashRetentionDays
+    , validateUpdateTrashRetentionRequest
     )
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
@@ -338,12 +342,14 @@ import           TamaTsuzura.Common.Validation
     , maxSearchQueryLength
     , maxTagLength
     , maxTagsPerDocument
+    , maxTrashRetentionDays
     , maxUserIdLength
     , maxUsernameLength
     , minCsrfTokenLength
     , minListLimit
     , minPasswordLength
     , minRevisionNumber
+    , minTrashRetentionDays
     , minUsernameLength
     , validationErrorField
     )
@@ -2680,7 +2686,23 @@ spec = do
                 , "{a|x{漢|かん}y}"
                 , "{a`b|`c|漢《かん》}"
                 , "{|漢《かん》|x}"
+                , "漢《かん》|\\《｜漢《かん》漢｜``{a|b}》~~~{漢|かん}》`｜漢《かん》｜漢《かん》{》```《《{｜漢《かん》```漢》》``|a《b》"
                 ]
+
+        it "normalizes bouten and explicit ruby normally after escaped \\《 without suppressing the rest of the line" $ do
+            let braceOpts :: RubyConvertOptions
+                braceOpts = RubyConvertOptions RubyMarkdownBrace BoutenStrip False
+                dotOpts :: RubyConvertOptions
+                dotOpts = RubyConvertOptions RubyAozoraExplicit BoutenToRubyDots False
+            normalizeRubyText braceOpts "\\《前置《《強調》》と｜漢字《かんじ》"
+                `shouldBe` "\\《前置強調と{漢字|かんじ}"
+            normalizeRubyText dotOpts "\\《前置《《強調》》"
+                `shouldBe` "\\《前置｜強《・》｜調《・》"
+            normalizeRubyText braceOpts "| col | \\《前置｜漢字《かんじ》 |"
+                `shouldBe` "| col | \\《前置{漢字|かんじ} |"
+            -- Escaped \\《 immediately after | does not parse as a ruby with base \"\\\", while \\\\《 (escaped backslash) does
+            matchExplicitAozoraRubyAt "|\\《かん》" `shouldBe` MatchRejected
+            matchExplicitAozoraRubyAt "|\\\\《かん》" `shouldBe` MatchFound ("\\\\", "かん") ""
 
         it "satisfies strict idempotency for normalizeRubyText across all RubyStyle, BoutenConvertMode, and backslash-escape combinations (QuickCheck)" $
             forAll (listOf (elements ("漢字々あa 1｜|《》{}\\_`*\n" :: [Char]))) $ \ rawChars ->
@@ -4116,3 +4138,74 @@ spec = do
                 in  null (extractDocumentLinksWithSnippets FormatPlainText txt)
                         && length mdLinks <= maxExtractedLinksPerDocument
                         && all (\ (_, snip) -> Txt.length snip <= maxBacklinkSnippetChars) mdLinks
+
+    describe "M71 Phase 1 StorageUsageResponse and trash retention DTOs" $ do
+        it "validates trash retention boundaries and maps error field" $ do
+            validateTrashRetentionDays Nothing `shouldBe` Right Nothing
+            validateTrashRetentionDays (Just minTrashRetentionDays) `shouldBe` Right (Just 1)
+            validateTrashRetentionDays (Just 30) `shouldBe` Right (Just 30)
+            validateTrashRetentionDays (Just maxTrashRetentionDays) `shouldBe` Right (Just 3650)
+            validateTrashRetentionDays (Just 0)
+                `shouldBe` Left (TrashRetentionDaysOutOfRange 0 minTrashRetentionDays maxTrashRetentionDays)
+            validateTrashRetentionDays (Just (maxTrashRetentionDays + 1))
+                `shouldBe` Left (TrashRetentionDaysOutOfRange 3651 minTrashRetentionDays maxTrashRetentionDays)
+            validationErrorField (TrashRetentionDaysOutOfRange 0 1 3650) `shouldBe` "trash_retention_days"
+            validateUpdateTrashRetentionRequest (UpdateTrashRetentionRequest (Just 90))
+                `shouldBe` Right (UpdateTrashRetentionRequest (Just 90))
+            validateUpdateTrashRetentionRequest (UpdateTrashRetentionRequest (Just (-1))) `shouldSatisfy` isLeft
+
+        it "round-trips StorageUsageResponse and UpdateTrashRetentionRequest JSON and rejects malformed payloads" $ do
+            let usage :: StorageUsageResponse
+                usage = StorageUsageResponse
+                    { activeDocuments             = 12
+                    , trashedDocuments            = 3
+                    , maxDocumentsPerUser         = 2000
+                    , activeBytes                 = 102400
+                    , trashedBytes                = 8192
+                    , preferencesBytes            = 512
+                    , totalBytes                  = 111104
+                    , maxTotalStorageBytesPerUser = 104857600
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Just 30
+                    }
+            Aeson.decode (Aeson.encode usage) `shouldBe` Just usage
+            let usageOff :: StorageUsageResponse
+                usageOff = StorageUsageResponse
+                    { activeDocuments             = usage.activeDocuments
+                    , trashedDocuments            = usage.trashedDocuments
+                    , maxDocumentsPerUser         = usage.maxDocumentsPerUser
+                    , activeBytes                 = usage.activeBytes
+                    , trashedBytes                = usage.trashedBytes
+                    , preferencesBytes            = usage.preferencesBytes
+                    , totalBytes                  = usage.totalBytes
+                    , maxTotalStorageBytesPerUser = usage.maxTotalStorageBytesPerUser
+                    , maxRevisionsPerDocument     = usage.maxRevisionsPerDocument
+                    , trashRetentionDays          = Nothing
+                    }
+                usageBadRet :: StorageUsageResponse
+                usageBadRet = StorageUsageResponse
+                    { activeDocuments             = usage.activeDocuments
+                    , trashedDocuments            = usage.trashedDocuments
+                    , maxDocumentsPerUser         = usage.maxDocumentsPerUser
+                    , activeBytes                 = usage.activeBytes
+                    , trashedBytes                = usage.trashedBytes
+                    , preferencesBytes            = usage.preferencesBytes
+                    , totalBytes                  = usage.totalBytes
+                    , maxTotalStorageBytesPerUser = usage.maxTotalStorageBytesPerUser
+                    , maxRevisionsPerDocument     = usage.maxRevisionsPerDocument
+                    , trashRetentionDays          = Just 0
+                    }
+            Aeson.decode (Aeson.encode usageOff) `shouldBe` Just usageOff
+            -- Rejects negative bytes, zero quotas, and out-of-range trash_retention_days
+            (Aeson.decode (Aeson.encode usage { activeDocuments = -1 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
+            (Aeson.decode (Aeson.encode usage { maxDocumentsPerUser = 0 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
+            (Aeson.decode (Aeson.encode usage { maxRevisionsPerDocument = 0 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
+            (Aeson.decode (Aeson.encode usageBadRet) :: Maybe StorageUsageResponse) `shouldBe` Nothing
+            -- UpdateTrashRetentionRequest requires explicit trash_retention_days key (null allowed, missing rejected)
+            let reqOn :: UpdateTrashRetentionRequest
+                reqOn = UpdateTrashRetentionRequest (Just 7)
+                reqOff :: UpdateTrashRetentionRequest
+                reqOff = UpdateTrashRetentionRequest Nothing
+            Aeson.decode (Aeson.encode reqOn) `shouldBe` Just reqOn
+            Aeson.decode (Aeson.encode reqOff) `shouldBe` Just reqOff
+            (Aeson.decode "{}" :: Maybe UpdateTrashRetentionRequest) `shouldBe` Nothing

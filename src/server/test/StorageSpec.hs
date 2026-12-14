@@ -60,7 +60,8 @@ import           TamaTsuzura.Common.Api
     , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
-    ( UserId
+    ( StorageUsageResponse(..)
+    , UserId
     , UserProfile(..)
     , mkPassword
     , mkUserId
@@ -158,11 +159,13 @@ import           TamaTsuzura.Server.Storage
     , getDocument
     , getUserPreferences
     , getUserStorageUsage
+    , getUserStorageUsageSummaryAt
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , listDocumentBacklinks
     , listDocumentRevisions
     , listDocuments
+    , listDocumentsAt
     , listFolders
     , listTags
     , listTagsWithStatus
@@ -172,7 +175,9 @@ import           TamaTsuzura.Server.Storage
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
     , permanentDeleteDocument
+    , purgeExpiredTrashForUserAt
     , purgeTrashedDocumentsAt
+    , purgeTrashedDocumentsByUserRetentionAt
     , recalculateStorageUsage
     , restoreDocument
     , restoreDocumentRevisionAt
@@ -187,6 +192,7 @@ import           TamaTsuzura.Server.Storage
     , updateDocument
     , updateDocumentAt
     , updateUserTemplateAt
+    , updateUserTrashRetentionAt
     , upsertUserCursorPositionsAt
     , upsertUserPreferencesAt
     , withRequestStorage
@@ -226,6 +232,7 @@ storageSpec = do
     m66TemplatesSpec
     m67BacklinksSpec
     m68RevisionMigrationSpec
+    m71StorageUsageAndTrashRetentionSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -3196,6 +3203,226 @@ m68RevisionMigrationSpec = describe "M68 Phase 1: v13->v14 schema migration and 
             rList4 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc4Id lim off)
             map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList4.revisions
                 `shouldBe` [(2, 1, 0), (1, 2, 0)]
+
+m71StorageUsageAndTrashRetentionSpec :: Spec
+m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summary and per-user trash auto-expiration" $ do
+    it "migrates schema v14 to v15 idempotently and defaults trash_retention_days to Nothing" $
+        withTempDbPath "m71-v14-migrate.sqlite3" $ \ v14Path -> do
+            v14Str <- OS.decodeFS v14Path
+            SQLite.withConnection v14Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT,\
+                    \ password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL\
+                    \)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL,\
+                    \ body TEXT NOT NULL,\
+                    \ format TEXT NOT NULL,\
+                    \ folder TEXT,\
+                    \ is_pinned INTEGER NOT NULL DEFAULT 0,\
+                    \ revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL,\
+                    \ deleted_at TEXT,\
+                    \ client_request_id TEXT,\
+                    \ storage_bytes INTEGER NOT NULL DEFAULT 0\
+                    \)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_storage_usage (\
+                    \ user_id TEXT PRIMARY KEY NOT NULL,\
+                    \ active_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ trashed_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ preferences_bytes INTEGER NOT NULL DEFAULT 0\
+                    \)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v14-a', 'v14alice', NULL, 'hash', '2026-12-14T00:00:00.000000Z', '2026-12-14T00:00:00.000000Z')"
+                SQLite.execute_ conn
+                    "INSERT INTO user_storage_usage (user_id, active_bytes, trashed_bytes, preferences_bytes)\
+                    \ VALUES ('user-v14-a', 120, 40, 16)"
+                SQLite.execute_ conn "PRAGMA user_version = 14"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v14Path
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v14-a")
+            summary <- mustRight =<< withStorage cfg (\ h -> getUserStorageUsageSummaryAt h alice (utcAt 2026 12 14 12 0 0 0))
+            summary.trashRetentionDays `shouldBe` Nothing
+            summary.activeBytes `shouldBe` 120
+            summary.trashedBytes `shouldBe` 40
+            summary.preferencesBytes `shouldBe` 16
+            summary.totalBytes `shouldBe` 176
+
+    it "reports accurate usage summary, lazily purges expired trash on trash list / creation / update quota, and supports per-user admin purge" $
+        withTempDbPath "m71-trash-retention.sqlite3" $ \ dbPath -> do
+            tightQuotas <- mustRight (mkUserStorageQuotas 2 10 4096)
+            let cfg :: StorageConfig
+                cfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = defaultJournalMode
+                    , quotas        = tightQuotas
+                    }
+
+            (alice, bob, charlie, docActiveId, docOldId, docRecentId, bobOldId, charlieOldId) <-
+                mustRight =<< withStorage cfg (\ h -> do
+                    a <- seedUser h "m71-alice" "m71alice"
+                    b <- seedUser h "m71-bob" "m71bob"
+                    c <- seedUser h "m71-charlie" "m71charlie"
+                    let t0 :: UTCTime
+                        t0 = utcAt 2026 11 1 0 0 0 0
+                        tOldTrash :: UTCTime
+                        tOldTrash = utcAt 2026 11 10 0 0 0 0
+                        tRecentTrash :: UTCTime
+                        tRecentTrash = utcAt 2026 11 28 0 0 0 0
+                    dAct <- seedDoc h a "m71-doc-act" t0 "Active" "Active body" Nothing []
+                    dOld <- seedDoc h a "m71-doc-old" t0 "OldTrash" (Txt.replicate 200 "a") Nothing []
+                    _ <- mustRight =<< softDeleteDocumentAt h a dOld.id tOldTrash
+                    -- Alice now has 1 active + 1 trashed (= maxDocumentsPerUser 2)
+                    bOld <- seedDoc h b "m71-bob-old" t0 "BobOld" "Bob trashed body" Nothing []
+                    _ <- mustRight =<< softDeleteDocumentAt h b bOld.id tOldTrash
+                    cOld <- seedDoc h c "m71-charlie-old" t0 "CharlieOld" "Charlie trashed body" Nothing []
+                    _ <- mustRight =<< softDeleteDocumentAt h c cOld.id tOldTrash
+                    -- Save preferences for Alice to verify preferences_bytes accounting
+                    let prefReq :: UpdateUserPreferencesRequest
+                        prefReq = UpdateUserPreferencesRequest
+                            { preferences = emptyUserPreferencesPayload
+                            , baseVersion = Nothing
+                            }
+                    _ <- mustRight =<< upsertUserPreferencesAt h a t0 prefReq
+                    -- Verify summary before enabling retention
+                    let tNow :: UTCTime
+                        tNow = utcAt 2026 12 1 0 0 0 0
+                    sumBefore <- mustRight =<< getUserStorageUsageSummaryAt h a tNow
+                    sumBefore.activeDocuments `shouldBe` 1
+                    sumBefore.trashedDocuments `shouldBe` 1
+                    sumBefore.maxDocumentsPerUser `shouldBe` 2
+                    sumBefore.maxRevisionsPerDocument `shouldBe` 10
+                    sumBefore.maxTotalStorageBytesPerUser `shouldBe` 4096
+                    sumBefore.trashRetentionDays `shouldBe` Nothing
+                    sumBefore.preferencesBytes `shouldSatisfy` (> 0)
+                    sumBefore.trashedBytes `shouldSatisfy` (> 0)
+                    sumBefore.totalBytes `shouldBe` (sumBefore.activeBytes + sumBefore.trashedBytes + sumBefore.preferencesBytes)
+
+                    -- Invalid retention values rejected
+                    eBadZero <- updateUserTrashRetentionAt h a (Just 0) tNow
+                    eBadZero `shouldSatisfy` isLeft
+                    eBadHuge <- updateUserTrashRetentionAt h a (Just 3651) tNow
+                    eBadHuge `shouldSatisfy` isLeft
+
+                    -- Enable 7-day retention for Alice: immediately purges 21-day-old dOld!
+                    sumAfterEnable <- mustRight =<< updateUserTrashRetentionAt h a (Just 7) tNow
+                    sumAfterEnable.trashRetentionDays `shouldBe` Just 7
+                    sumAfterEnable.activeDocuments `shouldBe` 1
+                    sumAfterEnable.trashedDocuments `shouldBe` 0
+                    sumAfterEnable.trashedBytes `shouldBe` 0
+                    exactAlice <- userStorageBytesInTx h.connection a
+                    exactAlice `shouldBe` sumAfterEnable.totalBytes
+
+                    -- Create a recent trashed doc (deleted Nov 28); at Dec 1 (3 days old) it is NOT expired
+                    dRec <- seedDoc h a "m71-doc-rec" tRecentTrash "RecentTrash" "Keep for 7 days" Nothing []
+                    _ <- mustRight =<< softDeleteDocumentAt h a dRec.id tRecentTrash
+                    listStillThere <- mustRight =<< listDocumentsAt h a tNow defaultDocumentListQuery { status = StatusTrashed }
+                    map (.id) listStillThere.documents `shouldBe` [dRec.id]
+
+                    -- At Dec 5 00:00 (exactly 7 days after Nov 28 00:00), createDocumentWith hits doc limit 2,
+                    -- lazily purges expired dRec inside the same transaction, and succeeds!
+                    let tSevenDaysLater :: UTCTime
+                        tSevenDaysLater = utcAt 2026 12 5 0 0 0 0
+                    dNew <- seedDoc h a "m71-doc-new" tSevenDaysLater "NewAfterLazyPurge" "Created after expiry" Nothing []
+                    dNew.id `shouldSatisfy` (/= dRec.id)
+                    listAfterPurge <- mustRight =<< listDocumentsAt h a tSevenDaysLater defaultDocumentListQuery { status = StatusTrashed }
+                    listAfterPurge.documents `shouldBe` []
+
+                    -- Verify listDocumentsAt(StatusTrashed) lazily purges when retention expires
+                    _ <- mustRight =<< softDeleteDocumentAt h a dNew.id tSevenDaysLater
+                    let tEightDaysLater :: UTCTime
+                        tEightDaysLater = utcAt 2026 12 13 0 0 0 0
+                    listTrashedLazy <- mustRight =<< listDocumentsAt h a tEightDaysLater defaultDocumentListQuery { status = StatusTrashed }
+                    listTrashedLazy.documents `shouldBe` []
+
+                    -- Verify zero-op probe returns 0 when nothing is expired
+                    purgedZero <- mustRight =<< purgeExpiredTrashForUserAt h a tEightDaysLater
+                    purgedZero `shouldBe` 0
+
+                    -- Verify updateDocumentAt byte-quota retry: when expired trash occupies storage bytes,
+                    -- a positive-delta update lazily purges the expired trash and succeeds, whereas non-expired trash still blocks.
+                    tightByteQuotas <- mustRight (mkUserStorageQuotas 10 2 1500)
+                    let byteCfg :: StorageConfig
+                        byteCfg = StorageConfig
+                            { target        = StorageMemory
+                            , busyTimeoutMs = defaultBusyTimeoutMs
+                            , journalMode   = defaultJournalMode
+                            , quotas        = tightByteQuotas
+                            }
+                    _ <- mustRight =<< withStorage byteCfg (\ hb -> do
+                        u <- seedUser hb "m71-byte-u" "m71byteu"
+                        _ <- mustRight =<< updateUserTrashRetentionAt hb u (Just 7) t0
+                        dKeep <- seedDoc hb u "m71-byte-keep" t0 "Keep" "base" Nothing []
+                        dTrash <- seedDoc hb u "m71-byte-trash" t0 "Trash" (Txt.replicate 1000 "x") Nothing []
+                        _ <- mustRight =<< softDeleteDocumentAt hb u dTrash.id t0
+                        let bigUpdateReq :: UpdateDocumentRequest
+                            bigUpdateReq = UpdateDocumentRequest
+                                { title         = dKeep.title
+                                , body          = DocumentBody (Txt.replicate 600 "y")
+                                , format        = FormatMarkdown
+                                , folder        = Nothing
+                                , tags          = emptyTagSet
+                                , isPinned      = Nothing
+                                , baseRevision  = Just dKeep.revision
+                                , baseUpdatedAt = Nothing
+                                , revisionNote  = Nothing
+                                , snapshotLabel = Nothing
+                                }
+                        -- Day 3: dTrash is NOT expired yet -> byte quota blocks update
+                        eBlocked <- updateDocumentAt hb u dKeep.id (utcAt 2026 11 4 0 0 0 0) bigUpdateReq
+                        eBlocked `shouldSatisfy` isUserQuotaExceeded
+                        -- Day 8: dTrash IS expired -> update lazily purges dTrash and succeeds!
+                        updated <- mustRight =<< updateDocumentAt hb u dKeep.id (utcAt 2026 11 9 0 0 0 0) bigUpdateReq
+                        revisionNumberValue updated.revision `shouldBe` 2
+                        -- Revision limit (maxRevisionsPerDocument = 2) still blocks a 3rd revision even with free bytes
+                        eRevBlocked <- updateDocumentAt hb u dKeep.id (utcAt 2026 11 10 0 0 0 0)
+                            bigUpdateReq
+                                { body         = DocumentBody "small"
+                                , baseRevision = Just updated.revision
+                                }
+                        eRevBlocked `shouldSatisfy` isUserQuotaExceeded
+                        pure (Right ())
+                        )
+
+                    -- Configure Bob = 30 days (not yet expired at Nov 25, expired at Dec 15), Charlie = Nothing (disabled)
+                    _ <- mustRight =<< updateUserTrashRetentionAt h b (Just 30) (utcAt 2026 11 25 0 0 0 0)
+                    purgedNov25 <- mustRight =<< purgeTrashedDocumentsByUserRetentionAt h (utcAt 2026 11 25 0 0 0 0)
+                    purgedNov25 `shouldBe` 0
+                    purgedDec15 <- mustRight =<< purgeTrashedDocumentsByUserRetentionAt h (utcAt 2026 12 15 0 0 0 0)
+                    purgedDec15 `shouldBe` 1
+
+                    -- Bob's trashed doc was purged and trashed_bytes became 0; Charlie's (disabled) survived!
+                    bobSummary <- mustRight =<< getUserStorageUsageSummaryAt h b (utcAt 2026 12 15 0 0 0 0)
+                    bobSummary.trashedDocuments `shouldBe` 0
+                    bobSummary.trashedBytes `shouldBe` 0
+                    charlieSummary <- mustRight =<< getUserStorageUsageSummaryAt h c (utcAt 2026 12 15 0 0 0 0)
+                    charlieSummary.trashedDocuments `shouldBe` 1
+
+                    pure (Right (a, b, c, dAct.id, dOld.id, dRec.id, bOld.id, cOld.id))
+                )
+            alice `shouldSatisfy` (/= bob)
+            bob `shouldSatisfy` (/= charlie)
+            docActiveId `shouldSatisfy` (/= docOldId)
+            docRecentId `shouldSatisfy` (/= bobOldId)
+            charlieOldId `shouldSatisfy` (/= docActiveId)
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

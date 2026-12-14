@@ -39,6 +39,16 @@ module TamaTsuzura.Client.Update.Auth
     , handleCancelRevokeAllSessions
     , handleConfirmRevokeAllSessions
     , handleAllSessionsRevoked
+    , handleRefreshStorageUsage
+    , handleStorageUsageLoaded
+    , handleLocalCacheUsageLoaded
+    , handleRequestClearLocalCache
+    , handleCancelClearLocalCache
+    , handleConfirmClearLocalCache
+    , handleLocalCacheCleared
+    , handleSelectTrashRetentionDays
+    , handleSubmitTrashRetention
+    , handleTrashRetentionSaved
     , handleTabBecameVisible
     , handleVisibilityAuthChecked
     , handleTabBecameHidden
@@ -57,12 +67,14 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , changeUserPassword
+    , fetchStorageUsage
     , getCurrentUser
     , isAuthMismatchError
     , isUnauthorizedError
     , loginUser
     , registerUser
     , revokeAllSessions
+    , updateTrashRetention
     , updateUserProfile
     )
 import           TamaTsuzura.Client.DraftStorage
@@ -72,13 +84,16 @@ import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( AccountStorageUiMessages(..)
+    , UiMessages(..)
     , formatApiClientError
+    , formatTrashRetentionSavedNotice
     , formatValidationError
     , parseBrowserLocale
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
+    , LocalCacheUsage(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , TabSyncEvent(..)
@@ -98,17 +113,21 @@ import           TamaTsuzura.Client.Shortcuts
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
+    , DocumentStatusFilter(..)
     , HealthStatus(..)
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , ChangePasswordRequest(..)
     , RevokeSessionsResponse(..)
+    , StorageUsageResponse(..)
     , UpdateProfileRequest(..)
+    , UpdateTrashRetentionRequest(..)
     , UserId
     , UserProfile(..)
     , mkPassword
     , validateNewPassword
+    , validateTrashRetentionDays
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -138,6 +157,7 @@ import           TamaTsuzura.Client.State
     , currentAuthSession
     , currentUserProfile
     , currentUserId
+    , FilterState(..)
     , MobilePane(..)
     , PendingNavigation(..)
     , PrefsSyncStatus(..)
@@ -707,26 +727,37 @@ handleLoggedOut env seqNo eUnit = do
                     }
 
 -- | 'ToggleAccountSettings' アクションを処理する: アカウント設定モーダルの開閉
-handleToggleAccountSettings :: Effect () () ClientState ClientAction
-handleToggleAccountSettings =
-    modify $ \ s ->
-        if s.accountSettings.accountModalOpen
-            then
-                if isAccountSettingsBusy s.accountSettings
-                    then s
-                    else s { accountSettings = emptyAccountSettingsState }
-            else case currentAuthSession s of
-                Just session
-                    | s.networkStatus == NetworkOnline && not s.versionInfo.isRebuildingCache ->
-                    s
-                        { accountSettings = emptyAccountSettingsState
-                            { accountModalOpen        = True
-                            , accountDisplayNameInput = maybe "" toText session.user.displayName
-                            }
-                        , shortcutsModalOpen = False
-                        , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+handleToggleAccountSettings :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleAccountSettings env = do
+    st <- get
+    if st.accountSettings.accountModalOpen
+        then
+            unless (isAccountSettingsBusy st.accountSettings) $
+                modify (\ s -> s { accountSettings = emptyAccountSettingsState })
+        else case currentAuthSession st of
+            Just session
+                | st.networkStatus == NetworkOnline && not st.versionInfo.isRebuildingCache -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    uid :: UserId
+                    uid = session.user.id
+                modify $ \ s -> s
+                    { accountSettings = emptyAccountSettingsState
+                        { accountModalOpen        = True
+                        , accountDisplayNameInput = maybe "" toText session.user.displayName
+                        , isLoadingStorageUsage   = True
+                        , isLoadingLocalCache     = True
+                        , trashRetentionDraft     = s.trashRetentionDays
                         }
-                _ -> s
+                    , shortcutsModalOpen = False
+                    , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+                    }
+                withAuthedApi env $ \ api -> do
+                    now <- env.getCurrentUtcTime
+                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+            _ -> pure ()
 
 -- | 'InputAccountDisplayName' アクションを処理する: アカウント設定の表示名入力変更
 handleInputAccountDisplayName :: Text -> Effect () () ClientState ClientAction
@@ -974,6 +1005,256 @@ handleAllSessionsRevoked env seqNo eRes =
             Right _ -> do
                 stCur <- get
                 finalizeLocalLogout env (currentUserId stCur) NoticeAutoDismiss env.messages.noticeAllSessionsRevoked
+
+-- | 'RefreshStorageUsage' アクションを処理する: ストレージ使用量および IndexedDB ローカルキャッシュ使用量の再取得
+handleRefreshStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
+handleRefreshStorageUsage env = do
+    st <- get
+    case currentAuthSession st of
+        Just session | st.accountSettings.accountModalOpen -> do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+
+                uid :: UserId
+                uid = session.user.id
+            modify $ \ s -> s
+                { accountSettings = s.accountSettings
+                    { isLoadingStorageUsage = st.networkStatus == NetworkOnline
+                    , storageUsageError     = Nothing
+                    , isLoadingLocalCache   = True
+                    , localCacheError       = Nothing
+                    }
+                }
+            when (st.networkStatus == NetworkOnline) $
+                withAuthedApi env $ \ api -> do
+                    now <- env.getCurrentUtcTime
+                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+            io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+        _ -> pure ()
+
+-- | 'StorageUsageLoaded' アクションを処理する: @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
+handleStorageUsageLoaded ::
+       ClientEnv
+    -> Int
+    -> UTCTime
+    -> Either ApiClientError StorageUsageResponse
+    -> Effect () () ClientState ClientAction
+handleStorageUsageLoaded env seqNo nowUtc eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s ->
+                    if s.accountSettings.accountModalOpen
+                        then s
+                            { accountSettings = s.accountSettings
+                                { isLoadingStorageUsage = False
+                                , storageUsageError     = Just (formatApiClientError env.messages err)
+                                }
+                            }
+                        else s
+            Right usage ->
+                modify $ \ s ->
+                    let acc :: AccountSettingsState
+                        acc = s.accountSettings
+
+                        shouldSyncDraft :: Bool
+                        shouldSyncDraft =
+                            not acc.isSavingTrashRetention
+                                && (acc.trashRetentionDraft == s.trashRetentionDays || isNothing acc.storageUsage)
+
+                        nextAcc :: AccountSettingsState
+                        nextAcc
+                            | acc.accountModalOpen = acc
+                                { isLoadingStorageUsage = False
+                                , storageUsage          = Just usage
+                                , storageUsageError     = Nothing
+                                , trashRetentionDraft   =
+                                    if shouldSyncDraft
+                                        then usage.trashRetentionDays
+                                        else acc.trashRetentionDraft
+                                }
+                            | otherwise = acc
+                    in  s
+                            { trashRetentionDays = usage.trashRetentionDays
+                            , trashNowUtc        = Just nowUtc
+                            , accountSettings    = nextAcc
+                            }
+
+-- | 'LocalCacheUsageLoaded' アクションを処理する: IndexedDB ローカルキャッシュ使用量集計の応答受信
+handleLocalCacheUsageLoaded ::
+       Int
+    -> Either Text LocalCacheUsage
+    -> Effect () () ClientState ClientAction
+handleLocalCacheUsageLoaded seqNo eLocal = do
+    st <- get
+    when (seqNo == st.authSessionSeq && st.accountSettings.accountModalOpen) $
+        modify $ \ s -> case eLocal of
+            Left err -> s
+                { accountSettings = s.accountSettings
+                    { isLoadingLocalCache = False
+                    , localCacheError     = Just err
+                    }
+                }
+            Right localUsage -> s
+                { accountSettings = s.accountSettings
+                    { isLoadingLocalCache = False
+                    , localCacheUsage     = Just localUsage
+                    , localCacheError     = Nothing
+                    }
+                }
+
+-- | 'RequestClearLocalCache' アクションを処理する: ローカルキャッシュ手動クリアの二段階確認を開く
+handleRequestClearLocalCache :: Effect () () ClientState ClientAction
+handleRequestClearLocalCache =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen
+            && not (isAccountSettingsBusy s.accountSettings)
+            && s.networkStatus == NetworkOnline
+            then s { accountSettings = s.accountSettings { confirmClearLocalCache = True, localCacheError = Nothing } }
+            else s
+
+-- | 'CancelClearLocalCache' アクションを処理する: ローカルキャッシュ手動クリアの二段階確認を閉じる
+handleCancelClearLocalCache :: Effect () () ClientState ClientAction
+handleCancelClearLocalCache =
+    modify (\ s -> s { accountSettings = s.accountSettings { confirmClearLocalCache = False } })
+
+-- | 'ConfirmClearLocalCache' アクションを処理する: IndexedDB のオフライン文書キャッシュ (@cached_docs@) のみを安全にクリアする
+handleConfirmClearLocalCache :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmClearLocalCache env = do
+    st <- get
+    case currentUserId st of
+        Just uid
+            | st.accountSettings.accountModalOpen
+                && not (isAccountSettingsBusy st.accountSettings)
+                && st.networkStatus == NetworkOnline -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isClearingLocalCache   = True
+                        , confirmClearLocalCache = False
+                        , localCacheError        = Nothing
+                        }
+                    }
+                io (LocalCacheCleared seqNo <$> env.offlineStore.clearUserCachedDocsChecked uid)
+        _ -> pure ()
+
+-- | 'LocalCacheCleared' アクションを処理する: ローカル文書キャッシュクリア結果の反映 (ドラフト・未同期保存キュー・競合退避は完全保護)
+handleLocalCacheCleared ::
+       ClientEnv
+    -> Int
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleLocalCacheCleared env seqNo eRes = do
+    st <- get
+    when (seqNo == st.authSessionSeq) $ case eRes of
+        Left err ->
+            modify $ \ s -> s
+                { accountSettings = s.accountSettings
+                    { isClearingLocalCache = False
+                    , localCacheError      = Just err
+                    }
+                }
+        Right () -> do
+            modify $ \ s -> s
+                { cachedDocuments      = Map.empty
+                , cachedDocSummaries   = Map.empty
+                , cacheAccessOrder     = Map.empty
+                , accountSettings      = s.accountSettings
+                    { isClearingLocalCache = False
+                    , localCacheError      = Nothing
+                    , isLoadingLocalCache  = s.accountSettings.accountModalOpen
+                    }
+                }
+                & setAutoDismissNotice env.messages.accountStorageUi.noticeLocalCacheCleared
+            case currentUserId st of
+                Just uid | st.accountSettings.accountModalOpen ->
+                    io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+                _ -> pure ()
+
+-- | 'SelectTrashRetentionDays' アクションを処理する: ゴミ箱自動期限削除の保持期間プリセット選択変更
+handleSelectTrashRetentionDays :: Maybe Int -> Effect () () ClientState ClientAction
+handleSelectTrashRetentionDays mDays =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+            then s
+                { accountSettings = s.accountSettings
+                    { trashRetentionDraft = mDays
+                    , panelError          = Nothing
+                    }
+                }
+            else s
+
+-- | 'SubmitTrashRetention' アクションを処理する: @PUT /api/auth/trash-retention@ を送信する
+handleSubmitTrashRetention :: ClientEnv -> Effect () () ClientState ClientAction
+handleSubmitTrashRetention env = do
+    st <- get
+    case currentAuthSession st of
+        Just session
+            | st.accountSettings.accountModalOpen
+                && not (isAccountSettingsBusy st.accountSettings)
+                && st.networkStatus == NetworkOnline ->
+                case validateTrashRetentionDays st.accountSettings.trashRetentionDraft of
+                    Left vErr ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { panelError = Just (formatValidationError env.messages vErr)
+                                }
+                            }
+                    Right validDays -> do
+                        let seqNo :: Int
+                            seqNo = st.authSessionSeq
+
+                            req :: UpdateTrashRetentionRequest
+                            req = UpdateTrashRetentionRequest
+                                { trashRetentionDays = validDays
+                                }
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isSavingTrashRetention = True
+                                , panelError             = Nothing
+                                }
+                            }
+                        withAuthedApi env $ \ api -> do
+                            now <- env.getCurrentUtcTime
+                            TrashRetentionSaved seqNo now <$> updateTrashRetention api session.csrfToken req
+        _ -> pure ()
+
+-- | 'TrashRetentionSaved' アクションを処理する: @PUT /api/auth/trash-retention@ の応答受信
+handleTrashRetentionSaved ::
+       ClientEnv
+    -> Int
+    -> UTCTime
+    -> Either ApiClientError StorageUsageResponse
+    -> Effect () () ClientState ClientAction
+handleTrashRetentionSaved env seqNo nowUtc eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isSavingTrashRetention = False
+                        , panelError             = Just (formatApiClientError env.messages err)
+                        }
+                    }
+            Right usage -> do
+                modify $ \ s -> s
+                    { trashRetentionDays = usage.trashRetentionDays
+                    , trashNowUtc        = Just nowUtc
+                    , accountSettings    = s.accountSettings
+                        { isSavingTrashRetention = False
+                        , storageUsage           = Just usage
+                        , storageUsageError      = Nothing
+                        , trashRetentionDraft    = usage.trashRetentionDays
+                        , panelError             = Nothing
+                        }
+                    }
+                    & setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages usage.trashRetentionDays)
+                stAfter <- get
+                when (stAfter.filterState.status == StatusTrashed || stAfter.filterState.status == StatusAll) $ do
+                    reloadDocumentsForCurrentFilter env
+                    when (stAfter.networkStatus == NetworkOnline && isJust (currentAuthSession stAfter)) $
+                        reloadTagsAndFolders env
 
 -- | 'TabBecameVisible' アクションを処理する: ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
 handleTabBecameVisible :: ClientEnv -> Effect () () ClientState ClientAction

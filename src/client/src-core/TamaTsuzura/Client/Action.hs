@@ -99,6 +99,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorLineHeight(..)
     , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
+    , LocalCacheUsage(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , OfflineBodySearchResult(..)
@@ -145,6 +146,7 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
+    , StorageUsageResponse(..)
     , UserId
     , UserProfile(..)
     )
@@ -1001,6 +1003,26 @@ data ClientAction
       -- ^ @POST /api/auth/sessions/revoke-all@ を実行する
     | AllSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
       -- ^ @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
+    | RefreshStorageUsage
+      -- ^ アカウント設定モーダルのストレージ使用量・ローカルキャッシュ使用量を再取得する (M71 Phase 1)
+    | StorageUsageLoaded !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
+      -- ^ @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
+    | LocalCacheUsageLoaded !Int !(Either Text LocalCacheUsage)
+      -- ^ IndexedDB ローカルキャッシュ使用量集計の応答受信 (認証世代, 結果)
+    | RequestClearLocalCache
+      -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を開く
+    | CancelClearLocalCache
+      -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を閉じる
+    | ConfirmClearLocalCache
+      -- ^ IndexedDB ローカル文書キャッシュのみを安全クリアする (未保存ドラフト・未同期キュー・競合退避は保護)
+    | LocalCacheCleared !Int !(Either Text ())
+      -- ^ IndexedDB ローカル文書キャッシュクリアの完了結果 (認証世代, 結果)
+    | SelectTrashRetentionDays !(Maybe Int)
+      -- ^ ゴミ箱自動期限削除の保持日数プリセット選択変更 ('Nothing' は無効)
+    | SubmitTrashRetention
+      -- ^ @PUT /api/auth/trash-retention@ の送信
+    | TrashRetentionSaved !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
+      -- ^ @PUT /api/auth/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 最新使用量サマリ)
     | TabBecameVisible
       -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
     | TabBecameHidden
@@ -2633,6 +2655,16 @@ mayChangeSelectedDocument action = case action of
     TemplatesLoaded{}                         -> False
     TemplateSaved{}                           -> False
     TemplateDeleted{}                         -> False
+    RefreshStorageUsage                       -> False
+    StorageUsageLoaded{}                      -> False
+    LocalCacheUsageLoaded{}                   -> False
+    RequestClearLocalCache                    -> False
+    CancelClearLocalCache                     -> False
+    ConfirmClearLocalCache                    -> False
+    LocalCacheCleared{}                       -> False
+    SelectTrashRetentionDays{}                -> False
+    SubmitTrashRetention                      -> False
+    TrashRetentionSaved{}                     -> False
     PendingBodySynced next _                  -> mayChangeSelectedDocument next
     _                                         -> True
 
@@ -2679,6 +2711,7 @@ mayAffectDocLinkCandidates act = case act of
     FolderMutationFinished{}        -> True
     OfflineStoreLoaded{}            -> True
     OfflineSummariesLoaded{}        -> True
+    LocalCacheCleared{}             -> True
     TabPendingReloaded{}            -> True
     TabDocReloaded{}                -> True
     SyncItemCompleted{}             -> True

@@ -43,6 +43,7 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
+    , StorageUsageResponse(..)
     , UserProfile(..)
     , mkCsrfToken
     , mkUserId
@@ -135,6 +136,7 @@ authApiSpec = do
     csrfAndIsolationSpec
     walNonBlockingMeSpec
     systemVersionSpec
+    m71StorageUsageApiSpec
 
 cookieUtilSpec :: Spec
 cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ do
@@ -1601,6 +1603,97 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             assertStatusCode 200 resCurAfter
             curAfterBody <- decodeBody resCurAfter :: IO CursorPositionsResponse
             curAfterBody.cursors `shouldBe` []
+
+m71StorageUsageApiSpec :: Spec
+m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/auth/trash-retention" $ do
+    it "returns storage usage, enforces CSRF and validation on trash-retention, and isolates users" $
+        withFastTestApp defaultFastAuthConfig $ \ app _dbPath -> do
+            -- 1. Unauthenticated requests rejected with 401
+            resUnauthGet <- sendRequest app Http.methodGet "/api/auth/storage-usage" [] Nothing
+            assertStatusCode 401 resUnauthGet
+            resUnauthPut <- sendRequest app Http.methodPut "/api/auth/trash-retention" [] (Just "{\"trash_retention_days\":30}")
+            assertStatusCode 401 resUnauthPut
+
+            alice <- registerUser app "m71_api_alice" "alice-pass-1234"
+            bob   <- registerUser app "m71_api_bob"   "bob-pass-1234"
+
+            -- 2. Create 2 docs for Alice and trash 1 of them
+            let aliceHeaders :: Http.RequestHeaders
+                aliceHeaders = [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+            resDoc1 <- sendRequest app Http.methodPost "/api/documents" aliceHeaders
+                (Just "{\"title\":\"Active Doc\",\"body\":\"Hello active\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resDoc1
+            resDoc2 <- sendRequest app Http.methodPost "/api/documents" aliceHeaders
+                (Just "{\"title\":\"Trash Doc\",\"body\":\"Hello trashed\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resDoc2
+            doc2 <- decodeBody resDoc2 :: IO Document
+            resTrash <- sendRequest app Http.methodDelete ("/api/documents/" <> TxtEnc.encodeUtf8 (toText doc2.id)) aliceHeaders Nothing
+            assertStatusCode 200 resTrash
+
+            -- 3. GET /api/auth/storage-usage returns counts, bytes, quotas, no-store, and isolates Bob
+            resUsageAlice <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resUsageAlice
+            assertNoStoreHeader resUsageAlice
+            usageAlice <- decodeBody resUsageAlice :: IO StorageUsageResponse
+            usageAlice.activeDocuments `shouldBe` 1
+            usageAlice.trashedDocuments `shouldBe` 1
+            usageAlice.activeBytes `shouldSatisfy` (> 0)
+            usageAlice.trashedBytes `shouldSatisfy` (> 0)
+            usageAlice.totalBytes `shouldBe` (usageAlice.activeBytes + usageAlice.trashedBytes + usageAlice.preferencesBytes)
+            usageAlice.maxDocumentsPerUser `shouldSatisfy` (> 0)
+            usageAlice.maxTotalStorageBytesPerUser `shouldSatisfy` (> 0)
+            usageAlice.maxRevisionsPerDocument `shouldSatisfy` (> 0)
+            usageAlice.trashRetentionDays `shouldBe` Nothing
+
+            resUsageBob <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
+            assertStatusCode 200 resUsageBob
+            usageBob <- decodeBody resUsageBob :: IO StorageUsageResponse
+            usageBob.activeDocuments `shouldBe` 0
+            usageBob.trashedDocuments `shouldBe` 0
+            usageBob.totalBytes `shouldBe` 0
+
+            -- 4. PUT /api/auth/trash-retention requires CSRF and validates bounds
+            resNoCsrf <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+                [(Http.hCookie, alice.cookieHeader)]
+                (Just "{\"trash_retention_days\":30}")
+            assertStatusCode 403 resNoCsrf
+
+            resOutOfRange <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+                aliceHeaders
+                (Just "{\"trash_retention_days\":0}")
+            assertStatusCode 400 resOutOfRange
+            errOutOfRange <- decodeBody resOutOfRange :: IO ApiError
+            errOutOfRange.code `shouldBe` ErrValidation
+            errOutOfRange.field `shouldBe` Just "trash_retention_days"
+
+            resMissingKey <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+                aliceHeaders
+                (Just "{}")
+            assertStatusCode 400 resMissingKey
+
+            -- 5. PUT /api/auth/trash-retention enables 30 days, persists, and disables cleanly with null
+            resEnable <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+                aliceHeaders
+                (Just "{\"trash_retention_days\":30}")
+            assertStatusCode 200 resEnable
+            assertNoStoreHeader resEnable
+            usageEnabled <- decodeBody resEnable :: IO StorageUsageResponse
+            usageEnabled.trashRetentionDays `shouldBe` Just 30
+            usageEnabled.activeDocuments `shouldBe` 1
+            usageEnabled.trashedDocuments `shouldBe` 1
+
+            -- Bob remains unaffected (Nothing)
+            resUsageBob2 <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
+            assertStatusCode 200 resUsageBob2
+            usageBob2 <- decodeBody resUsageBob2 :: IO StorageUsageResponse
+            usageBob2.trashRetentionDays `shouldBe` Nothing
+
+            resDisable <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+                aliceHeaders
+                (Just "{\"trash_retention_days\":null}")
+            assertStatusCode 200 resDisable
+            usageDisabled <- decodeBody resDisable :: IO StorageUsageResponse
+            usageDisabled.trashRetentionDays `shouldBe` Nothing
 
 defaultFastAuthConfig :: AuthConfig
 defaultFastAuthConfig = defaultAuthConfig

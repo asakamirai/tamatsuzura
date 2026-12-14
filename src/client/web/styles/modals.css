@@ -706,3 +706,212 @@
   flex-wrap: wrap;
   gap: 0.35rem;
 }
+
+/* M71 Phase 1: Account storage usage, local IndexedDB cache card, trash auto-expiration */
+.tt-storage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.tt-storage-quota-alert {
+  padding: 0.5rem 0.65rem;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  border: 1px solid transparent;
+}
+
+.tt-storage-quota-warning {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border-color: var(--tt-warn-border);
+}
+
+.tt-storage-quota-danger {
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+  border-color: var(--tt-err-border);
+}
+
+.tt-storage-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.tt-storage-metric-head,
+.tt-storage-limit-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+
+.tt-storage-metric-label {
+  font-weight: 600;
+  color: var(--tt-text);
+}
+
+.tt-storage-metric-val {
+  color: var(--tt-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-storage-progress {
+  width: 100%;
+  height: 8px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--tt-surface-muted);
+  accent-color: var(--tt-primary);
+}
+
+.tt-storage-progress::-webkit-progress-bar {
+  background: var(--tt-surface-muted);
+  border-radius: 999px;
+}
+
+.tt-storage-progress::-webkit-progress-value {
+  background: var(--tt-primary);
+  border-radius: 999px;
+}
+
+.tt-storage-progress::-moz-progress-bar {
+  background: var(--tt-primary);
+  border-radius: 999px;
+}
+
+.tt-storage-progress-warn {
+  accent-color: var(--tt-warn-text);
+}
+
+.tt-storage-progress-warn::-webkit-progress-value {
+  background: var(--tt-warn-text);
+}
+
+.tt-storage-progress-warn::-moz-progress-bar {
+  background: var(--tt-warn-text);
+}
+
+.tt-storage-progress-danger {
+  accent-color: var(--tt-danger);
+}
+
+.tt-storage-progress-danger::-webkit-progress-value {
+  background: var(--tt-danger);
+}
+
+.tt-storage-progress-danger::-moz-progress-bar {
+  background: var(--tt-danger);
+}
+
+.tt-storage-breakdown {
+  margin: 0;
+}
+
+.tt-local-cache-card {
+  margin-top: 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.tt-local-cache-title {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.tt-local-cache-summary {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--tt-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-local-cache-actions {
+  justify-content: flex-start;
+  margin-top: 0.15rem;
+}
+
+.tt-trash-ret-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-trash-ret-btn-active {
+  background: var(--tt-primary);
+  color: #ffffff;
+  border-color: var(--tt-primary);
+}
+
+.tt-trash-ret-btn-active:hover:not(:disabled) {
+  background: var(--tt-primary-hover);
+  border-color: var(--tt-primary-hover);
+}
+
+.tt-trash-ret-custom-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+  border: 1px solid var(--tt-primary-border);
+}
+
+.tt-trash-ret-warning {
+  color: var(--tt-warn-text);
+}
+
+.tt-trash-ret-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.tt-doc-trash-expiry-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+}
+
+.tt-doc-trash-expiry-soon {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+@media (forced-colors: active) {
+  .tt-storage-progress {
+    border: 1px solid CanvasText;
+  }
+
+  .tt-trash-ret-btn-active {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .tt-doc-trash-expiry-badge {
+    border: 1px solid CanvasText;
+  }
+}

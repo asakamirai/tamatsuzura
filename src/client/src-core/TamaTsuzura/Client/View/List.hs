@@ -33,6 +33,7 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , FilterState(..)
     , activeDetailFilterCount
+    , computeTrashRemainingDays
     , currentAuthSession
     , doesFilterMatchSavedSearch
     , hasActiveFilters
@@ -59,6 +60,7 @@ import           TamaTsuzura.Client.I18n
     , formatDocumentsCount
     , formatFilterActiveAria
     , formatSearchHitCount
+    , formatTrashRemainingBadge
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
@@ -1596,6 +1598,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                 <> [ H.span_ [ HP.class_ "tt-doc-updated" ]
                         [ text (ms docRowTimestampText) ]
                    ]
+                <> trashExpiryBadge
             )
         , viewRowSearchHit
         , viewRowTags summary
@@ -1635,6 +1638,22 @@ viewDocumentRow msgs state rowIdx totalRows summary =
     docRowTimestampText = case summary.deletedAt of
         Just delAt -> msgs.organizeUi.docDeletedAtPrefix <> formatLocalTimestamp state.tzOffsetMinutes delAt
         Nothing    -> formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt
+
+    trashExpiryBadge :: [View () () ClientState ClientAction]
+    trashExpiryBadge = case (summary.deletedAt, state.trashRetentionDays, state.trashNowUtc) of
+        (Just delAt, Just retDays, Just nowUtc) ->
+            let daysLeft :: Int
+                daysLeft = computeTrashRemainingDays delAt retDays nowUtc
+
+                badgeClass :: Text
+                badgeClass =
+                    if daysLeft <= 3
+                        then "tt-doc-trash-expiry-badge tt-doc-trash-expiry-soon"
+                        else "tt-doc-trash-expiry-badge"
+            in  [ H.span_ [ HP.class_ (ms badgeClass) ]
+                    [ text (ms (formatTrashRemainingBadge msgs daysLeft)) ]
+                ]
+        _ -> []
 
     currentAttrs :: [Attribute ClientState ClientAction]
     currentAttrs

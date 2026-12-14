@@ -9,7 +9,8 @@ module TamaTsuzura.Client.I18n.En
     ) where
 
 import           TamaTsuzura.Client.I18n
-    ( BackupZipUiMessages(..)
+    ( AccountStorageUiMessages(..)
+    , BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , MacroUiMessages(..)
@@ -1547,5 +1548,36 @@ enMessages = UiMessages
         , valTemplateTitleControlChar    = "Title pattern cannot contain line breaks or control characters"
         , valTemplateBodyTooLarge        = "Template body exceeds the 64 KiB limit."
         , valTemplateIdInvalid           = "Invalid template ID format"
+        }
+    , accountStorageUi               = AccountStorageUiMessages
+        { storageSectionTitle          = "Storage Usage & Quotas"
+        , storageLoading               = "Loading storage usage..."
+        , storageRefreshAction         = "Refresh"
+        , storageDocsLabel             = "Documents"
+        , storageBytesLabel            = "Server storage"
+        , storageRevisionsLimitLabel   = "Revision limit per document"
+        , storageQuotaWarning80        = "Usage has exceeded 80% of your quota. Consider deleting unneeded documents or emptying Trash."
+        , storageQuotaDanger95         = "Usage is at 95% or higher of your quota. Free up space before new documents or saves are blocked."
+        , localCacheTitle              = "Browser local cache (IndexedDB)"
+        , localCacheLoading            = "Calculating local cache..."
+        , localCacheSafeNote           = "Note: Clearing removes only offline read caches. Unsaved drafts, pending sync saves, and conflict backups are preserved."
+        , localCacheClearAction        = "Clear local cache"
+        , localCacheClearing           = "Clearing cache..."
+        , localCacheClearConfirm       = "Confirm cache clear"
+        , localCacheOfflineHint        = "Note: Clearing the offline document cache is disabled while offline so cached documents stay readable."
+        , noticeLocalCacheCleared      = "Cleared browser document cache (unsaved drafts and pending saves were preserved)."
+        , trashRetentionSectionTitle   = "Automatic Trash Deletion"
+        , trashRetentionDesc           = "Automatically permanently deletes trashed documents after the chosen retention period (applied on Trash view, document creation, and scheduled maintenance)."
+        , trashRetentionGroupAria      = "Trash auto-delete retention period"
+        , trashRetentionOff            = "Off"
+        , trashRetention7Days          = "7 days"
+        , trashRetention30Days         = "30 days"
+        , trashRetention90Days         = "90 days"
+        , trashRetentionWarning        = "Note: Enabling and saving immediately permanently deletes any trashed documents already past the retention period."
+        , trashRetentionSaveAction     = "Save retention"
+        , trashRetentionSaving         = "Saving..."
+        , noticeTrashRetentionSavedOff = "Disabled automatic Trash deletion."
+        , trashExpiryBadgeToday        = "Expires today"
+        , valTrashRetentionOutOfRange  = "Trash retention days must be between 1 and 3650"
         }
     }

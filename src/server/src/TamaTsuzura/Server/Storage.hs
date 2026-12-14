@@ -14,6 +14,10 @@ module TamaTsuzura.Server.Storage
     , inspectStoragePragmas
     , backupDatabase
     , getUserStorageUsage
+    , getUserStorageUsageSummary
+    , getUserStorageUsageSummaryAt
+    , updateUserTrashRetention
+    , updateUserTrashRetentionAt
     , recalculateStorageUsage
       -- * 文書 CRUD (所有者分離)
     , createDocument
@@ -22,6 +26,7 @@ module TamaTsuzura.Server.Storage
     , createDocumentWithKey
     , getDocument
     , listDocuments
+    , listDocumentsAt
     , updateDocument
     , updateDocumentAt
     , setDocumentPinned
@@ -32,6 +37,10 @@ module TamaTsuzura.Server.Storage
     , permanentDeleteDocument
     , purgeTrashedDocuments
     , purgeTrashedDocumentsAt
+    , purgeExpiredTrashForUser
+    , purgeExpiredTrashForUserAt
+    , purgeTrashedDocumentsByUserRetention
+    , purgeTrashedDocumentsByUserRetentionAt
       -- * 文書一括操作・フォルダ／タグ管理 (M66, 所有者分離)
     , batchMutateDocuments
     , batchMutateDocumentsAt
@@ -104,7 +113,7 @@ module TamaTsuzura.Server.Storage
     ) where
 
 import           Control.Exception                   (bracket, finally, mask, onException)
-import           Control.Monad                       (foldM, forM_, unless, when)
+import           Control.Monad                       (foldM, forM_, unless, void, when)
 import           Data.Int                            (Int64)
 import           Data.IORef                          (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Map.Strict                     (Map)
@@ -154,7 +163,11 @@ import           TamaTsuzura.Common.Api
     , validateRenameTagRequest
     , validateUpdateDocumentRequest
     )
-import           TamaTsuzura.Common.Auth             (UserId)
+import           TamaTsuzura.Common.Auth
+    ( StorageUsageResponse(..)
+    , UserId
+    , validateTrashRetentionDays
+    )
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
     , BacklinksResponse(..)
@@ -236,10 +249,14 @@ import           TamaTsuzura.Server.Storage.Schema
     , inspectPragmas
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , purgeExpiredTrashForRawOwnerWithDaysInTx
+    , purgeExpiredTrashIfConfiguredInTx
+    , readUserTrashRetentionInTx
     , syncDocumentLinksInTx
     , recalculateStorageUsageInTx
     , runImmediateTx
     , runReadTx
+    , trashRetentionCutoffSql
     , truncateToMicros
     , userStorageBytesInTx
     , withImmediateTransaction
@@ -394,10 +411,129 @@ getUserStorageUsage :: StorageHandle -> UserId -> IO (Either StorageError UserSt
 getUserStorageUsage handle ownerId =
     catchSqliteErrors (Right <$> getUserStorageUsageInTx handle.connection ownerId)
 
+-- | 現在時刻基準で期限切れゴミ箱を遅延パージしたうえで、指定ユーザーのストレージ使用量・クォータ・
+-- ゴミ箱保持期間設定サマリ (@GET /api/auth/storage-usage@) を取得する。
+getUserStorageUsageSummary :: StorageHandle -> UserId -> IO (Either StorageError StorageUsageResponse)
+getUserStorageUsageSummary handle ownerId = do
+    now <- getCurrentTime
+    getUserStorageUsageSummaryAt handle ownerId now
+
+-- | 明示的な現在時刻基準で期限切れゴミ箱を遅延パージし、指定ユーザーのストレージ使用量サマリを取得する。
+-- 期限切れゴミ箱文書が存在しない場合は書き込みロックを一切取得しない (CGI 互換読み取り優先)。
+getUserStorageUsageSummaryAt ::
+       StorageHandle
+    -> UserId
+    -> UTCTime
+    -> IO (Either StorageError StorageUsageResponse)
+getUserStorageUsageSummaryAt handle ownerId now = do
+    ePurged <- purgeExpiredTrashForUserAt handle ownerId now
+    case ePurged of
+        Left err -> pure (Left err)
+        Right _  -> runReadTx handle (readStorageUsageSummaryInTx handle.connection handle.quotas ownerId)
+
+-- | 指定ユーザーのゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で 1〜3650 日) を更新し、
+-- 有効化時は現在時刻基準で既に保持期限を過ぎたゴミ箱文書を即時パージしたうえで最新の使用量サマリを返す。
+updateUserTrashRetention ::
+       StorageHandle
+    -> UserId
+    -> Maybe Int
+    -> IO (Either StorageError StorageUsageResponse)
+updateUserTrashRetention handle ownerId mRetentionDays = do
+    now <- getCurrentTime
+    updateUserTrashRetentionAt handle ownerId mRetentionDays now
+
+-- | 明示的な現在時刻基準で指定ユーザーのゴミ箱自動期限削除設定を更新し、最新の使用量サマリを返す。
+updateUserTrashRetentionAt ::
+       StorageHandle
+    -> UserId
+    -> Maybe Int
+    -> UTCTime
+    -> IO (Either StorageError StorageUsageResponse)
+updateUserTrashRetentionAt handle ownerId mRetentionDays now =
+    case validateTrashRetentionDays mRetentionDays of
+        Left vErr -> pure (Left (StorageValidationError vErr))
+        Right validRetention ->
+            runImmediateTx handle $ do
+                exists <- ownerExists handle.connection ownerId
+                if not exists
+                    then pure (Left (UserNotFound ownerId))
+                    else do
+                        SQLite.execute
+                            handle.connection
+                            "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
+                            ( validRetention
+                            , formatSqliteUtcTime (truncateToMicros now)
+                            , toText ownerId
+                            )
+                        forM_ validRetention $ \ days ->
+                            void (purgeExpiredTrashForUserWithDaysInTx handle.connection ownerId days now)
+                        readStorageUsageSummaryInTx handle.connection handle.quotas ownerId
+
 -- | 全文書および全ユーザーのストレージ使用バイトカウンタを実データから再集計して修復する (管理 CLI 向け)。
 recalculateStorageUsage :: StorageHandle -> IO (Either StorageError StorageRecalculateReport)
 recalculateStorageUsage handle =
     runImmediateTx handle (Right <$> recalculateStorageUsageInTx handle.connection)
+
+-- | 指定ユーザーのゴミ箱自動期限削除設定に基づき、現在時刻時点で期限切れのゴミ箱文書を遅延パージする。
+purgeExpiredTrashForUser :: StorageHandle -> UserId -> IO (Either StorageError Int)
+purgeExpiredTrashForUser handle ownerId = do
+    now <- getCurrentTime
+    purgeExpiredTrashForUserAt handle ownerId now
+
+-- | 明示的な現在時刻基準で、指定ユーザーの期限切れゴミ箱文書を遅延パージする (CGI 互換・読み取り優先)。
+-- 先に読み取り専用トランザクションで設定と期限切れ文書の有無のみを確認し、
+-- 削除対象が存在する場合に限って @BEGIN IMMEDIATE@ で削除および使用量カウンタ更新を行う。
+purgeExpiredTrashForUserAt :: StorageHandle -> UserId -> UTCTime -> IO (Either StorageError Int)
+purgeExpiredTrashForUserAt handle ownerId now = do
+    eProbe <- runReadTx handle $ do
+        eRetention <- readUserTrashRetentionInTx handle.connection ownerId
+        case eRetention of
+            Left err           -> pure (Left err)
+            Right Nothing      -> pure (Right False)
+            Right (Just days)  -> do
+                let cutoffSql :: Text
+                    cutoffSql = trashRetentionCutoffSql days now
+                expiredRows <- SQLite.query
+                    handle.connection
+                    "SELECT 1 FROM documents WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ? LIMIT 1"
+                    (toText ownerId, cutoffSql)
+                    :: IO [Only Int]
+                pure (Right (not (null expiredRows)))
+    case eProbe of
+        Left err    -> pure (Left err)
+        Right False -> pure (Right 0)
+        Right True  -> runImmediateTx handle $ do
+            eRetention <- readUserTrashRetentionInTx handle.connection ownerId
+            case eRetention of
+                Left err          -> pure (Left err)
+                Right Nothing     -> pure (Right 0)
+                Right (Just days) -> Right <$> purgeExpiredTrashForUserWithDaysInTx handle.connection ownerId days now
+
+-- | 各ユーザーの @trash_retention_days@ 設定に基づき、現在時刻時点で期限切れのゴミ箱文書を全ユーザー横断で完全削除する (管理 CLI 向け)。
+purgeTrashedDocumentsByUserRetention :: StorageHandle -> IO (Either StorageError Int)
+purgeTrashedDocumentsByUserRetention handle = do
+    now <- getCurrentTime
+    purgeTrashedDocumentsByUserRetentionAt handle now
+
+-- | 明示的な現在時刻基準で、各ユーザーの @trash_retention_days@ 設定に基づき期限切れのゴミ箱文書を完全削除する。
+purgeTrashedDocumentsByUserRetentionAt :: StorageHandle -> UTCTime -> IO (Either StorageError Int)
+purgeTrashedDocumentsByUserRetentionAt handle now =
+    runImmediateTx handle $ do
+        userRows <- SQLite.query_
+            handle.connection
+            "SELECT id, trash_retention_days FROM users WHERE trash_retention_days IS NOT NULL ORDER BY id ASC"
+            :: IO [(Text, Int)]
+        foldM purgeOne (Right 0) userRows
+  where
+    purgeOne :: Either StorageError Int -> (Text, Int) -> IO (Either StorageError Int)
+    purgeOne (Left err) _ = pure (Left err)
+    purgeOne (Right acc) (rawOwnerId, days) =
+        case validateTrashRetentionDays (Just days) of
+            Left vErr -> pure (Left (CorruptedData ("Invalid trash_retention_days in database: " <> toText vErr)))
+            Right Nothing -> pure (Right acc)
+            Right (Just validDays) -> do
+                deletedCount <- purgeExpiredTrashForRawOwnerWithDaysInTx handle.connection rawOwnerId validDays now
+                pure (Right (acc + deletedCount))
 
 -- | 指定日数以上ゴミ箱にある文書を全ユーザー横断で完全削除する (管理 CLI 向け)。
 -- @olderThanDays <= 0@ の場合は現在ゴミ箱にある全文書を削除する。
@@ -496,10 +632,14 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
         Left err -> pure (Left (StorageValidationError err))
         Right validatedReq ->
             runImmediateTx handle $ do
-                ownerPresent <- ownerExists handle.connection ownerId
-                if not ownerPresent
-                    then pure (Left (UserNotFound ownerId))
-                    else do
+                retentionRows <- SQLite.query
+                    handle.connection
+                    "SELECT trash_retention_days FROM users WHERE id = ? LIMIT 1"
+                    (Only (toText ownerId))
+                    :: IO [Only (Maybe Int)]
+                case retentionRows of
+                    [] -> pure (Left (UserNotFound ownerId))
+                    (Only mRetentionDays : _) -> do
                         mExistingByKey <- case mClientReqId of
                             Nothing -> pure (Right Nothing)
                             Just reqKey -> do
@@ -525,71 +665,77 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                 if exists
                                     then pure (Left (DocumentIdAlreadyExists docId))
                                     else do
-                                        let initialAddedBytes :: Int64
-                                            initialAddedBytes =
-                                                utf8ByteLen (toText validatedReq.title) * 2
-                                                    + utf8ByteLen (toText validatedReq.body)
-                                        eQuota <- checkCreateQuotaInTx handle.connection handle.quotas ownerId initialAddedBytes
-                                        case eQuota of
-                                            Left quotaErr -> pure (Left quotaErr)
-                                            Right () -> do
-                                                let timestamp :: UTCTime
-                                                    timestamp = truncateToMicros now
+                                        case validateTrashRetentionDays mRetentionDays of
+                                            Left vErr ->
+                                                pure (Left (CorruptedData ("Invalid trash_retention_days in database: " <> toText vErr)))
+                                            Right validRetention -> do
+                                                forM_ validRetention $ \ days ->
+                                                    void (purgeExpiredTrashForUserWithDaysInTx handle.connection ownerId days now)
+                                                let initialAddedBytes :: Int64
+                                                    initialAddedBytes =
+                                                        utf8ByteLen (toText validatedReq.title) * 2
+                                                            + utf8ByteLen (toText validatedReq.body)
+                                                eQuota <- checkCreateQuotaInTx handle.connection handle.quotas ownerId initialAddedBytes
+                                                case eQuota of
+                                                    Left quotaErr -> pure (Left quotaErr)
+                                                    Right () -> do
+                                                        let timestamp :: UTCTime
+                                                            timestamp = truncateToMicros now
 
-                                                    timestampText :: Text
-                                                    timestampText = formatSqliteUtcTime timestamp
+                                                            timestampText :: Text
+                                                            timestampText = formatSqliteUtcTime timestamp
 
-                                                    newDoc :: Document
-                                                    newDoc = Document
-                                                        { id        = docId
-                                                        , title     = validatedReq.title
-                                                        , body      = validatedReq.body
-                                                        , format    = validatedReq.format
-                                                        , folder    = validatedReq.folder
-                                                        , tags      = validatedReq.tags
-                                                        , isPinned  = validatedReq.isPinned
-                                                        , revision  = initialRevisionNumber
-                                                        , createdAt = timestamp
-                                                        , updatedAt = timestamp
-                                                        , deletedAt = Nothing
-                                                        }
-                                                SQLite.execute
-                                                    handle.connection
-                                                    "INSERT INTO documents\
-                                                    \ (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
-                                                    \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
-                                                    ( ( toText newDoc.id
-                                                      , toText ownerId
-                                                      , toText newDoc.title
-                                                      , toText newDoc.body
-                                                      , toText newDoc.format
-                                                      , fmap toText newDoc.folder
-                                                      )
-                                                    SQLite.:.
-                                                      ( encodePinnedFlag newDoc.isPinned
-                                                      , revisionNumberValue newDoc.revision
-                                                      , timestampText
-                                                      , timestampText
-                                                      , mClientReqId
-                                                      , initialAddedBytes
-                                                      )
-                                                    )
-                                                insertDocumentTags handle.connection docId newDoc.tags
-                                                eRev <- insertInitialRevisionInTx
-                                                    handle.connection
-                                                    docId
-                                                    newDoc.title
-                                                    newDoc.format
-                                                    newDoc.body
-                                                    validatedReq.revisionNote
-                                                    validatedReq.snapshotLabel
-                                                    timestamp
-                                                case eRev of
-                                                    Left err -> pure (Left err)
-                                                    Right _  -> do
-                                                        syncDocumentLinksInTx handle.connection ownerId docId newDoc.format newDoc.body
-                                                        adjustUserStorageUsageInTx handle.connection ownerId initialAddedBytes 0 0
-                                                        pure (Right newDoc)
+                                                            newDoc :: Document
+                                                            newDoc = Document
+                                                                { id        = docId
+                                                                , title     = validatedReq.title
+                                                                , body      = validatedReq.body
+                                                                , format    = validatedReq.format
+                                                                , folder    = validatedReq.folder
+                                                                , tags      = validatedReq.tags
+                                                                , isPinned  = validatedReq.isPinned
+                                                                , revision  = initialRevisionNumber
+                                                                , createdAt = timestamp
+                                                                , updatedAt = timestamp
+                                                                , deletedAt = Nothing
+                                                                }
+                                                        SQLite.execute
+                                                            handle.connection
+                                                            "INSERT INTO documents\
+                                                            \ (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                                                            \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+                                                            ( ( toText newDoc.id
+                                                              , toText ownerId
+                                                              , toText newDoc.title
+                                                              , toText newDoc.body
+                                                              , toText newDoc.format
+                                                              , fmap toText newDoc.folder
+                                                              )
+                                                            SQLite.:.
+                                                              ( encodePinnedFlag newDoc.isPinned
+                                                              , revisionNumberValue newDoc.revision
+                                                              , timestampText
+                                                              , timestampText
+                                                              , mClientReqId
+                                                              , initialAddedBytes
+                                                              )
+                                                            )
+                                                        insertDocumentTags handle.connection docId newDoc.tags
+                                                        eRev <- insertInitialRevisionInTx
+                                                            handle.connection
+                                                            docId
+                                                            newDoc.title
+                                                            newDoc.format
+                                                            newDoc.body
+                                                            validatedReq.revisionNote
+                                                            validatedReq.snapshotLabel
+                                                            timestamp
+                                                        case eRev of
+                                                            Left err -> pure (Left err)
+                                                            Right _  -> do
+                                                                syncDocumentLinksInTx handle.connection ownerId docId newDoc.format newDoc.body
+                                                                adjustUserStorageUsageInTx handle.connection ownerId initialAddedBytes 0 0
+                                                                pure (Right newDoc)
 
 -- | 指定ユーザーが所有する文書 (本文・タグ含む) を ID で取得する。
 -- 他ユーザーの文書 ID を指定した場合は存在有無を秘匿するため 'DocumentNotFound' を返す。
@@ -614,7 +760,34 @@ listDocuments ::
     -> UserId
     -> DocumentListQuery
     -> IO (Either StorageError DocumentListResponse)
-listDocuments handle ownerId query =
+listDocuments handle ownerId query = case query.status of
+    StatusActive -> listDocumentsReadOnly handle ownerId query
+    _            -> do
+        now <- getCurrentTime
+        listDocumentsAt handle ownerId now query
+
+-- | 明示的な現在時刻基準で、ゴミ箱参照 (@StatusTrashed@ / @StatusAll@) 時の期限切れゴミ箱遅延パージを含めて
+-- 文書サマリ一覧を取得する (決定論テスト向け)。
+listDocumentsAt ::
+       StorageHandle
+    -> UserId
+    -> UTCTime
+    -> DocumentListQuery
+    -> IO (Either StorageError DocumentListResponse)
+listDocumentsAt handle ownerId now query = do
+    ePre <- case query.status of
+        StatusActive -> pure (Right 0)
+        _            -> purgeExpiredTrashForUserAt handle ownerId now
+    case ePre of
+        Left err -> pure (Left err)
+        Right _  -> listDocumentsReadOnly handle ownerId query
+
+listDocumentsReadOnly ::
+       StorageHandle
+    -> UserId
+    -> DocumentListQuery
+    -> IO (Either StorageError DocumentListResponse)
+listDocumentsReadOnly handle ownerId query =
     runReadTx handle $ do
         let (whereSql, filterParams) = buildListFilter ownerId query
             selectSql :: SQLite.Query
@@ -878,13 +1051,28 @@ updateDocumentAt handle ownerId docId now req =
 
             revAddedBytes :: Int64
             revAddedBytes = maybe 0 (preparedRevisionAddedBytes validatedReq.title) mPrep
-        eQuota <- checkRevisionAndStorageQuotaInTx
+        let totalDeltaBytes :: Int64
+            totalDeltaBytes = docDeltaBytes + revAddedBytes
+        eQuotaInitial <- checkRevisionAndStorageQuotaInTx
             handle.connection
             handle.quotas
             ownerId
             docId
             contentChanged
-            (docDeltaBytes + revAddedBytes)
+            totalDeltaBytes
+        eQuota <- case eQuotaInitial of
+            Left UserQuotaExceeded{} | totalDeltaBytes > 0 -> do
+                purgedCnt <- purgeExpiredTrashIfConfiguredInTx handle.connection ownerId now
+                if purgedCnt > 0
+                    then checkRevisionAndStorageQuotaInTx
+                        handle.connection
+                        handle.quotas
+                        ownerId
+                        docId
+                        contentChanged
+                        totalDeltaBytes
+                    else pure eQuotaInitial
+            other -> pure other
         case eQuota of
             Left quotaErr -> pure (Left quotaErr)
             Right () -> do
@@ -915,8 +1103,6 @@ updateDocumentAt handle ownerId docId now req =
                                 , updatedAt = updatedAt
                                 , deletedAt = Nothing
                                 }
-                        let totalDeltaBytes :: Int64
-                            totalDeltaBytes = docDeltaBytes + revAddedBytes
                         SQLite.execute
                             handle.connection
                             "UPDATE documents\
@@ -1256,13 +1442,26 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
 
             totalDeltaBytes :: Int64
             totalDeltaBytes = docDeltaBytes + preparedRevisionAddedBytes targetSummary.title prep
-        eQuota <- checkRevisionAndStorageQuotaInTx
+        eQuotaInitial <- checkRevisionAndStorageQuotaInTx
             handle.connection
             handle.quotas
             ownerId
             docId
             True
             totalDeltaBytes
+        eQuota <- case eQuotaInitial of
+            Left UserQuotaExceeded{} | totalDeltaBytes > 0 -> do
+                purgedCnt <- purgeExpiredTrashIfConfiguredInTx handle.connection ownerId now
+                if purgedCnt > 0
+                    then checkRevisionAndStorageQuotaInTx
+                        handle.connection
+                        handle.quotas
+                        ownerId
+                        docId
+                        True
+                        totalDeltaBytes
+                    else pure eQuotaInitial
+            other -> pure other
         case eQuota of
             Left quotaErr -> pure (Left quotaErr)
             Right () -> do
@@ -2339,3 +2538,42 @@ checkRevisionAndStorageQuotaInTx conn quotas ownerId docId addsRevision deltaByt
                     then pure $ Left $ UserQuotaExceeded
                         ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
                     else pure (Right ())
+
+purgeExpiredTrashForUserWithDaysInTx :: SQLite.Connection -> UserId -> Int -> UTCTime -> IO Int
+purgeExpiredTrashForUserWithDaysInTx conn ownerId =
+    purgeExpiredTrashForRawOwnerWithDaysInTx conn (toText ownerId)
+
+readStorageUsageSummaryInTx ::
+       SQLite.Connection
+    -> UserStorageQuotas
+    -> UserId
+    -> IO (Either StorageError StorageUsageResponse)
+readStorageUsageSummaryInTx conn quotas ownerId = do
+    eRetention <- readUserTrashRetentionInTx conn ownerId
+    case eRetention of
+        Left err -> pure (Left err)
+        Right validRetention -> do
+            countRows <- SQLite.query
+                conn
+                "SELECT COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0),\
+                \       COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0)\
+                \ FROM documents\
+                \ WHERE owner_id = ?"
+                (Only (toText ownerId))
+                :: IO [(Int, Int)]
+            let (activeDocs, trashedDocs) = case countRows of
+                    [(a, t)] -> (a, t)
+                    _        -> (0, 0)
+            usage <- getUserStorageUsageInTx conn ownerId
+            pure $ Right StorageUsageResponse
+                { activeDocuments             = activeDocs
+                , trashedDocuments            = trashedDocs
+                , maxDocumentsPerUser         = quotas.maxDocumentsPerUser
+                , activeBytes                 = usage.activeBytes
+                , trashedBytes                = usage.trashedBytes
+                , preferencesBytes            = usage.preferencesBytes
+                , totalBytes                  = totalStorageBytes usage
+                , maxTotalStorageBytesPerUser = quotas.maxTotalStorageBytesPerUser
+                , maxRevisionsPerDocument     = quotas.maxRevisionsPerDocument
+                , trashRetentionDays          = validRetention
+                }

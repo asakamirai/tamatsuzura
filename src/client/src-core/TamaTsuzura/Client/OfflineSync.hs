@@ -78,6 +78,8 @@ module TamaTsuzura.Client.OfflineSync
     , renameDocViewModeInMap
     , OfflineStore(..)
     , OfflineBodySearchResult(..)
+    , LocalCacheUsage(..)
+    , emptyLocalCacheUsage
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
@@ -103,6 +105,7 @@ module TamaTsuzura.Client.OfflineSync
     , encodeTabSyncEventJson
     , decodeTabSyncEventJson
     , decodeStoreWriteJson
+    , decodeLocalCacheUsageJson
       -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
     , localDocumentIdPrefix
     , isLocalDocumentId
@@ -160,6 +163,7 @@ import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
 import           Data.Either                   (fromRight)
+import           Data.Int                      (Int64)
 import           Data.List                     (find, sortOn)
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
@@ -2126,6 +2130,10 @@ data OfflineStore = OfflineStore
       -- ^ 指定ユーザーの保留デバウンスタイマーを取消したうえで、全ローカルストアおよび所有者一致の @auth_profile@ を消去する (明示的ログアウト・全セッション失効・オフラインローカルログアウト用)
     , clearUserCachedDocs         :: !(UserId -> IO ())
       -- ^ 指定ユーザーの @cached_docs@ のみを即時消去する (401 セッション失効・オフライン認証期限切れ時用)
+    , clearUserCachedDocsChecked  :: !(UserId -> IO (Either Text ()))
+      -- ^ 指定ユーザーの @cached_docs@ のみを消去し成否を返す (アカウント設定の手動キャッシュクリア用。ドラフト・未同期保存キュー・競合退避は保護)
+    , readLocalCacheUsage         :: !(UserId -> IO (Either Text LocalCacheUsage))
+      -- ^ 指定ユーザーのブラウザローカルキャッシュ (IndexedDB @cached_docs@ バイト数・件数および保護対象ドラフト／未同期／競合件数) を集計する
     , cancelPendingLocalWrites    :: !(UserId -> IO ())
       -- ^ IndexedDB へは触れずに、本タブ内の保留ドラフト・カーソル保存デバウンスタイマーとアクティブ文脈のみを即時取消する (他タブでのログアウト・アカウント切替検知時用)
     , isBrowserOnline             :: !(IO Bool)
@@ -2382,6 +2390,84 @@ decodeStoreWriteJson storeLabel rawJson =
             | otherwise  -> Left (fromMaybe ("Failed to write " <> storeLabel) payload.errMsg)
   where
     ePayload :: Either String StoreWritePayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+-- | ブラウザ内 IndexedDB ローカルキャッシュ使用量および保護対象ローカルデータの集計サマリ (M71 Phase 1)。
+data LocalCacheUsage = LocalCacheUsage
+    { cachedDocCount    :: !Int
+      -- ^ オフライン閲覧用にキャッシュされている文書件数 (@cached_docs@)
+    , cachedBytes       :: !Int64
+      -- ^ @cached_docs@ に格納された文書キャッシュの概算サイズ (バイト、UTF-16 文字列長×2＋メタデータ概算)
+    , draftCount        :: !Int
+      -- ^ 未保存ドラフト件数 (@drafts@、手動キャッシュクリア時も保護される)
+    , pendingSaveCount  :: !Int
+      -- ^ 未同期保存キュー件数 (@pending_saves@、手動キャッシュクリア時も保護される)
+    , conflictCount     :: !Int
+      -- ^ 未解決競合退避件数 (@sync_conflicts@、手動キャッシュクリア時も保護される)
+    , browserUsageBytes :: !(Maybe Int64)
+      -- ^ @navigator.storage.estimate().usage@ によるオリジン全体使用量 (取得不可時は 'Nothing')
+    , browserQuotaBytes :: !(Maybe Int64)
+      -- ^ @navigator.storage.estimate().quota@ によるオリジン割当上限 (取得不可時は 'Nothing')
+    } deriving (Eq)
+
+-- | 空の 'LocalCacheUsage'。
+emptyLocalCacheUsage :: LocalCacheUsage
+emptyLocalCacheUsage = LocalCacheUsage
+    { cachedDocCount    = 0
+    , cachedBytes       = 0
+    , draftCount        = 0
+    , pendingSaveCount  = 0
+    , conflictCount     = 0
+    , browserUsageBytes = Nothing
+    , browserQuotaBytes = Nothing
+    }
+
+data LocalCacheUsagePayload = LocalCacheUsagePayload
+    { ok                :: !Bool
+    , cachedDocCount    :: !Int
+    , cachedBytes       :: !Int64
+    , draftCount        :: !Int
+    , pendingSaveCount  :: !Int
+    , conflictCount     :: !Int
+    , browserUsageBytes :: !(Maybe Int64)
+    , browserQuotaBytes :: !(Maybe Int64)
+    , errMsg            :: !(Maybe Text)
+    } deriving (Eq)
+
+instance FromJSON LocalCacheUsagePayload where
+    parseJSON = Aeson.withObject "LocalCacheUsagePayload" $ \ obj ->
+        LocalCacheUsagePayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "cachedDocCount" Aeson..!= 0
+            <*> obj Aeson..:? "cachedBytes" Aeson..!= 0
+            <*> obj Aeson..:? "draftCount" Aeson..!= 0
+            <*> obj Aeson..:? "pendingSaveCount" Aeson..!= 0
+            <*> obj Aeson..:? "conflictCount" Aeson..!= 0
+            <*> obj Aeson..:? "browserUsageBytes"
+            <*> obj Aeson..:? "browserQuotaBytes"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @readLocalCacheUsage()@ 応答 JSON をデコードする。
+decodeLocalCacheUsageJson :: Text -> Either Text LocalCacheUsage
+decodeLocalCacheUsageJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB local cache usage payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok ->
+                Right LocalCacheUsage
+                    { cachedDocCount    = max 0 payload.cachedDocCount
+                    , cachedBytes       = max 0 payload.cachedBytes
+                    , draftCount        = max 0 payload.draftCount
+                    , pendingSaveCount  = max 0 payload.pendingSaveCount
+                    , conflictCount     = max 0 payload.conflictCount
+                    , browserUsageBytes = fmap (max 0) payload.browserUsageBytes
+                    , browserQuotaBytes = fmap (max 0) payload.browserQuotaBytes
+                    }
+            | otherwise ->
+                Left (fromMaybe "Failed to read local cache usage" payload.errMsg)
+  where
+    ePayload :: Either String LocalCacheUsagePayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
 -- | オフライン新規作成文書に割り当てるローカル仮 ID の接頭辞。
@@ -2984,6 +3070,8 @@ noopOfflineStore = OfflineStore
     , listSyncConflicts           = \ _ -> pure (Right [])
     , clearUserOfflineData        = \ _ -> pure ()
     , clearUserCachedDocs         = \ _ -> pure ()
+    , clearUserCachedDocsChecked  = \ _ -> pure (Right ())
+    , readLocalCacheUsage         = \ _ -> pure (Right emptyLocalCacheUsage)
     , cancelPendingLocalWrites    = \ _ -> pure ()
     , isBrowserOnline             = pure True
     , setBeforeUnloadGuard        = \ _ -> pure ()
@@ -3227,6 +3315,10 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.renameDocViewMode === 'function') { return await globalThis.__tamatsuzuraOffline.renameDocViewMode($1, $2, $3); } return JSON.stringify({ ok: true }); })()"
     jsRenameDocViewMode :: JSVal -> JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.readLocalCacheUsage === 'function') { return await globalThis.__tamatsuzuraOffline.readLocalCacheUsage($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsReadLocalCacheUsage :: JSVal -> IO JSVal
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -3252,6 +3344,8 @@ browserOfflineStore = OfflineStore
     , listSyncConflicts           = listConflictBrowser
     , clearUserOfflineData        = clearUserOfflineDataBrowser
     , clearUserCachedDocs         = clearUserCachedDocsBrowser
+    , clearUserCachedDocsChecked  = clearUserCachedDocsCheckedBrowser
+    , readLocalCacheUsage         = readLocalCacheUsageBrowser
     , cancelPendingLocalWrites    = cancelPendingLocalWritesBrowser
     , isBrowserOnline             = jsIsBrowserOnline
     , setBeforeUnloadGuard        = jsSetBeforeUnloadGuard
@@ -3556,6 +3650,24 @@ browserOfflineStore = OfflineStore
         _      <- jsClearUserCachedDocs uidVal
         pure ()
 
+    clearUserCachedDocsCheckedBrowser :: UserId -> IO (Either Text ())
+    clearUserCachedDocsCheckedBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsClearUserCachedDocs uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI clearUserCachedDocs returned a non-string value"
+            Just rawTxt -> decodeStoreWriteJson "cached_docs" rawTxt
+
+    readLocalCacheUsageBrowser :: UserId -> IO (Either Text LocalCacheUsage)
+    readLocalCacheUsageBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsReadLocalCacheUsage uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI readLocalCacheUsage returned a non-string value"
+            Just rawTxt -> decodeLocalCacheUsageJson rawTxt
+
     cancelPendingLocalWritesBrowser :: UserId -> IO ()
     cancelPendingLocalWritesBrowser uid = do
         uidVal <- toJSVal (toText uid)
@@ -3686,4 +3798,5 @@ deriving instance Show UserExtensionPrefs
 deriving instance Show DocumentCursorPosition
 deriving instance Show DocumentViewMode
 deriving instance Show OfflineBodySearchResult
+deriving instance Show LocalCacheUsage
 #endif

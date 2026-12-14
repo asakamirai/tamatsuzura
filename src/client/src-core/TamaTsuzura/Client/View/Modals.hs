@@ -64,6 +64,7 @@ import           TamaTsuzura.Client.App
     , buildQuickHeadingCandidates
     , collectDraftCenterStoredDrafts
     , compareClientAndServerVersion
+    , computeQuotaPercent
     , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
@@ -109,7 +110,8 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeHtmlWritingDirectionText
     )
 import           TamaTsuzura.Client.I18n
-    ( BackupZipUiMessages(..)
+    ( AccountStorageUiMessages(..)
+    , BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
@@ -119,13 +121,20 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , VersionUiMessages(..)
     , formatBackupEntryIssue
+    , formatBrowserStorageEstimate
     , formatDocumentFormat
     , formatExportSiteWarning
     , formatGoToLineConfirm
     , formatGoToLinePrompt
+    , formatLocalCacheSummary
     , formatMergeCleanFolded
     , formatPaletteMatchesCount
     , formatRestoreIssuesMore
+    , formatStorageBytes
+    , formatStorageBytesBreakdown
+    , formatStorageDocsRatio
+    , formatStorageRevisionLimit
+    , formatTrashRetentionCustomLabel
     , localizeCommandDescription
     , localizeCommandLabel
     , localizeParamLabel
@@ -140,6 +149,7 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , DisplaySettings(..)
+    , LocalCacheUsage(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
@@ -193,6 +203,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , StorageUsageResponse(..)
     , UserProfile(..)
     )
 import           TamaTsuzura.Common.Diff       (ParsedDiff(..))
@@ -1840,6 +1851,10 @@ viewAccountSettingsModal msgs state userProf acc =
                             [ text (ms (if acc.isChangingPassword then msgs.accountChangingPassword else msgs.accountChangePassword)) ]
                         ]
                     ]
+                , H.section_ [ HP.class_ "tt-account-section tt-account-storage-section" ]
+                    ( viewAccountStorageSection msgs state acc busy )
+                , H.section_ [ HP.class_ "tt-account-section tt-account-trash-section" ]
+                    ( viewAccountTrashRetentionSection msgs state acc busy )
                 , H.section_ [ HP.class_ "tt-account-section tt-account-sync-section" ]
                     ( [ H.h3_ [] [ text (ms pUi.syncSectionTitle) ]
                       , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncSectionDesc) ]
@@ -1921,6 +1936,245 @@ viewAccountSettingsModal msgs state userProf acc =
                 ]
                 ]
             )
+
+viewAccountStorageSection ::
+       UiMessages
+    -> ClientState
+    -> AccountSettingsState
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewAccountStorageSection msgs state acc busy =
+    let sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        isOffline :: Bool
+        isOffline = state.networkStatus == NetworkOffline
+
+        progressClassFor :: Int -> Text
+        progressClassFor pct
+            | pct >= 95 = "tt-storage-progress tt-storage-progress-danger"
+            | pct >= 80 = "tt-storage-progress tt-storage-progress-warn"
+            | otherwise = "tt-storage-progress"
+
+        usageBlock :: [View () () ClientState ClientAction]
+        usageBlock = case acc.storageUsage of
+            Nothing
+                | acc.isLoadingStorageUsage ->
+                    [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageLoading) ] ]
+                | otherwise -> []
+            Just usage ->
+                let totalDocs :: Int
+                    totalDocs = usage.activeDocuments + usage.trashedDocuments
+
+                    docsPct :: Int
+                    docsPct = computeQuotaPercent (toInteger totalDocs) (toInteger usage.maxDocumentsPerUser)
+
+                    bytesPct :: Int
+                    bytesPct = computeQuotaPercent (toInteger usage.totalBytes) (toInteger usage.maxTotalStorageBytesPerUser)
+
+                    peakPct :: Int
+                    peakPct = max docsPct bytesPct
+
+                    docsRatioText :: Text
+                    docsRatioText = formatStorageDocsRatio msgs usage.activeDocuments usage.trashedDocuments usage.maxDocumentsPerUser
+
+                    bytesRatioText :: Text
+                    bytesRatioText =
+                        formatStorageBytes usage.totalBytes
+                            <> " / "
+                            <> formatStorageBytes usage.maxTotalStorageBytesPerUser
+                            <> " ("
+                            <> Txt.pack (show bytesPct)
+                            <> "%)"
+
+                    quotaAlertBlock :: [View () () ClientState ClientAction]
+                    quotaAlertBlock
+                        | peakPct >= 95 =
+                            [ H.div_ [ HP.class_ "tt-storage-quota-alert tt-storage-quota-danger", HP.role_ "alert" ]
+                                [ text (ms sUi.storageQuotaDanger95) ]
+                            ]
+                        | peakPct >= 80 =
+                            [ H.div_ [ HP.class_ "tt-storage-quota-alert tt-storage-quota-warning", HP.role_ "status" ]
+                                [ text (ms sUi.storageQuotaWarning80) ]
+                            ]
+                        | otherwise = []
+                in  quotaAlertBlock
+                        <> [ H.div_ [ HP.class_ "tt-storage-metric" ]
+                                [ H.div_ [ HP.class_ "tt-storage-metric-head" ]
+                                    [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageDocsLabel) ]
+                                    , H.span_ [ HP.class_ "tt-storage-metric-val" ] [ text (ms docsRatioText) ]
+                                    ]
+                                , H.progress_
+                                    [ HP.class_ (ms (progressClassFor docsPct))
+                                    , HP.value_ (ms (Txt.pack (show docsPct)))
+                                    , HP.max_ "100"
+                                    , HP.aria_ "label" (ms sUi.storageDocsLabel)
+                                    , HP.aria_ "valuetext" (ms docsRatioText)
+                                    ]
+                                    []
+                                ]
+                           , H.div_ [ HP.class_ "tt-storage-metric" ]
+                                [ H.div_ [ HP.class_ "tt-storage-metric-head" ]
+                                    [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageBytesLabel) ]
+                                    , H.span_ [ HP.class_ "tt-storage-metric-val" ] [ text (ms bytesRatioText) ]
+                                    ]
+                                , H.progress_
+                                    [ HP.class_ (ms (progressClassFor bytesPct))
+                                    , HP.value_ (ms (Txt.pack (show bytesPct)))
+                                    , HP.max_ "100"
+                                    , HP.aria_ "label" (ms sUi.storageBytesLabel)
+                                    , HP.aria_ "valuetext" (ms bytesRatioText)
+                                    ]
+                                    []
+                                , H.p_ [ HP.class_ "tt-auth-hint tt-storage-breakdown" ]
+                                    [ text (ms (formatStorageBytesBreakdown msgs usage.activeBytes usage.trashedBytes usage.preferencesBytes)) ]
+                                ]
+                           , H.div_ [ HP.class_ "tt-storage-limit-row" ]
+                                [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageRevisionsLimitLabel) ]
+                                , H.span_ [ HP.class_ "tt-storage-metric-val" ]
+                                    [ text (ms (formatStorageRevisionLimit msgs usage.maxRevisionsPerDocument)) ]
+                                ]
+                           ]
+
+        localCacheCard :: View () () ClientState ClientAction
+        localCacheCard =
+            H.div_ [ HP.class_ "tt-local-cache-card" ]
+                ( [ H.h4_ [ HP.class_ "tt-local-cache-title" ] [ text (ms sUi.localCacheTitle) ] ]
+                    <> case acc.localCacheUsage of
+                        Nothing
+                            | acc.isLoadingLocalCache ->
+                                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheLoading) ] ]
+                            | otherwise -> []
+                        Just loc ->
+                            [ H.p_ [ HP.class_ "tt-local-cache-summary" ]
+                                [ text (ms (formatLocalCacheSummary msgs loc.cachedDocCount loc.cachedBytes loc.draftCount loc.pendingSaveCount loc.conflictCount)) ]
+                            ]
+                                <> case (loc.browserUsageBytes, loc.browserQuotaBytes) of
+                                    (Just uB, Just qB) | qB > 0 ->
+                                        [ H.p_ [ HP.class_ "tt-auth-hint" ]
+                                            [ text (ms (formatBrowserStorageEstimate msgs uB qB)) ]
+                                        ]
+                                    _ -> []
+                    <> case acc.localCacheError of
+                        Nothing  -> []
+                        Just err ->
+                            [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
+                    <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheSafeNote) ] ]
+                    <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheOfflineHint) ] | isOffline ]
+                    <> [ if acc.confirmClearLocalCache
+                            then H.div_ [ HP.class_ "tt-modal-actions tt-local-cache-actions" ]
+                                [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-local-cache-confirm-btn"
+                                      , HE.onClick ConfirmClearLocalCache
+                                      ] <> disabledAttr (busy || isOffline)
+                                    )
+                                    [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearConfirm)) ]
+                                , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                      , HE.onClick CancelClearLocalCache
+                                      ] <> disabledAttr busy
+                                    )
+                                    [ text (ms msgs.actionCancel) ]
+                                ]
+                            else H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-local-cache-clear-btn"
+                                  , HE.onClick RequestClearLocalCache
+                                  ] <> disabledAttr (busy || isOffline || acc.isLoadingLocalCache)
+                                )
+                                [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearAction)) ]
+                       ]
+                )
+    in  [ H.div_ [ HP.class_ "tt-storage-section-head" ]
+            [ H.h3_ [] [ text (ms sUi.storageSectionTitle) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-storage-refresh-btn"
+                  , HE.onClick RefreshStorageUsage
+                  ] <> disabledAttr (busy || acc.isLoadingStorageUsage)
+                )
+                [ text (ms sUi.storageRefreshAction) ]
+            ]
+        ]
+            <> case acc.storageUsageError of
+                Nothing  -> []
+                Just err ->
+                    [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
+            <> usageBlock
+            <> [ localCacheCard ]
+
+viewAccountTrashRetentionSection ::
+       UiMessages
+    -> ClientState
+    -> AccountSettingsState
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewAccountTrashRetentionSection msgs state acc busy =
+    let sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        isOffline :: Bool
+        isOffline = state.networkStatus == NetworkOffline
+
+        currentSaved :: Maybe Int
+        currentSaved = case acc.storageUsage of
+            Just usage -> usage.trashRetentionDays
+            Nothing    -> state.trashRetentionDays
+
+        presetBtn :: Maybe Int -> Text -> View () () ClientState ClientAction
+        presetBtn mDays labelTxt =
+            let isActive :: Bool
+                isActive = acc.trashRetentionDraft == mDays
+
+                cls :: Text
+                cls = if isActive
+                    then "tt-btn tt-btn-primary tt-btn-compact tt-trash-ret-btn tt-trash-ret-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-trash-ret-btn"
+            in  H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms cls)
+                      , HP.aria_ "pressed" (if isActive then "true" else "false")
+                      , HE.onClick (SelectTrashRetentionDays mDays)
+                      ] <> disabledAttr (busy || isOffline)
+                    )
+                    [ text (ms labelTxt) ]
+
+        customChip :: [View () () ClientState ClientAction]
+        customChip = case acc.trashRetentionDraft of
+            Just d | d `notElem` ([7, 30, 90] :: [Int]) ->
+                [ H.span_ [ HP.class_ "tt-trash-ret-custom-badge" ]
+                    [ text (ms (formatTrashRetentionCustomLabel msgs d)) ]
+                ]
+            _ -> []
+    in  [ H.h3_ [] [ text (ms sUi.trashRetentionSectionTitle) ]
+        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.trashRetentionDesc) ]
+        , H.div_
+            [ HP.class_ "tt-trash-ret-presets"
+            , HP.role_ "group"
+            , HP.aria_ "label" (ms sUi.trashRetentionGroupAria)
+            ]
+            ( [ presetBtn Nothing   sUi.trashRetentionOff
+              , presetBtn (Just 7)  sUi.trashRetention7Days
+              , presetBtn (Just 30) sUi.trashRetention30Days
+              , presetBtn (Just 90) sUi.trashRetention90Days
+              ] <> customChip
+            )
+        ]
+            <> [ H.p_ [ HP.class_ "tt-auth-hint tt-trash-ret-warning" ] [ text (ms sUi.trashRetentionWarning) ]
+               | isJust acc.trashRetentionDraft
+               ]
+            <> [ H.div_ [ HP.class_ "tt-trash-ret-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-trash-ret-save-btn"
+                          , HE.onClick SubmitTrashRetention
+                          ] <> disabledAttr (busy || isOffline || acc.trashRetentionDraft == currentSaved)
+                        )
+                        [ text (ms (if acc.isSavingTrashRetention then sUi.trashRetentionSaving else sUi.trashRetentionSaveAction)) ]
+                    ]
+               ]
 
 viewConflictMergeModal ::
        UiMessages
