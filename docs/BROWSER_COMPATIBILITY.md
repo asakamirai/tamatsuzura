@@ -89,3 +89,12 @@
   - ライブ縦書き CSS およびスタンドアロン縦書き HTML には `text-align: justify` と `line-break: strict` を適用し、さらに表示設定の詳細設定からオプトインで **縦書き字下げ**（`text-indent: 1em`、鍵括弧 `「`/`『`/`（` や全角空白始まりの段落は自動除外）を有効化できます。
   - `ModeSplit` の縦書きプレビュー有効時は、横書きエディタとの連続双方向スクロール同期を自動一時停止（ツールバー **同期** ボタンを無効化し横書き復帰時に元の設定を自動復元）する一方、プレビュー要素のクリックジャンプ（`[data-source-line]`）およびアウトライン／目次アンカージャンプ（`scrollIntoView({ block: "start", inline: "start" })`）を維持しています。また PC 縦マウスホイール補助はライブプレビュー・スタンドアロン縦書き HTML 双方で読み進め方向（右→左）へ `scrollLeft` を減算する実装とし、現行負値系・旧 WebKit 正値系の双方で正しい向きへスクロールします（`Ctrl`/`Meta` ピンチズーム、トラックパッド横スワイプ、および内部縦スクロール可能なコード／テーブル／Frontmatter／TOC アイランドには非干渉）。
   - 縦書き長文を綺麗に複数ページ印刷／PDF 保存したい場合は、**形式変換出力** の縦書きスタンドアロン HTML（印刷時に文書タイトル `<header class="tt-print-doc-title">` を自動出力）を書き出してデスクトップ Chromium / Firefox 等から印刷することを推奨します。
+
+### 2-12. PWA スタンドアロン直接起動・メモリ破棄復帰と SWR 挙動（M73）
+- **現象**:
+  - iOS Safari（ホーム画面に追加）および Android Chrome の PWA スタンドアロンモードでは、バックグラウンド遷移中に OS のメモリ回収（Jetsam / LMK）でプロセスが破棄されると、再アクティブ化時にルート URL（`/`）からコールド再起動されます。
+  - スタンドアロン判定 API は標準の `matchMedia("(display-mode: standalone)")` に加え、iOS Safari 固有の `navigator.standalone` ブール値が存在します。また §2-2 の通り、長期非操作時には OS 側で IndexedDB キャッシュが消去されることがあります。
+- **実装上の配慮**:
+  - `src/client/web/bridge/pwa-restore.js` は `matchMedia("(display-mode: standalone)").matches` と `navigator.standalone === true` の双方で PWA スタンドアロンモードを判定し、PWA コンテキストに限定して `(appBasePath, ownerId)` 分離で最終閲覧文書 ID を `localStorage`（`tamatsuzura_pwa_last_doc:*`）へ記録します。メモリ破棄後の `/` 再起動時は Wasm 起動並列プリフェッチ（`bridge/boot-prefetch.js`）・単一キー IndexedDB ポイントルックアップ・疎結合 SWR（`Update/Swr.hs`）と連携し、文書一覧 API 呼び出しや IDB 全件走査・一覧 DOM 構築を経由せず直前の文書を最速でダイレクト復元します。
+  - 通常ブラウザモードでは最終閲覧文書の記録・自動復元の双方を行わないため、Safari / Chrome / Firefox の複数タブで異なる文書や一覧を開いていても他タブへ一切干渉しません。
+  - ITP 等で IndexedDB キャッシュ（`auth_profile` / `cached_docs`）が消去されていた場合、SWR は自動的にスキップされ並列プリフェッチ済みの `GET /api/auth/me`・`GET /api/documents/<id>` 応答へフォールバックします（セッション失効 401 時は M33 多層防御リセットを実行）。

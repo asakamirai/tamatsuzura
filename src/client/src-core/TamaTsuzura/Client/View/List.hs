@@ -232,14 +232,14 @@ viewListPane msgs state
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                   , HE.onClick RequestRestoreAllTrash
-                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating)
+                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSwrPending state)
                                 )
                                 [ text (ms restoreBtnLabel) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
                                   , HE.onClick RequestEmptyTrash
-                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating)
+                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSwrPending state)
                                 )
                                 [ text (ms emptyBtnLabel) ]
                           ]
@@ -672,7 +672,7 @@ viewListFilters msgs state =
                                           , HP.aria_ "label" (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
                                           , HP.title_ (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
                                           , HE.onClick (RequestCreateDocumentInFolder row.path)
-                                          ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.bulkTrash.isBulkTrashMutating)
+                                          ] <> disabledAttr (isSwrPending state || state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.bulkTrash.isBulkTrashMutating)
                                         )
                                         [ text "+" ]
                                   ]
@@ -683,7 +683,7 @@ viewListFilters msgs state =
                                               , HP.title_ (ms (oUi.actionManageFolderAria <> toText row.path))
                                               , HP.aria_ "expanded" (if isManaging then "true" else "false")
                                               , HE.onClick (BulkOrganizeAct (BulkActOpenFolderManage row.path))
-                                              ] <> disabledAttr (bo.isMutating || state.bulkTrash.isBulkTrashMutating)
+                                              ] <> disabledAttr (isSwrPending state || bo.isMutating || state.bulkTrash.isBulkTrashMutating)
                                             )
                                             [ text "…" ]
                                        | isOnlineAuthed
@@ -724,7 +724,7 @@ viewListFilters msgs state =
             viewFolderManagePanel = case bo.managingFolder of
                 Just managedFp | flt.status /= StatusTrashed && isOnlineAuthed ->
                     let isFolderBusy :: Bool
-                        isFolderBusy = bo.isMutating || state.bulkTrash.isBulkTrashMutating
+                        isFolderBusy = isSwrPending state || bo.isMutating || state.bulkTrash.isBulkTrashMutating
                     in  H.div_ [ HP.class_ "tt-folder-manage-panel" ]
                             [ H.div_ [ HP.class_ "tt-folder-manage-header" ]
                                 [ H.span_ [ HP.class_ "tt-folder-manage-title", HP.title_ (ms (toText managedFp)) ]
@@ -819,7 +819,7 @@ viewListFilters msgs state =
                 bo = state.bulkOrganize
 
                 isTagBusy :: Bool
-                isTagBusy = bo.isMutating || state.bulkTrash.isBulkTrashMutating
+                isTagBusy = isSwrPending state || bo.isMutating || state.bulkTrash.isBulkTrashMutating
 
                 renderTagRow :: Tag -> View () () ClientState ClientAction
                 renderTagRow tg =
@@ -898,11 +898,12 @@ viewListFilters msgs state =
                             )
             in  H.div_ [ HP.class_ "tt-tag-manager-section" ]
                     ( [ H.button_
-                            [ HP.type_ "button"
-                            , HP.class_ (if bo.tagManagerOpen then "tt-btn tt-btn-primary tt-btn-xs tt-tag-manager-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-tag-manager-toggle-btn")
-                            , HP.aria_ "expanded" (if bo.tagManagerOpen then "true" else "false")
-                            , HE.onClick (BulkOrganizeAct BulkActToggleTagManager)
-                            ]
+                            ( [ HP.type_ "button"
+                              , HP.class_ (if bo.tagManagerOpen then "tt-btn tt-btn-primary tt-btn-xs tt-tag-manager-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-tag-manager-toggle-btn")
+                              , HP.aria_ "expanded" (if bo.tagManagerOpen then "true" else "false")
+                              , HE.onClick (BulkOrganizeAct BulkActToggleTagManager)
+                              ] <> disabledAttr (bo.isMutating || state.bulkTrash.isBulkTrashMutating || (not bo.tagManagerOpen && isSwrPending state))
+                            )
                             [ text (ms oUi.actionToggleTagManager) ]
                       ]
                         <> [ H.div_ [ HP.class_ "tt-tag-manager-panel" ]
@@ -1421,7 +1422,7 @@ viewBulkActionBar msgs state =
     isOnlineAuthed = isJust (currentAuthSession state) && state.networkStatus == NetworkOnline
 
     canRunAction :: Bool
-    canRunAction = selectedCount > 0 && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
+    canRunAction = selectedCount > 0 && not (isSwrPending state) && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     panelBtnClass :: BulkPanelMode -> Text
     panelBtnClass pm =
@@ -1430,7 +1431,7 @@ viewBulkActionBar msgs state =
             else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-panel-btn"
 
     canSubmitInline :: Bool
-    canSubmitInline = selectedCount > 0 && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
+    canSubmitInline = selectedCount > 0 && not (isSwrPending state) && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     viewInlinePanel :: View () () ClientState ClientAction
     viewInlinePanel = case bo.activePanel of
@@ -1853,7 +1854,7 @@ viewTrashQuickActions msgs state docId =
         ]
   where
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating
+    isBusy = isJust state.mutatingDocumentId || state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSwrPending state
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline

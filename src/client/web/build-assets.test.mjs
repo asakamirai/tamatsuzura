@@ -125,13 +125,13 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.writeFile(
         path.join(webSrcDir, "index.js"),
         [
-          'import "./browser-bridge.js";',
+          'import { startBootPrefetch } from "./browser-bridge.js";',
           'import { BrowserWasiShim } from "./wasi-shim.js";',
           'import ghcWasmJsffi from "./ghc_wasm_jsffi.js";',
           'import { getBootMessages } from "./messages.js";',
           'export const loadEditor = () => import("./editor-bridge.js");',
           'export const url = "./tamatsuzura-client.wasm";',
-          "export const used = [BrowserWasiShim, ghcWasmJsffi, getBootMessages];",
+          "export const used = [startBootPrefetch, BrowserWasiShim, ghcWasmJsffi, getBootMessages];",
         ].join("\n")
       );
       await fs.writeFile(
@@ -204,6 +204,8 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(capturedResolver.opts.filter.test("./zip-writer.js"));
       assert.ok(capturedResolver.opts.filter.test("../zip-writer.js"));
       assert.equal(capturedResolver.opts.filter.test("./not-zip-writer.js"), false);
+      assert.equal(capturedResolver.opts.filter.test("./bridge/boot-prefetch.js"), false);
+      assert.equal(capturedResolver.opts.filter.test("./bridge/pwa-restore.js"), false);
       assert.deepEqual(capturedResolver.cb(), { path: "./zip-writer.js", external: true });
 
       // Stale files, symlinks, and obsolete subdirectories purged
@@ -281,7 +283,7 @@ describe("M55 build-assets pipeline helpers", () => {
       const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");
       assert.ok(builtBridge.includes(`./${hashedZip}`));
       const builtIndex = await fs.readFile(path.join(distDir, hashedIndex), "utf8");
-      assert.ok(builtIndex.includes(`./${hashedBridge}`));
+      assert.ok(builtIndex.includes(`import { startBootPrefetch } from "./${hashedBridge}";`));
       assert.ok(builtIndex.includes(`./${hashedWasm}`));
       assert.ok(builtIndex.includes(`import("./${res.assetMap["editor-bridge.js"]}")`));
 

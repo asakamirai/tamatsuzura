@@ -2981,7 +2981,7 @@
    - 別文書に未保存ドラフトを残した状態で `<base>/documents/<id>` を直接開き、一覧へ戻らず即座に **ログアウト** を押下した際、未保存／未同期警告ダイアログ（危険ボタン）が表示されることを確認する。
    - `ALLOW_REGISTRATION=false` 環境で未ログイン状態でトップまたは `/documents/<id>` を開いた際、`401` 後に `/api/health` が取得されて新規登録タブが非表示となることを確認する。
 
-**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{Action,App,Logic,OfflineSync,State,State/{Helpers,SubStates},Update/{Auth,BackupExport,Core,Display,Documents,Editor,Nav,OfflineSync},View,View/Modals}.hs`、`src/client/web/bridge/{draft-storage,offline-store}.js` の変更時。
+**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{Action,App,Ffi,Logic,OfflineSync,State,State/{Helpers,SubStates},Update/{Auth,BackupExport,Core,Display,Documents,Editor,Nav,OfflineSync},View,View/{Editor,List,Modals}}.hs`、`src/client/web/bridge/{draft-storage,offline-store}.js`、`e2e/tests/50-m73-direct-document-launch.spec.mjs` の変更時。
 
 ---
 
@@ -3008,7 +3008,7 @@
    - **通常ブラウザ（非スタンドアロン）**でタブ 1 に文書 A、タブ 2 に `/`（一覧）を開き、タブ 1 で文書 B を開いたあとにタブ 2 をリロードする。
    - 確認項目: 通常ブラウザでは最終閲覧文書が記録・復元されず、タブ 2 は一覧画面（または未保存ドラフト既定動作）のままでタブ 1 の操作に一切干渉されないこと。
 
-**再実施が必要になる変更**: `src/client/web/{index.js,browser-bridge.js,bridge/boot-prefetch.js,bridge/pwa-restore.js,boot-recovery.test.mjs,browser-bridge.test.mjs}`、`src/client/src-core/TamaTsuzura/Client/{Action,App,Ffi,I18n,I18n/En,OfflineSync,State,State/{Helpers,SubStates},Update/{Auth,BackupExport,Core,Documents,Nav,OfflineSync,Swr}}.hs` の変更時。
+**再実施が必要になる変更**: `src/client/web/{index.js,browser-bridge.js,bridge/boot-prefetch.js,bridge/pwa-restore.js,boot-recovery.test.mjs,browser-bridge.test.mjs,build-assets.test.mjs}`、`src/client/src-core/TamaTsuzura/Client/{Action,App,Ffi,I18n,I18n/En,OfflineSync,State,State/{Helpers,SubStates},Update/{Auth,BackupExport,Core,Documents,Nav,OfflineSync,Revisions,Share,Swr},View/{Chrome,Editor,List}}.hs`、`e2e/tests/50-m73-direct-document-launch.spec.mjs` の変更時。
 
 ---
 

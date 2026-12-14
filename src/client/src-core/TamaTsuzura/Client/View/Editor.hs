@@ -896,7 +896,7 @@ viewEditorToolbar msgs state doc
                       , HP.aria_ "label" (ms msgs.actionRestore)
                       , HP.title_ (ms msgs.actionRestore)
                       , HE.onClick (RestoreDocument doc.id)
-                      ] <> disabledAttr (isBusy || isOfflineAuth)
+                      ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                     )
                     (viewAdaptiveLabel msgs.actionRestore msgs.actionRestoreCompact)
                 , H.button_
@@ -905,7 +905,7 @@ viewEditorToolbar msgs state doc
                       , HP.aria_ "label" (ms msgs.actionPermanentDelete)
                       , HP.title_ (ms msgs.actionPermanentDelete)
                       , HE.onClick (RequestPermanentDelete doc.id)
-                      ] <> disabledAttr (isBusy || isOfflineAuth)
+                      ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                     )
                     (viewAdaptiveLabel msgs.actionPermanentDelete msgs.actionPermanentDeleteCompact)
                 ]

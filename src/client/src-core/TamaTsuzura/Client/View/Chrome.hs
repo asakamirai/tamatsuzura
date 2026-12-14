@@ -1015,7 +1015,7 @@ viewHeaderMenuItems msgs state =
               , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
               , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
               , HE.onClick (AccountSettingsAct ToggleAccountSettings)
-              ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache)
+              ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache || isSwrPending state)
             )
             [ text (ms (displayUserLabel userProf)) ]
         , H.button_

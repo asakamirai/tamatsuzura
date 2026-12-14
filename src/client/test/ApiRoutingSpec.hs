@@ -12,6 +12,7 @@ import           Control.Monad                        (foldM, foldM_)
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
+import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
@@ -77,6 +78,8 @@ import           TamaTsuzura.Client.App
     ( AccountSettingsState(..)
     , AuthFormMode(..)
     , AuthState(..)
+    , BulkOrganizeAction(..)
+    , BulkOrganizeState(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
@@ -3108,20 +3111,46 @@ spec = do
             stPromoted.editorSyncVersion `shouldBe` syncVerBeforePromote
             stPromoted.workspaceLoad.swrRevalidateDocPending `shouldBe` True
             isSwrPending stPromoted `shouldBe` True
-            -- Before SwrDocumentRevalidated arrives, PWA save and mutating actions remain blocked
+            -- Before SwrDocumentRevalidated arrives, PWA save and mutating actions (including trash/bulk/account) remain blocked
             readIORef savePwaRef >>= (`shouldBe` [])
+            folderForGuard <- either (fail . show) pure (mkFolderPath "guard-folder")
+            let stPromotedWithSelection :: ClientState
+                stPromotedWithSelection = stPromoted
+                    { bulkOrganize = stPromoted.bulkOrganize
+                        { bulkSelectMode = True
+                        , selectedDocIds = Set.singleton docBase.id
+                        }
+                    }
             (stBlockedPostPromo, _) <- runActionQueue env1
                 [ TogglePinDocument docBase.id
                 , DuplicateDocument docBase.id
                 , SoftDeleteDocument docBase.id
+                , RestoreDocument docBase.id
+                , RequestRestoreAllTrash
+                , RequestEmptyTrash
+                , ConfirmEmptyTrash
+                , BulkOrganizeAct BulkActSubmitSoftDelete
+                , BulkOrganizeAct (BulkActOpenFolderManage folderForGuard)
+                , BulkOrganizeAct BulkActToggleTagManager
+                , ExecutePaletteAppCommand AppCmdOpenAccountSettings
+                , AccountSettingsAct ToggleAccountSettings
+                , AccountSettingsAct SubmitAccountProfile
+                , AccountSettingsAct ConfirmRevokeAllSessions
+                , AccountSettingsAct ConfirmDeleteAccount
                 , RevisionDiffAct OpenDiffBeforeSaveModal
                 , TemplateAct TplActOpenModal
                 , SaveCurrentDocument
                 ]
-                stPromoted
+                stPromotedWithSelection
             stBlockedPostPromo.workspaceLoad.swrPendingSave `shouldBe` True
             stBlockedPostPromo.diffBeforeSave.diffModalOpen `shouldBe` False
             stBlockedPostPromo.templateModal.tplModalOpen `shouldBe` False
+            stBlockedPostPromo.accountSettings.accountModalOpen `shouldBe` False
+            stBlockedPostPromo.bulkTrash.confirmEmptyTrash `shouldBe` False
+            stBlockedPostPromo.bulkTrash.isBulkTrashMutating `shouldBe` False
+            stBlockedPostPromo.bulkOrganize.isMutating `shouldBe` False
+            stBlockedPostPromo.bulkOrganize.managingFolder `shouldBe` Nothing
+            stBlockedPostPromo.bulkOrganize.tagManagerOpen `shouldBe` False
             -- Only the single background revalidation GET was issued; zero mutating PUT/POST/DELETE requests
             readIORef reqRef1 >>= (\ reqs -> map (\ r -> (r.method, r.url)) reqs `shouldBe` [(MethodGet, "/api/documents/doc-swr-1")])
             -- Running revalidation fires GET /api/documents/doc-swr-1, persists PWA doc, then flushes queued swrPendingSave via PUT

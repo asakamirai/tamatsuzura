@@ -63,6 +63,7 @@ import qualified Data.Text.Encoding    as TxtEnc
 import           Miso.Effect           (Sub)
 import           Text.Read             (readMaybe)
 #ifdef WASM
+import           Control.Exception     (evaluate)
 import           GHC.Wasm.Prim         (JSVal)
 import           Miso.DSL              (fromJSVal, toJSVal)
 import           Miso.FFI              (asyncCallback1)
@@ -450,10 +451,12 @@ setDocumentTitle _titleText = pure ()
 #endif
 
 -- | 指定ミリ秒だけ待機する (ブラウザ Wasm 実行時は @setTimeout@ による非同期待機)。
+-- GHC Wasm JSFFI の @safe@ import は戻り値サンクを WHNF へ評価した時点で Promise 完了を待機するため、
+-- 'evaluate' で確実に @()@ を強制して待機完了を保証する。
 -- ネイティブテスト環境ではデバウンス動作の単体テストを遅延なく検証できるよう即座に完了する。
 delayMs :: Int -> IO ()
 #ifdef WASM
-delayMs = jsDelayMs
+delayMs ms = jsDelayMs ms >>= evaluate
 #else
 delayMs _ms = pure ()
 #endif

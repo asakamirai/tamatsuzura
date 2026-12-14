@@ -297,6 +297,7 @@ import           TamaTsuzura.Common.Validation
     )
 import           TamaTsuzura.ExtensionApi      (CommandId(..), ExtensionId(..))
 #ifdef WASM
+import           Control.Exception             (evaluate)
 import           GHC.Wasm.Prim                 (JSVal)
 import           Miso.DSL                      (asyncCallback1, fromJSVal, toJSVal)
 #endif
@@ -3667,7 +3668,7 @@ browserOfflineStore = OfflineStore
     acquireSyncLockBrowser :: UserId -> IO Bool
     acquireSyncLockBrowser uid = do
         uidVal <- toJSVal (toText uid)
-        jsAcquireSyncLock uidVal
+        jsAcquireSyncLock uidVal >>= evaluate
 
     broadcastTabEventBrowser :: TabSyncEvent -> IO ()
     broadcastTabEventBrowser ev = do

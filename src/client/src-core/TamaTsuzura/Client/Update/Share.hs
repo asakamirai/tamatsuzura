@@ -287,7 +287,7 @@ submitShareMutation env doRotate = do
     st <- get
     let sm :: DocumentShareModalState
         sm = st.shareModal
-    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting) $
+    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
         case (currentAuthSession st, sm.shareDocId) of
             (Just session, Just docId)
                 | st.networkStatus /= NetworkOnline ->
@@ -400,7 +400,7 @@ handleConfirmStopShare env = do
     st <- get
     let sm :: DocumentShareModalState
         sm = st.shareModal
-    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting) $
+    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
         case (currentAuthSession st, sm.shareDocId) of
             (Just session, Just docId)
                 | st.networkStatus /= NetworkOnline ->

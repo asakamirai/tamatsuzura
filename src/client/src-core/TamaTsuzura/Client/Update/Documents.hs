@@ -2338,6 +2338,7 @@ handleRestoreDocument env docId = do
     case currentAuthSession st of
         Just session
             | st.networkStatus == NetworkOnline
+                && not (isSwrPending st)
                 && not st.bulkTrash.isBulkTrashMutating
                 && not st.bulkOrganize.isMutating
                 && isNothing st.mutatingDocumentId
@@ -2608,7 +2609,7 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
 handleRequestEmptyTrash :: Effect () () ClientState ClientAction
 handleRequestEmptyTrash = do
     st <- get
-    when (not st.bulkTrash.isBulkTrashMutating && isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
+    when (not st.bulkTrash.isBulkTrashMutating && not (isSwrPending st) && isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
         modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = True } })
 
 -- | 'CancelEmptyTrash' アクションを処理する: 「ゴミ箱を空にする」確認ダイアログを閉じる
@@ -2819,6 +2820,7 @@ startBulkTrashOperation env isEmptyTrash = do
     case currentAuthSession st of
         Just _
             | st.networkStatus == NetworkOnline
+                && not (isSwrPending st)
                 && not st.bulkTrash.isBulkTrashMutating
                 && not st.bulkOrganize.isMutating
                 && isNothing st.savingDocument
@@ -3012,7 +3014,7 @@ handleBulkOrganizeAction env op = do
         BulkActSubmitRestore ->
             submitBatchAction env BatchRestore
         BulkActRequestPermanentDelete ->
-            when (bo.bulkSelectMode && not bo.isMutating && not (Set.null bo.selectedDocIds) && st.filterState.status == StatusTrashed) $
+            when (bo.bulkSelectMode && not bo.isMutating && not (isSwrPending st) && not (Set.null bo.selectedDocIds) && st.filterState.status == StatusTrashed) $
                 if st.networkStatus /= NetworkOnline || isNothing (currentAuthSession st)
                     then modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
                     else modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmBulkPermanentDelete = True }, lastError = Nothing })
@@ -3022,7 +3024,7 @@ handleBulkOrganizeAction env op = do
             modify (\ s -> s { bulkOrganize = s.bulkOrganize { confirmBulkPermanentDelete = False } })
             submitBatchAction env BatchPermanentDelete
         BulkActOpenFolderManage fp ->
-            unless bo.isMutating $
+            unless (bo.isMutating || isSwrPending st) $
                 if st.networkStatus /= NetworkOnline || isNothing (currentAuthSession st)
                     then modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
                     else if bo.managingFolder == Just fp
@@ -3117,7 +3119,7 @@ handleBulkOrganizeAction env op = do
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
         BulkActToggleTagManager ->
-            unless bo.isMutating $
+            unless (bo.isMutating || (not bo.tagManagerOpen && isSwrPending st)) $
                 if bo.tagManagerOpen
                     then modify $ \ s -> s
                         { bulkOrganize = s.bulkOrganize
@@ -3431,7 +3433,8 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
 
 isBulkMutationBlocked :: ClientState -> Bool
 isBulkMutationBlocked st =
-    st.bulkOrganize.isMutating
+    isSwrPending st
+        || st.bulkOrganize.isMutating
         || st.bulkTrash.isBulkTrashMutating
         || isJust st.savingDocument
         || isJust st.mutatingDocumentId

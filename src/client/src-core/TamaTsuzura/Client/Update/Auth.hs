@@ -1092,7 +1092,7 @@ handleToggleAccountSettings env = do
                     }
         else case currentUserProfile st of
             Just userProf
-                | not st.isLoggingOut && not st.versionInfo.isRebuildingCache -> do
+                | not st.isLoggingOut && not st.versionInfo.isRebuildingCache && not (isSwrPending st) -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
 
@@ -1136,7 +1136,7 @@ handleSubmitAccountProfile env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) ->
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) ->
                 case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
                     Left vErr ->
                         modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
@@ -1239,7 +1239,7 @@ handleSubmitChangePassword env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) ->
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) ->
                 let acc :: AccountSettingsState
                     acc = st.accountSettings
                 in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
@@ -1335,7 +1335,7 @@ handlePasswordChanged env seqNo eRes =
 handleRequestRevokeAllSessions :: Effect () () ClientState ClientAction
 handleRequestRevokeAllSessions =
     modify $ \ s ->
-        if isAccountSettingsBusy s.accountSettings || isNothing (currentAuthSession s) || s.networkStatus == NetworkOffline
+        if isAccountSettingsBusy s.accountSettings || isSwrPending s || isNothing (currentAuthSession s) || s.networkStatus == NetworkOffline
             then s
             else s
                 { accountSettings = s.accountSettings
@@ -1358,7 +1358,7 @@ handleConfirmRevokeAllSessions env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) -> do
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
@@ -1497,6 +1497,7 @@ handleRequestClearLocalCache =
     modify $ \ s ->
         if s.accountSettings.accountModalOpen
             && not (isAccountSettingsBusy s.accountSettings)
+            && not (isSwrPending s)
             && isJust (currentAuthSession s)
             && s.networkStatus == NetworkOnline
             then s
@@ -1523,6 +1524,7 @@ handleConfirmClearLocalCache env = do
         Just uid
             | st.accountSettings.accountModalOpen
                 && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
@@ -1590,6 +1592,7 @@ handleSubmitTrashRetention env = do
         Just session
             | st.accountSettings.accountModalOpen
                 && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline ->
                 case validateTrashRetentionDays st.accountSettings.trashRetentionDraft of
                     Left vErr ->
@@ -1718,7 +1721,8 @@ handleRevokeActiveSession env sid = do
         Just session
             | st.accountSettings.accountModalOpen
                 && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings) -> do
+                && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st) -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
@@ -1765,6 +1769,7 @@ handleRequestRevokeOtherSessions =
     modify $ \ s ->
         if s.accountSettings.accountModalOpen
             && not (isAccountSettingsBusy s.accountSettings)
+            && not (isSwrPending s)
             && isJust (currentAuthSession s)
             && s.networkStatus == NetworkOnline
             then s
@@ -1791,7 +1796,8 @@ handleConfirmRevokeOtherSessions env = do
         Just session
             | st.accountSettings.accountModalOpen
                 && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings) -> do
+                && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st) -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
@@ -1859,7 +1865,8 @@ handleRequestDeleteAccount env = do
         Just _
             | st.accountSettings.accountModalOpen
                 && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings) ->
+                && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st) ->
                 case mkPassword st.accountSettings.deleteAccountPasswordInput of
                     Left vErr ->
                         modify $ \ s -> s
@@ -1894,7 +1901,8 @@ handleConfirmDeleteAccount env = do
         Just session
             | st.accountSettings.accountModalOpen
                 && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings) ->
+                && not (isAccountSettingsBusy st.accountSettings)
+                && not (isSwrPending st) ->
                 case mkPassword st.accountSettings.deleteAccountPasswordInput of
                     Left vErr ->
                         modify $ \ s -> s

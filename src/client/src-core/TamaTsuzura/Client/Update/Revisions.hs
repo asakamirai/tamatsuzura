@@ -766,6 +766,7 @@ handleSaveRevisionMeta env = do
             | st.revisionHistory.isHistoryOpen
                 && not (isTrashed doc)
                 && not st.revisionHistory.isSavingMeta
+                && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline ->
                 case validateRevisionMetaInputs st.revisionHistory.editNoteInput st.revisionHistory.editLabelInput of
                     Left vErr ->
@@ -820,6 +821,7 @@ handleForkFromRevision env revNo = do
                 || isJust st.mutatingDocumentId
                 || isJust st.restoringRevisionDoc
                 || st.isLoggingOut
+                || isSwrPending st
     case (currentAuthSession st, st.selectedDocument, st.revisionHistory.revisionDetail) of
         (Just _, Just doc, Just detail)
             | st.revisionHistory.isHistoryOpen

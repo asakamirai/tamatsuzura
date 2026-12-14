@@ -983,7 +983,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdToggleDisplaySettings -> not isAuthed
             AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId || swrPending
             AppCmdOpenShortcutsHelp     -> not isAuthed
-            AppCmdOpenAccountSettings   -> not isAuthed || state.isLoggingOut || state.versionInfo.isRebuildingCache
+            AppCmdOpenAccountSettings   -> not isAuthed || state.isLoggingOut || state.versionInfo.isRebuildingCache || swrPending
             AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || swrPending || (hasBlockingModalOpen state && not state.shareModal.shareModalOpen)
             AppCmdOpenVersionInfo       -> not isAuthed
 

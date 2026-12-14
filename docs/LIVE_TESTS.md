@@ -119,7 +119,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-102）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-104）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -204,6 +204,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-98 / MT-99 / MT-100 | M71 アカウント・ストレージ可視化・ゴミ箱自動期限削除・アクティブセッション管理・セルフサービス退会・読み取り専用公開リンク共有統合検証：`GET /api/auth/storage-usage`・`PUT /api/auth/trash-retention`・アカウントモーダルのストレージ使用量＆ゴミ箱保持期間設定＋残り日数バッジ（`あと30日`）、`GET /api/auth/sessions`・`DELETE /api/auth/sessions/{sessionId}`・`POST /api/auth/sessions/revoke-others`（2 端末一覧・現在の端末バッジ・他端末即時失効）、`DELETE /api/auth/account`（誤パスワード 401 インライン維持→正パスワード 204 退会・再ログイン拒否）、および `GET/POST/DELETE /api/documents/{id}/share`・`GET /api/public/shared/{token}`・`POST /api/public/shared/{token}/unlock`・`/shared/<token>`（`X-Robots-Tag: noindex, nofollow`・非公開メタデータ非露出・パスコード 401/200 解除・ルビ描画・横書き／縦書き切替・トークン再発行による旧 URL 404・公開停止 404）（API + `47-m71-account-storage-trash-share.spec.mjs`） | API + E2E | 既存 v14〜v16 SQLite DB 実機移行、`tamatsuzura-admin purge-trash --user-retention` 実機実行、オフライン時アカウント設定モーダル閲覧モード・IndexedDB ローカルキャッシュ手動クリア体感、共有パスコード 429 ブルートフォース上限、Apache CGI サブディレクトリ `.htaccess` 実機展開、および 4 テーマ／`forced-colors: active`／モバイル 360px 視覚確認は単体テスト（`common`・`AuthStorageSpec`・`AuthApiSpec`・`StaticSpec`・`client/test/Spec.hs`・`sw.test.mjs`）および一部手動で補完 |
 | MT-101 | M72 Phase 1 セキュリティヘッダ＆キャッシュ制御検証：API（`/api/health`）および Web アプリ（`/`）双方の `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` と `/icons/icon.svg` の `Cache-Control: public, max-age=86400` を Live API で自動検証 | API | `tamatsuzura-admin` の `wal-checkpoint` / `vacuum` / `integrity-check` / `db-info` / `revoke-sessions`、Warp 接続プール・JSONL ログ・`SIGTERM` グレースフルシャットダウン、`setup.sh` の `TRUSTED_PROXIES` リダイレクト整合および `MAX_GLIBC_VERSION=2.34` 検証は単体テスト（`AuthStorageSpec`・`ApiSpec`・`StaticSpec`・`sw.test.mjs`）・ローカル検証および一部手動で補完 |
 | MT-102 | M72 Phase 2 クロスブラウザ主要スモーク E2E（Firefox & WebKit）：Wasm ストリーミング起動・認証・Markdown 編集＆保存・ディープリンク再オープン・縦書き（`writing-mode: vertical-rl`）＋ルビ／縦中横＋ホイール補助・オフライン IndexedDB ドラフト＆オンライン復帰同期・モバイル 390px ビューポート＆`pagehide`＆クリップボードブリッジ・未認証 `/shared/<token>` 閲覧を Firefox / WebKit 双方で自動検証（`48-m72-cross-browser-smoke.spec.mjs`、`--cross-browser-smoke`） | E2E | 実 Apache 2.4＋`tamatsuzura-cgi` 検証（`scripts/verify-cgi-apache.sh`）・ShellCheck・OpenAPI／CSS／JS 静的 Lint（`scripts/lint.sh`）は CI ジョブ（`cgi-apache-verify` / `static-lint`）およびローカルスクリプトで検証 |
+| MT-103 / MT-104 | M73 文書ダイレクト起動高速化統合検証（Chromium / Firefox / WebKit）：モバイル 390×844 での `/documents/<id>` 直接起動時一覧系 API 0 件・先行プリフェッチ単回消費・`.tt-slot-empty` 維持と「一覧へ」遅延取得、PC 1280×840 展開／折りたたみ起動とサイドバー展開・幅リサイズ跨ぎ CodeMirror Undo 維持、SWR キャッシュ即時描画・ダーティ編集保護＆更新通知・CSRF 未確定中ミューテーション抑止・401 多層防御リセット、および `matchMedia("(display-mode: standalone)")` スタブによる PWA スタンドアロン `/` 直接復元＆「一覧へ」クリア・通常ブラウザ複数タブ非干渉（`50-m73-direct-document-launch.spec.mjs`；Firefox / WebKit 実行時は `-- --project=firefox --project=webkit tests/50-m73-direct-document-launch.spec.mjs` を指定） | E2E | iOS Safari / Android Chrome 実機ホーム画面追加 PWA での OS メモリ破棄後再起動体感、低速モバイル実回線での SWR 差し替え UX 評価、およびオフラインキャッシュ起動時の細部確認はクライアント単体テスト（`ApiRoutingSpec`・`OfflineSyncSpec`・`boot-recovery.test.mjs`・`browser-bridge.test.mjs`・`build-assets.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
