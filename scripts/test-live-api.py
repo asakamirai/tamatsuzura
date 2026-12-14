@@ -2140,6 +2140,181 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M67 Document backlinks API & owner isolation (MT-89)", test_m67_document_backlinks)
 
+    # 4.12. M68 Revision note/snapshot_label, added/removed line stats, named_only & q search, single-rev ?context=, PUT metadata & trash/owner guards (MT-90)
+    def test_m68_revision_metadata_search_context() -> str:
+        created_alice: List[str] = []
+        marker = f"m68-{secrets.token_hex(3)}"
+        try:
+            # 1. Create document with initial revision_note and snapshot_label
+            base_lines = [f"共通行 {i:02d}" for i in range(1, 13)]
+            r_create = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M68履歴テスト {marker}",
+                    "body": "\n".join(base_lines) + "\n",
+                    "format": "markdown",
+                    "revision_note": f"初稿作成 {marker}",
+                    "snapshot_label": "初稿",
+                },
+                include_csrf=True,
+            )
+            expect_status(r_create, 201, "create M68 revision doc with initial note/label")
+            doc_id = r_create.json()["id"]
+            created_alice.append(doc_id)
+
+            # 2. Save r2 with modified middle line + note/label, then r3 without note/label
+            lines_r2 = list(base_lines)
+            lines_r2[5] = "改稿行 06（第二稿）"
+            r_u2 = alice.request(
+                "PUT",
+                f"/api/documents/{doc_id}",
+                json_body={
+                    "title": f"M68履歴テスト {marker}",
+                    "body": "\n".join(lines_r2) + "\n",
+                    "format": "markdown",
+                    "tags": [],
+                    "base_revision": 1,
+                    "revision_note": "プロローグを加筆",
+                    "snapshot_label": "第二稿",
+                },
+                include_csrf=True,
+            )
+            expect_status(r_u2, 200, "save M68 r2 with note/label")
+
+            lines_r3 = list(lines_r2) + ["追記末尾行 13"]
+            r_u3 = alice.request(
+                "PUT",
+                f"/api/documents/{doc_id}",
+                json_body={
+                    "title": f"M68履歴テスト {marker}",
+                    "body": "\n".join(lines_r3) + "\n",
+                    "format": "markdown",
+                    "tags": [],
+                    "base_revision": 2,
+                },
+                include_csrf=True,
+            )
+            expect_status(r_u3, 200, "save M68 r3 without note/label")
+
+            # 3. Verify GET /revisions returns note, snapshot_label, added_lines, removed_lines
+            r_list = alice.request("GET", f"/api/documents/{doc_id}/revisions")
+            expect_status(r_list, 200, "GET M68 revisions list")
+            revs = r_list.json().get("revisions", [])
+            expect(len(revs) == 3, f"expected 3 revisions, got {len(revs)}")
+            rev_by_no = {r["revision"]: r for r in revs}
+            expect(rev_by_no[1].get("snapshot_label") == "初稿", f"r1 label mismatch: {rev_by_no[1]}")
+            expect(rev_by_no[1].get("note") == f"初稿作成 {marker}", f"r1 note mismatch: {rev_by_no[1]}")
+            expect(rev_by_no[1].get("added_lines") == 12 and rev_by_no[1].get("removed_lines") == 0, f"r1 line stats mismatch: {rev_by_no[1]}")
+            expect(rev_by_no[2].get("snapshot_label") == "第二稿", f"r2 label mismatch: {rev_by_no[2]}")
+            expect(rev_by_no[2].get("note") == "プロローグを加筆", f"r2 note mismatch: {rev_by_no[2]}")
+            expect(rev_by_no[2].get("added_lines") == 1 and rev_by_no[2].get("removed_lines") == 1, f"r2 line stats mismatch: {rev_by_no[2]}")
+            expect(rev_by_no[3].get("snapshot_label") is None and rev_by_no[3].get("added_lines") == 1, f"r3 mismatch: {rev_by_no[3]}")
+
+            # 4. Verify named_only=true and q search (including -exclusion and rN)
+            r_named = alice.request("GET", f"/api/documents/{doc_id}/revisions?named_only=true")
+            expect_status(r_named, 200, "GET M68 named_only=true")
+            named_nos = [r["revision"] for r in r_named.json().get("revisions", [])]
+            expect(named_nos == [2, 1], f"expected named_only revisions [2, 1], got {named_nos}")
+
+            r_q = alice.request("GET", f"/api/documents/{doc_id}/revisions?" + urllib.parse.urlencode({"q": "プロローグ -初稿"}))
+            expect_status(r_q, 200, "GET M68 revisions q search")
+            q_nos = [r["revision"] for r in r_q.json().get("revisions", [])]
+            expect(q_nos == [2], f"expected q search [2], got {q_nos}")
+
+            r_q_rev = alice.request("GET", f"/api/documents/{doc_id}/revisions?" + urllib.parse.urlencode({"q": "r2"}))
+            expect_status(r_q_rev, 200, "GET M68 revisions q=r2 search")
+            q_rev_nos = [r["revision"] for r in r_q_rev.json().get("revisions", [])]
+            expect(q_rev_nos == [2], f"expected q=r2 search [2], got {q_rev_nos}")
+
+            # 5. Single-revision ?context=0 vs omitted vs ?context=10 and invalid bounds (400)
+            r_c0 = alice.request("GET", f"/api/documents/{doc_id}/revisions/2?context=0")
+            expect_status(r_c0, 200, "GET r2 ?context=0")
+            c0_ctx_lines = [ln for ln in r_c0.json().get("diff", "").splitlines() if ln.startswith(" ")]
+            expect(len(c0_ctx_lines) == 0, f"expected 0 context lines for ?context=0, got {len(c0_ctx_lines)}")
+
+            r_c10 = alice.request("GET", f"/api/documents/{doc_id}/revisions/2?context=10")
+            expect_status(r_c10, 200, "GET r2 ?context=10")
+            c10_ctx_lines = [ln for ln in r_c10.json().get("diff", "").splitlines() if ln.startswith(" ")]
+            expect(len(c10_ctx_lines) == 11, f"expected 11 context lines for ?context=10, got {len(c10_ctx_lines)}")
+
+            expect_status(alice.request("GET", f"/api/documents/{doc_id}/revisions/2?context=-1"), 400, "?context=-1 must return 400")
+            expect_status(alice.request("GET", f"/api/documents/{doc_id}/revisions/2?context=51"), 400, "?context=51 must return 400")
+
+            # 6. PUT /revisions/{rev}/metadata: CSRF 403, valid update, control-char 400, owner isolation 404, clear to null, trash 409
+            expect_status(
+                alice.request(
+                    "PUT",
+                    f"/api/documents/{doc_id}/revisions/3/metadata",
+                    json_body={"note": "no csrf", "snapshot_label": "NG"},
+                    include_csrf=False,
+                ),
+                403,
+                "PUT revision metadata without CSRF must return 403",
+            )
+            r_meta_ok = alice.request(
+                "PUT",
+                f"/api/documents/{doc_id}/revisions/3/metadata",
+                json_body={"note": "事後メモ追記", "snapshot_label": "決定稿"},
+                include_csrf=True,
+            )
+            expect_status(r_meta_ok, 200, "PUT r3 metadata update")
+            expect(
+                r_meta_ok.json().get("note") == "事後メモ追記" and r_meta_ok.json().get("snapshot_label") == "決定稿",
+                f"unexpected metadata update response: {r_meta_ok.json()}",
+            )
+            expect_status(
+                alice.request(
+                    "PUT",
+                    f"/api/documents/{doc_id}/revisions/3/metadata",
+                    json_body={"note": "bad\nline", "snapshot_label": None},
+                    include_csrf=True,
+                ),
+                400,
+                "control char in revision note must return 400",
+            )
+            if not using_existing_account:
+                expect_status(
+                    bob.request(
+                        "PUT",
+                        f"/api/documents/{doc_id}/revisions/3/metadata",
+                        json_body={"note": "hijack", "snapshot_label": "Bob"},
+                        include_csrf=True,
+                    ),
+                    404,
+                    "Bob PUT Alice revision metadata must return 404",
+                )
+            r_meta_clear = alice.request(
+                "PUT",
+                f"/api/documents/{doc_id}/revisions/3/metadata",
+                json_body={"note": None, "snapshot_label": None},
+                include_csrf=True,
+            )
+            expect_status(r_meta_clear, 200, "PUT r3 metadata clear")
+            expect(
+                r_meta_clear.json().get("note") is None and r_meta_clear.json().get("snapshot_label") is None,
+                f"expected cleared note/label, got {r_meta_clear.json()}",
+            )
+
+            expect_status(alice.request("DELETE", f"/api/documents/{doc_id}", include_csrf=True), 200, "soft delete M68 doc")
+            expect_status(
+                alice.request(
+                    "PUT",
+                    f"/api/documents/{doc_id}/revisions/2/metadata",
+                    json_body={"note": "trashed", "snapshot_label": None},
+                    include_csrf=True,
+                ),
+                409,
+                "PUT metadata on trashed document must return 409",
+            )
+
+            return "note/label/line-stats, named_only & q search, ?context=0/10/400, PUT metadata 200/400/403/404/409 ok"
+        finally:
+            for did in created_alice:
+                cleanup_doc_best_effort(alice, did)
+
+    run_step(ctx, "M68 Revision notes, snapshot labels, search, ?context= & metadata API (MT-90)", test_m68_revision_metadata_search_context)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
