@@ -68,6 +68,7 @@ import {
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
+  getCurrentEditorLocale,
   getMarkdownFoldIndex,
   isImeComposing,
   isMacPlatform,
@@ -89,6 +90,7 @@ class TamaTsuzuraEditorManager {
     this.currentDocId = null;
     this.currentSyncVersion = -1;
     this.currentFormat = "markdown";
+    this.currentLocale = getCurrentEditorLocale();
     this.currentReadOnly = false;
     this.currentPlaceholder = "";
     this.pendingSync = null;
@@ -981,8 +983,8 @@ class TamaTsuzuraEditorManager {
       }),
       editorTheme,
       this.languageCompartment.of(langExt),
-      this.foldingCompartment.of(buildFoldingExt(format)),
-      this.rubyHighlightCompartment.of(buildRubyBoutenHighlightExt(format)),
+      this.foldingCompartment.of(buildFoldingExt(format, this.currentLocale)),
+      this.rubyHighlightCompartment.of(buildRubyBoutenHighlightExt(format, this.currentLocale)),
       lintDiagnosticsField,
       this.invisiblesCompartment.of(buildInvisiblesExt(this.showInvisibles)),
       this.readOnlyCompartment.of(EditorState.readOnly.of(Boolean(readOnly))),
@@ -1049,6 +1051,7 @@ class TamaTsuzuraEditorManager {
       preserved.state.doc.toString() === (initial.body || "")
     );
 
+    this.currentLocale = getCurrentEditorLocale();
     let state;
     if (canReusePreserved) {
       state = preserved.state;
@@ -1098,6 +1101,8 @@ class TamaTsuzuraEditorManager {
               this.currentPlaceholder ? placeholder(this.currentPlaceholder) : []
             ),
             this.invisiblesCompartment.reconfigure(buildInvisiblesExt(this.showInvisibles)),
+            this.foldingCompartment.reconfigure(buildFoldingExt(this.currentFormat, this.currentLocale)),
+            this.rubyHighlightCompartment.reconfigure(buildRubyBoutenHighlightExt(this.currentFormat, this.currentLocale)),
             this.lineNumbersCompartment.reconfigure(
               this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []
             ),
@@ -1355,6 +1360,7 @@ class TamaTsuzuraEditorManager {
       this.resetImeAutoCloseState();
       const probe = EditorState.create({ doc: payload.body || "" });
       const initialSelection = buildInitialSelection(probe.doc, payload);
+      this.currentLocale = getCurrentEditorLocale();
       const nextState = EditorState.create({
         doc: probe.doc,
         selection: initialSelection,
@@ -1397,17 +1403,23 @@ class TamaTsuzuraEditorManager {
     }
 
     const effects = [];
-    if (this.currentFormat !== payload.format) {
+    const nextLocale = getCurrentEditorLocale();
+    const formatChanged = this.currentFormat !== payload.format;
+    const localeChanged = this.currentLocale !== nextLocale;
+    if (formatChanged) {
       effects.push(
         this.languageCompartment.reconfigure(buildMarkdownLanguageExt(payload.format))
       );
-      effects.push(
-        this.foldingCompartment.reconfigure(buildFoldingExt(payload.format))
-      );
-      effects.push(
-        this.rubyHighlightCompartment.reconfigure(buildRubyBoutenHighlightExt(payload.format))
-      );
       this.currentFormat = payload.format;
+    }
+    if (formatChanged || localeChanged) {
+      this.currentLocale = nextLocale;
+      effects.push(
+        this.foldingCompartment.reconfigure(buildFoldingExt(this.currentFormat, this.currentLocale))
+      );
+      effects.push(
+        this.rubyHighlightCompartment.reconfigure(buildRubyBoutenHighlightExt(this.currentFormat, this.currentLocale))
+      );
     }
     if (this.currentReadOnly !== Boolean(payload.readOnly)) {
       const ro = Boolean(payload.readOnly);

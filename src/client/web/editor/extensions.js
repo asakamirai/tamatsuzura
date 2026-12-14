@@ -125,10 +125,19 @@ const markdownFoldService = foldService.of((state, lineStart) => {
   return computeMarkdownFoldRange(doc, lineNum, idx);
 });
 
-function buildFoldingExt(format) {
+function getCurrentEditorLocale() {
+  return typeof document !== "undefined" &&
+    document.documentElement &&
+    document.documentElement.lang === "en"
+    ? "en"
+    : "ja";
+}
+
+function buildFoldingExt(format, locale = getCurrentEditorLocale()) {
   if (format !== "markdown") {
     return [];
   }
+  const isEn = locale === "en";
   return [
     codeFolding({
       placeholderDOM(view, onclick) {
@@ -137,8 +146,8 @@ function buildFoldingExt(format) {
         btn.className = "cm-foldPlaceholder tt-fold-placeholder";
         btn.dataset.keepEditorFocus = "true";
         btn.textContent = "…";
-        btn.setAttribute("aria-label", "折りたたまれた内容を展開");
-        btn.setAttribute("title", "クリックして展開");
+        btn.setAttribute("aria-label", isEn ? "Expand folded content" : "折りたたまれた内容を展開");
+        btn.setAttribute("title", isEn ? "Click to expand" : "クリックして展開");
         btn.addEventListener("click", (event) => {
           onclick(event);
           if (view && typeof view.focus === "function") {
@@ -156,8 +165,13 @@ function buildFoldingExt(format) {
         el.tabIndex = 0;
         el.setAttribute("role", "button");
         el.setAttribute("aria-expanded", open ? "true" : "false");
-        el.setAttribute("aria-label", open ? "セクションを折りたたむ" : "セクションを展開する");
-        el.setAttribute("title", open ? "折りたたむ" : "展開する");
+        el.setAttribute(
+          "aria-label",
+          isEn
+            ? open ? "Fold section" : "Unfold section"
+            : open ? "セクションを折りたたむ" : "セクションを展開する"
+        );
+        el.setAttribute("title", isEn ? (open ? "Fold" : "Unfold") : (open ? "折りたたむ" : "展開する"));
         el.addEventListener("keydown", (event) => {
           if (
             (event.key === "Enter" || event.key === " ") &&
@@ -303,7 +317,7 @@ function getRubyWarnDecoration(kind, title) {
   return dec;
 }
 
-function buildRubyBoutenDecorations(view, isMarkdown) {
+function buildRubyBoutenDecorations(view, isMarkdown, locale) {
   const doc = view.state.doc;
   const foldIndex = isMarkdown ? getMarkdownFoldIndex(doc) : null;
   const ranges = [];
@@ -323,6 +337,7 @@ function buildRubyBoutenDecorations(view, isMarkdown) {
           const res = collectRubyBoutenDecorationsForLine(line.text, line.from, {
             isMarkdown,
             maxItems: budget,
+            locale,
           });
           budget = res.remainingBudget;
           for (const item of res.items) {
@@ -355,15 +370,15 @@ function buildRubyBoutenDecorations(view, isMarkdown) {
   return Decoration.set(ranges, true);
 }
 
-function createRubyBoutenPlugin(isMarkdown) {
+function createRubyBoutenPlugin(isMarkdown, locale) {
   return ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = buildRubyBoutenDecorations(view, isMarkdown);
+        this.decorations = buildRubyBoutenDecorations(view, isMarkdown, locale);
       }
       update(update) {
         if (update.docChanged || update.viewportChanged) {
-          this.decorations = buildRubyBoutenDecorations(update.view, isMarkdown);
+          this.decorations = buildRubyBoutenDecorations(update.view, isMarkdown, locale);
         }
       }
     },
@@ -373,11 +388,17 @@ function createRubyBoutenPlugin(isMarkdown) {
   );
 }
 
-const rubyBoutenMarkdownPlugin = createRubyBoutenPlugin(true);
-const rubyBoutenPlainTextPlugin = createRubyBoutenPlugin(false);
+const rubyBoutenMarkdownJaPlugin = createRubyBoutenPlugin(true, "ja");
+const rubyBoutenMarkdownEnPlugin = createRubyBoutenPlugin(true, "en");
+const rubyBoutenPlainTextJaPlugin = createRubyBoutenPlugin(false, "ja");
+const rubyBoutenPlainTextEnPlugin = createRubyBoutenPlugin(false, "en");
 
-function buildRubyBoutenHighlightExt(format) {
-  return format === "markdown" ? rubyBoutenMarkdownPlugin : rubyBoutenPlainTextPlugin;
+function buildRubyBoutenHighlightExt(format, locale = getCurrentEditorLocale()) {
+  const isEn = locale === "en";
+  if (format === "markdown") {
+    return isEn ? rubyBoutenMarkdownEnPlugin : rubyBoutenMarkdownJaPlugin;
+  }
+  return isEn ? rubyBoutenPlainTextEnPlugin : rubyBoutenPlainTextJaPlugin;
 }
 
 // =============================================================================
@@ -586,7 +607,9 @@ function buildWikiLinkAutocompleteExt(getFormat, getCandidates, getCurrentDocId)
   }
 
   function ensureMenuEl(view) {
+    const ariaLabel = getCurrentEditorLocale() === "en" ? "Document link suggestions" : "文書リンク候補";
     if (menuEl && menuEl.isConnected) {
+      menuEl.setAttribute("aria-label", ariaLabel);
       return menuEl;
     }
     if (typeof document === "undefined" || !view || !view.dom) {
@@ -595,7 +618,7 @@ function buildWikiLinkAutocompleteExt(getFormat, getCandidates, getCurrentDocId)
     const ul = document.createElement("ul");
     ul.className = "tt-wikilink-menu";
     ul.setAttribute("role", "listbox");
-    ul.setAttribute("aria-label", "文書リンク候補");
+    ul.setAttribute("aria-label", ariaLabel);
     ul.style.display = "none";
     // Mount on document.body (outside .tt-app transform container during iOS virtual-keyboard
     // adjustment) so position: fixed coordinates align accurately with view.coordsAtPos().
@@ -1218,6 +1241,7 @@ export {
   filteredHistoryKeymap,
   filteredSearchKeymap,
   findMatchIndexBinarySearch,
+  getCurrentEditorLocale,
   getMarkdownFoldIndex,
   isImeComposing,
   isMacPlatform,

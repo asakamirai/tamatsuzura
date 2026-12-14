@@ -44,6 +44,9 @@ import           TamaTsuzura.Client.I18n
     , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
+    , formatMacroExtStepLabel
+    , formatRecStepsCount
+    , isEnglishMessages
     , localizeCommandLabel
     , localizeExtensionName
     )
@@ -53,7 +56,7 @@ import           TamaTsuzura.Client.Macro
     , MacroStep(..)
     , MacroStore(..)
     , findMacroSlot
-    , formatMacroStepJapanese
+    , formatMacroStepLocalized
     , getActiveMacroSlot
     , quickSlotId
     )
@@ -674,7 +677,7 @@ viewShortcutsHelpModal msgs state =
             slotName = macroSlotDisplayName msgs.macroUi slot
 
             stepNote :: Text
-            stepNote = Txt.pack (show (length slot.steps)) <> msgs.macroUi.recStepsSuffix
+            stepNote = formatRecStepsCount msgs (length slot.steps)
 
             badges :: [View () () ClientState ClientAction]
             badges =
@@ -880,7 +883,7 @@ viewMacroRepeatModal msgs state =
         renderSlotOption :: MacroSlot -> View () () ClientState ClientAction
         renderSlotOption slot =
             let optLabel :: Text
-                optLabel = macroSlotDisplayName ui slot <> " (" <> Txt.pack (show (length slot.steps)) <> ui.recStepsSuffix <> ")"
+                optLabel = macroSlotDisplayName ui slot <> " (" <> formatRecStepsCount msgs (length slot.steps) <> ")"
             in  H.option_
                     [ HP.value_ (ms (toText slot.slotId))
                     , HP.selected_ (slot.slotId == effectiveSlotId)
@@ -894,7 +897,7 @@ viewMacroRepeatModal msgs state =
                     [ HP.value_ (ms (toText quickSlotId))
                     , HP.selected_ True
                     ]
-                    [ text (ms (ui.quickSlotDefaultName <> " (0" <> ui.recStepsSuffix <> ")")) ]
+                    [ text (ms (ui.quickSlotDefaultName <> " (" <> formatRecStepsCount msgs 0 <> ")")) ]
                 ]
             | otherwise = map renderSlotOption slots
     in  H.div_
@@ -1006,22 +1009,15 @@ viewMacroManagerModal msgs state =
                     ] of
                     (pair : _) -> Just pair
                     []         -> Nothing
-
-                paramSuffix :: Text
-                paramSuffix = case mParams of
-                    Just mp | not (Map.null mp) ->
-                        " [引数 " <> Txt.pack (show (Map.size mp)) <> "件]"
-                    _ -> ""
             in  case found of
                     Just (entry, cmd) ->
-                        "拡張: "
-                            <> localizeCommandLabel msgs extId cmd
-                            <> " ("
-                            <> localizeExtensionName msgs entry.metadata
-                            <> ")"
-                            <> paramSuffix
-                    Nothing -> formatMacroStepJapanese step
-        formatStepLabel step = formatMacroStepJapanese step
+                        formatMacroExtStepLabel
+                            msgs
+                            (localizeCommandLabel msgs extId cmd)
+                            (localizeExtensionName msgs entry.metadata)
+                            (fmap Map.size mParams)
+                    Nothing -> formatMacroStepLocalized (isEnglishMessages msgs) step
+        formatStepLabel step = formatMacroStepLocalized (isEnglishMessages msgs) step
 
         renderStepList :: MacroSlot -> View () () ClientState ClientAction
         renderStepList slot
@@ -1088,7 +1084,7 @@ viewMacroManagerModal msgs state =
                         then "tt-macro-slot-card tt-macro-slot-card-active"
                         else "tt-macro-slot-card"
                 stepBadgeTxt :: Text
-                stepBadgeTxt = Txt.pack (show (length slot.steps)) <> ui.recStepsSuffix
+                stepBadgeTxt = formatRecStepsCount msgs (length slot.steps)
                 shortcutKeys :: [Text]
                 shortcutKeys = map
                     (formatKeyChordDisplay state.shortcutPlatform)

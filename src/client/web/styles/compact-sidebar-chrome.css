@@ -1013,7 +1013,7 @@
  * ============================================================================ */
 
 @media (max-width: 899px) {
-  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom {
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-pane-list .tt-sidebar.tt-sidebar-bottom {
     padding: 0;
     gap: 0;
     display: flex;

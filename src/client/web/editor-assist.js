@@ -10,11 +10,21 @@ export const NAROU_RUBY_BASE_WARN_CODEPOINTS = 10;
 export const MAX_RUBY_BASE_CODEPOINTS = 64;
 export const MAX_RUBY_READING_CODEPOINTS = 128;
 
-const WARN_UNCLOSED_BOUTEN = "傍点の閉じ記号「》》」が見つかりません";
-const WARN_UNCLOSED_RUBY_ANGLE = "ルビの閉じ記号「》」が見つかりません";
-const WARN_UNCLOSED_RUBY_PIPE = "ルビ開始記号「｜」に対応する「《ルビ》」が見つかりません";
-const WARN_LONG_RUBY_BASE_SITE = "親文字が長めです（10文字超：小説家になろう等の投稿サイト上限に注意）";
-const WARN_LONG_RUBY_BASE_LIMIT = "ルビ親文字が64文字の上限を超えています（ルビとして解釈されません）";
+const RUBY_WARNINGS_JA = Object.freeze({
+  unclosedBouten: "傍点の閉じ記号「》》」が見つかりません",
+  unclosedRubyAngle: "ルビの閉じ記号「》」が見つかりません",
+  unclosedRubyPipe: "ルビ開始記号「｜」に対応する「《ルビ》」が見つかりません",
+  longRubyBaseSite: "親文字が長めです（10文字超：小説家になろう等の投稿サイト上限に注意）",
+  longRubyBaseLimit: "ルビ親文字が64文字の上限を超えています（ルビとして解釈されません）",
+});
+
+const RUBY_WARNINGS_EN = Object.freeze({
+  unclosedBouten: "Missing closing bouten delimiter \"》》\"",
+  unclosedRubyAngle: "Missing closing ruby delimiter \"》\"",
+  unclosedRubyPipe: "Missing matching \"《reading》\" for ruby opener \"｜\"",
+  longRubyBaseSite: "Ruby base text is long (>10 chars; watch posting-site limits such as Narou)",
+  longRubyBaseLimit: "Ruby base text exceeds the 64-character limit (will not be parsed as ruby)",
+});
 
 export function countCodePoints(str) {
   if (typeof str !== "string" || str.length === 0) {
@@ -183,6 +193,7 @@ function isForbiddenBraceReading(ch) {
 export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options = {}) {
   const text = typeof lineText === "string" ? lineText : "";
   const isMarkdown = options.isMarkdown !== false;
+  const warns = options.locale === "en" ? RUBY_WARNINGS_EN : RUBY_WARNINGS_JA;
   let remainingBudget =
     typeof options.maxItems === "number" ? Math.max(0, options.maxItems) : MAX_RUBY_DECORATIONS;
   const items = [];
@@ -257,12 +268,12 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
           continue;
         }
         // Empty or whitespace-only 《《  》》 -> warn on markers
-        pushItem(i, matchedClose + 2, "warn", WARN_UNCLOSED_BOUTEN);
+        pushItem(i, matchedClose + 2, "warn", warns.unclosedBouten);
         i = matchedClose + 2;
         kanjiBoundary = i;
         continue;
       }
-      pushItem(i, i + 2, "warn", WARN_UNCLOSED_BOUTEN);
+      pushItem(i, i + 2, "warn", warns.unclosedBouten);
       i += 2;
       kanjiBoundary = i;
       continue;
@@ -317,7 +328,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
             if (baseCp <= MAX_RUBY_BASE_CODEPOINTS) {
               pushItem(i, i + 1, "rubyDelim");
               if (baseCp > NAROU_RUBY_BASE_WARN_CODEPOINTS) {
-                pushItem(i + 1, angleIdx, "rubyBaseLong", WARN_LONG_RUBY_BASE_SITE);
+                pushItem(i + 1, angleIdx, "rubyBaseLong", warns.longRubyBaseSite);
               } else {
                 pushItem(i + 1, angleIdx, "rubyBase");
               }
@@ -329,14 +340,14 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
               continue;
             }
             // Over 64 code points: highlight the overlong base with inline error warning
-            pushItem(i, closeIdx + 1, "warn", WARN_LONG_RUBY_BASE_LIMIT);
+            pushItem(i, closeIdx + 1, "warn", warns.longRubyBaseLimit);
             i = closeIdx + 1;
             kanjiBoundary = i;
             continue;
           }
         } else if (closeIdx < 0) {
           // Opened ｜base《 without closing 》
-          pushItem(angleIdx, angleIdx + 1, "warn", WARN_UNCLOSED_RUBY_ANGLE);
+          pushItem(angleIdx, angleIdx + 1, "warn", warns.unclosedRubyAngle);
           i = angleIdx + 1;
           kanjiBoundary = i;
           continue;
@@ -344,7 +355,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
       }
       // Fullwidth ｜ without a matching 《...》 is a strong signal of forgotten ruby brackets
       if (ch === "｜") {
-        pushItem(i, i + 1, "warn", WARN_UNCLOSED_RUBY_PIPE);
+        pushItem(i, i + 1, "warn", warns.unclosedRubyPipe);
       }
       i += 1;
       kanjiBoundary = i;
@@ -372,7 +383,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
         if (readStr.trim().length > 0 && readCp >= 1 && readCp <= MAX_RUBY_READING_CODEPOINTS) {
           if (kanjiRun.cpCount >= 1 && kanjiRun.cpCount <= MAX_RUBY_BASE_CODEPOINTS) {
             if (kanjiRun.cpCount > NAROU_RUBY_BASE_WARN_CODEPOINTS) {
-              pushItem(kanjiRun.start, i, "rubyBaseLong", WARN_LONG_RUBY_BASE_SITE);
+              pushItem(kanjiRun.start, i, "rubyBaseLong", warns.longRubyBaseSite);
             } else {
               pushItem(kanjiRun.start, i, "rubyBase");
             }
@@ -384,7 +395,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
             continue;
           }
           if (kanjiRun.cpCount > MAX_RUBY_BASE_CODEPOINTS) {
-            pushItem(kanjiRun.start, closeIdx + 1, "warn", WARN_LONG_RUBY_BASE_LIMIT);
+            pushItem(kanjiRun.start, closeIdx + 1, "warn", warns.longRubyBaseLimit);
             i = closeIdx + 1;
             kanjiBoundary = i;
             continue;
@@ -395,7 +406,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
         continue;
       }
       if (closeIdx < 0) {
-        pushItem(i, i + 1, "warn", WARN_UNCLOSED_RUBY_ANGLE);
+        pushItem(i, i + 1, "warn", warns.unclosedRubyAngle);
       }
       i += 1;
       kanjiBoundary = i;
@@ -445,7 +456,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
             if (baseCp <= MAX_RUBY_BASE_CODEPOINTS) {
               pushItem(i, i + 1, "rubyDelim");
               if (baseCp > NAROU_RUBY_BASE_WARN_CODEPOINTS) {
-                pushItem(i + 1, pipeIdx, "rubyBaseLong", WARN_LONG_RUBY_BASE_SITE);
+                pushItem(i + 1, pipeIdx, "rubyBaseLong", warns.longRubyBaseSite);
               } else {
                 pushItem(i + 1, pipeIdx, "rubyBase");
               }
@@ -456,7 +467,7 @@ export function collectRubyBoutenDecorationsForLine(lineText, lineFrom, options 
               kanjiBoundary = i;
               continue;
             }
-            pushItem(i, closeIdx + 1, "warn", WARN_LONG_RUBY_BASE_LIMIT);
+            pushItem(i, closeIdx + 1, "warn", warns.longRubyBaseLimit);
             i = closeIdx + 1;
             kanjiBoundary = i;
             continue;
@@ -797,12 +808,13 @@ function normalizeRowCellTexts(row, colCount) {
  * Insert a clean Markdown GFM table template (default 3 columns x 2 body rows)
  * and select the first header cell so the author can type immediately and Tab across cells.
  */
-export function computeInsertMarkdownTable(doc, selFrom, selTo, cols = 3, bodyRows = 2) {
+export function computeInsertMarkdownTable(doc, selFrom, selTo, cols = 3, bodyRows = 2, options = {}) {
   const safeCols = Number.isInteger(cols) && cols >= 1 && cols <= 12 ? cols : 3;
   const safeRows = Number.isInteger(bodyRows) && bodyRows >= 1 && bodyRows <= 20 ? bodyRows : 2;
+  const isEn = Boolean(options && options.locale === "en");
   const headers = [];
   for (let c = 1; c <= safeCols; c += 1) {
-    headers.push(`見出し${c}`);
+    headers.push(isEn ? `Header ${c}` : `見出し${c}`);
   }
   const headerLine = "| " + headers.join(" | ") + " |";
   const sepLine = "| " + new Array(safeCols).fill("---").join(" | ") + " |";
@@ -949,7 +961,7 @@ export function computeTableDeleteRow(doc, cursorPos, foldIndex = null) {
   };
 }
 
-export function computeTableAddColumnRight(doc, cursorPos, foldIndex = null) {
+export function computeTableAddColumnRight(doc, cursorPos, foldIndex = null, options = {}) {
   if (!doc) {
     return null;
   }
@@ -962,7 +974,8 @@ export function computeTableAddColumnRight(doc, cursorPos, foldIndex = null) {
     return null;
   }
   const insertColIdx = Math.min(loc.colIdx + 1, table.colCount);
-  const newColLabel = `見出し${table.colCount + 1}`;
+  const isEn = Boolean(options && options.locale === "en");
+  const newColLabel = isEn ? `Header ${table.colCount + 1}` : `見出し${table.colCount + 1}`;
   const rebuiltLines = [];
   let targetSelection = null;
   let runningOffset = table.rows[0].from;

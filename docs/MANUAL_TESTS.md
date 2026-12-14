@@ -2815,6 +2815,28 @@
 
 ---
 
+### MT-97: 多言語化対応（日英 UI 動的切替・ブラウザ言語自動判定・拡張／エディタ／起動画面連動・M54 設定同期）（M70 Phase 3）
+
+**確認したいこと**: （1）表示設定バーの **言語 / Language**（`自動 / Auto`・`日本語`・`English`、母語表記 autonym 採用）およびコマンドパレット「表示言語を切替 / Cycle UI language」からページ再読み込みなしでアプリ全体（認証・ヘッダ・サイドバー・フィルタ・エディタツールバー・ステータスバー・Markdown プレビュー TOC／脚注／未解決 WikiLink・全モーダル・同梱 8 拡張の名称／説明／実行結果サマリ／エラー／校正診断および Quick Fix）が日本語⇔英語で即時切り替わり、英語表示時に日本語クロームや全角括弧連結・不自然な語順／単複誤りが残らないこと、（2）`<html lang="ja"|"en">` および `data-locale="auto"|"ja"|"en"` がリアルタイム同期され、CodeMirror 6 のプレースホルダー・折りたたみマーカー `aria-label`/`title`・ルビ警告・テーブル挿入見出し（`Header 1` 等）・WikiLink 候補 `aria-label` も言語切替へ追従すること、（3）`自動 (auto)` 設定かつ `localStorage` 未保存の英語ブラウザ（`navigator.languages = ["en-US"]`）で初回アクセスすると Wasm 起動画面（`src/client/web/messages.js`）からログイン画面まで自動で英語表示されること（`ja-JP` や未対応ロケールは日本語フォールバック）、ならびに（4）選択した言語設定が `localStorage`（FOUC・起動画面連動）および M54 サーバ同期（`GET/PUT /api/auth/preferences` の `display.locale`、不正値 400 拒否）でリロード・マルチ端末間永続化され、ログアウト時はゲスト基準へ安全にスクラブされること。
+
+**手順**:
+1. **英語ブラウザ環境での自動英語起動**:
+   - `localStorage` を消去した英語ロケールブラウザ（`en-US`）でアプリを開く。
+   - 確認項目: Wasm 読み込み中の起動画面が `Starting TamaTsuzura...` / `Downloading application...` で表示され、起動完了後のログイン画面に `<html lang="en" data-locale="auto">` と `Sign in` / `Sign up` が自動表示されること。
+2. **ログイン後の動的 JA ⇔ EN 切替・Markdown プレビュー・CodeMirror・同梱拡張**:
+   - 日本語ブラウザ（`ja-JP`）でログインし、`[TOC]`・脚注（`[^1]`）・未解決 WikiLink（`[[Missing Reference]]`）・ルビ閉じ忘れ（`《《未閉鎖`）を含む Markdown 文書を開き、分割表示（Split）にする。
+   - **表示** バーで **言語** を **English** へ切り替える。
+   - 確認項目: `<html lang="en" data-locale="en">` へ即時更新され、ヘッダ・表示バー・ツールバー・ステータスバー・プレビュー（`Table of Contents` / `Footnotes` / `Back to footnote reference` / `Unmatched document link:`）・CodeMirror プレースホルダーおよび折りたたみガターツールチップが英語表示になること。
+   - 拡張機能パネルから **Japanese Prose Lint**（日本語文章校正）や **Markdown Table Tools** を実行し、診断メッセージ・Quick Fix ラベル・トーストサマリ・エラー文言が英語で返ること、およびテーブル挿入コマンドで `| Header 1 | Header 2 | Header 3 |` が挿入されることを確認する。
+   - コマンドパレットから **Cycle UI language** を連続実行し、`Auto → 日本語 → English → Auto` で循環することを確認する。
+3. **リロード永続化・M54 マルチ端末同期・ログアウトスクラブ**:
+   - **English** 選択状態でページを再読み込みし、起動画面からワークスペースまで英語のまま復元されることを確認する。
+   - 別ブラウザ／プロファイルで同一アカウントへログインして `locale: "en"` が同期されること、およびログアウト後にゲスト基準（`auto` / ブラウザ言語）へ復帰することを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Preferences.hs`、`docs/api/openapi.yaml`、`src/extension-api/src/TamaTsuzura/ExtensionApi.hs`、`src/extensions/src/TamaTsuzura/Extensions/*.hs`、`src/client/src-core/TamaTsuzura/Client/{I18n,I18n/En,OfflineSync,QuickPalette,Macro,Markdown,State,State/Helpers,Action,Logic,App,Update/Auth,Update/Display,Update/Editor,View/*}.hs`、`src/client/web/{messages.js,index.js,browser-bridge.js,bridge/layout-scroll.js,bridge/offline-store.js,editor-assist.js,editor-entry.js,editor/extensions.js,editor/shortcuts.js,editor/macro-runner.js}`、`e2e/tests/46-m70-mobile-themes-i18n.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

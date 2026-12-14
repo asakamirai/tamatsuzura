@@ -54,7 +54,11 @@ import           TamaTsuzura.Client.I18n
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , UiMessages(..)
+    , formatBulkSelectedCount
     , formatDocumentFormat
+    , formatDocumentsCount
+    , formatFilterActiveAria
+    , formatSearchHitCount
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
@@ -141,7 +145,7 @@ viewListPane msgs state
             [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms headingText) ]
             , H.div_ [ HP.class_ "tt-list-header-right" ]
                 ( [ H.span_ [ HP.class_ "tt-count" ]
-                        [ text (ms (Txt.pack (show state.totalDocuments) <> msgs.documentsCountUnit)) ]
+                        [ text (ms (formatDocumentsCount msgs state.totalDocuments)) ]
                   ]
                     <> [ H.button_
                             ( [ HP.type_ "button"
@@ -338,10 +342,7 @@ viewListBottomDock msgs state =
                     else msgs.actionExpandListFiltersAria
 
             ariaLabel :: Text
-            ariaLabel
-                | detailFilterCount > 0 =
-                    baseAria <> "（" <> Txt.pack (show detailFilterCount) <> msgs.filterActiveCountSuffix <> "）"
-                | otherwise = baseAria
+            ariaLabel = formatFilterActiveAria msgs baseAria detailFilterCount
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
@@ -531,10 +532,7 @@ viewListFilters msgs state =
                     else msgs.actionExpandListFiltersAria
 
             ariaLabel :: Text
-            ariaLabel
-                | detailFilterCount > 0 =
-                    baseAriaLabel <> "（" <> Txt.pack (show detailFilterCount) <> msgs.filterActiveCountSuffix <> "）"
-                | otherwise = baseAriaLabel
+            ariaLabel = formatFilterActiveAria msgs baseAriaLabel detailFilterCount
 
             chevron :: Text
             chevron = if filtersExpanded then "▾" else "▸"
@@ -1307,7 +1305,7 @@ viewBulkActionBar msgs state =
     H.div_ [ HP.class_ "tt-bulk-action-bar", HP.role_ "region", HP.aria_ "label" (ms oUi.actionToggleBulkSelect) ]
         ( [ H.div_ [ HP.class_ "tt-bulk-bar-header" ]
                 [ H.span_ [ HP.class_ "tt-bulk-selected-count" ]
-                    [ text (ms (Txt.pack (show selectedCount) <> oUi.bulkSelectedCountSuffix)) ]
+                    [ text (ms (formatBulkSelectedCount msgs selectedCount)) ]
                 , H.div_ [ HP.class_ "tt-bulk-bar-selection-btns" ]
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -1617,7 +1615,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                     in  H.div_ [ HP.class_ "tt-doc-search-hit" ]
                             ( [ H.div_ [ HP.class_ "tt-doc-search-badges" ]
                                     ( [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-count" ]
-                                            [ text (ms (Txt.pack (show matchInfo.matchCount) <> oUi.searchHitCountSuffix)) ]
+                                            [ text (ms (formatSearchHitCount msgs matchInfo.matchCount)) ]
                                       | matchInfo.matchCount > 0
                                       ]
                                         <> [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-line" ]

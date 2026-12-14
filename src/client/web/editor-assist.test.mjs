@@ -331,3 +331,25 @@ test("M67 Phase 3: wiki-link [[...]] completion context detection, candidate fil
   const filtered = filterDocLinkCandidates(cands, "設定", "cur", 10);
   assert.deepEqual(filtered.map((c) => c.id), ["d2", "d1", "d3"]);
 });
+
+test("M70 Phase 3: English locale ruby warnings and Markdown table headers", () => {
+  const unclosedEn = collectRubyBoutenDecorationsForLine("《《未閉鎖", 0, { locale: "en" });
+  assert.equal(unclosedEn.items.length, 1);
+  assert.equal(unclosedEn.items[0].kind, "warn");
+  assert.match(unclosedEn.items[0].title, /Missing closing bouten delimiter/);
+
+  const longBaseEn = collectRubyBoutenDecorationsForLine("｜あいうえおかきくけこさ《読み》", 0, { locale: "en" });
+  const longWarn = longBaseEn.items.find((it) => it.kind === "rubyBaseLong");
+  assert.ok(longWarn);
+  assert.match(longWarn.title, /Ruby base text is long/);
+
+  const emptyDoc = makeMockDoc("");
+  const insEn = computeInsertMarkdownTable(emptyDoc, 0, 0, 2, 1, { locale: "en" });
+  assert.equal(insEn.changes.insert, "| Header 1 | Header 2 |\n| --- | --- |\n|  |  |");
+
+  const doc = makeMockDoc("| A | B |\n| --- | --- |\n| 1 | 2 |");
+  const tbl = findMarkdownTableAtLine(doc, 1);
+  const addColEn = computeTableAddColumnRight(doc, tbl.rows[0].cells[1].from, null, { locale: "en" });
+  assert.ok(addColEn);
+  assert.match(addColEn.changes[0].insert, /\| A \| B \| Header 3 \|/);
+});

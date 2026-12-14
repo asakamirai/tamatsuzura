@@ -2424,6 +2424,96 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M69 Preferences sync (quick_bar, save_hook, TargetMacroSlot & extended macros, MT-92..MT-94)", test_m69_preferences_sync)
 
+    # 4.14. M70 Preferences sync (sepia / high-contrast themes, xlarge font, locale, MT-96..MT-97)
+    def test_m70_preferences_sync() -> str:
+        g_pref = alice.request("GET", "/api/auth/preferences")
+        expect_status(g_pref, 200, "M70 GET /api/auth/preferences")
+        g_data = g_pref.json()
+        orig_ver = g_data["version"]
+        latest_ver = orig_ver
+        orig_prefs = dict(g_data["preferences"])
+        try:
+            # 1. Save sepia + xlarge + locale=en
+            next_prefs = dict(orig_prefs)
+            disp = dict(orig_prefs.get("display", {}))
+            disp["theme"] = "sepia"
+            disp["font_size"] = "xlarge"
+            disp["locale"] = "en"
+            next_prefs["display"] = disp
+            p1 = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_ver, "preferences": next_prefs},
+                include_csrf=True,
+            )
+            expect_status(p1, 200, "M70 PUT sepia/xlarge/en")
+            latest_ver = p1.json()["version"]
+            d1 = p1.json().get("preferences", {}).get("display", {})
+            expect(
+                d1.get("theme") == "sepia" and d1.get("font_size") == "xlarge" and d1.get("locale") == "en",
+                f"M70 sepia/xlarge/en mismatch: {d1}",
+            )
+
+            # 2. Save high-contrast + locale=ja and verify via GET
+            disp2 = dict(d1)
+            disp2["theme"] = "high-contrast"
+            disp2["locale"] = "ja"
+            next_prefs2 = dict(next_prefs)
+            next_prefs2["display"] = disp2
+            p2 = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_ver, "preferences": next_prefs2},
+                include_csrf=True,
+            )
+            expect_status(p2, 200, "M70 PUT high-contrast/ja")
+            latest_ver = p2.json()["version"]
+
+            g2 = alice.request("GET", "/api/auth/preferences")
+            expect_status(g2, 200, "M70 GET verify")
+            d2 = g2.json().get("preferences", {}).get("display", {})
+            expect(
+                d2.get("theme") == "high-contrast" and d2.get("font_size") == "xlarge" and d2.get("locale") == "ja",
+                f"M70 high-contrast/ja mismatch: {d2}",
+            )
+
+            # 3. Reject unknown locale with 400
+            bad_prefs = dict(next_prefs2)
+            bad_disp = dict(d2)
+            bad_disp["locale"] = "fr"
+            bad_prefs["display"] = bad_disp
+            p_bad = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_ver, "preferences": bad_prefs},
+                include_csrf=True,
+            )
+            expect_status(p_bad, 400, "M70 invalid locale must return 400")
+
+            return "sepia/high-contrast themes, xlarge font, locale=en/ja round-trip & invalid locale 400 ok"
+        finally:
+            if latest_ver != orig_ver:
+                try:
+                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
+                    restore_prefs = dict(orig_prefs)
+                    if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
+                        restore_prefs["enabled_extensions"] = [
+                            "markdown-formatter",
+                            "ruby-tools",
+                            "trim-trailing-spaces",
+                        ]
+                    alice.request(
+                        "PUT",
+                        "/api/auth/preferences",
+                        json_body={"base_version": cur_ver, "preferences": restore_prefs},
+                        include_csrf=True,
+                    )
+                except Exception:
+                    pass
+
+    run_step(ctx, "M70 Preferences sync (sepia/high-contrast themes, xlarge font, locale, MT-96..MT-97)", test_m70_preferences_sync)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")

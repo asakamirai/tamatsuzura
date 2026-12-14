@@ -73,6 +73,13 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
     return;
   }
 
+  if (phase === "starting") {
+    if (phaseEl) {
+      phaseEl.textContent = msgs.bootPhaseStartingApp;
+    }
+    return;
+  }
+
   if (phase === "downloading") {
     const progress = computeBootProgress(loadedBytes, totalBytes);
     if (phaseEl) {
@@ -994,6 +1001,8 @@ async function registerServiceWorker() {
 }
 
 async function boot(options = {}) {
+  updateBootProgressUi({ phase: "starting" });
+
   const instantiateWasmImpl =
     typeof options.instantiateWasmImpl === "function" ? options.instantiateWasmImpl : instantiateWasm;
   const loadEditorBridgeImpl =

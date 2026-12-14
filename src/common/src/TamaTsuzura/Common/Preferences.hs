@@ -6,13 +6,14 @@
 {-# LANGUAGE ScopedTypeVariables   #-}
 
 module TamaTsuzura.Common.Preferences
-    ( -- * 同期対象表示設定型 (端末共通 11 項目)
+    ( -- * 同期対象表示設定型 (端末共通 12 項目)
       SyncedThemeMode(..)
     , SyncedFontSize(..)
     , SyncedFontFamily(..)
     , SyncedLineHeight(..)
     , SyncedContentWidth(..)
     , SyncedWritingDirection(..)
+    , SyncedUiLocale(..)
     , SyncedDisplaySettings(..)
     , defaultSyncedDisplaySettings
       -- * ユーザー設定同期 DTO
@@ -235,7 +236,29 @@ instance FromJSON SyncedWritingDirection where
         "vertical"   -> pure SyncedWritingVertical
         other        -> fail ("Invalid preview_writing_direction value: " <> Txt.unpack other)
 
--- | マルチ端末間で共有する端末共通の表示設定 (11 項目)。
+-- | 端末間で同期する UI 表示言語設定 (M70 Phase 3)。
+data SyncedUiLocale
+    = SyncedLocaleAuto
+      -- ^ ブラウザ言語設定に従う（未一致時は日本語）
+    | SyncedLocaleJa
+      -- ^ 日本語固定
+    | SyncedLocaleEn
+      -- ^ 英語固定
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+instance ToJSON SyncedUiLocale where
+    toJSON SyncedLocaleAuto = Aeson.String "auto"
+    toJSON SyncedLocaleJa   = Aeson.String "ja"
+    toJSON SyncedLocaleEn   = Aeson.String "en"
+
+instance FromJSON SyncedUiLocale where
+    parseJSON = Aeson.withText "SyncedUiLocale" $ \case
+        "auto" -> pure SyncedLocaleAuto
+        "ja"   -> pure SyncedLocaleJa
+        "en"   -> pure SyncedLocaleEn
+        other  -> fail ("Invalid locale value: " <> Txt.unpack other)
+
+-- | マルチ端末間で共有する端末共通の表示設定 (12 項目)。
 -- スマートフォン／PC 間で誤波及してはならない端末固有レイアウト項目
 -- (@layoutDensity@, @mdHelperCollapsed@, @extQuickBarMode@, @mobileToolbarPosition@,
 -- @sidebarCollapsed@, @splitRatioPercent@) は意識的に本型から除外する。
@@ -262,6 +285,8 @@ data SyncedDisplaySettings = SyncedDisplaySettings
       -- ^ 分割表示時の双方向スクロール同期
     , previewWritingDirection :: !SyncedWritingDirection
       -- ^ プレビュー書字方向 (横書き / 縦書き)
+    , locale                  :: !SyncedUiLocale
+      -- ^ UI 表示言語 (自動 / 日本語 / 英語) (M70 Phase 3)
     } deriving (Eq, Show)
 
 -- | 既定の端末共通表示設定。
@@ -278,6 +303,7 @@ defaultSyncedDisplaySettings = SyncedDisplaySettings
     , showInvisibles          = False
     , scrollSyncEnabled       = True
     , previewWritingDirection = SyncedWritingHorizontal
+    , locale                  = SyncedLocaleAuto
     }
 
 instance ToJSON SyncedDisplaySettings where
@@ -293,6 +319,7 @@ instance ToJSON SyncedDisplaySettings where
         , "show_invisibles"           Aeson..= ds.showInvisibles
         , "scroll_sync_enabled"       Aeson..= ds.scrollSyncEnabled
         , "preview_writing_direction" Aeson..= ds.previewWritingDirection
+        , "locale"                    Aeson..= ds.locale
         ]
 
 instance FromJSON SyncedDisplaySettings where
@@ -309,6 +336,7 @@ instance FromJSON SyncedDisplaySettings where
             <*> obj Aeson..:! "show_invisibles"           Aeson..!= False
             <*> obj Aeson..:! "scroll_sync_enabled"       Aeson..!= True
             <*> obj Aeson..:! "preview_writing_direction" Aeson..!= SyncedWritingHorizontal
+            <*> obj Aeson..:! "locale"                    Aeson..!= SyncedLocaleAuto
 
 -- | 頻用する複合フィルタ・検索条件を保存して 1 クリックで再適用できる保存済み検索（スマートビュー）。
 -- M54 の 'UserPreferencesPayload' 経由でマルチ端末同期および IndexedDB 永続化の対象となる。
@@ -1057,7 +1085,7 @@ validateBatchUpsertCursorsRequest req
         | incoming.updatedAt >= existing.updatedAt = incoming
         | otherwise                                = existing
 
--- | 共通祖先 ('mBase') を参照して端末共通表示設定の 11 項目をフィールド単位で 3-way マージする。
+-- | 共通祖先 ('mBase') を参照して端末共通表示設定の 12 項目をフィールド単位で 3-way マージする。
 -- ローカルのみ変更した項目はローカル値を、サーバのみ変更した項目はサーバ値を採用し、
 -- 両者同時変更時または共通祖先不在時はローカル変更を優先して編集損失を防ぐ。
 mergeSyncedDisplaySettings ::
@@ -1078,6 +1106,7 @@ mergeSyncedDisplaySettings (Just base) srv loc = SyncedDisplaySettings
     , showInvisibles          = pickField base.showInvisibles srv.showInvisibles loc.showInvisibles
     , scrollSyncEnabled       = pickField base.scrollSyncEnabled srv.scrollSyncEnabled loc.scrollSyncEnabled
     , previewWritingDirection = pickField base.previewWritingDirection srv.previewWritingDirection loc.previewWritingDirection
+    , locale                  = pickField base.locale srv.locale loc.locale
     }
   where
     pickField :: Eq a => a -> a -> a -> a

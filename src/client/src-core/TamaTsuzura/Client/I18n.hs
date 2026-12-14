@@ -6,7 +6,11 @@
 {-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ResolvedLocale(..)
+    , localeCode
+    , parseBrowserLocale
+    , isEnglishMessages
+    , UiMessages(..)
     , ShortcutUiMessages(..)
     , VersionUiMessages(..)
     , MacroUiMessages(..)
@@ -28,6 +32,7 @@ module TamaTsuzura.Client.I18n
     , localizeCommandDescription
     , localizeParamLabel
     , localizeParamOptionLabel
+    , localizeParamPlaceholder
     , localizeExtensionSummary
     , formatApiClientError
     , formatLoginApiError
@@ -37,6 +42,26 @@ module TamaTsuzura.Client.I18n
     , formatExportSiteWarning
     , formatBackupParseError
     , formatBackupEntryIssue
+    , formatCountEn
+    , formatParen
+    , formatQuoted
+    , formatFilterActiveAria
+    , formatMacroExtStepLabel
+    , formatDocumentsCount
+    , formatBulkSelectedCount
+    , formatSearchHitCount
+    , formatPaletteMatchesCount
+    , formatRecStepsCount
+    , formatMacroRecordStoppedNotice
+    , formatMacroReplayNotice
+    , formatBulkFailNotice
+    , formatLintFixAllNotice
+    , formatMergeCleanFolded
+    , formatGoToLinePrompt
+    , formatGoToLineConfirm
+    , formatRestoreIssuesMore
+    , formatReadingTime
+    , formatManuscriptPages
     ) where
 
 import           Data.Map.Strict                 (Map)
@@ -68,11 +93,39 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionParamSpec(..)
     )
 
+-- | 解決済みの UI 表示ロケール (M70 Phase 3)。
+data ResolvedLocale
+    = ResolvedLocaleJa
+      -- ^ 日本語 UI
+    | ResolvedLocaleEn
+      -- ^ 英語 UI
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | 解決済みロケールを BCP 47 言語コード (@"ja"@ / @"en"@) へ変換する。
+localeCode :: ResolvedLocale -> Text
+localeCode ResolvedLocaleJa = "ja"
+localeCode ResolvedLocaleEn = "en"
+
+-- | ブラウザから取得したロケール文字列（例: @"en-US"@, @"ja-JP"@）を 'ResolvedLocale' へ正規化する。
+-- 日本語優先設計のため、@"en"@ / @"en-*"@ 以外は 'ResolvedLocaleJa' へフォールバックする。
+parseBrowserLocale :: Text -> ResolvedLocale
+parseBrowserLocale raw =
+    let norm :: Text
+        norm = Txt.toLower (Txt.strip raw)
+    in  if norm == "en" || Txt.isPrefixOf "en-" norm || Txt.isPrefixOf "en_" norm
+            then ResolvedLocaleEn
+            else ResolvedLocaleJa
+
+-- | 'UiMessages' が英語ロケールカタログかを判定する。
+isEnglishMessages :: UiMessages -> Bool
+isEnglishMessages msgs = msgs.uiLocale == ResolvedLocaleEn
+
 -- | クライアント UI の全表示文言を集約するメッセージカタログ。
--- 将来の多言語化 (英語リソース追加や UI 言語切替) に備え、
--- ビューおよび状態管理ロジックへ日本語文字列を直書きせず本型経由で参照する。
+-- 日英の動的言語切替に対応し、ビューおよび状態管理ロジックへ文字列を直書きせず本型経由で参照する。
 data UiMessages = UiMessages
-    { appTitle                   :: !Text
+    { uiLocale                   :: !ResolvedLocale
+      -- ^ このカタログが表す解決済みロケール (M70 Phase 3)
+    , appTitle                   :: !Text
       -- ^ アプリケーション名
     , appSubtitle                :: !Text
       -- ^ ヘッダ副題
@@ -1971,6 +2024,28 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ ハイコントラストテーマラベル (M70 Phase 2)
     , displayFontXLarge               :: !Text
       -- ^ 文字サイズ XL (20px) ラベル (M70 Phase 2)
+    , displayLocaleLabel              :: !Text
+      -- ^ 表示言語グループラベル (M70 Phase 3)
+    , displayLocaleAuto               :: !Text
+      -- ^ 表示言語: 自動ラベル (M70 Phase 3)
+    , displayLocaleJa                 :: !Text
+      -- ^ 表示言語: 日本語ラベル (autonym) (M70 Phase 3)
+    , displayLocaleEn                 :: !Text
+      -- ^ 表示言語: English ラベル (autonym) (M70 Phase 3)
+    , cmdCycleLocale                  :: !Text
+      -- ^ コマンドパレット: 表示言語切替ラベル (M70 Phase 3)
+    , cmdCycleLocaleDesc              :: !Text
+      -- ^ コマンドパレット: 表示言語切替説明 (M70 Phase 3)
+    , mdTocHeading                    :: !Text
+      -- ^ Markdown プレビュー動的目次 ([TOC]) 見出し・aria-label (M70 Phase 3)
+    , mdFrontmatterAria               :: !Text
+      -- ^ Markdown プレビュー YAML Frontmatter カードの aria-label (M70 Phase 3)
+    , mdFootnotesAria                 :: !Text
+      -- ^ Markdown プレビュー脚注セクションの aria-label (M70 Phase 3)
+    , mdFootnoteBackAria              :: !Text
+      -- ^ Markdown プレビュー脚注戻りリンクの aria-label / title (M70 Phase 3)
+    , mdBrokenWikiLinkPrefix          :: !Text
+      -- ^ Markdown プレビュー未一致 Wiki リンクの title 接頭辞 (M70 Phase 3)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -3125,7 +3200,8 @@ deriving instance Show TemplateUiMessages
 -- | 既定の日本語 UI メッセージカタログ。
 jaMessages :: UiMessages
 jaMessages = UiMessages
-    { appTitle                   = "TamaTsuzura"
+    { uiLocale                   = ResolvedLocaleJa
+    , appTitle                   = "TamaTsuzura"
     , appSubtitle                = "モバイルファースト・テキストエディタ"
     , statusChecking             = "接続確認中..."
     , statusOnline               = "サーバ接続済み"
@@ -4060,6 +4136,17 @@ jaMessages = UiMessages
         , displayThemeSepia               = "セピア"
         , displayThemeHighContrast        = "ハイコントラスト"
         , displayFontXLarge               = "XL"
+        , displayLocaleLabel              = "言語"
+        , displayLocaleAuto               = "自動"
+        , displayLocaleJa                 = "日本語"
+        , displayLocaleEn                 = "English"
+        , cmdCycleLocale                  = "表示言語を切替"
+        , cmdCycleLocaleDesc              = "自動 → 日本語 → English の順に UI 言語を切り替える"
+        , mdTocHeading                    = "目次"
+        , mdFrontmatterAria               = "文書メタデータ"
+        , mdFootnotesAria                 = "脚注"
+        , mdFootnoteBackAria              = "本文の脚注参照へ戻る"
+        , mdBrokenWikiLinkPrefix          = "未一致の文書リンク: "
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"
@@ -4537,7 +4624,7 @@ jaMessages = UiMessages
         , syncDisplayAccountLabel             = "この端末で共通表示設定を同期"
         , syncDisplayOn                       = "同期する"
         , syncDisplayOff                      = "この端末のみ"
-        , syncDisplayHint                     = "テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライター・不可視文字・スクロール同期・縦書き設定を端末間で同期します。レイアウト密度・操作バー配置・サイドバー開閉・分割比率は常にこの端末固有として保持されます。"
+        , syncDisplayHint                     = "テーマ・文字サイズ・言語・書体・行間・本文幅・行番号・折り返し・タイプライター・不可視文字・スクロール同期・縦書き設定を端末間で同期します。レイアウト密度・操作バー配置・サイドバー開閉・分割比率は常にこの端末固有として保持されます。"
         , syncDisplayLocalOnlyNote            = "現在この端末では表示設定を同期せず独立保持しています（拡張・ショートカット・マクロ・カーソル位置の同期は継続されます）。"
         , syncOfflineHint                     = "オフライン中です。設定変更はローカルに保存され、オンライン復帰時に自動同期されます。"
         , syncOfflineTag                      = "オフライン"
@@ -4657,87 +4744,253 @@ formatExtensionError msgs err = case err of
 -- | 同梱拡張の表示名を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
 localizeExtensionName :: UiMessages -> ExtensionMetadata -> Text
 localizeExtensionName msgs meta = case meta.extensionId of
-    ExtensionId "trim-trailing-spaces" -> msgs.extTrimName
-    ExtensionId "markdown-formatter"   -> msgs.extMdName
-    ExtensionId "text-transform"       -> msgs.extTransformName
-    ExtensionId "ruby-tools"           -> msgs.extRubyName
-    _                                  -> toText meta.name
+    ExtensionId "trim-trailing-spaces"          -> msgs.extTrimName
+    ExtensionId "markdown-formatter"            -> msgs.extMdName
+    ExtensionId "text-transform"                -> msgs.extTransformName
+    ExtensionId "ruby-tools"                    -> msgs.extRubyName
+    ExtensionId "japanese-manuscript-formatter"
+        | isEnglishMessages msgs                -> "Japanese Manuscript Formatter"
+    ExtensionId "markdown-table-tools"
+        | isEnglishMessages msgs                -> "Markdown Table Tools"
+    ExtensionId "markdown-structure-tools"
+        | isEnglishMessages msgs                -> "Markdown Structure Tools"
+    ExtensionId "japanese-prose-lint"
+        | isEnglishMessages msgs                -> "Japanese Prose Lint"
+    _                                           -> toText meta.name
 
 -- | 同梱拡張の説明文を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
 localizeExtensionDescription :: UiMessages -> ExtensionMetadata -> Text
 localizeExtensionDescription msgs meta = case meta.extensionId of
-    ExtensionId "trim-trailing-spaces" -> msgs.extTrimDesc
-    ExtensionId "markdown-formatter"   -> msgs.extMdDesc
-    ExtensionId "text-transform"       -> msgs.extTransformDesc
-    ExtensionId "ruby-tools"           -> msgs.extRubyDesc
-    _                                  -> meta.description
+    ExtensionId "trim-trailing-spaces"          -> msgs.extTrimDesc
+    ExtensionId "markdown-formatter"            -> msgs.extMdDesc
+    ExtensionId "text-transform"                -> msgs.extTransformDesc
+    ExtensionId "ruby-tools"                    -> msgs.extRubyDesc
+    ExtensionId "japanese-manuscript-formatter"
+        | isEnglishMessages msgs                -> "Adds/removes paragraph fullwidth indentation, normalizes ellipsis/dashes and !/? spacing, and unifies Japanese punctuation (selection-aware, code-safe)."
+    ExtensionId "markdown-table-tools"
+        | isEnglishMessages msgs                -> "Aligns GFM tables with East Asian character width support and converts between CSV/TSV and Markdown tables."
+    ExtensionId "markdown-structure-tools"
+        | isEnglishMessages msgs                -> "Shifts heading levels, converts inline links to reference links, strips Markdown syntax, and syncs YAML Frontmatter with document metadata."
+    ExtensionId "japanese-prose-lint"
+        | isEnglishMessages msgs                -> "Detects unmatched brackets, ra-nuki verb forms, repeated sentence endings, long sentences, spelling variants, and custom watchwords with inline underlines and Quick Fixes."
+    _                                           -> meta.description
 
 -- | 同梱拡張コマンドの表示ラベルを 'UiMessages' から解決する。
 localizeCommandLabel :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
 localizeCommandLabel msgs extId cmd = case (extId, cmd.commandId) of
-    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimLabel
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankLabel
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatLabel
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocLabel
-    (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortLabel
-    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeLabel
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumLabel
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormLabel
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby")                -> msgs.extRubyCmdStripLabel
-    _                                                                           -> toText cmd.label
+    (ExtensionId "trim-trailing-spaces",          CommandId "trim")                      -> msgs.extTrimCmdTrimLabel
+    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankLabel
+    (ExtensionId "markdown-formatter",            CommandId "format-markdown")           -> msgs.extMdCmdFormatLabel
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc")                -> msgs.extMdCmdTocLabel
+    (ExtensionId "text-transform",                CommandId "sort-lines")                -> msgs.extTransformCmdSortLabel
+    (ExtensionId "text-transform",                CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeLabel
+    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumLabel
+    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines")
+        | isEnglishMessages msgs                                                         -> "Add prefix/suffix to lines"
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby")            -> msgs.extRubyCmdNormLabel
+    (ExtensionId "ruby-tools",                    CommandId "strip-ruby")                -> msgs.extRubyCmdStripLabel
+    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent")
+        | isEnglishMessages msgs                                                         -> "Add paragraph indent"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent")
+        | isEnglishMessages msgs                                                         -> "Remove paragraph indent"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols")
+        | isEnglishMessages msgs                                                         -> "Normalize ellipsis, dashes & !/? spacing"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation")
+        | isEnglishMessages msgs                                                         -> "Unify Japanese punctuation"
+    (ExtensionId "markdown-table-tools",          CommandId "align-tables")
+        | isEnglishMessages msgs                                                         -> "Align GFM tables"
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table")
+        | isEnglishMessages msgs                                                         -> "CSV / TSV -> Markdown table"
+    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv")
+        | isEnglishMessages msgs                                                         -> "Markdown table -> CSV / TSV"
+    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings")
+        | isEnglishMessages msgs                                                         -> "Shift heading levels"
+    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links")
+        | isEnglishMessages msgs                                                         -> "Convert to reference links"
+    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown")
+        | isEnglishMessages msgs                                                         -> "Strip Markdown syntax"
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta")
+        | isEnglishMessages msgs                                                         -> "Frontmatter -> Document metadata"
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter")
+        | isEnglishMessages msgs                                                         -> "Document metadata -> Frontmatter"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose")
+        | isEnglishMessages msgs                                                         -> "Run Japanese prose lint"
+    _                                                                                    -> toText cmd.label
 
 -- | 同梱拡張コマンドの説明文を 'UiMessages' から解決する。
 localizeCommandDescription :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
 localizeCommandDescription msgs extId cmd = case (extId, cmd.commandId) of
-    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimDesc
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankDesc
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatDesc
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocDesc
-    (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortDesc
-    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeDesc
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumDesc
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormDesc
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby")                -> msgs.extRubyCmdStripDesc
-    _                                                                           -> cmd.description
+    (ExtensionId "trim-trailing-spaces",          CommandId "trim")                      -> msgs.extTrimCmdTrimDesc
+    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankDesc
+    (ExtensionId "markdown-formatter",            CommandId "format-markdown")           -> msgs.extMdCmdFormatDesc
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc")                -> msgs.extMdCmdTocDesc
+    (ExtensionId "text-transform",                CommandId "sort-lines")                -> msgs.extTransformCmdSortDesc
+    (ExtensionId "text-transform",                CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeDesc
+    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumDesc
+    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines")
+        | isEnglishMessages msgs                                                         -> "Prepends and/or appends text to each line in the document or selection (prompts for parameters)."
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby")            -> msgs.extRubyCmdNormDesc
+    (ExtensionId "ruby-tools",                    CommandId "strip-ruby")                -> msgs.extRubyCmdStripDesc
+    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent")
+        | isEnglishMessages msgs                                                         -> "Prepends a fullwidth space to prose paragraphs while protecting dialogue, headings, and code blocks."
+    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent")
+        | isEnglishMessages msgs                                                         -> "Removes leading fullwidth spaces from paragraphs while protecting code blocks and Frontmatter."
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols")
+        | isEnglishMessages msgs                                                         -> "Pairs ellipses and dashes evenly and inserts fullwidth space after ! and ?."
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation")
+        | isEnglishMessages msgs                                                         -> "Unifies Japanese punctuation styles across prose while protecting code and URLs."
+    (ExtensionId "markdown-table-tools",          CommandId "align-tables")
+        | isEnglishMessages msgs                                                         -> "Aligns GFM Markdown table columns accounting for fullwidth/CJK character widths."
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table")
+        | isEnglishMessages msgs                                                         -> "Converts CSV or TSV in the selection or document into an aligned GFM table."
+    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv")
+        | isEnglishMessages msgs                                                         -> "Converts GFM tables in the selection or document into CSV or TSV."
+    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings")
+        | isEnglishMessages msgs                                                         -> "Demotes or promotes all ATX headings by one level (clamped to H1-H6)."
+    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links")
+        | isEnglishMessages msgs                                                         -> "Converts inline [text](url) links into numbered reference links and bottom definitions."
+    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown")
+        | isEnglishMessages msgs                                                         -> "Removes Markdown formatting (headings, emphasis, links, list markers) into plain text."
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta")
+        | isEnglishMessages msgs                                                         -> "Applies leading YAML Frontmatter title / folder / tags to document metadata."
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter")
+        | isEnglishMessages msgs                                                         -> "Inserts or updates leading YAML Frontmatter from document metadata while preserving custom keys."
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose")
+        | isEnglishMessages msgs                                                         -> "Checks Japanese prose for unmatched brackets, ra-nuki verbs, repeated endings, long sentences, variants, and watchwords."
+    _                                                                                    -> cmd.description
 
 -- | 同梱拡張パラメータの表示ラベルを 'UiMessages' から解決する。
 localizeParamLabel :: UiMessages -> ExtensionId -> CommandId -> ExtensionParamSpec -> Text
 localizeParamLabel msgs extId cmdId spec = case (extId, cmdId, spec.paramKey) of
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines") -> msgs.extTrimParamMaxBlanks
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker")     -> msgs.extMdParamMarker
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth")       -> msgs.extMdParamMaxDepth
-    (ExtensionId "text-transform",       CommandId "sort-lines",            "order")           -> msgs.extTransformParamOrder
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context") -> msgs.editorToolsUi.extTransformParamProtectContext
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style")      -> msgs.extRubyParamStyle
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode")     -> msgs.extRubyParamBouten
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten")    -> msgs.extRubyParamStripBouten
-    _                                                                                          -> spec.label
+    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines")         -> msgs.extTrimParamMaxBlanks
+    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker")             -> msgs.extMdParamMarker
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth")               -> msgs.extMdParamMaxDepth
+    (ExtensionId "text-transform",                CommandId "sort-lines",                "order")                   -> msgs.extTransformParamOrder
+    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context")         -> msgs.editorToolsUi.extTransformParamProtectContext
+    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "prefix")
+        | isEnglishMessages msgs                                                                                    -> "Line prefix"
+    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "suffix")
+        | isEnglishMessages msgs                                                                                    -> "Line suffix"
+    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "skip_blank")
+        | isEnglishMessages msgs                                                                                    -> "Skip blank lines"
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style")              -> msgs.extRubyParamStyle
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode")             -> msgs.extRubyParamBouten
+    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten")            -> msgs.extRubyParamStripBouten
+    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue")
+        | isEnglishMessages msgs                                                                                    -> "Dialogue / bracket lines"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode")
+        | isEnglishMessages msgs                                                                                    -> "Removal scope"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis")
+        | isEnglishMessages msgs                                                                                    -> "... / ・・・ conversion"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char")
+        | isEnglishMessages msgs                                                                                    -> "Dash character"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style")
+        | isEnglishMessages msgs                                                                                    -> "Punctuation style"
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter")
+        | isEnglishMessages msgs                                                                                    -> "Input delimiter"
+    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter")
+        | isEnglishMessages msgs                                                                                    -> "Output format"
+    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction")
+        | isEnglishMessages msgs                                                                                    -> "Shift direction"
+    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images")
+        | isEnglishMessages msgs                                                                                    -> "Image links"
+    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby")
+        | isEnglishMessages msgs                                                                                    -> "Ruby & emphasis dots"
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta",  "remove_frontmatter")
+        | isEnglishMessages msgs                                                                                    -> "Remove Frontmatter after applying"
+    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter",  "include_empty_fields")
+        | isEnglishMessages msgs                                                                                    -> "Include empty folder / tags"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "max_sentence_chars")
+        | isEnglishMessages msgs                                                                                    -> "Long sentence threshold (chars)"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "max_consecutive_endings")
+        | isEnglishMessages msgs                                                                                    -> "Repeated sentence endings threshold"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "check_ranuki")
+        | isEnglishMessages msgs                                                                                    -> "Check ra-nuki verb forms"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "check_variants")
+        | isEnglishMessages msgs                                                                                    -> "Check spelling variants"
+    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "custom_ng_words")
+        | isEnglishMessages msgs                                                                                    -> "Custom watchwords (comma-separated)"
+    _                                                                                                               -> spec.label
 
 -- | 同梱拡張パラメータ選択肢の表示ラベルを 'UiMessages' から解決する。
 localizeParamOptionLabel :: UiMessages -> ExtensionId -> CommandId -> Text -> ExtensionParamOption -> Text
 localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, opt.value) of
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "1")                -> msgs.extTrimOptBlank1
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "2")                -> msgs.extTrimOptBlank2
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "-")                -> msgs.extMdOptHyphen
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "*")                -> msgs.extMdOptAsterisk
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "2")                -> msgs.extMdOptDepth2
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "3")                -> msgs.extMdOptDepth3
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "4")                -> msgs.extMdOptDepth4
-    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "asc")              -> msgs.extTransformOptAsc
-    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "desc")             -> msgs.extTransformOptDesc
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context", "code_url_indent") -> msgs.editorToolsUi.extTransformOptProtectCodeUrl
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context", "none")            -> msgs.editorToolsUi.extTransformOptProtectNone
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_auto")      -> msgs.extRubyOptAozoraAuto
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_explicit")  -> msgs.extRubyOptAozoraExplicit
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "half_pipe_aozora") -> msgs.extRubyOptHalfPipe
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "markdown_brace")   -> msgs.extRubyOptBrace
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "keep_kakuyomu")    -> msgs.extRubyOptBoutenKeep
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "ruby_dots")        -> msgs.extRubyOptBoutenDots
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "aozora_note")      -> msgs.extRubyOptBoutenNote
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "strip")            -> msgs.extRubyOptBoutenStrip
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten",    "false")            -> msgs.extRubyOptKeepBouten
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten",    "true")             -> msgs.extRubyOptStripBouten
-    _                                                                                                              -> opt.label
+    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines", "1")                -> msgs.extTrimOptBlank1
+    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines", "2")                -> msgs.extTrimOptBlank2
+    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker",     "-")                -> msgs.extMdOptHyphen
+    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker",     "*")                -> msgs.extMdOptAsterisk
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "2")                -> msgs.extMdOptDepth2
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "3")                -> msgs.extMdOptDepth3
+    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "4")                -> msgs.extMdOptDepth4
+    (ExtensionId "text-transform",                CommandId "sort-lines",                "order",           "asc")              -> msgs.extTransformOptAsc
+    (ExtensionId "text-transform",                CommandId "sort-lines",                "order",           "desc")             -> msgs.extTransformOptDesc
+    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context", "code_url_indent")  -> msgs.editorToolsUi.extTransformOptProtectCodeUrl
+    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context", "none")             -> msgs.editorToolsUi.extTransformOptProtectNone
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "aozora_auto")      -> msgs.extRubyOptAozoraAuto
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "aozora_explicit")  -> msgs.extRubyOptAozoraExplicit
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "half_pipe_aozora") -> msgs.extRubyOptHalfPipe
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "markdown_brace")   -> msgs.extRubyOptBrace
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "keep_kakuyomu")    -> msgs.extRubyOptBoutenKeep
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "ruby_dots")        -> msgs.extRubyOptBoutenDots
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "aozora_note")      -> msgs.extRubyOptBoutenNote
+    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "strip")            -> msgs.extRubyOptBoutenStrip
+    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten",    "false")            -> msgs.extRubyOptKeepBouten
+    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten",    "true")             -> msgs.extRubyOptStripBouten
+    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue",   "true")
+        | isEnglishMessages msgs                                                                                                -> "Skip dialogue (standard manuscript)"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue",   "false")
+        | isEnglishMessages msgs                                                                                                -> "Indent dialogue too"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode",            "single")
+        | isEnglishMessages msgs                                                                                                -> "Remove 1 leading space"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode",            "all")
+        | isEnglishMessages msgs                                                                                                -> "Remove all leading fullwidth spaces"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis", "true")
+        | isEnglishMessages msgs                                                                                                -> "Convert to …… and pair evenly"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis", "false")
+        | isEnglishMessages msgs                                                                                                -> "Pair … only"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char",       "horizontal_bar")
+        | isEnglishMessages msgs                                                                                                -> "― (Horizontal bar)"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char",       "em_dash")
+        | isEnglishMessages msgs                                                                                                -> "— (Em dash)"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "touten_kuten")
+        | isEnglishMessages msgs                                                                                                -> "「、」「。」 (Standard Japanese)"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "comma_period")
+        | isEnglishMessages msgs                                                                                                -> "「，」「．」 (Academic / Technical)"
+    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "comma_kuten")
+        | isEnglishMessages msgs                                                                                                -> "「，」「。」 (Horizontal hybrid)"
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "auto")
+        | isEnglishMessages msgs                                                                                                -> "Auto-detect (TSV if tabs present)"
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "csv")
+        | isEnglishMessages msgs                                                                                                -> "CSV (comma-separated)"
+    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "tsv")
+        | isEnglishMessages msgs                                                                                                -> "TSV (tab-separated)"
+    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter",       "csv")
+        | isEnglishMessages msgs                                                                                                -> "CSV (comma-separated)"
+    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter",       "tsv")
+        | isEnglishMessages msgs                                                                                                -> "TSV (tab-separated)"
+    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction",       "demote")
+        | isEnglishMessages msgs                                                                                                -> "Demote 1 level (# -> ##)"
+    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction",       "promote")
+        | isEnglishMessages msgs                                                                                                -> "Promote 1 level (## -> #)"
+    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images",  "false")
+        | isEnglishMessages msgs                                                                                                -> "Regular links only"
+    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images",  "true")
+        | isEnglishMessages msgs                                                                                                -> "Include ![alt](url) images"
+    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby",       "true")
+        | isEnglishMessages msgs                                                                                                -> "Keep ruby & emphasis dots"
+    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby",       "false")
+        | isEnglishMessages msgs                                                                                                -> "Strip ruby & emphasis dots too"
+    _                                                                                                                           -> opt.label
+
+-- | 同梱拡張テキストパラメータのプレースホルダを 'UiMessages' から解決する (M70 Phase 3)。
+localizeParamPlaceholder :: UiMessages -> ExtensionId -> CommandId -> Text -> Maybe Text -> Maybe Text
+localizeParamPlaceholder msgs extId cmdId pKey mDefault
+    | not (isEnglishMessages msgs) = mDefault
+    | otherwise = case (extId, cmdId, pKey) of
+        (ExtensionId "text-transform",      CommandId "prefix-suffix-lines", "prefix")          -> Just "e.g. > "
+        (ExtensionId "text-transform",      CommandId "prefix-suffix-lines", "suffix")          -> Just "e.g. ;"
+        (ExtensionId "japanese-prose-lint", CommandId "lint-japanese-prose", "custom_ng_words") -> Just "e.g. very,extremely"
+        _                                                                                       -> mDefault
 
 -- | 拡張コマンドの実行完了サマリを解決する。
 -- 拡張自身が非空の動的サマリ ('ExtensionResult.summary') を返した場合はそれを優先し、
@@ -4933,27 +5186,47 @@ formatFileImportError msgs err = case err of
     ImportReadFailed detail ->
         msgs.errImportFailedPrefix <> " (" <> detail <> ")"
 
--- | 外部投稿サイト向け形式変換の互換警告種別をユーザー向けの日本語メッセージへ整形する (M67 Phase 3)。
+-- | 外部投稿サイト向け形式変換の互換警告種別をロケールに応じたユーザー向けメッセージへ整形する (M67 Phase 3 / M70 Phase 3)。
 formatExportSiteWarning :: UiMessages -> ExportSiteWarningKind -> Text
-formatExportSiteWarning _msgs warn = case warn of
-    WarnNarouRubyBaseTooLong cnt ->
-        "小説家になろうのルビ親文字上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
-    WarnNarouRubyReadingTooLong cnt ->
-        "小説家になろうのルビ読み上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
-    WarnNarouKakuyomuBoutenUnsupported cnt ->
-        "小説家になろう非対応のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。傍点変換を「1文字ルビ展開」または「除去」にすることを推奨します。"
-    WarnKakuyomuRubyBaseTooLong cnt ->
-        "カクヨムのルビ親文字目安上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
-    WarnKakuyomuRubyReadingTooLong cnt ->
-        "カクヨムのルビ読み目安上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
-    WarnAozoraRubyLongReading cnt ->
-        "ルビ読みが 20 文字を超える長い箇所が " <> Txt.pack (show cnt) <> " 件あります（組版崩れにご注意ください）。"
-    WarnAozoraKakuyomuBoutenUnsupported cnt ->
-        "青空文庫形式では非標準のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
-    WarnPlainNoBoutenMarkupRemains cnt ->
-        "傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
-    WarnLongBodyChars actual limit ->
-        "変換後の本文が " <> Txt.pack (show actual) <> " 文字あります（対象サイトの 1 話目安上限 " <> Txt.pack (show limit) <> " 文字を超過）。"
+formatExportSiteWarning msgs warn
+    | isEnglishMessages msgs = case warn of
+        WarnNarouRubyBaseTooLong cnt ->
+            formatCountEn cnt "ruby base exceeds" "ruby bases exceed" <> " Shosetsuka ni Narou's 10-character limit."
+        WarnNarouRubyReadingTooLong cnt ->
+            formatCountEn cnt "ruby reading exceeds" "ruby readings exceed" <> " Shosetsuka ni Narou's 20-character limit."
+        WarnNarouKakuyomuBoutenUnsupported cnt ->
+            formatCountEn cnt "Kakuyomu emphasis-dot span" "Kakuyomu emphasis-dot spans" <> " (《《...》》) remain, which Narou does not support. Consider converting to per-character ruby dots or stripping them."
+        WarnKakuyomuRubyBaseTooLong cnt ->
+            formatCountEn cnt "ruby base exceeds" "ruby bases exceed" <> " Kakuyomu's 10-character guideline."
+        WarnKakuyomuRubyReadingTooLong cnt ->
+            formatCountEn cnt "ruby reading exceeds" "ruby readings exceed" <> " Kakuyomu's 20-character guideline."
+        WarnAozoraRubyLongReading cnt ->
+            formatCountEn cnt "ruby reading exceeds" "ruby readings exceed" <> " 20 characters (watch for typesetting issues)."
+        WarnAozoraKakuyomuBoutenUnsupported cnt ->
+            formatCountEn cnt "non-standard Kakuyomu emphasis-dot span" "non-standard Kakuyomu emphasis-dot spans" <> " (《《...》》) remain for Aozora Bunko format."
+        WarnPlainNoBoutenMarkupRemains cnt ->
+            formatCountEn cnt "emphasis-dot span" "emphasis-dot spans" <> " (《《...》》) remain."
+        WarnLongBodyChars actual limit ->
+            "Converted body has " <> formatCountEn actual "character" "characters" <> " (exceeds site episode guideline of " <> Txt.pack (show limit) <> ")."
+    | otherwise = case warn of
+        WarnNarouRubyBaseTooLong cnt ->
+            "小説家になろうのルビ親文字上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+        WarnNarouRubyReadingTooLong cnt ->
+            "小説家になろうのルビ読み上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+        WarnNarouKakuyomuBoutenUnsupported cnt ->
+            "小説家になろう非対応のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。傍点変換を「1文字ルビ展開」または「除去」にすることを推奨します。"
+        WarnKakuyomuRubyBaseTooLong cnt ->
+            "カクヨムのルビ親文字目安上限（10文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+        WarnKakuyomuRubyReadingTooLong cnt ->
+            "カクヨムのルビ読み目安上限（20文字）を超える箇所が " <> Txt.pack (show cnt) <> " 件あります。"
+        WarnAozoraRubyLongReading cnt ->
+            "ルビ読みが 20 文字を超える長い箇所が " <> Txt.pack (show cnt) <> " 件あります（組版崩れにご注意ください）。"
+        WarnAozoraKakuyomuBoutenUnsupported cnt ->
+            "青空文庫形式では非標準のカクヨム傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
+        WarnPlainNoBoutenMarkupRemains cnt ->
+            "傍点記法（《《…》》）が " <> Txt.pack (show cnt) <> " 件残っています。"
+        WarnLongBodyChars actual limit ->
+            "変換後の本文が " <> Txt.pack (show actual) <> " 文字あります（対象サイトの 1 話目安上限 " <> Txt.pack (show limit) <> " 文字を超過）。"
 
 -- | 'BackupParseError' をユーザー向けの表示文言へ整形する。
 formatBackupParseError :: BackupZipUiMessages -> BackupParseError -> Text
@@ -4996,7 +5269,7 @@ formatBackupEntryIssue msgs issue =
         titleHint :: Text
         titleHint = case issue.rawTitle of
             Just raw | not (Txt.null (Txt.strip raw)) ->
-                "「" <> Txt.take 32 (Txt.strip raw) <> "」"
+                (if isEnglishMessages msgs then " " else "") <> formatQuoted msgs (Txt.take 32 (Txt.strip raw))
             _ -> ""
 
         detail :: Text
@@ -5016,3 +5289,212 @@ formatBackupEntryIssue msgs issue =
                 "unsupported_method"    -> bUi.errZipEntryUnsupportedMethod
                 _                       -> bUi.errZipEntryCorrupt
     in  "#" <> Txt.pack (show issue.entryIndex) <> titleHint <> ": " <> detail
+
+-- =============================================================================
+-- M70 Phase 3: 多言語向け複数形・語順対応フォーマッタ
+-- =============================================================================
+
+-- | 英語向けの単数形／複数形カウント文字列を生成する (例: @1 document@, @3 documents@)。
+formatCountEn :: Int -> Text -> Text -> Text
+formatCountEn n singular plural =
+    Txt.pack (show n) <> " " <> if n == 1 then singular else plural
+
+-- | ロケールに応じた補足括弧を付与する（日本語: @（…）@ / 英語: @ (...)@）。
+formatParen :: UiMessages -> Text -> Text
+formatParen msgs inner
+    | isEnglishMessages msgs = " (" <> inner <> ")"
+    | otherwise              = "（" <> inner <> "）"
+
+-- | ロケールに応じた引用符で囲む（日本語: @「…」@ / 英語: @"..."@）。
+formatQuoted :: UiMessages -> Text -> Text
+formatQuoted msgs inner
+    | isEnglishMessages msgs = "\"" <> inner <> "\""
+    | otherwise              = "「" <> inner <> "」"
+
+-- | 文書一覧フィルタボタンの適用中件数付き aria-label を整形する。
+formatFilterActiveAria :: UiMessages -> Text -> Int -> Text
+formatFilterActiveAria msgs baseAria count
+    | count <= 0             = baseAria
+    | isEnglishMessages msgs = baseAria <> " (" <> Txt.pack (show count) <> " active)"
+    | otherwise              = baseAria <> "（" <> Txt.pack (show count) <> msgs.filterActiveCountSuffix <> "）"
+
+-- | マクロ管理モーダルの拡張実行ステップ表示ラベルを整形する。
+formatMacroExtStepLabel :: UiMessages -> Text -> Text -> Maybe Int -> Text
+formatMacroExtStepLabel msgs cmdLbl extLbl mParamCount
+    | isEnglishMessages msgs =
+        let argSuffix :: Text
+            argSuffix = case mParamCount of
+                Just n | n > 0 -> " [" <> formatCountEn n "arg" "args" <> "]"
+                _              -> ""
+        in  "Extension: " <> cmdLbl <> " (" <> extLbl <> ")" <> argSuffix
+    | otherwise =
+        let argSuffix :: Text
+            argSuffix = case mParamCount of
+                Just n | n > 0 -> " [引数 " <> Txt.pack (show n) <> "件]"
+                _              -> ""
+        in  "拡張: " <> cmdLbl <> " (" <> extLbl <> ")" <> argSuffix
+
+-- | 文書一覧ヘッダの文書件数表示を整形する。
+formatDocumentsCount :: UiMessages -> Int -> Text
+formatDocumentsCount msgs n
+    | isEnglishMessages msgs = formatCountEn n "doc" "docs"
+    | otherwise              = Txt.pack (show n) <> msgs.documentsCountUnit
+
+-- | 複数選択バーの選択中件数を整形する。
+formatBulkSelectedCount :: UiMessages -> Int -> Text
+formatBulkSelectedCount msgs n
+    | isEnglishMessages msgs = Txt.pack (show n) <> " selected"
+    | otherwise              = Txt.pack (show n) <> msgs.organizeUi.bulkSelectedCountSuffix
+
+-- | 検索スニペットの一致件数バッジを整形する。
+formatSearchHitCount :: UiMessages -> Int -> Text
+formatSearchHitCount msgs n
+    | isEnglishMessages msgs = formatCountEn n "match" "matches"
+    | otherwise              = Txt.pack (show n) <> msgs.organizeUi.searchHitCountSuffix
+
+-- | クイックスイッチャー／コマンドパレットの候補件数を整形する。
+formatPaletteMatchesCount :: UiMessages -> Int -> Text
+formatPaletteMatchesCount msgs n
+    | isEnglishMessages msgs = formatCountEn n "match" "matches"
+    | otherwise              = Txt.pack (show n) <> msgs.paletteUi.statusMatchesSuffix
+
+-- | マクロ録画インジケータおよびスロットのステップ数表示を整形する。
+formatRecStepsCount :: UiMessages -> Int -> Text
+formatRecStepsCount msgs n
+    | isEnglishMessages msgs = formatCountEn n "step" "steps"
+    | otherwise              = Txt.pack (show n) <> msgs.macroUi.recStepsSuffix
+
+-- | マクロ録画停止時の完了トースト文言を整形する。
+formatMacroRecordStoppedNotice :: UiMessages -> Int -> Bool -> Text
+formatMacroRecordStoppedNotice msgs stepCount truncated
+    | isEnglishMessages msgs =
+        let trunc :: Text
+            trunc = if truncated then " (step limit reached; extra steps omitted)" else ""
+        in  "Macro saved (" <> formatCountEn stepCount "step" "steps" <> ")." <> trunc
+    | otherwise =
+        let ui :: MacroUiMessages
+            ui = msgs.macroUi
+            trunc :: Text
+            trunc = if truncated then ui.noticeRecordTruncatedSuffix else ""
+        in  ui.noticeRecordStoppedPrefix <> Txt.pack (show stepCount) <> ui.noticeRecordStoppedSuffix <> trunc
+
+-- | マクロ再生完了時の通知文言を停止理由と回数に応じて整形する。
+formatMacroReplayNotice :: UiMessages -> Text -> Int -> Text -> Text
+formatMacroReplayNotice msgs stopReason completed errDetail
+    | isEnglishMessages msgs =
+        let timesTxt :: Text
+            timesTxt = formatCountEn completed "time" "times"
+        in  case stopReason of
+                "reached_end" ->
+                    "Macro replayed " <> timesTxt <> " and reached the end of the document."
+                "stalled" ->
+                    "Macro stopped safely after " <> timesTxt <> " because no further progress was made."
+                "search_wrapped" ->
+                    "Macro stopped after " <> timesTxt <> " because search reached the end of matches."
+                "max_iterations" ->
+                    "Macro stopped at the safety limit (" <> timesTxt <> ")."
+                "size_limit" ->
+                    "Macro stopped after " <> timesTxt <> " because the 5 MiB document size limit was reached."
+                "extension_error" ->
+                    let detail :: Text
+                        detail = if Txt.null (Txt.strip errDetail) then msgs.errExtensionFailedPrefix else Txt.strip errDetail
+                    in  msgs.macroUi.noticeReplayExtErrorPrefix <> detail
+                "cancelled" ->
+                    msgs.macroUi.noticeReplayCancelled
+                _ ->
+                    "Macro replayed " <> timesTxt <> "."
+    | otherwise =
+        let ui :: MacroUiMessages
+            ui = msgs.macroUi
+            cntTxt :: Text
+            cntTxt = Txt.pack (show completed)
+        in  case stopReason of
+                "reached_end" ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayReachedEndSuffix
+                "stalled" ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayStalledSuffix
+                "search_wrapped" ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplaySearchWrapped
+                "max_iterations" ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayMaxIterSuffix
+                "size_limit" ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplaySizeLimitSuffix
+                "extension_error" ->
+                    let detail :: Text
+                        detail = if Txt.null (Txt.strip errDetail) then msgs.errExtensionFailedPrefix else Txt.strip errDetail
+                    in  ui.noticeReplayExtErrorPrefix <> detail
+                "cancelled" ->
+                    ui.noticeReplayCancelled
+                _ ->
+                    ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayCompletedSuffix
+
+-- | 一括操作の部分失敗件数サフィックスを整形する。
+formatBulkFailNotice :: UiMessages -> Int -> Text
+formatBulkFailNotice msgs failCount
+    | failCount <= 0         = ""
+    | isEnglishMessages msgs = " (" <> Txt.pack (show failCount) <> " failed)"
+    | otherwise              = msgs.noticeBulkFailCountPrefix <> Txt.pack (show failCount) <> msgs.noticeBulkFailCountSuffix <> msgs.noticeBulkFailDetailClose
+
+-- | 校正 Quick Fix 一括適用時の通知を整形する。
+formatLintFixAllNotice :: UiMessages -> Int -> Text
+formatLintFixAllNotice msgs appliedCount
+    | isEnglishMessages msgs = "Applied " <> formatCountEn appliedCount "quick fix" "quick fixes" <> "."
+    | otherwise              = msgs.editorToolsUi.lintNoticeFixAllPrefix <> Txt.pack (show appliedCount) <> msgs.editorToolsUi.lintNoticeFixAllSuffix
+
+-- | 3-way マージの無競合折りたたみ行数を整形する。
+formatMergeCleanFolded :: UiMessages -> Int -> Text
+formatMergeCleanFolded msgs lineCount
+    | isEnglishMessages msgs = "... " <> formatCountEn lineCount "unchanged line" "unchanged lines" <> " folded"
+    | otherwise              = msgs.mergeCleanFoldedPrefix <> Txt.pack (show lineCount) <> msgs.mergeCleanFoldedSuffix
+
+-- | 行ジャンププロンプトの行数範囲案内を整形する。
+formatGoToLinePrompt :: UiMessages -> Int -> Int -> Text
+formatGoToLinePrompt msgs totalLines currentLine
+    | isEnglishMessages msgs =
+        "Enter a line number from 1 to " <> Txt.pack (show totalLines) <> " (currently line " <> Txt.pack (show currentLine) <> ")"
+    | otherwise =
+        let pUi :: PaletteUiMessages
+            pUi = msgs.paletteUi
+        in  pUi.goToLinePromptHintPrefix <> Txt.pack (show totalLines) <> pUi.goToLinePromptHintSuffix <> Txt.pack (show currentLine) <> pUi.goToLinePromptCurrentSuffix
+
+-- | 行ジャンプ確定ラベルを整形する（上限超過クランプ時は末尾行注記付き）。
+formatGoToLineConfirm :: UiMessages -> Int -> Maybe Int -> Text
+formatGoToLineConfirm msgs targetLine mClampedTo
+    | isEnglishMessages msgs =
+        let clampNote :: Text
+            clampNote = case mClampedTo of
+                Just lastLn -> " (moves to last line " <> Txt.pack (show lastLn) <> ")"
+                Nothing     -> ""
+        in  "Jump to line " <> Txt.pack (show targetLine) <> clampNote
+    | otherwise =
+        let pUi :: PaletteUiMessages
+            pUi = msgs.paletteUi
+            clampNote :: Text
+            clampNote = case mClampedTo of
+                Just lastLn -> pUi.goToLineClampedNotePrefix <> Txt.pack (show lastLn) <> pUi.goToLineClampedNoteSuffix
+                Nothing     -> ""
+        in  pUi.goToLineConfirmPrefix <> Txt.pack (show targetLine) <> pUi.goToLineConfirmSuffix <> clampNote
+
+-- | バックアップ復元プレビューの省略エラー件数を整形する。
+formatRestoreIssuesMore :: UiMessages -> Int -> Text
+formatRestoreIssuesMore msgs remaining
+    | isEnglishMessages msgs = "...and " <> formatCountEn remaining "more error" "more errors"
+    | otherwise              = msgs.backupZipUi.restoreIssuesMorePrefix <> Txt.pack (show remaining) <> msgs.backupZipUi.restoreIssuesMoreSuffix
+
+-- | 推定読了時間を整形する。
+formatReadingTime :: UiMessages -> Int -> Text
+formatReadingTime msgs mins
+    | isEnglishMessages msgs = "~" <> formatCountEn mins "min" "mins"
+    | otherwise              = msgs.writingStatsUi.statsReadingApproxPrefix <> Txt.pack (show mins) <> msgs.writingStatsUi.statsReadingMinUnit
+
+-- | 400 字詰め原稿用紙換算の表示文字列を整形する。
+formatManuscriptPages :: UiMessages -> Text -> Int -> Text
+formatManuscriptPages msgs pagesTxt lineCount
+    | isEnglishMessages msgs =
+        let pageUnit :: Text
+            pageUnit = if pagesTxt == "1" || pagesTxt == "1.0" then "page" else "pages"
+        in  pagesTxt <> " " <> pageUnit <> " (" <> formatCountEn lineCount "line" "lines" <> ")"
+    | otherwise =
+        let sUi :: WritingStatsMessages
+            sUi = msgs.writingStatsUi
+        in  pagesTxt <> sUi.statsManuscriptPageUnit <> sUi.statsManuscriptLinesPrefix <> Txt.pack (show lineCount) <> sUi.statsManuscriptLinesSuffix

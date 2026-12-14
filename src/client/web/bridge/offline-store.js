@@ -32,6 +32,7 @@ import {
 import {
   applyDisplaySettingsToDom,
   normalizeDisplaySettings,
+  readBrowserLocale,
   readDisplaySettingsFromStorage,
   readGuestDisplaySettingsFromStorage,
   scrubSyncedDisplaySettingsToGuest,
@@ -747,6 +748,14 @@ class TamaTsuzuraOfflineStoreBridge {
       return offset === 0 ? 0 : offset;
     } catch (_err) {
       return 0;
+    }
+  }
+
+  readBrowserLocale() {
+    try {
+      return readBrowserLocale();
+    } catch (_err) {
+      return "ja";
     }
   }
 

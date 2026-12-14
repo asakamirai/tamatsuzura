@@ -70,12 +70,17 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , WritingStatsMessages(..)
     , formatExtensionCategory
+    , formatManuscriptPages
+    , formatParen
+    , formatReadingTime
+    , formatRecStepsCount
     , localizeCommandDescription
     , localizeCommandLabel
     , localizeExtensionDescription
     , localizeExtensionName
     , localizeParamLabel
     , localizeParamOptionLabel
+    , localizeParamPlaceholder
     )
 import           TamaTsuzura.Client.Macro        (MacroSlot(..), getActiveMacroSlot)
 import           TamaTsuzura.Client.Markdown
@@ -1528,7 +1533,7 @@ viewExtensionsPanel msgs state readOnly =
                                       , HP.value_ (ms currentVal)
                                       , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
                                       ]
-                                        <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) mPh
+                                        <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) (localizeParamPlaceholder msgs extId cmd.commandId spec.paramKey mPh)
                                     )
                                 ]
                         ParamKindSelect ->
@@ -1944,20 +1949,25 @@ viewEditorWorkspace msgs state =
                             }
                         internalLinkCfg :: InternalLinkConfig ClientAction
                         internalLinkCfg = InternalLinkConfig
-                            { appBasePath   = toText state.appBasePath
-                            , resolveTitle  = resolveWikiLinkTitleInState state
-                            , onOpenDocId   = OpenInternalDocumentLink
-                            , onMissingLink = OpenWikiLinkTitle
+                            { appBasePath            = toText state.appBasePath
+                            , resolveTitle           = resolveWikiLinkTitleInState state
+                            , onOpenDocId            = OpenInternalDocumentLink
+                            , onMissingLink          = OpenWikiLinkTitle
+                            , missingLinkTitlePrefix = msgs.editorToolsUi.mdBrokenWikiLinkPrefix
                             }
                         previewOpts :: MarkdownPreviewOptions ClientAction
                         previewOpts = defaultMarkdownPreviewOptions
-                            { mpoCodeCopy     = Just codeCopyCfg
-                            , mpoUseTcy       = isVerticalPreview
-                            , mpoGfmBreaks    = state.displaySettings.markdownGfmBreaks
-                            , mpoSearchSpec   = mPreviewSearch
-                            , mpoTaskToggle   = if canToggleTask then Just taskToggleCfg else Nothing
-                            , mpoAllHeadings  = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
-                            , mpoInternalLink = Just internalLinkCfg
+                            { mpoCodeCopy         = Just codeCopyCfg
+                            , mpoUseTcy           = isVerticalPreview
+                            , mpoGfmBreaks        = state.displaySettings.markdownGfmBreaks
+                            , mpoSearchSpec       = mPreviewSearch
+                            , mpoTaskToggle       = if canToggleTask then Just taskToggleCfg else Nothing
+                            , mpoAllHeadings      = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+                            , mpoInternalLink     = Just internalLinkCfg
+                            , mpoTocHeading       = msgs.editorToolsUi.mdTocHeading
+                            , mpoFrontmatterAria  = msgs.editorToolsUi.mdFrontmatterAria
+                            , mpoFootnotesAria    = msgs.editorToolsUi.mdFootnotesAria
+                            , mpoFootnoteBackAria = msgs.editorToolsUi.mdFootnoteBackAria
                             }
                     in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
                             ( renderLocatedMarkdownBlocksWithFullOptions previewOpts visibleBlocks
@@ -2190,7 +2200,7 @@ viewEditorStatusBar msgs state readOnly =
             in  Just (pillClass, pillText)
 
     cursorJumpAria :: Text
-    cursorJumpAria = cursorFullText <> "（" <> msgs.paletteUi.statusCursorJumpAria <> "）"
+    cursorJumpAria = cursorFullText <> formatParen msgs msgs.paletteUi.statusCursorJumpAria
 
     statsTriggerAria :: Text
     statsTriggerAria =
@@ -2199,7 +2209,7 @@ viewEditorStatusBar msgs state readOnly =
                 [ charsMetricText ]
                     <> [ selectionMetricText | stats.selectedCodePoints > 0 ]
                     <> [ pillText | Just (_, pillText) <- [mGoalPillInfo] ]
-        in  Txt.intercalate " " visibleParts <> "（" <> statsUi.statsDetailButtonAria <> "）"
+        in  Txt.intercalate " " visibleParts <> formatParen msgs statsUi.statsDetailButtonAria
 
     goalStatusPill :: [View () () ClientState ClientAction]
     goalStatusPill = case mGoalPillInfo of
@@ -2242,7 +2252,7 @@ viewEditorStatusBar msgs state readOnly =
             let ui :: MacroUiMessages
                 ui = msgs.macroUi
                 stepTxt :: Text
-                stepTxt = showInt state.macroUiState.macroStepCount <> ui.recStepsSuffix
+                stepTxt = formatRecStepsCount msgs state.macroUiState.macroStepCount
             in  [ H.span_ [ HP.class_ "tt-macro-rec-indicator", HP.role_ "status" ]
                     [ H.span_ [ HP.class_ "tt-macro-rec-dot", HP.aria_ "hidden" "true" ] []
                     , H.strong_ [ HP.class_ "tt-macro-rec-label" ] [ text (ms ui.recIndicatorLabel) ]
@@ -2486,19 +2496,12 @@ viewWritingStatsPopover msgs state
 
     manuscriptLabel :: Text
     manuscriptLabel =
-        formatCount wStats.manuscriptPages400
-            <> ui.statsManuscriptPageUnit
-            <> ui.statsManuscriptLinesPrefix
-            <> formatCount wStats.manuscriptLines20
-            <> ui.statsManuscriptLinesSuffix
+        formatManuscriptPages msgs (formatCount wStats.manuscriptPages400) wStats.manuscriptLines20
 
     readingTimeLabel :: Text
     readingTimeLabel
         | wStats.readingTimeMinutes <= 0 = "0" <> ui.statsReadingMinUnit
-        | otherwise =
-            ui.statsReadingApproxPrefix
-                <> formatCount wStats.readingTimeMinutes
-                <> ui.statsReadingMinUnit
+        | otherwise                      = formatReadingTime msgs wStats.readingTimeMinutes
 
     goalProgressView :: [View () () ClientState ClientAction]
     goalProgressView = case mGoal of

@@ -28,6 +28,8 @@ module TamaTsuzura.Client.OfflineSync
     , TabSyncEvent(..)
     , EditorViewMode(..)
     , ThemeMode(..)
+    , UiLocale(..)
+    , resolveUiLocale
     , EditorFontSize(..)
     , EditorFontFamily(..)
     , EditorLineHeight(..)
@@ -182,6 +184,7 @@ import           TamaTsuzura.Client.FileTransfer
     ( ExportConversionOptions
     , defaultExportConversionOptions
     )
+import           TamaTsuzura.Client.I18n         (ResolvedLocale(..))
 import           TamaTsuzura.Client.Macro        (MacroStore, defaultMacroStore, encodeMacroStoreValue, parseMacroStoreValue)
 import           TamaTsuzura.Client.QuickPalette (maxRecentDocuments)
 import           TamaTsuzura.Client.Shortcuts
@@ -259,6 +262,7 @@ import           TamaTsuzura.Common.Preferences
     , SyncedFontSize(..)
     , SyncedLineHeight(..)
     , SyncedThemeMode(..)
+    , SyncedUiLocale(..)
     , SyncedWritingDirection(..)
     , UserPreferencesPayload(..)
     , maxCursorOffsetValue
@@ -804,6 +808,34 @@ instance FromJSON ThemeMode where
         "high-contrast" -> pure ThemeHighContrast
         _               -> pure ThemeSystem
 
+-- | UI 表示言語設定 (自動 / 日本語 / 英語) (M70 Phase 3)。
+data UiLocale
+    = LocaleAuto
+      -- ^ ブラウザの言語設定に従う（日本語／英語以外は日本語）
+    | LocaleJa
+      -- ^ 日本語 UI 固定
+    | LocaleEn
+      -- ^ 英語 UI 固定
+    deriving (Eq)
+
+-- | ユーザー選択 ('UiLocale') とブラウザ検出ロケールから解決済みロケールを算出する。
+resolveUiLocale :: UiLocale -> ResolvedLocale -> ResolvedLocale
+resolveUiLocale LocaleAuto browserLoc = browserLoc
+resolveUiLocale LocaleJa   _          = ResolvedLocaleJa
+resolveUiLocale LocaleEn   _          = ResolvedLocaleEn
+
+instance ToJSON UiLocale where
+    toJSON LocaleAuto = Aeson.String "auto"
+    toJSON LocaleJa   = Aeson.String "ja"
+    toJSON LocaleEn   = Aeson.String "en"
+
+instance FromJSON UiLocale where
+    parseJSON = Aeson.withText "UiLocale" $ \case
+        "auto" -> pure LocaleAuto
+        "ja"   -> pure LocaleJa
+        "en"   -> pure LocaleEn
+        _      -> pure LocaleAuto
+
 -- | エディタ本文の文字サイズ設定。
 data EditorFontSize
     = FontSmall
@@ -1042,6 +1074,8 @@ data DisplaySettings = DisplaySettings
       -- ^ 形式変換エクスポートモーダルで前回選択したオプション (端末ローカル設定)
     , idleAutoSaveInterval    :: !IdleAutoSaveInterval
       -- ^ オプトインのアイドル自動保存間隔 (端末ローカル設定、既定 'IdleAutoSaveOff' で明示的保存モデルを維持; M68 Phase 2)
+    , locale                  :: !UiLocale
+      -- ^ UI 表示言語 (自動 / 日本語 / 英語、端末共通同期対象かつ起動画面連動のためゲスト localStorage にも保持; M70 Phase 3)
     } deriving (Eq)
 
 -- | オプトインのアイドル自動保存間隔 (M68 Phase 2)。
@@ -1111,9 +1145,10 @@ defaultDisplaySettings = DisplaySettings
     , readingSpeedCpm         = defaultReadingSpeedCpm
     , lastExportOptions       = defaultExportConversionOptions
     , idleAutoSaveInterval    = IdleAutoSaveOff
+    , locale                  = LocaleAuto
     }
 
--- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
+-- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 12 項目を抽出する。
 -- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶・読了速度・エクスポート設定等の端末固有項目は含めない。
 extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
 extractSyncedDisplaySettings ds = SyncedDisplaySettings
@@ -1147,9 +1182,13 @@ extractSyncedDisplaySettings ds = SyncedDisplaySettings
     , previewWritingDirection = case ds.previewWritingDirection of
         WritingHorizontal -> SyncedWritingHorizontal
         WritingVertical   -> SyncedWritingVertical
+    , locale = case ds.locale of
+        LocaleAuto -> SyncedLocaleAuto
+        LocaleJa   -> SyncedLocaleJa
+        LocaleEn   -> SyncedLocaleEn
     }
 
--- | サーバまたはユーザー別 IndexedDB の端末共通 11 項目 ('SyncedDisplaySettings') を
+-- | サーバまたはユーザー別 IndexedDB の端末共通 12 項目 ('SyncedDisplaySettings') を
 -- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動項目は一切変更しない。
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
 applySyncedDisplaySettings sd ds = DisplaySettings
@@ -1196,6 +1235,10 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , readingSpeedCpm         = ds.readingSpeedCpm
     , lastExportOptions       = ds.lastExportOptions
     , idleAutoSaveInterval    = ds.idleAutoSaveInterval
+    , locale = case sd.locale of
+        SyncedLocaleAuto -> LocaleAuto
+        SyncedLocaleJa   -> LocaleJa
+        SyncedLocaleEn   -> LocaleEn
     }
 
 -- | ログアウト・アカウント切替・401 失効時に、端末固有項目を保持したまま
@@ -1230,6 +1273,7 @@ instance ToJSON DisplaySettings where
         , "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
         , "lastExportOptions"       Aeson..= ds.lastExportOptions
         , "idleAutoSaveInterval"    Aeson..= ds.idleAutoSaveInterval
+        , "locale"                  Aeson..= ds.locale
         ]
 
 instance FromJSON DisplaySettings where
@@ -1259,6 +1303,7 @@ instance FromJSON DisplaySettings where
             <*> (sanitizeReadingSpeedCpm <$> (obj Aeson..:? "readingSpeedCpm" Aeson..!= defaultReadingSpeedCpm))
             <*> obj Aeson..:? "lastExportOptions"       Aeson..!= defaultExportConversionOptions
             <*> obj Aeson..:? "idleAutoSaveInterval"    Aeson..!= IdleAutoSaveOff
+            <*> obj Aeson..:? "locale"                  Aeson..!= LocaleAuto
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -2115,6 +2160,8 @@ data OfflineStore = OfflineStore
       -- ^ 現在の主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) かを判定する
     , isMacPlatform               :: !(IO Bool)
       -- ^ 現在のブラウザ実行環境が macOS / iPadOS 等の Apple 系プラットフォームかを判定する (ショートカット表記出し分け用)
+    , readBrowserLocale           :: !(IO Text)
+      -- ^ 現在のブラウザの優先言語設定 (@"ja"@ / @"en"@ 等) を読み取る (M70 Phase 3)
     , listCursorPositions         :: !(UserId -> IO (Either Text [DocumentCursorPosition]))
       -- ^ 指定ユーザー所有の文書別カーソル・スクロール位置一覧を読み込む
     , putCursorPosition           :: !(DocumentCursorPosition -> IO ())
@@ -2954,6 +3001,7 @@ noopOfflineStore = OfflineStore
     , isViewportCompact           = pure False
     , isCoarsePointer             = pure False
     , isMacPlatform               = pure False
+    , readBrowserLocale           = pure "ja"
     , listCursorPositions         = \ _ -> pure (Right [])
     , putCursorPosition           = \ _ -> pure ()
     , putCursorPositions          = \ _ -> pure ()
@@ -3129,6 +3177,10 @@ foreign import javascript unsafe
     jsIsMacPlatform :: IO Bool
 
 foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.readBrowserLocale === 'function') ? String(globalThis.__tamatsuzuraOffline.readBrowserLocale() || 'ja') : 'ja'"
+    jsReadBrowserLocale :: IO JSVal
+
+foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeCoarsePointer === 'function') { globalThis.__tamatsuzuraOffline.subscribeCoarsePointer($1); }"
     jsSubscribeCoarsePointer :: JSVal -> IO ()
 
@@ -3217,6 +3269,7 @@ browserOfflineStore = OfflineStore
     , isViewportCompact           = jsIsViewportCompact
     , isCoarsePointer             = jsIsCoarsePointer
     , isMacPlatform               = jsIsMacPlatform
+    , readBrowserLocale           = readBrowserLocaleBrowser
     , listCursorPositions         = listCursorPositionsBrowser
     , putCursorPosition           = putCursorPositionBrowser
     , putCursorPositions          = putCursorPositionsBrowser
@@ -3230,6 +3283,12 @@ browserOfflineStore = OfflineStore
     , renameDocViewMode           = renameDocViewModeBrowser
     }
   where
+    readBrowserLocaleBrowser :: IO Text
+    readBrowserLocaleBrowser = do
+        rawVal <- jsReadBrowserLocale
+        mTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+        pure (fromMaybe "ja" mTxt)
+
     listDocViewModesBrowser :: UserId -> IO (Either Text [DocumentViewMode])
     listDocViewModesBrowser uid = do
         uidVal  <- toJSVal (toText uid)
@@ -3612,6 +3671,7 @@ deriving instance Show TabDeleteKind
 deriving instance Show TabSyncEvent
 deriving instance Show EditorViewMode
 deriving instance Show ThemeMode
+deriving instance Show UiLocale
 deriving instance Show EditorFontSize
 deriving instance Show LayoutDensity
 deriving instance Show ExtQuickBarMode

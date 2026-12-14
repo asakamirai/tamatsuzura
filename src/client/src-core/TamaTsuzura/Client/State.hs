@@ -165,7 +165,8 @@ import           TamaTsuzura.Client.FolderTree
     , selectedFolderPathFromSelection
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ResolvedLocale(..)
+    , UiMessages(..)
     )
 import           TamaTsuzura.Client.Macro
     ( MacroSlotId(..)
@@ -2095,6 +2096,8 @@ data ClientState = ClientState
       -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か
     , hasExternalKeyboard          :: !Bool
       -- ^ 狭幅タッチ端末等で外付けキーボード利用が検出または明示有効化されているか (M69 Phase 3) (文書オープン時の自動フォーカス抑止判定用)
+    , browserLocale                :: !ResolvedLocale
+      -- ^ 起動時にブラウザの優先言語設定から検出したロケール ('LocaleAuto' 解決用; M70 Phase 3)
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
@@ -2369,6 +2372,7 @@ initialClientStateWithBase initBasePath exts =
             , isCompactViewport            = False
             , hasCoarsePointer             = False
             , hasExternalKeyboard          = False
+            , browserLocale                = ResolvedLocaleJa
             , shortcutPlatform             = PlatformStandard
             , customShortcuts              = Map.empty
             , macroStore                   = defaultMacroStore

@@ -236,6 +236,7 @@ import           TamaTsuzura.Common.Preferences
     , SyncedFontSize(..)
     , SyncedLineHeight(..)
     , SyncedThemeMode(..)
+    , SyncedUiLocale(..)
     , SyncedWritingDirection(..)
     , UpdateUserPreferencesRequest(..)
     , UserPreferencesPayload(..)
@@ -3244,6 +3245,23 @@ spec = do
                     (defaultSyncedDisplaySettings { theme = SyncedThemeHighContrast })
             mergedM70.theme `shouldBe` SyncedThemeHighContrast
             mergedM70.fontSize `shouldBe` SyncedFontXLarge
+            -- M70 Phase 3: UI locale round-trip, validation, and 3-way merge
+            let enDisp :: SyncedDisplaySettings
+                enDisp = defaultSyncedDisplaySettings { locale = SyncedLocaleEn }
+                jaDisp :: SyncedDisplaySettings
+                jaDisp = defaultSyncedDisplaySettings { locale = SyncedLocaleJa }
+            Aeson.decode (Aeson.encode enDisp) `shouldBe` Just enDisp
+            Aeson.decode (Aeson.encode jaDisp) `shouldBe` Just jaDisp
+            (Aeson.decode "{\"locale\":\"en\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Just enDisp
+            (Aeson.decode "{\"locale\":\"fr\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            (Aeson.decode "{\"locale\":null}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            let mergedLoc :: SyncedDisplaySettings
+                mergedLoc = mergeSyncedDisplaySettings
+                    (Just defaultSyncedDisplaySettings)
+                    (defaultSyncedDisplaySettings { locale = SyncedLocaleEn })
+                    (defaultSyncedDisplaySettings { theme = SyncedThemeSepia })
+            mergedLoc.locale `shouldBe` SyncedLocaleEn
+            mergedLoc.theme `shouldBe` SyncedThemeSepia
             (Aeson.decode "{\"theme\":\"neon\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"font_size\":\"giant\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"preview_writing_direction\":\"diagonal\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
@@ -3527,6 +3545,7 @@ spec = do
                     <*> arbitrary
                     <*> arbitrary
                     <*> arbitrary
+                    <*> elements [minBound .. maxBound]
                     <*> elements [minBound .. maxBound]
 
                 genExts :: Gen [Text]

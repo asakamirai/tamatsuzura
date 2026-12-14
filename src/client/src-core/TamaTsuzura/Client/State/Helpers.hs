@@ -65,6 +65,8 @@ module TamaTsuzura.Client.State.Helpers
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldAutoFocusModalInput
+    , resolveStateLocale
+    , resolveStateMessages
     , buildListQueryFromFilter
     , hasActiveFilters
     , shouldAutoFocusEditorOnOpen
@@ -167,9 +169,11 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , ResolvedLocale(..)
     , UiMessages(..)
     , formatValidationError
     )
+import           TamaTsuzura.Client.I18n.En      (resolveUiMessages)
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
     , MacroSlotId
@@ -209,6 +213,7 @@ import           TamaTsuzura.Client.OfflineSync
     , maxInMemoryCachedDocs
     , normalizeScrollTop
     , resetSyncedDisplayToBaseline
+    , resolveUiLocale
     , sortDocumentSummaries
     , toCachedDocumentSummary
     )
@@ -1497,6 +1502,16 @@ buildShortcutSyncPayload msgs state =
 shouldAutoFocusModalInput :: ClientState -> Bool
 shouldAutoFocusModalInput state =
     not state.hasCoarsePointer || state.hasExternalKeyboard
+
+-- | 現在の 'ClientState'（ユーザー設定 'DisplaySettings.locale' とブラウザ検出ロケール）から
+-- 解決済み UI ロケールを算出する (M70 Phase 3)。
+resolveStateLocale :: ClientState -> ResolvedLocale
+resolveStateLocale state =
+    resolveUiLocale state.displaySettings.locale state.browserLocale
+
+-- | 現在の 'ClientState' に対応する解決済み 'UiMessages' メッセージカタログを返す (M70 Phase 3)。
+resolveStateMessages :: ClientState -> UiMessages
+resolveStateMessages = resolveUiMessages . resolveStateLocale
 
 -- | 現在のビューポート・ポインタ種別・外部キーボード検出状態からショートカットカスタマイズ可否を判定する (M69 Phase 3)。
 canCustomizeShortcuts :: ClientState -> Bool

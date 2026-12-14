@@ -354,9 +354,11 @@ data ExtensionContext = ExtensionContext
       -- ^ ユーザーが設定したコマンド別パラメータ値マップ
     , docMeta   :: !(Maybe ExtensionDocumentMeta)
       -- ^ 現在の文書メタデータ (タイトル・フォルダ・タグ、未指定時は 'Nothing')
+    , locale    :: !Text
+      -- ^ 実行時の解決済み UI ロケールコード (@"ja"@ / @"en"@、既定 @"ja"@) (M70 Phase 3)
     } deriving (Eq, Show)
 
--- | 選択範囲なし・パラメータ空・メタデータ未指定の既定 'ExtensionContext' を構築する。
+-- | 選択範囲なし・パラメータ空・メタデータ未指定・既定ロケール @"ja"@ の 'ExtensionContext' を構築する。
 defaultExtensionContext :: DocumentBody -> DocumentFormat -> ExtensionContext
 defaultExtensionContext docBody docFmt = ExtensionContext
     { body      = docBody
@@ -364,6 +366,7 @@ defaultExtensionContext docBody docFmt = ExtensionContext
     , selection = Nothing
     , params    = Map.empty
     , docMeta   = Nothing
+    , locale    = "ja"
     }
 
 -- | 拡張コマンドの正常実行結果。

@@ -143,6 +143,8 @@ module TamaTsuzura.Client.App
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldAutoFocusModalInput
+    , resolveStateLocale
+    , resolveStateMessages
     , isEditorEditableForMacro
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
@@ -243,7 +245,8 @@ import           TamaTsuzura.Client.FileTransfer
     ( fileDropSub
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ResolvedLocale
+    , UiMessages(..)
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
@@ -465,6 +468,8 @@ import           TamaTsuzura.Client.State.Helpers
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldAutoFocusModalInput
+    , resolveStateLocale
+    , resolveStateMessages
     , buildListQueryFromFilter
     , hasActiveFilters
     , shouldAutoFocusEditorOnOpen
@@ -521,9 +526,15 @@ import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 -- 遷移後の状態に応じてブラウザの @beforeunload@ 離脱確認ガード・ドラフト/カーソル回収文脈・
 -- タブタイトル (@document.title@) を自動同期する。
 updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
-updateClient env action = do
+updateClient rawEnv action = do
     st0 <- get
-    let prevGuard :: Bool
+    let env :: ClientEnv
+        env = rawEnv { messages = resolveStateMessages st0 }
+
+        prevLocale :: ResolvedLocale
+        prevLocale = resolveStateLocale st0
+
+        prevGuard :: Bool
         prevGuard = st0.lastBeforeUnloadGuard
     if st0.hasPendingEditorBody && requiresPendingBodyFlush action
         then io (PendingBodySynced action <$> env.consumePendingBody)
@@ -742,11 +753,21 @@ updateClient env action = do
     when (stFinal.lastSyncedCursorContextKey /= nextCursorCtxKey) $ do
         modify (\ s -> s { lastSyncedCursorContextKey = nextCursorCtxKey })
         io_ (env.offlineStore.setActiveCursorContext nextCursorCtxKey)
-    let nextBrowserTitle :: Text
-        nextBrowserTitle = computeBrowserTitle env.messages stFinal
+    let nextLocale :: ResolvedLocale
+        nextLocale = resolveStateLocale stFinal
+
+        nextMsgs :: UiMessages
+        nextMsgs = resolveStateMessages stFinal
+
+        nextBrowserTitle :: Text
+        nextBrowserTitle = computeBrowserTitle nextMsgs stFinal
     when (stFinal.lastSyncedDocumentTitle /= Just nextBrowserTitle) $ do
         modify (\ s -> s { lastSyncedDocumentTitle = Just nextBrowserTitle })
         io_ (env.setDocumentTitle nextBrowserTitle)
+    when (prevLocale /= nextLocale) $ do
+        let nextEnv :: ClientEnv
+            nextEnv = rawEnv { messages = nextMsgs }
+        UpdateCore.syncEditorShortcuts nextEnv
     when (mayAffectDocLinkCandidates action) $ do
         let nextDocLinkCandidates :: [DocLinkCandidate]
             nextDocLinkCandidates = buildDocLinkCandidatesForState stFinal
@@ -793,8 +814,12 @@ updateClientCore env action = case action of
         UpdateDisplay.handleCoarsePointerChanged a1
     PlatformDetected a1 ->
         UpdateDisplay.handlePlatformDetected env a1
+    BrowserLocaleDetected a1 ->
+        UpdateDisplay.handleBrowserLocaleDetected a1
     SetThemeMode a1 ->
         UpdateDisplay.handleSetThemeMode env a1
+    SetUiLocale a1 ->
+        UpdateDisplay.handleSetUiLocale env a1
     SetEditorFontSize a1 ->
         UpdateDisplay.handleSetEditorFontSize env a1
     SetLayoutDensity a1 ->
@@ -1746,7 +1771,7 @@ mkClientComponent ::
     -> (UiMessages -> ClientState -> View () () ClientState ClientAction)
     -> App ClientState ClientAction
 mkClientComponent env renderView =
-    (component (initialClientStateWithBase env.router.appBasePath env.extensions) (updateClient env) (renderView env.messages))
+    (component (initialClientStateWithBase env.router.appBasePath env.extensions) (updateClient env) (\ st -> renderView (resolveStateMessages st) st))
         { mount = Just Initialize
         , subs  =
             [ editorEventsSub EditorEventReceived

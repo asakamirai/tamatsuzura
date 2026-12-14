@@ -47,6 +47,7 @@ import           TamaTsuzura.Extensions.JapaneseProseLint
     ( defaultProseLintOptions
     , japaneseProseLintExtension
     , lintJapaneseProse
+    , lintJapaneseProseWithLocale
     )
 import           TamaTsuzura.Extensions.MarkdownFormatter
     ( formatMarkdownBody
@@ -1092,6 +1093,63 @@ spec = do
                     res.nextBody `shouldBe` mdProtected
                     map (.ruleId) res.diagnostics `shouldBe` ["custom-ng-word"]
                     fmap (.line) (take 1 (map (.range) res.diagnostics)) `shouldBe` [8]
+
+        it "M70 Phase 3: localizes extension summaries, errors, lint diagnostics, and Quick Fix labels when ctx.locale is English" $ do
+            let baseCtx :: DocumentBody -> DocumentFormat -> ExtensionContext
+                baseCtx b fmt = (defaultExtensionContext b fmt) { locale = "en" }
+
+            -- defaultExtensionContext defaults to "ja"
+            (defaultExtensionContext (DocumentBody "") FormatPlainText).locale `shouldBe` "ja"
+
+            -- 1. TrimTrailingSpaces English summary
+            case runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (baseCtx (DocumentBody "abc   \ndef  \n") FormatPlainText) of
+                Right res -> res.summary `shouldBe` Just "Removed trailing whitespace."
+                Left err  -> fail ("Expected success, got: " <> show err)
+
+            -- 2. TextTransform English summary
+            let pfxCtx :: ExtensionContext
+                pfxCtx = (baseCtx (DocumentBody "one line\n") FormatPlainText)
+                    { params = Map.fromList [("prefix", "> "), ("skip_blank", "true")]
+                    }
+            case runExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines") pfxCtx of
+                Right res -> res.summary `shouldBe` Just "Applied prefix/suffix to lines."
+                Left err  -> fail ("Expected success, got: " <> show err)
+
+            -- 3. MarkdownFormatter English summary
+            case runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") (baseCtx (DocumentBody "#Heading\n") FormatMarkdown) of
+                Right res -> res.summary `shouldBe` Just "Formatted Markdown."
+                Left err  -> fail ("Expected success, got: " <> show err)
+
+            -- 4. MarkdownTableTools English summary & localized error
+            case runExtensionCommand markdownTableToolsExtension (CommandId "align-tables") (baseCtx (DocumentBody "no table\n") FormatMarkdown) of
+                Right res -> res.summary `shouldBe` Just "No GFM tables found to align."
+                Left err  -> fail ("Expected success, got: " <> show err)
+            case runExtensionCommand markdownTableToolsExtension (CommandId "table-to-csv-tsv") (baseCtx (DocumentBody "no table\n") FormatMarkdown) of
+                Left (ExtensionCommandFailed msg) -> msg `shouldBe` "No Markdown tables found to convert."
+                other                             -> fail ("Expected English table error, got: " <> show other)
+
+            -- 5. MarkdownStructureTools English summary & error
+            case runExtensionCommand markdownStructureToolsExtension (CommandId "sync-frontmatter-to-meta") (baseCtx (DocumentBody "# Only heading\n") FormatMarkdown) of
+                Left (ExtensionCommandFailed msg) -> msg `shouldSatisfy` Txt.isInfixOf "YAML Frontmatter"
+                other                             -> fail ("Expected English frontmatter error, got: " <> show other)
+            case runExtensionCommand markdownStructureToolsExtension (CommandId "shift-headings") (baseCtx (DocumentBody "# Title\n") FormatMarkdown) of
+                Right res -> res.summary `shouldBe` Just "Shifted heading levels (1 heading)."
+                Left err  -> fail ("Expected success, got: " <> show err)
+
+            -- 6. JapaneseProseLint English diagnostics, Quick Fix titles, and summary
+            let lintDoc :: DocumentBody
+                lintDoc = DocumentBody "見れる。できるし、できるけれど、出来る。「未閉鎖\n"
+                enDiags :: [ExtensionDiagnostic]
+                enDiags = lintJapaneseProseWithLocale True defaultProseLintOptions FormatPlainText lintDoc
+            any (\ d -> d.ruleId == "ranuki-kotoba" && Txt.isInfixOf "ra-nuki" d.message) enDiags `shouldBe` True
+            any (\ d -> d.ruleId == "ranuki-kotoba" && fmap (.fixTitle) d.quickFix == Just "Replace with \"見られる\"") enDiags `shouldBe` True
+            any (\ d -> d.ruleId == "unmatched-bracket" && Txt.isInfixOf "Missing closing bracket" d.message) enDiags `shouldBe` True
+            any (\ d -> d.ruleId == "orthography-variant" && Txt.isInfixOf "Spelling variant" d.message) enDiags `shouldBe` True
+            case runExtensionCommand japaneseProseLintExtension (CommandId "lint-japanese-prose") (baseCtx lintDoc FormatPlainText) of
+                Right res -> do
+                    res.summary `shouldSatisfy` maybe False (Txt.isInfixOf "Lint complete:")
+                    all (\ d -> not (Txt.isInfixOf "ら抜き" d.message)) res.diagnostics `shouldBe` True
+                Left err -> fail ("Expected English lint success, got: " <> show err)
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
 isCommandFailed (Left ExtensionCommandFailed{}) = True

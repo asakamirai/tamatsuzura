@@ -33,6 +33,7 @@ library client-core
     TamaTsuzura.Client.FileTransfer
     TamaTsuzura.Client.FolderTree
     TamaTsuzura.Client.I18n
+    TamaTsuzura.Client.I18n.En
     TamaTsuzura.Client.Macro
     TamaTsuzura.Client.Markdown
     TamaTsuzura.Client.OfflineSync
@@ -97,6 +98,7 @@ library
     , TamaTsuzura.Client.FileTransfer
     , TamaTsuzura.Client.FolderTree
     , TamaTsuzura.Client.I18n
+    , TamaTsuzura.Client.I18n.En
     , TamaTsuzura.Client.Macro
     , TamaTsuzura.Client.Markdown
     , TamaTsuzura.Client.OfflineSync

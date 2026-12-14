@@ -27,6 +27,8 @@ module TamaTsuzura.Extensions.Internal
     , countBacktickRuns
     , matchExactBacktickSpan
     , transformProtectingCodeAndUrls
+    , isEnglishLocale
+    , formatCountEn
     ) where
 
 import qualified Data.Char                   as Char
@@ -44,6 +46,18 @@ import           TamaTsuzura.ExtensionApi    (TextSelection(..), selectionRange)
 normalizeLineEndings :: Text -> Text
 normalizeLineEndings =
     Txt.replace "\r" "\n" . Txt.replace "\r\n" "\n"
+
+-- | 'ExtensionContext.locale' が英語ロケール (@"en"@ / @"en-*"@) かを判定する (M70 Phase 3)。
+isEnglishLocale :: Text -> Bool
+isEnglishLocale raw =
+    let norm :: Text
+        norm = Txt.toLower (Txt.strip raw)
+    in  norm == "en" || Txt.isPrefixOf "en-" norm || Txt.isPrefixOf "en_" norm
+
+-- | 英語向けの単数形／複数形カウント文字列を生成する (例: @1 line@, @3 lines@)。
+formatCountEn :: Int -> Text -> Text -> Text
+formatCountEn n singular plural =
+    Txt.pack (show n) <> " " <> if n == 1 then singular else plural
 
 -- | 改行を LF へ正規化した上で、行リストと末尾改行の有無へ分解する。
 -- 空文字列は @([], False)@ を返す。

@@ -63,8 +63,10 @@ import           TamaTsuzura.Client.FolderTree
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
+    , EditorToolsMessages(..)
     , MacroUiMessages(..)
     , PaletteUiMessages(..)
+    , ResolvedLocale(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
     , localizeCommandDescription
@@ -105,6 +107,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , UserExtensionPrefs(..)
     , isLocalDocumentId
     )
@@ -252,8 +255,12 @@ data ClientAction
       -- ^ 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
     | PlatformDetected !ShortcutPlatform
       -- ^ 起動時のショートカット表記プラットフォーム判定結果通知
+    | BrowserLocaleDetected !ResolvedLocale
+      -- ^ 起動時のブラウザ言語設定検出結果通知 (M70 Phase 3)
     | SetThemeMode !ThemeMode
       -- ^ 配色テーマの変更
+    | SetUiLocale !UiLocale
+      -- ^ UI 表示言語 (自動 / 日本語 / 英語) の変更 (M70 Phase 3)
     | SetEditorFontSize !EditorFontSize
       -- ^ エディタ文字サイズの変更
     | SetLayoutDensity !LayoutDensity
@@ -1290,6 +1297,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdToggleZenMode         -> not hasDoc || sidePanelOpen
             AppCmdToggleDesktopSidebar  -> not isAuthed || state.isNarrowViewport
             AppCmdCycleTheme            -> not isAuthed
+            AppCmdCycleLocale           -> not isAuthed
             AppCmdCycleLayoutDensity    -> not isAuthed
             AppCmdToggleDisplaySettings -> not isAuthed
             AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId
@@ -1463,7 +1471,9 @@ buildPaletteCommands msgs state =
             , mkApp AppCmdToggleDesktopSidebar PalCatView pUi.catView pUi.cmdToggleDesktopSidebar pUi.cmdToggleDesktopSidebarDesc
                 ["sidebar", "list", "サイドバー", "一覧"] (Just ScToggleSidebar)
             , mkApp AppCmdCycleTheme PalCatView pUi.catView pUi.cmdCycleTheme pUi.cmdCycleThemeDesc
-                ["theme", "dark", "light", "テーマ", "ダーク", "ライト"] Nothing
+                ["theme", "dark", "light", "sepia", "contrast", "テーマ", "ダーク", "ライト", "セピア", "ハイコントラスト"] Nothing
+            , mkApp AppCmdCycleLocale PalCatView pUi.catView msgs.editorToolsUi.cmdCycleLocale msgs.editorToolsUi.cmdCycleLocaleDesc
+                ["language", "locale", "english", "japanese", "i18n", "言語", "日本語", "英語"] Nothing
             , mkApp AppCmdCycleLayoutDensity PalCatView pUi.catView pUi.cmdCycleLayoutDensity pUi.cmdCycleLayoutDensityDesc
                 ["density", "compact", "standard", "密度", "コンパクト"] Nothing
             , mkApp AppCmdToggleDisplaySettings PalCatView pUi.catView pUi.cmdToggleDisplaySettings pUi.cmdToggleDisplaySettingsDesc
@@ -1743,7 +1753,9 @@ mayAffectPreview action = case action of
     CloseDocRowMenu                       -> False
     CoarsePointerChanged{}                -> False
     PlatformDetected{}                    -> False
+    BrowserLocaleDetected{}               -> False
     SetThemeMode{}                        -> False
+    SetUiLocale{}                         -> False
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
     SetMobileToolbarPosition{}            -> False
@@ -2380,7 +2392,9 @@ mayChangeSelectedDocument action = case action of
     ViewportCompactChanged{}                  -> False
     CoarsePointerChanged{}                    -> False
     PlatformDetected{}                        -> False
+    BrowserLocaleDetected{}                   -> False
     SetThemeMode{}                            -> False
+    SetUiLocale{}                             -> False
     SetEditorFontSize{}                       -> False
     SetLayoutDensity{}                        -> False
     SetMobileToolbarPosition{}                -> False

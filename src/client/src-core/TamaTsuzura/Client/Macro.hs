@@ -48,6 +48,7 @@ module TamaTsuzura.Client.Macro
     , updateLastRepeatPrefs
     , summarizeMacroStep
     , formatMacroStepJapanese
+    , formatMacroStepLocalized
       -- * JSON 互換コーデック
     , encodeMacroStoreValue
     , parseMacroStoreValue
@@ -846,110 +847,206 @@ summarizeMacroStep step = case step of
 
 -- | マクロ 1 ステップをマクロ管理モーダル向けの人間が読みやすい日本語ラベルへ整形する (M69 Phase 3)。
 formatMacroStepJapanese :: MacroStep -> Text
-formatMacroStepJapanese step = case step of
-    MacroInsertText txt ->
-        let escaped :: Text
-            escaped = Txt.replace "\n" "↵" (Txt.take 28 txt)
-            ellipsis :: Text
-            ellipsis = if Txt.length txt > 28 then "…" else ""
-        in  "文字入力「" <> escaped <> ellipsis <> "」"
-    MacroEditorCmd cmd -> case cmd of
-        "cursorCharLeft"          -> "左へ 1 文字移動"
-        "cursorCharRight"         -> "右へ 1 文字移動"
-        "cursorLineUp"            -> "上の行へ移動"
-        "cursorLineDown"          -> "下の行へ移動"
-        "cursorGroupLeft"         -> "前の単語へ移動"
-        "cursorGroupRight"        -> "次の単語へ移動"
-        "cursorLineStart"         -> "行頭へ移動"
-        "cursorLineEnd"           -> "行末へ移動"
-        "cursorLineBoundaryLeft"  -> "行頭へ移動"
-        "cursorLineBoundaryRight" -> "行末へ移動"
-        "cursorDocStart"          -> "文書先頭へ移動"
-        "cursorDocEnd"            -> "文書末尾へ移動"
-        "cursorPageUp"            -> "1 ページ上へ移動"
-        "cursorPageDown"          -> "1 ページ下へ移動"
-        "selectCharLeft"          -> "左へ 1 文字選択"
-        "selectCharRight"         -> "右へ 1 文字選択"
-        "selectLineUp"            -> "上の行まで選択"
-        "selectLineDown"          -> "下の行まで選択"
-        "selectGroupLeft"         -> "前の単語まで選択"
-        "selectGroupRight"        -> "次の単語まで選択"
-        "selectLineStart"         -> "行頭まで選択"
-        "selectLineEnd"           -> "行末まで選択"
-        "selectLineBoundaryLeft"  -> "行頭まで選択"
-        "selectLineBoundaryRight" -> "行末まで選択"
-        "selectDocStart"          -> "文書先頭まで選択"
-        "selectDocEnd"            -> "文書末尾まで選択"
-        "selectPageUp"            -> "1 ページ上まで選択"
-        "selectPageDown"          -> "1 ページ下まで選択"
-        "selectAll"               -> "すべて選択"
-        "deleteCharBackward"      -> "直前の 1 文字を削除"
-        "deleteCharForward"       -> "直後の 1 文字を削除"
-        "deleteGroupBackward"     -> "前の単語を削除"
-        "deleteGroupForward"      -> "次の単語を削除"
-        "deleteToLineEnd"         -> "行末まで削除"
-        "deleteToLineStart"       -> "行頭まで削除"
-        "deleteLine"              -> "現在行を削除"
-        "insertNewlineAndIndent"  -> "改行（字下げ維持）"
-        "insertNewline"           -> "改行"
-        "indentMore"              -> "字下げ（インデント増）"
-        "indentLess"              -> "字上げ（インデント減）"
-        "insertTab"               -> "タブ空白を挿入"
-        "transposeChars"          -> "前後 2 文字を入れ替え"
-        "moveLineUp"              -> "行を上へ移動"
-        "moveLineDown"            -> "行を下へ移動"
-        "copyLineUp"              -> "行を上へ複製"
-        "copyLineDown"            -> "行を下へ複製"
-        other                     -> "エディタ操作: " <> other
-    MacroSearchMove forward mSnap ->
-        let dirLbl :: Text
-            dirLbl = if forward then "次の一致を検索" else "前の一致を検索"
-        in  case mSnap of
-                Nothing   -> dirLbl
-                Just snap -> dirLbl <> "「" <> clipText 20 snap.query <> "」" <> formatSearchFlags snap
-    MacroSearchReplace snap rep repAll ->
-        let kindLbl :: Text
-            kindLbl = if repAll then "すべて置換" else "置換"
-        in  kindLbl <> "「" <> clipText 16 snap.query <> "」→「" <> clipText 16 rep <> "」" <> formatSearchFlags snap
-    MacroMarkdownCmd act -> case act of
-        MacroInlineFormat "bold"          -> "書式: 太字"
-        MacroInlineFormat "italic"        -> "書式: 斜体"
-        MacroInlineFormat "strikethrough" -> "書式: 取り消し線"
-        MacroInlineFormat "code"          -> "書式: インラインコード"
-        MacroInlineFormat "bouten"        -> "書式: 傍点"
-        MacroInlineFormat other           -> "書式: " <> other
-        MacroHeading 0                    -> "段落: 標準テキスト"
-        MacroHeading lvl                  -> "段落: 見出し " <> Txt.pack (show lvl)
-        MacroListFormat "bullet"          -> "リスト: 箇条書き"
-        MacroListFormat "ordered"         -> "リスト: 番号付き"
-        MacroListFormat "checklist"       -> "リスト: チェックリスト"
-        MacroListFormat other             -> "リスト: " <> other
-        MacroToggleBlockquote             -> "段落: 引用トグル"
-        MacroToggleTaskDone               -> "タスク完了状態を切替"
-        MacroInsertLink                   -> "リンクを挿入"
-        MacroInsertRuby{}                 -> "ルビを挿入"
-        MacroInsertSnippet pref suff _    -> "定型文挿入「" <> clipText 12 pref <> "…" <> clipText 12 suff <> "」"
-        MacroWrapSelection o c            -> "選択範囲を " <> o <> c <> " で囲む"
-    MacroExtensionCmd extId cmdId mParams ->
-        let paramNote :: Text
-            paramNote = case mParams of
-                Just pm | not (Map.null pm) ->
-                    "（" <> Txt.intercalate ", " [ k <> "=" <> clipText 12 v | (k, v) <- take 3 (Map.toAscList pm) ] <> "）"
-                _ -> ""
-        in  "拡張実行: " <> toText extId <> "/" <> toText cmdId <> paramNote
+formatMacroStepJapanese = formatMacroStepLocalized False
+
+-- | マクロ 1 ステップをロケール (@isEn == True@ で英語、@False@ で日本語) に応じた読みやすいラベルへ整形する (M70 Phase 3)。
+formatMacroStepLocalized :: Bool -> MacroStep -> Text
+formatMacroStepLocalized isEn step
+    | isEn = case step of
+        MacroInsertText txt ->
+            let escaped :: Text
+                escaped = Txt.replace "\n" "↵" (Txt.take 28 txt)
+                ellipsis :: Text
+                ellipsis = if Txt.length txt > 28 then "…" else ""
+            in  "Type \"" <> escaped <> ellipsis <> "\""
+        MacroEditorCmd cmd -> case cmd of
+            "cursorCharLeft"          -> "Move left 1 char"
+            "cursorCharRight"         -> "Move right 1 char"
+            "cursorLineUp"            -> "Move up 1 line"
+            "cursorLineDown"          -> "Move down 1 line"
+            "cursorGroupLeft"         -> "Move to previous word"
+            "cursorGroupRight"        -> "Move to next word"
+            "cursorLineStart"         -> "Move to line start"
+            "cursorLineEnd"           -> "Move to line end"
+            "cursorLineBoundaryLeft"  -> "Move to line start"
+            "cursorLineBoundaryRight" -> "Move to line end"
+            "cursorDocStart"          -> "Move to document start"
+            "cursorDocEnd"            -> "Move to document end"
+            "cursorPageUp"            -> "Page up"
+            "cursorPageDown"          -> "Page down"
+            "selectCharLeft"          -> "Select left 1 char"
+            "selectCharRight"         -> "Select right 1 char"
+            "selectLineUp"            -> "Select up 1 line"
+            "selectLineDown"          -> "Select down 1 line"
+            "selectGroupLeft"         -> "Select previous word"
+            "selectGroupRight"        -> "Select next word"
+            "selectLineStart"         -> "Select to line start"
+            "selectLineEnd"           -> "Select to line end"
+            "selectLineBoundaryLeft"  -> "Select to line start"
+            "selectLineBoundaryRight" -> "Select to line end"
+            "selectDocStart"          -> "Select to document start"
+            "selectDocEnd"            -> "Select to document end"
+            "selectPageUp"            -> "Select page up"
+            "selectPageDown"          -> "Select page down"
+            "selectAll"               -> "Select all"
+            "deleteCharBackward"      -> "Delete previous char"
+            "deleteCharForward"       -> "Delete next char"
+            "deleteGroupBackward"     -> "Delete previous word"
+            "deleteGroupForward"      -> "Delete next word"
+            "deleteToLineEnd"         -> "Delete to line end"
+            "deleteToLineStart"       -> "Delete to line start"
+            "deleteLine"              -> "Delete current line"
+            "insertNewlineAndIndent"  -> "Insert newline (keep indent)"
+            "insertNewline"           -> "Insert newline"
+            "indentMore"              -> "Increase indent"
+            "indentLess"              -> "Decrease indent"
+            "insertTab"               -> "Insert tab"
+            "transposeChars"          -> "Transpose characters"
+            "moveLineUp"              -> "Move line up"
+            "moveLineDown"            -> "Move line down"
+            "copyLineUp"              -> "Duplicate line up"
+            "copyLineDown"            -> "Duplicate line down"
+            other                     -> "Editor command: " <> other
+        MacroSearchMove forward mSnap ->
+            let dirLbl :: Text
+                dirLbl = if forward then "Find next" else "Find previous"
+            in  case mSnap of
+                    Nothing   -> dirLbl
+                    Just snap -> dirLbl <> " \"" <> clipText 20 snap.query <> "\"" <> formatSearchFlags True snap
+        MacroSearchReplace snap rep repAll ->
+            let kindLbl :: Text
+                kindLbl = if repAll then "Replace all" else "Replace"
+            in  kindLbl <> " \"" <> clipText 16 snap.query <> "\" -> \"" <> clipText 16 rep <> "\"" <> formatSearchFlags True snap
+        MacroMarkdownCmd act -> case act of
+            MacroInlineFormat "bold"          -> "Format: Bold"
+            MacroInlineFormat "italic"        -> "Format: Italic"
+            MacroInlineFormat "strikethrough" -> "Format: Strikethrough"
+            MacroInlineFormat "code"          -> "Format: Inline code"
+            MacroInlineFormat "bouten"        -> "Format: Emphasis dots"
+            MacroInlineFormat other           -> "Format: " <> other
+            MacroHeading 0                    -> "Paragraph: Normal text"
+            MacroHeading lvl                  -> "Paragraph: Heading " <> Txt.pack (show lvl)
+            MacroListFormat "bullet"          -> "List: Bulleted"
+            MacroListFormat "ordered"         -> "List: Numbered"
+            MacroListFormat "checklist"       -> "List: Checklist"
+            MacroListFormat other             -> "List: " <> other
+            MacroToggleBlockquote             -> "Paragraph: Toggle blockquote"
+            MacroToggleTaskDone               -> "Toggle task completion"
+            MacroInsertLink                   -> "Insert link"
+            MacroInsertRuby{}                 -> "Insert ruby"
+            MacroInsertSnippet pref suff _    -> "Insert snippet \"" <> clipText 12 pref <> "…" <> clipText 12 suff <> "\""
+            MacroWrapSelection o c            -> "Wrap selection with " <> o <> c
+        MacroExtensionCmd extId cmdId mParams ->
+            let paramNote :: Text
+                paramNote = case mParams of
+                    Just pm | not (Map.null pm) ->
+                        " (" <> Txt.intercalate ", " [ k <> "=" <> clipText 12 v | (k, v) <- take 3 (Map.toAscList pm) ] <> ")"
+                    _ -> ""
+            in  "Run extension: " <> toText extId <> "/" <> toText cmdId <> paramNote
+    | otherwise = case step of
+        MacroInsertText txt ->
+            let escaped :: Text
+                escaped = Txt.replace "\n" "↵" (Txt.take 28 txt)
+                ellipsis :: Text
+                ellipsis = if Txt.length txt > 28 then "…" else ""
+            in  "文字入力「" <> escaped <> ellipsis <> "」"
+        MacroEditorCmd cmd -> case cmd of
+            "cursorCharLeft"          -> "左へ 1 文字移動"
+            "cursorCharRight"         -> "右へ 1 文字移動"
+            "cursorLineUp"            -> "上の行へ移動"
+            "cursorLineDown"          -> "下の行へ移動"
+            "cursorGroupLeft"         -> "前の単語へ移動"
+            "cursorGroupRight"        -> "次の単語へ移動"
+            "cursorLineStart"         -> "行頭へ移動"
+            "cursorLineEnd"           -> "行末へ移動"
+            "cursorLineBoundaryLeft"  -> "行頭へ移動"
+            "cursorLineBoundaryRight" -> "行末へ移動"
+            "cursorDocStart"          -> "文書先頭へ移動"
+            "cursorDocEnd"            -> "文書末尾へ移動"
+            "cursorPageUp"            -> "1 ページ上へ移動"
+            "cursorPageDown"          -> "1 ページ下へ移動"
+            "selectCharLeft"          -> "左へ 1 文字選択"
+            "selectCharRight"         -> "右へ 1 文字選択"
+            "selectLineUp"            -> "上の行まで選択"
+            "selectLineDown"          -> "下の行まで選択"
+            "selectGroupLeft"         -> "前の単語まで選択"
+            "selectGroupRight"        -> "次の単語まで選択"
+            "selectLineStart"         -> "行頭まで選択"
+            "selectLineEnd"           -> "行末まで選択"
+            "selectLineBoundaryLeft"  -> "行頭まで選択"
+            "selectLineBoundaryRight" -> "行末まで選択"
+            "selectDocStart"          -> "文書先頭まで選択"
+            "selectDocEnd"            -> "文書末尾まで選択"
+            "selectPageUp"            -> "1 ページ上まで選択"
+            "selectPageDown"          -> "1 ページ下まで選択"
+            "selectAll"               -> "すべて選択"
+            "deleteCharBackward"      -> "直前の 1 文字を削除"
+            "deleteCharForward"       -> "直後の 1 文字を削除"
+            "deleteGroupBackward"     -> "前の単語を削除"
+            "deleteGroupForward"      -> "次の単語を削除"
+            "deleteToLineEnd"         -> "行末まで削除"
+            "deleteToLineStart"       -> "行頭まで削除"
+            "deleteLine"              -> "現在行を削除"
+            "insertNewlineAndIndent"  -> "改行（字下げ維持）"
+            "insertNewline"           -> "改行"
+            "indentMore"              -> "字下げ（インデント増）"
+            "indentLess"              -> "字上げ（インデント減）"
+            "insertTab"               -> "タブ空白を挿入"
+            "transposeChars"          -> "前後 2 文字を入れ替え"
+            "moveLineUp"              -> "行を上へ移動"
+            "moveLineDown"            -> "行を下へ移動"
+            "copyLineUp"              -> "行を上へ複製"
+            "copyLineDown"            -> "行を下へ複製"
+            other                     -> "エディタ操作: " <> other
+        MacroSearchMove forward mSnap ->
+            let dirLbl :: Text
+                dirLbl = if forward then "次の一致を検索" else "前の一致を検索"
+            in  case mSnap of
+                    Nothing   -> dirLbl
+                    Just snap -> dirLbl <> "「" <> clipText 20 snap.query <> "」" <> formatSearchFlags False snap
+        MacroSearchReplace snap rep repAll ->
+            let kindLbl :: Text
+                kindLbl = if repAll then "すべて置換" else "置換"
+            in  kindLbl <> "「" <> clipText 16 snap.query <> "」→「" <> clipText 16 rep <> "」" <> formatSearchFlags False snap
+        MacroMarkdownCmd act -> case act of
+            MacroInlineFormat "bold"          -> "書式: 太字"
+            MacroInlineFormat "italic"        -> "書式: 斜体"
+            MacroInlineFormat "strikethrough" -> "書式: 取り消し線"
+            MacroInlineFormat "code"          -> "書式: インラインコード"
+            MacroInlineFormat "bouten"        -> "書式: 傍点"
+            MacroInlineFormat other           -> "書式: " <> other
+            MacroHeading 0                    -> "段落: 標準テキスト"
+            MacroHeading lvl                  -> "段落: 見出し " <> Txt.pack (show lvl)
+            MacroListFormat "bullet"          -> "リスト: 箇条書き"
+            MacroListFormat "ordered"         -> "リスト: 番号付き"
+            MacroListFormat "checklist"       -> "リスト: チェックリスト"
+            MacroListFormat other             -> "リスト: " <> other
+            MacroToggleBlockquote             -> "段落: 引用トグル"
+            MacroToggleTaskDone               -> "タスク完了状態を切替"
+            MacroInsertLink                   -> "リンクを挿入"
+            MacroInsertRuby{}                 -> "ルビを挿入"
+            MacroInsertSnippet pref suff _    -> "定型文挿入「" <> clipText 12 pref <> "…" <> clipText 12 suff <> "」"
+            MacroWrapSelection o c            -> "選択範囲を " <> o <> c <> " で囲む"
+        MacroExtensionCmd extId cmdId mParams ->
+            let paramNote :: Text
+                paramNote = case mParams of
+                    Just pm | not (Map.null pm) ->
+                        "（" <> Txt.intercalate ", " [ k <> "=" <> clipText 12 v | (k, v) <- take 3 (Map.toAscList pm) ] <> "）"
+                    _ -> ""
+            in  "拡張実行: " <> toText extId <> "/" <> toText cmdId <> paramNote
   where
     clipText :: Int -> Text -> Text
     clipText n t
         | Txt.length t > n = Txt.take n t <> "…"
         | otherwise        = t
 
-    formatSearchFlags :: MacroSearchSnapshot -> Text
-    formatSearchFlags snap =
+    formatSearchFlags :: Bool -> MacroSearchSnapshot -> Text
+    formatSearchFlags useEn snap =
         let flags :: [Text]
             flags =
                 [ "Aa" | snap.caseSensitive ]
-                    <> [ "単語" | snap.wholeWord ]
-                    <> [ "正規表現" | snap.useRegex ]
+                    <> [ if useEn then "Word" else "単語" | snap.wholeWord ]
+                    <> [ if useEn then "Regex" else "正規表現" | snap.useRegex ]
         in  if null flags then "" else " [" <> Txt.intercalate "/" flags <> "]"
 
 -- | 'MacroStore' を IndexedDB (@user_ext_prefs@) 保存用 JSON 値へエンコードする。

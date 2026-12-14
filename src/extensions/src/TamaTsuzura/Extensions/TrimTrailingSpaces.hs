@@ -36,6 +36,7 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , isClosingFence
+    , isEnglishLocale
     , mapLinesPreservingEnd
     , parseOpeningFence
     , transformSelectedRange
@@ -63,7 +64,7 @@ trimTrailingSpacesExtension = Extension
             (\ ctx ->
                 let (next, nextSel) = transformSelectedRange ctx.selection trimTrailingSpaces ctx.body
                 in  Right (defaultExtensionResult next)
-                        { summary       = Just "行末の不要な空白を除去しました。"
+                        { summary       = Just (if isEnglishLocale ctx.locale then "Removed trailing whitespace." else "行末の不要な空白を除去しました。")
                         , nextSelection = nextSel
                         }))
             { supportsSaveHook = True }
@@ -92,7 +93,7 @@ trimTrailingSpacesExtension = Extension
                             (normalizeBlankLinesPreservingTrailing maxBlanks)
                             ctx.body
                 in  Right (defaultExtensionResult next)
-                        { summary       = Just "連続する空行を整理しました。"
+                        { summary       = Just (if isEnglishLocale ctx.locale then "Normalized consecutive blank lines." else "連続する空行を整理しました。")
                         , nextSelection = nextSel
                         }))
             { supportsSaveHook = True }

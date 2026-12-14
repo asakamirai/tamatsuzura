@@ -3034,44 +3034,58 @@ data TaskToggleConfig action = TaskToggleConfig
 -- | プレビュー上の文書間リンク (@/documents/<id>@ および @[[文書タイトル]]@) の
 -- SPA 遷移・解決設定 (M67 Phase 3)。
 data InternalLinkConfig action = InternalLinkConfig
-    { appBasePath   :: !Text
+    { appBasePath            :: !Text
       -- ^ アプリベースパス (@""@ または @"/editor"@ 等)
-    , resolveTitle  :: !(Text -> Maybe DocumentId)
+    , resolveTitle           :: !(Text -> Maybe DocumentId)
       -- ^ @[[文書タイトル]]@ のタイトル文字列から既存文書 ID を解決する関数
-    , onOpenDocId   :: !(DocumentId -> action)
+    , onOpenDocId            :: !(DocumentId -> action)
       -- ^ アプリ内文書リンククリック時の SPA 遷移アクション生成関数
-    , onMissingLink :: !(Text -> action)
+    , onMissingLink          :: !(Text -> action)
       -- ^ 未一致の @[[文書タイトル]]@ クリック時のアクション生成関数
+    , missingLinkTitlePrefix :: !Text
+      -- ^ 未一致の @[[文書タイトル]]@ ボタンへ付与する @title@ 接頭辞 (M70 Phase 3)
     }
 
--- | Markdown プレビュー描画の詳細オプション集約型 (M67 Phase 1 / Phase 3)。
+-- | Markdown プレビュー描画の詳細オプション集約型 (M67 Phase 1 / Phase 3 / M70 Phase 3)。
 data MarkdownPreviewOptions action = MarkdownPreviewOptions
-    { mpoCodeCopy     :: !(Maybe (CodeBlockCopyConfig action))
+    { mpoCodeCopy        :: !(Maybe (CodeBlockCopyConfig action))
       -- ^ フェンスコードブロックの言語表示・コピーボタン設定
-    , mpoUseTcy       :: !Bool
+    , mpoUseTcy          :: !Bool
       -- ^ 縦書き向け縦中横 (@tt-md-tcy@) を有効化するか
-    , mpoGfmBreaks    :: !Bool
+    , mpoGfmBreaks       :: !Bool
       -- ^ 段落内の単一改行 ('InlineSoftBreak') を @\<br\>@ として描画するか
-    , mpoSearchSpec   :: !(Maybe PreviewSearchSpec)
+    , mpoSearchSpec      :: !(Maybe PreviewSearchSpec)
       -- ^ プレビュー内検索ハイライト条件
-    , mpoTaskToggle   :: !(Maybe (TaskToggleConfig action))
+    , mpoTaskToggle      :: !(Maybe (TaskToggleConfig action))
       -- ^ タスクリストチェックボックス直接トグル設定 ('Nothing' で読み取り専用)
-    , mpoAllHeadings  :: !(Maybe [OutlineHeading])
+    , mpoAllHeadings     :: !(Maybe [OutlineHeading])
       -- ^ 文書全体の見出し一覧 (@[TOC]@ 描画用。250 ブロック制限時でも全文見出しを一覧化するため)
-    , mpoInternalLink :: !(Maybe (InternalLinkConfig action))
+    , mpoInternalLink    :: !(Maybe (InternalLinkConfig action))
       -- ^ アプリ内文書リンク・@[[文書タイトル]]@ の SPA 遷移ハンドラ設定
+    , mpoTocHeading      :: !Text
+      -- ^ 動的目次 (@[TOC]@) の @aria-label@ (既定 @"目次"@) (M70 Phase 3)
+    , mpoFrontmatterAria :: !Text
+      -- ^ YAML Frontmatter メタデータカードの @aria-label@ (既定 @"文書メタデータ"@) (M70 Phase 3)
+    , mpoFootnotesAria   :: !Text
+      -- ^ 脚注セクションの @aria-label@ (既定 @"脚注"@) (M70 Phase 3)
+    , mpoFootnoteBackAria :: !Text
+      -- ^ 脚注戻りリンクの @aria-label@ (既定 @"本文の脚注参照へ戻る"@) (M70 Phase 3)
     }
 
--- | 既定の Markdown プレビュー描画オプション（横書き・コピー無効・タスク読み取り専用・GFM 改行無効）。
+-- | 既定の Markdown プレビュー描画オプション（横書き・コピー無効・タスク読み取り専用・GFM 改行無効・日本語既定ラベル）。
 defaultMarkdownPreviewOptions :: MarkdownPreviewOptions action
 defaultMarkdownPreviewOptions = MarkdownPreviewOptions
-    { mpoCodeCopy     = Nothing
-    , mpoUseTcy       = False
-    , mpoGfmBreaks    = False
-    , mpoSearchSpec   = Nothing
-    , mpoTaskToggle   = Nothing
-    , mpoAllHeadings  = Nothing
-    , mpoInternalLink = Nothing
+    { mpoCodeCopy         = Nothing
+    , mpoUseTcy           = False
+    , mpoGfmBreaks        = False
+    , mpoSearchSpec       = Nothing
+    , mpoTaskToggle       = Nothing
+    , mpoAllHeadings      = Nothing
+    , mpoInternalLink     = Nothing
+    , mpoTocHeading       = "目次"
+    , mpoFrontmatterAria  = "文書メタデータ"
+    , mpoFootnotesAria    = "脚注"
+    , mpoFootnoteBackAria = "本文の脚注参照へ戻る"
     }
 
 -- | コールアウト種別に対応する CSS クラス識別子 (@note@ / @tip@ / @important@ / @warning@ / @caution@) を返す。
@@ -3607,15 +3621,16 @@ renderHighlightedCodeWithSearch mLang spec !cnt codeBody =
         in  renderedSeg <> overlaySegs remToks restSegs
 
 renderTocNav ::
-       [Attribute model action]
+       Text
+    -> [Attribute model action]
     -> [OutlineHeading]
     -> View context props model action
-renderTocNav extraAttrs headings
+renderTocNav tocAriaLabel extraAttrs headings
     | null headings =
-        H.nav_ (HP.class_ "tt-md-toc tt-md-toc-empty" : HP.aria_ "label" "目次" : extraAttrs) []
+        H.nav_ (HP.class_ "tt-md-toc tt-md-toc-empty" : HP.aria_ "label" (ms tocAriaLabel) : extraAttrs) []
     | otherwise =
         H.nav_
-            (HP.class_ "tt-md-toc" : HP.aria_ "label" "目次" : extraAttrs)
+            (HP.class_ "tt-md-toc" : HP.aria_ "label" (ms tocAriaLabel) : extraAttrs)
             [ H.ul_ [ HP.class_ "tt-md-toc-list" ] (map renderEntry headings) ]
   where
     renderEntry :: OutlineHeading -> View context props model action
@@ -3690,9 +3705,9 @@ renderBlockWithSearch ::
     -> Int
     -> MarkdownBlock
     -> (View context props model action, Set Text, Int)
-renderBlockWithSearch _ _ spec extraAttrs used !cnt (MdFrontmatter fields) =
+renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdFrontmatter fields) =
     let (rows, nextCnt) = renderRows cnt fields
-    in  ( H.aside_ (HP.class_ "tt-md-frontmatter" : HP.aria_ "label" "文書メタデータ" : extraAttrs)
+    in  ( H.aside_ (HP.class_ "tt-md-frontmatter" : HP.aria_ "label" (ms opts.mpoFrontmatterAria) : extraAttrs)
             [ H.dl_ [ HP.class_ "tt-md-frontmatter-list" ] rows ]
         , used
         , nextCnt
@@ -3837,11 +3852,11 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdTable aligns headers r
     tableAlignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
     tableAlignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
     tableAlignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
-renderBlockWithSearch _ tocHeadings _ extraAttrs used !cnt MdToc =
-    (renderTocNav extraAttrs tocHeadings, used, cnt)
+renderBlockWithSearch opts tocHeadings _ extraAttrs used !cnt MdToc =
+    (renderTocNav opts.mpoTocHeading extraAttrs tocHeadings, used, cnt)
 renderBlockWithSearch opts tocHeadings spec extraAttrs used !cnt (MdFootnotes fnItems) =
     let (itemViews, nextCnt) = renderFnItems cnt fnItems
-    in  ( H.section_ (HP.class_ "tt-md-footnotes" : HP.aria_ "label" "脚注" : extraAttrs)
+    in  ( H.section_ (HP.class_ "tt-md-footnotes" : HP.aria_ "label" (ms opts.mpoFootnotesAria) : extraAttrs)
             [ H.hr_ [ HP.class_ "tt-md-footnotes-sep" ]
             , H.ol_ [ HP.class_ "tt-md-footnotes-list" ] itemViews
             ]
@@ -3859,7 +3874,7 @@ renderBlockWithSearch opts tocHeadings spec extraAttrs used !cnt (MdFootnotes fn
             backref = H.a_
                 [ HP.class_ "tt-md-fn-backref"
                 , HP.href_ (ms ("#tt-md-fnref-" <> idxTxt))
-                , HP.aria_ "label" "本文の脚注参照へ戻る"
+                , HP.aria_ "label" (ms opts.mpoFootnoteBackAria)
                 ]
                 [ text "↩" ]
             liNode :: View context props model action
@@ -4159,8 +4174,8 @@ renderBlock ::
     -> [Attribute model action]
     -> MarkdownBlock
     -> View context props model action
-renderBlock _ _ extraAttrs (MdFrontmatter fields) =
-    H.aside_ (HP.class_ "tt-md-frontmatter" : HP.aria_ "label" "文書メタデータ" : extraAttrs)
+renderBlock opts _ extraAttrs (MdFrontmatter fields) =
+    H.aside_ (HP.class_ "tt-md-frontmatter" : HP.aria_ "label" (ms opts.mpoFrontmatterAria) : extraAttrs)
         [ H.dl_ [ HP.class_ "tt-md-frontmatter-list" ]
             [ H.div_ [ HP.class_ "tt-md-frontmatter-row" ]
                 [ H.dt_ [ HP.class_ "tt-md-frontmatter-key" ] [ text (ms k) ]
@@ -4256,10 +4271,10 @@ renderBlock opts _ extraAttrs (MdTable aligns headers rows) =
     alignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
     alignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
     alignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
-renderBlock _ tocHeadings extraAttrs MdToc =
-    renderTocNav extraAttrs tocHeadings
+renderBlock opts tocHeadings extraAttrs MdToc =
+    renderTocNav opts.mpoTocHeading extraAttrs tocHeadings
 renderBlock opts tocHeadings extraAttrs (MdFootnotes fnItems) =
-    H.section_ (HP.class_ "tt-md-footnotes" : HP.aria_ "label" "脚注" : extraAttrs)
+    H.section_ (HP.class_ "tt-md-footnotes" : HP.aria_ "label" (ms opts.mpoFootnotesAria) : extraAttrs)
         [ H.hr_ [ HP.class_ "tt-md-footnotes-sep" ]
         , H.ol_ [ HP.class_ "tt-md-footnotes-list" ] (map renderFnItem fnItems)
         ]
@@ -4274,7 +4289,7 @@ renderBlock opts tocHeadings extraAttrs (MdFootnotes fnItems) =
             backref = H.a_
                 [ HP.class_ "tt-md-fn-backref"
                 , HP.href_ (ms ("#tt-md-fnref-" <> idxTxt))
-                , HP.aria_ "label" "本文の脚注参照へ戻る"
+                , HP.aria_ "label" (ms opts.mpoFootnoteBackAria)
                 ]
                 [ text "↩" ]
         in  H.li_
@@ -4382,7 +4397,7 @@ renderPreviewWikiLinkNode mIntLink targetTitle childNodes = case mIntLink of
                 [ HP.type_ "button"
                 , HP.class_ "tt-md-wikilink tt-md-wikilink-unresolved"
                 , MP.textProp "data-wikilink-title" (ms targetTitle)
-                , HP.title_ (ms ("未一致の文書リンク: " <> targetTitle))
+                , HP.title_ (ms (cfg.missingLinkTitlePrefix <> targetTitle))
                 , HE.onClick (cfg.onMissingLink targetTitle)
                 ]
                 childNodes

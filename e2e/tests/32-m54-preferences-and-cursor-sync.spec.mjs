@@ -487,6 +487,11 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       const advB = await ensureAdvancedDisplayOpen(pageB);
       await advB.locator('.tt-sync-display-off').click();
       await pageB.waitForTimeout(150);
+      const sheetCloseB = pageB.locator('.tt-display-advanced-sheet-close');
+      if (await sheetCloseB.isVisible().catch(() => false)) {
+        await sheetCloseB.click();
+        await expect(sheetCloseB).toBeHidden({ timeout: 5_000 });
+      }
       await barB.getByLabel('テーマ', { exact: true }).getByRole('button', { name: 'ライト', exact: true }).click();
       await pageB.waitForTimeout(300);
       await expect

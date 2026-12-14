@@ -147,6 +147,9 @@ import           TamaTsuzura.Client.I18n
     , WritingStatsMessages(..)
     , formatExtensionError
     , formatFileImportError
+    , formatLintFixAllNotice
+    , formatMacroRecordStoppedNotice
+    , isEnglishMessages
     , localizeExtensionSummary
     )
 import           TamaTsuzura.Client.Macro
@@ -187,6 +190,7 @@ import           TamaTsuzura.Client.OfflineSync
     , PreviewWritingDirection(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , UserExtensionPrefs(..)
     , applySyncedDisplaySettings
     , clampCursorOffsetToBody
@@ -766,12 +770,8 @@ handleEditorEventReceived dispatch env evt = case evt of
                 else do
                     let nextStore :: MacroStore
                         nextStore = upsertRecordedMacro slotId ui.quickSlotDefaultName recordedSteps st.macroStore
-                        countTxt :: Text
-                        countTxt = Txt.pack (show (length recordedSteps))
-                        truncSuffix :: Text
-                        truncSuffix = if truncated then ui.noticeRecordTruncatedSuffix else ""
                         noticeMsg :: Text
-                        noticeMsg = ui.noticeRecordStoppedPrefix <> countTxt <> ui.noticeRecordStoppedSuffix <> truncSuffix
+                        noticeMsg = formatMacroRecordStoppedNotice env.messages (length recordedSteps) truncated
                     modify $ \ s -> setAutoDismissNotice noticeMsg s
                         { macroStore           = nextStore
                         , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
@@ -1395,6 +1395,13 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                                 ThemeSepia        -> ThemeHighContrast
                                 ThemeHighContrast -> ThemeSystem
                         in  dispatch.runAction (SetThemeMode nextTheme)
+                    AppCmdCycleLocale ->
+                        let nextLocale :: UiLocale
+                            nextLocale = case st.displaySettings.locale of
+                                LocaleAuto -> LocaleJa
+                                LocaleJa   -> LocaleEn
+                                LocaleEn   -> LocaleAuto
+                        in  dispatch.runAction (SetUiLocale nextLocale)
                     AppCmdCycleLayoutDensity ->
                         let nextDensity :: LayoutDensity
                             nextDensity = case st.displaySettings.layoutDensity of
@@ -1848,10 +1855,8 @@ handleApplyAllDiagnosticQuickFixes env = do
                     Just (nextBody, appliedCount) -> do
                         let nextBodyText :: Text
                             nextBodyText = toText nextBody
-                            ui :: EditorToolsMessages
-                            ui = env.messages.editorToolsUi
                             noticeMsg :: Text
-                            noticeMsg = ui.lintNoticeFixAllPrefix <> Txt.pack (show appliedCount) <> ui.lintNoticeFixAllSuffix
+                            noticeMsg = formatLintFixAllNotice env.messages appliedCount
                         modify $ \ s -> setAutoDismissNotice noticeMsg $ syncBodyDirtyFlag s
                             { draft             = setDraftBody nextBody s.draft
                             , editorSyncVersion = s.editorSyncVersion + 1
@@ -3008,7 +3013,7 @@ applyImportedMacrosFile env rawContent = do
                                 | null skippedParts = ""
                                 | otherwise =
                                     pUi.noticeMacrosSkippedPrefix
-                                        <> Txt.intercalate "・" skippedParts
+                                        <> Txt.intercalate (if isEnglishMessages env.messages then ", " else "・") skippedParts
                                         <> pUi.noticeMacrosSkippedSuffix
 
                             noticeMsg :: Text

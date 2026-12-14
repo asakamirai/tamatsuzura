@@ -280,6 +280,8 @@ import           TamaTsuzura.Client.App
     , resetWorkspaceForOfflineCached
     , resetWorkspaceForUnauthenticated
     , resolveMergeMetadata
+    , resolveStateLocale
+    , resolveStateMessages
     , selectedFolderPath
     , toStoredDraft
     , updateClient
@@ -461,6 +463,7 @@ import           TamaTsuzura.Client.I18n
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
+    , ResolvedLocale(..)
     , ShortcutUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
@@ -469,15 +472,45 @@ import           TamaTsuzura.Client.I18n
     , formatApiClientError
     , formatBackupEntryIssue
     , formatBackupParseError
+    , formatBulkSelectedCount
+    , formatCountEn
     , formatDocumentFormat
+    , formatDocumentsCount
+    , formatExportSiteWarning
     , formatExtensionCategory
     , formatExtensionError
     , formatFileImportError
+    , formatFilterActiveAria
+    , formatGoToLineConfirm
+    , formatGoToLinePrompt
+    , formatLintFixAllNotice
     , formatLoginApiError
+    , formatMacroExtStepLabel
+    , formatMacroRecordStoppedNotice
+    , formatMacroReplayNotice
+    , formatManuscriptPages
+    , formatMergeCleanFolded
+    , formatPaletteMatchesCount
+    , formatParen
+    , formatQuoted
+    , formatReadingTime
+    , formatRecStepsCount
     , formatRegisterApiError
+    , formatRestoreIssuesMore
+    , formatSearchHitCount
     , formatValidationError
+    , isEnglishMessages
     , jaMessages
+    , localeCode
+    , localizeCommandLabel
+    , localizeExtensionName
     , localizeExtensionSummary
+    , localizeParamPlaceholder
+    , parseBrowserLocale
+    )
+import           TamaTsuzura.Client.I18n.En
+    ( enMessages
+    , resolveUiMessages
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -507,6 +540,7 @@ import           TamaTsuzura.Client.OfflineSync
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , UserExtensionPrefs(..)
     , applySyncedDisplaySettings
     , buildConflictRecoveryRequest
@@ -577,6 +611,7 @@ import           TamaTsuzura.Client.OfflineSync
     , renameDocViewModeInMap
     , renameWritingGoalInMap
     , resetSyncedDisplayToBaseline
+    , resolveUiLocale
     , sanitizeRecentDocIds
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
@@ -624,6 +659,7 @@ import           TamaTsuzura.Client.Macro
     , encodeMacroStoreValue
     , findMacroSlot
     , formatMacroStepJapanese
+    , formatMacroStepLocalized
     , getActiveMacroSlot
     , maxMacroRepeatCount
     , maxMacroSlots
@@ -895,7 +931,7 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxBatchDocumentIds, maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
-import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommandInfo(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionCommand, defaultExtensionResult, defaultExtensionVersion, validateExtensionRegistry)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommandInfo(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionCommand, defaultExtensionResult, defaultExtensionVersion, toExtensionCommandInfo, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
 
@@ -2464,6 +2500,7 @@ spec = do
                         , extQuickBarMode       = extMode
                         , mobileToolbarPosition = tbPos
                         , showInvisibles        = showInv
+                        , locale                = loc
                         }
                     | tm        <- [ThemeSystem, ThemeLight, ThemeDark, ThemeSepia, ThemeHighContrast]
                     , fs        <- [FontSmall, FontMedium, FontLarge, FontXLarge]
@@ -2472,6 +2509,7 @@ spec = do
                     , extMode   <- [ExtQuickBarAuto, ExtQuickBarExpanded, ExtQuickBarCollapsed]
                     , tbPos     <- [ToolbarTop, ToolbarBottomRight, ToolbarBottomLeft]
                     , showInv   <- [False, True]
+                    , loc       <- [LocaleAuto, LocaleJa, LocaleEn]
                     ]
             mapM_
                 (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
@@ -28398,6 +28436,180 @@ spec = do
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+
+    describe "M70 Phase 3 (Multilingual i18n: JA / EN)" $ do
+        it "resolves browser/override locales, round-trips UiLocale in local/synced settings, and switches messages dynamically in updateClient" $ do
+            -- 1. Locale parsing & resolution
+            parseBrowserLocale "en-US" `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "en_GB" `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "ja-JP" `shouldBe` ResolvedLocaleJa
+            parseBrowserLocale "fr-FR" `shouldBe` ResolvedLocaleJa
+            parseBrowserLocale "" `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleAuto ResolvedLocaleEn `shouldBe` ResolvedLocaleEn
+            resolveUiLocale LocaleAuto ResolvedLocaleJa `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleJa ResolvedLocaleEn `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleEn ResolvedLocaleJa `shouldBe` ResolvedLocaleEn
+            localeCode ResolvedLocaleJa `shouldBe` "ja"
+            localeCode ResolvedLocaleEn `shouldBe` "en"
+            isEnglishMessages (resolveUiMessages ResolvedLocaleJa) `shouldBe` False
+            isEnglishMessages (resolveUiMessages ResolvedLocaleEn) `shouldBe` True
+
+            -- 2. DisplaySettings JSON & M54 SyncedDisplaySettings round-trip
+            let enSettings :: DisplaySettings
+                enSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                jaSettings :: DisplaySettings
+                jaSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleJa }
+                enJson :: Text
+                enJson = encodeDisplaySettingsJson enSettings
+            enJson `shouldSatisfy` Txt.isInfixOf "\"locale\":\"en\""
+            decodeDisplaySettingsJson enJson `shouldBe` enSettings
+            decodeDisplaySettingsJson "{\"theme\":\"light\"}" `shouldBe` defaultDisplaySettings { theme = ThemeLight, locale = LocaleAuto }
+            (extractSyncedDisplaySettings enSettings).locale `shouldBe` Prefs.SyncedLocaleEn
+            (extractSyncedDisplaySettings jaSettings).locale `shouldBe` Prefs.SyncedLocaleJa
+            (extractSyncedDisplaySettings defaultDisplaySettings).locale `shouldBe` Prefs.SyncedLocaleAuto
+            applySyncedDisplaySettings (extractSyncedDisplaySettings enSettings) defaultDisplaySettings `shouldBe` enSettings
+
+            -- 3. Dynamic updateClient switching (BrowserLocaleDetected, SetUiLocale, AppCmdCycleLocale) + CodeMirror re-sync
+            doc <- mkSampleDocument "doc-m70-i18n" "Locale Switch Doc"
+            authBase <- mkAuthenticatedState
+            let editingBase :: ClientState
+                editingBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { hasPendingEditorBody = True
+                    }
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- BrowserLocaleDetected switches Auto -> English and refreshes CodeMirror placeholder/compartments
+            -- via CmdSyncShortcuts without bumping editorSyncVersion or overwriting unflushed editor edits
+            writeIORef cmdRef []
+            (stAutoEn, _) <- runActionQueue env [BrowserLocaleDetected ResolvedLocaleEn] editingBase
+            resolveStateLocale stAutoEn `shouldBe` ResolvedLocaleEn
+            isEnglishMessages (resolveStateMessages stAutoEn) `shouldBe` True
+            stAutoEn.editorSyncVersion `shouldBe` editingBase.editorSyncVersion
+            stAutoEn.hasPendingEditorBody `shouldBe` True
+            cmdsAfterAuto <- readIORef cmdRef
+            any (\ case
+                CmdSyncShortcuts p -> Txt.isPrefixOf enMessages.shortcutUi.editorPlaceholderPlain p.placeholder
+                _                  -> False
+                ) cmdsAfterAuto `shouldBe` True
+            any (\ case
+                CmdSyncDocument{} -> True
+                _                 -> False
+                ) cmdsAfterAuto `shouldBe` False
+
+            -- AppCmdCycleLocale cycles Auto -> Ja -> En -> Auto
+            (stJa, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stAutoEn
+            stJa.displaySettings.locale `shouldBe` LocaleJa
+            resolveStateLocale stJa `shouldBe` ResolvedLocaleJa
+            (stEn, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stJa
+            stEn.displaySettings.locale `shouldBe` LocaleEn
+            resolveStateLocale stEn `shouldBe` ResolvedLocaleEn
+            (stBackAuto, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stEn
+            stBackAuto.displaySettings.locale `shouldBe` LocaleAuto
+            resolveStateLocale stBackAuto `shouldBe` ResolvedLocaleEn
+
+            -- Explicit SetUiLocale LocaleJa while in ModePreview updates placeholder via CmdSyncShortcuts
+            -- without bumping editorSyncVersion (preserving CodeMirror Undo/Redo preservedMountState)
+            let previewEn :: ClientState
+                previewEn = stEn { editorViewMode = ModePreview }
+            writeIORef cmdRef []
+            (stExplicitJa, _) <- runActionQueue env [SetUiLocale LocaleJa] previewEn
+            resolveStateLocale stExplicitJa `shouldBe` ResolvedLocaleJa
+            stExplicitJa.editorSyncVersion `shouldBe` previewEn.editorSyncVersion
+            cmdsAfterJa <- readIORef cmdRef
+            any (\ case
+                CmdSyncShortcuts p -> Txt.isPrefixOf jaMessages.shortcutUi.editorPlaceholderPlain p.placeholder
+                _                  -> False
+                ) cmdsAfterJa `shouldBe` True
+            any (\ case
+                CmdSyncDocument{} -> True
+                _                 -> False
+                ) cmdsAfterJa `shouldBe` False
+
+        it "renders English workspace/display-bar/preview chrome cleanly and formats pluralized/localized strings without Japanese leakage" $ do
+            -- 1. Pluralization and word-order formatters
+            formatCountEn 1 "item" "items" `shouldBe` "1 item"
+            formatCountEn 2 "item" "items" `shouldBe` "2 items"
+            formatParen enMessages "3" `shouldBe` " (3)"
+            formatParen jaMessages "3" `shouldBe` "（3）"
+            formatQuoted enMessages "Test" `shouldBe` "\"Test\""
+            formatQuoted jaMessages "テスト" `shouldBe` "「テスト」"
+            formatFilterActiveAria enMessages "Tags" 2 `shouldBe` "Tags (2 active)"
+            formatFilterActiveAria jaMessages "タグ" 2 `shouldBe` "タグ（2件適用中）"
+            formatMacroExtStepLabel enMessages "Trim" "Whitespace" (Just 1) `shouldBe` "Extension: Trim (Whitespace) [1 arg]"
+            formatMacroExtStepLabel enMessages "Trim" "Whitespace" (Just 3) `shouldBe` "Extension: Trim (Whitespace) [3 args]"
+            formatMacroExtStepLabel jaMessages "整形" "空白" (Just 2) `shouldBe` "拡張: 整形 (空白) [引数 2件]"
+            formatDocumentsCount enMessages 1 `shouldBe` "1 doc"
+            formatDocumentsCount enMessages 4 `shouldBe` "4 docs"
+            formatBulkSelectedCount enMessages 2 `shouldBe` "2 selected"
+            formatSearchHitCount enMessages 1 `shouldBe` "1 match"
+            formatSearchHitCount enMessages 5 `shouldBe` "5 matches"
+            formatPaletteMatchesCount enMessages 1 `shouldBe` "1 match"
+            formatPaletteMatchesCount enMessages 3 `shouldBe` "3 matches"
+            formatRecStepsCount enMessages 1 `shouldBe` "1 step"
+            formatRecStepsCount enMessages 4 `shouldBe` "4 steps"
+            formatMacroRecordStoppedNotice enMessages 1 False `shouldBe` "Macro saved (1 step)."
+            formatMacroRecordStoppedNotice enMessages 3 True `shouldBe` "Macro saved (3 steps). (step limit reached; extra steps omitted)"
+            formatMacroReplayNotice enMessages "completed" 2 "" `shouldBe` "Macro replayed 2 times."
+            formatMacroReplayNotice enMessages "extension_error" 0 "" `shouldSatisfy` Txt.isInfixOf enMessages.errExtensionFailedPrefix
+            formatLintFixAllNotice enMessages 1 `shouldBe` "Applied 1 quick fix."
+            formatLintFixAllNotice enMessages 4 `shouldBe` "Applied 4 quick fixes."
+            formatMergeCleanFolded enMessages 1 `shouldBe` "... 1 unchanged line folded"
+            formatMergeCleanFolded enMessages 5 `shouldBe` "... 5 unchanged lines folded"
+            formatGoToLinePrompt enMessages 12 3 `shouldBe` "Enter a line number from 1 to 12 (currently line 3)"
+            formatGoToLineConfirm enMessages 7 Nothing `shouldBe` "Jump to line 7"
+            formatGoToLineConfirm enMessages 99 (Just 12) `shouldBe` "Jump to line 99 (moves to last line 12)"
+            formatRestoreIssuesMore enMessages 2 `shouldBe` "...and 2 more errors"
+            formatReadingTime enMessages 3 `shouldBe` "~3 mins"
+            enMessages.writingStatsUi.statsSpeedUnit `shouldBe` " chars/min"
+            formatManuscriptPages enMessages "2.5" 10 `shouldBe` "2.5 pages (10 lines)"
+            formatExportSiteWarning enMessages (WarnLongBodyChars 50000 30000) `shouldSatisfy` Txt.isInfixOf "50000"
+            formatBackupEntryIssue enMessages (BackupEntryIssue 1 (Just "a.md") (BackupEntryMissingField "title"))
+                `shouldSatisfy` Txt.isInfixOf "#1 \"a.md\":"
+            formatMacroStepLocalized True (MacroInsertText "hello") `shouldBe` "Type \"hello\""
+            formatMacroStepLocalized True (MacroEditorCmd "moveLineUp") `shouldBe` "Move line up"
+
+            -- 2. All 8 bundled extensions have English names, commands, and parameter placeholders
+            forM_ bundledExtensions $ \ ext -> do
+                let enName :: Text
+                    enName = localizeExtensionName enMessages ext.metadata
+                Txt.null enName `shouldBe` False
+                forM_ ext.commands $ \ cmd -> do
+                    let enCmdLbl :: Text
+                        enCmdLbl = localizeCommandLabel enMessages ext.metadata.extensionId (toExtensionCommandInfo cmd)
+                    Txt.null enCmdLbl `shouldBe` False
+            localizeParamPlaceholder enMessages (ExtensionId "japanese-prose-lint") (CommandId "lint-japanese-prose") "custom_ng_words" (Just "例: foo")
+                `shouldBe` Just "e.g. very,extremely"
+
+            -- 3. English View rendering: display bar Language selector + Markdown Preview TOC/Footnotes/WikiLink
+            docBase <- mkSampleDocument "doc-en-view" "English Preview Doc"
+            let docWithFeatures :: Document
+                docWithFeatures = withDocBody
+                    (DocumentBody "---\ntitle: Spec\n---\n\n[TOC]\n\n# Overview\n\nSee [[Missing Note]] and footnote[^1].\n\n[^1]: Note details.\n")
+                    docBase
+            authBase <- mkAuthenticatedState
+            let enState :: ClientState
+                enState = (applyDocumentCreated enMessages (Right docWithFeatures) authBase)
+                    { displaySettingsOpen = True
+                    , editorViewMode      = ModeSplit
+                    , displaySettings     = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                    }
+                enHtml :: Text
+                enHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () enState (viewClient enMessages enState)))
+            enHtml `shouldSatisfy` Txt.isInfixOf "Language"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">Auto<"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">日本語<"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">English<"
+            enHtml `shouldSatisfy` Txt.isInfixOf "Table of Contents"
+            enHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"Footnotes\""
+            enHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"Back to footnote reference\""
+            enHtml `shouldSatisfy` Txt.isInfixOf "Unmatched document link: Missing Note"
+            -- No leaked Japanese labels in English preview chrome
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"目次\""
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"脚注\""
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "未作成リンク:"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

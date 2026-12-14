@@ -19,7 +19,9 @@ module TamaTsuzura.Client.Update.Display
     , handleViewportCompactChanged
     , handleCoarsePointerChanged
     , handlePlatformDetected
+    , handleBrowserLocaleDetected
     , handleSetThemeMode
+    , handleSetUiLocale
     , handleSetEditorFontSize
     , handleSetLayoutDensity
     , handleSetMobileToolbarPosition
@@ -114,6 +116,7 @@ import           TamaTsuzura.Client.FileTransfer
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
+    , ResolvedLocale
     , UiMessages(..)
     , formatApiClientError
     )
@@ -140,6 +143,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineStore(..)
     , PreviewWritingDirection(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , applySyncedDisplaySettings
     , clampSplitRatioPercent
     , defaultSplitRatioPercent
@@ -449,10 +453,20 @@ handlePlatformDetected env platform = do
                 }
     syncEditorShortcuts env
 
+-- | 'BrowserLocaleDetected' アクションを処理する: 起動時のブラウザ言語設定検出結果通知 (M70 Phase 3)
+handleBrowserLocaleDetected :: ResolvedLocale -> Effect () () ClientState ClientAction
+handleBrowserLocaleDetected detectedLocale =
+    modify (\ st -> st { browserLocale = detectedLocale })
+
 -- | 'SetThemeMode' アクションを処理する: 配色テーマの変更
 handleSetThemeMode :: ClientEnv -> ThemeMode -> Effect () () ClientState ClientAction
 handleSetThemeMode env nextTheme =
     applySyncedDisplayUpdate env (\ ds -> ds { theme = nextTheme }) Nothing
+
+-- | 'SetUiLocale' アクションを処理する: UI 表示言語 (自動 / 日本語 / 英語) の変更 (M70 Phase 3)
+handleSetUiLocale :: ClientEnv -> UiLocale -> Effect () () ClientState ClientAction
+handleSetUiLocale env nextLocale =
+    applySyncedDisplayUpdate env (\ ds -> ds { locale = nextLocale }) Nothing
 
 -- | 'SetEditorFontSize' アクションを処理する: エディタ文字サイズの変更
 handleSetEditorFontSize :: ClientEnv -> EditorFontSize -> Effect () () ClientState ClientAction

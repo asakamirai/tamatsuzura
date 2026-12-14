@@ -60,12 +60,14 @@ import {
   isVerticalWheelListenerAttached,
   normalizeDisplaySettings,
   ownerDocKeyRange,
+  readBrowserLocale,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveEffectiveLocale,
   resolveMergeModalShortcutSelector,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
@@ -4419,5 +4421,85 @@ describe("M70 Phase 2: Sepia/High-Contrast themes, XL font size, and WCAG contra
     assert.ok(listCss.includes('.tt-seg-btn-active,\n  :root[data-theme="high-contrast"] .tt-seg-btn-active {\n    border: 2px solid ButtonText;\n    box-shadow: none;\n  }'));
     assert.ok(printCss.includes(":root[data-theme],"));
     assert.ok(printCss.includes(".tt-md-code-block .tt-md-pre {\n    border: none !important;\n  }"));
+  });
+});
+
+describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync, and logout scrub", () => {
+  it("normalizes locale (auto/ja/en), resolves navigator languages, syncs <html lang> & data-locale, and scrubs on logout", () => {
+    assert.equal(normalizeDisplaySettings(null).locale, "auto");
+    assert.equal(normalizeDisplaySettings({ locale: "en" }).locale, "en");
+    assert.equal(normalizeDisplaySettings({ locale: "ja" }).locale, "ja");
+    assert.equal(normalizeDisplaySettings({ locale: "auto" }).locale, "auto");
+    assert.equal(normalizeDisplaySettings({ locale: "fr" }).locale, "auto");
+
+    assert.equal(resolveEffectiveLocale("en", ["ja-JP"]), "en");
+    assert.equal(resolveEffectiveLocale("ja", ["en-US"]), "ja");
+    assert.equal(resolveEffectiveLocale("auto", ["en-US", "ja-JP"]), "en");
+    assert.equal(resolveEffectiveLocale("auto", ["ja-JP", "en-US"]), "ja");
+    assert.equal(resolveEffectiveLocale("auto", ["fr-FR", "en_GB"]), "en");
+    assert.equal(resolveEffectiveLocale("auto", ["fr-FR", "de-DE"]), "ja");
+    assert.equal(resolveEffectiveLocale("auto", []), "ja");
+
+    assert.equal(readBrowserLocale({ languages: ["en-AU"] }), "en");
+    assert.equal(readBrowserLocale({ language: "ja-JP" }), "ja");
+    assert.equal(readBrowserLocale({ language: "de-DE" }), "ja");
+
+    const prevDocument = globalThis.document;
+    const prevLocalStorage = globalThis.localStorage;
+    const storageMap = new Map();
+    const fakeRoot = {
+      dataset: {},
+      lang: "ja",
+      style: { setProperty() {} },
+    };
+    try {
+      globalThis.document = {
+        documentElement: fakeRoot,
+        head: null,
+        querySelector: () => null,
+      };
+      globalThis.localStorage = {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, String(v)),
+        removeItem: (k) => storageMap.delete(k),
+      };
+
+      applyDisplaySettingsToDom({ locale: "en" });
+      assert.equal(fakeRoot.dataset.locale, "en");
+      assert.equal(fakeRoot.lang, "en");
+
+      applyDisplaySettingsToDom({ locale: "ja" });
+      assert.equal(fakeRoot.dataset.locale, "ja");
+      assert.equal(fakeRoot.lang, "ja");
+
+      // Logout scrub restores synced locale to guest baseline while keeping device-local fields
+      storageMap.set(GUEST_DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ locale: "ja" }));
+      storageMap.set(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ locale: "en", sidebarCollapsed: true }));
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.locale, "ja");
+      assert.equal(scrubbed.sidebarCollapsed, true);
+      assert.equal(fakeRoot.dataset.locale, "ja");
+      assert.equal(fakeRoot.lang, "ja");
+    } finally {
+      globalThis.document = prevDocument;
+      globalThis.localStorage = prevLocalStorage;
+    }
+
+    // M70 Phase 1 CSS specificity guard: bottom-dock sidebar flex rule must stay scoped to .tt-pane-list
+    // so .tt-pane-editor .tt-sidebar { display: none } is never overridden on narrow mobile viewports.
+    const compactSidebarCss = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "styles/compact-sidebar-chrome.css"),
+      "utf8"
+    );
+    assert.ok(
+      compactSidebarCss.includes(
+        ':root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-pane-list .tt-sidebar.tt-sidebar-bottom'
+      )
+    );
+    assert.ok(
+      !compactSidebarCss.includes(
+        ':root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom {'
+      )
+    );
   });
 });

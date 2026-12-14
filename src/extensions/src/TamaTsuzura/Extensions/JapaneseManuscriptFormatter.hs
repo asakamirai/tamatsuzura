@@ -41,7 +41,9 @@ import           TamaTsuzura.ExtensionApi
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
+    , formatCountEn
     , hasLeadingHorizontalSpace
+    , isEnglishLocale
     , isThematicBreak
     , joinLinesPreservingEnd
     , mapOutsideFencesFrom
@@ -100,7 +102,7 @@ japaneseManuscriptFormatterExtension = Extension
                             (addParagraphIndentWithCtx isMd skipDialogue)
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatLineChangeSummary "行頭一字下げを付与しました" changed)
+                        { summary       = Just (formatLineChangeSummary (isEnglishLocale ctx.locale) "行頭一字下げを付与しました" "Added paragraph indentation" changed)
                         , nextSelection = nextSel
                         })
         , defaultExtensionCommand
@@ -130,7 +132,7 @@ japaneseManuscriptFormatterExtension = Extension
                             (removeParagraphIndentWithCtx isMd removeAll)
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatLineChangeSummary "行頭一字下げを解除しました" changed)
+                        { summary       = Just (formatLineChangeSummary (isEnglishLocale ctx.locale) "行頭一字下げを解除しました" "Removed paragraph indentation" changed)
                         , nextSelection = nextSel
                         })
         , (defaultExtensionCommand
@@ -170,7 +172,7 @@ japaneseManuscriptFormatterExtension = Extension
                             (normalizeNovelSymbolsWithCtx isMd convAscii dashUnit)
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatPlaceChangeSummary "三点リーダー・ダッシュ・！？後アキを整形しました" changed)
+                        { summary       = Just (formatPlaceChangeSummary (isEnglishLocale ctx.locale) "三点リーダー・ダッシュ・！？後アキを整形しました" "Formatted ellipsis, dashes, and !/? spacing" changed)
                         , nextSelection = nextSel
                         }))
             { supportsSaveHook = True }
@@ -205,7 +207,7 @@ japaneseManuscriptFormatterExtension = Extension
                             (unifyPunctuationWithCtx isMd style)
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatCharChangeSummary "句読点を統一しました" changed)
+                        { summary       = Just (formatCharChangeSummary (isEnglishLocale ctx.locale) "句読点を統一しました" "Unified punctuation" changed)
                         , nextSelection = nextSel
                         }))
             { supportsSaveHook = True }
@@ -521,17 +523,23 @@ isMarkdownBlockPrefix line =
                         Nothing         -> False
         Nothing -> False
 
-formatLineChangeSummary :: Text -> Int -> Text
-formatLineChangeSummary prefix changed
-    | changed > 0 = prefix <> "（" <> Txt.pack (show changed) <> " 行変更）。"
-    | otherwise   = prefix <> "（変更対象なし）。"
+formatLineChangeSummary :: Bool -> Text -> Text -> Int -> Text
+formatLineChangeSummary isEn jaPrefix enPrefix changed
+    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "line" "lines" <> " updated)."
+    | isEn                = enPrefix <> " (no changes)."
+    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 行変更）。"
+    | otherwise           = jaPrefix <> "（変更対象なし）。"
 
-formatPlaceChangeSummary :: Text -> Int -> Text
-formatPlaceChangeSummary prefix changed
-    | changed > 0 = prefix <> "（" <> Txt.pack (show changed) <> " 箇所変更）。"
-    | otherwise   = prefix <> "（変更対象なし）。"
+formatPlaceChangeSummary :: Bool -> Text -> Text -> Int -> Text
+formatPlaceChangeSummary isEn jaPrefix enPrefix changed
+    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "place" "places" <> " updated)."
+    | isEn                = enPrefix <> " (no changes)."
+    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 箇所変更）。"
+    | otherwise           = jaPrefix <> "（変更対象なし）。"
 
-formatCharChangeSummary :: Text -> Int -> Text
-formatCharChangeSummary prefix changed
-    | changed > 0 = prefix <> "（" <> Txt.pack (show changed) <> " 文字変換）。"
-    | otherwise   = prefix <> "（変換対象なし）。"
+formatCharChangeSummary :: Bool -> Text -> Text -> Int -> Text
+formatCharChangeSummary isEn jaPrefix enPrefix changed
+    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "character" "characters" <> " converted)."
+    | isEn                = enPrefix <> " (no changes)."
+    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 文字変換）。"
+    | otherwise           = jaPrefix <> "（変換対象なし）。"

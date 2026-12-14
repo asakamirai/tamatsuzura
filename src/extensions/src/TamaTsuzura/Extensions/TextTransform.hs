@@ -49,7 +49,9 @@ import           TamaTsuzura.ExtensionApi
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
+    , formatCountEn
     , isClosingFence
+    , isEnglishLocale
     , joinLinesPreservingEnd
     , mapLinesPreservingEnd
     , normalizeLineEndings
@@ -89,8 +91,14 @@ textTransformExtension = Extension
                     sortFn :: DocumentBody -> DocumentBody
                     sortFn = if isDesc then mapLinesPreservingEnd (sortBy (comparing Down)) else sortDocumentLines
                     (next, nextSel) = transformSelectedRange ctx.selection sortFn ctx.body
+                    summaryTxt :: Text
+                    summaryTxt
+                        | isEnglishLocale ctx.locale =
+                            if isDesc then "Sorted lines in descending order." else "Sorted lines in ascending order."
+                        | otherwise =
+                            if isDesc then "行を降順ソートしました。" else "行を昇順ソートしました。"
                 in  Right (defaultExtensionResult next)
-                        { summary       = Just (if isDesc then "行を降順ソートしました。" else "行を昇順ソートしました。")
+                        { summary       = Just summaryTxt
                         , nextSelection = nextSel
                         })
         , defaultExtensionCommand
@@ -102,7 +110,7 @@ textTransformExtension = Extension
             (\ ctx ->
                 let (next, nextSel) = transformSelectedRange ctx.selection dedupeDocumentLines ctx.body
                 in  Right (defaultExtensionResult next)
-                        { summary       = Just "重複する行を除去しました。"
+                        { summary       = Just (if isEnglishLocale ctx.locale then "Removed duplicate lines." else "重複する行を除去しました。")
                         , nextSelection = nextSel
                         })
         , defaultExtensionCommand
@@ -127,6 +135,10 @@ textTransformExtension = Extension
 
                     summaryText :: Text
                     summaryText
+                        | isEnglishLocale ctx.locale && convertedCount > 0 =
+                            "Converted fullwidth alphanumerics to halfwidth (" <> formatCountEn convertedCount "character" "characters" <> ")."
+                        | isEnglishLocale ctx.locale =
+                            "No fullwidth alphanumerics to convert."
                         | convertedCount > 0 =
                             "全角英数字を半角へ統一しました（" <> Txt.pack (show convertedCount) <> " 文字変換）。"
                         | otherwise =
@@ -155,7 +167,7 @@ textTransformExtension = Extension
                     skipBlank = parseBoolParam True (fromMaybe "true" (Map.lookup "skip_blank" ctx.params))
                 in  if Txt.null prefixTxt && Txt.null suffixTxt
                         then Right (defaultExtensionResult ctx.body)
-                            { summary = Just "接頭辞・接尾辞が未指定のため変更はありませんでした。" }
+                            { summary = Just (if isEnglishLocale ctx.locale then "No changes made because both prefix and suffix are empty." else "接頭辞・接尾辞が未指定のため変更はありませんでした。") }
                         else
                             let (next, nextSel) =
                                     transformSelectedRange
@@ -163,7 +175,7 @@ textTransformExtension = Extension
                                         (addLinePrefixSuffix prefixTxt suffixTxt skipBlank)
                                         ctx.body
                             in  Right (defaultExtensionResult next)
-                                    { summary       = Just "各行へ接頭辞・接尾辞を付与しました。"
+                                    { summary       = Just (if isEnglishLocale ctx.locale then "Applied prefix/suffix to lines." else "各行へ接頭辞・接尾辞を付与しました。")
                                     , nextSelection = nextSel
                                     }))
             { promptOnRun = True }

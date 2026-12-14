@@ -81,7 +81,9 @@ import           TamaTsuzura.Client.I18n
     , formatApiClientError
     , formatExtensionError
     , formatLoginApiError
+    , formatMacroReplayNotice
     , formatRegisterApiError
+    , localeCode
     )
 import           TamaTsuzura.Client.Macro
     ( MacroReplayExtResult(..)
@@ -196,6 +198,7 @@ import           TamaTsuzura.Client.State.Helpers
     , editorDraftFromStored
     , reconcileDocumentWithDraft
     , resetWorkspaceForAuthenticated
+    , resolveStateLocale
     , filterDraftsForOwner
     , mergeDraftAfterSave
     , isDraftDirty
@@ -393,6 +396,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                     , selection = Just currentSel
                     , params    = cmdParams
                     , docMeta   = Just (buildExtensionDocumentMeta state.draft)
+                    , locale    = localeCode (resolveStateLocale state)
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
@@ -505,6 +509,7 @@ runSaveHooksBeforeSave exts initState =
                                 , selection = Nothing
                                 , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
                                 , docMeta   = Just (buildExtensionDocumentMeta st.draft)
+                                , locale    = localeCode (resolveStateLocale st)
                                 }
                         in  case runExtensionCommand ext cmdId ctx of
                                 Right res | res.nextBody /= st.draft.body ->
@@ -657,6 +662,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepPar
                     , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
                     , params    = effectiveParams
                     , docMeta   = Just (buildExtensionDocumentMeta state.draft)
+                    , locale    = localeCode msgs.uiLocale
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err ->
@@ -685,23 +691,23 @@ formatMacroReplayFinishNotice ::
 formatMacroReplayFinishNotice msgs payload =
     let ui :: MacroUiMessages
         ui = msgs.macroUi
-        cntTxt :: Text
-        cntTxt = Txt.pack (show payload.completedIterations)
+        iters :: Int
+        iters = payload.completedIterations
     in  case payload.stopReason of
             MacroStopCompleted ->
-                Just (NoticeAutoDismiss, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayCompletedSuffix)
+                Just (NoticeAutoDismiss, formatMacroReplayNotice msgs "completed" iters "")
             MacroStopReachedEnd ->
-                Just (NoticeAutoDismiss, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayReachedEndSuffix)
+                Just (NoticeAutoDismiss, formatMacroReplayNotice msgs "reached_end" iters "")
             MacroStopStalled ->
-                Just (NoticeSticky, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayStalledSuffix)
+                Just (NoticeSticky, formatMacroReplayNotice msgs "stalled" iters "")
             MacroStopSearchWrapped ->
-                Just (NoticeAutoDismiss, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplaySearchWrapped)
+                Just (NoticeAutoDismiss, formatMacroReplayNotice msgs "search_wrapped" iters "")
             MacroStopMaxIterations ->
-                Just (NoticeSticky, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplayMaxIterSuffix)
+                Just (NoticeSticky, formatMacroReplayNotice msgs "max_iterations" iters "")
             MacroStopSizeLimit ->
-                Just (NoticeSticky, ui.noticeReplayCompletedPrefix <> cntTxt <> ui.noticeReplaySizeLimitSuffix)
+                Just (NoticeSticky, formatMacroReplayNotice msgs "size_limit" iters "")
             MacroStopExtensionError detail ->
-                Just (NoticeSticky, ui.noticeReplayExtErrorPrefix <> detail)
+                Just (NoticeSticky, formatMacroReplayNotice msgs "extension_error" iters detail)
             MacroStopEmpty ->
                 Just (NoticeAutoDismiss, ui.noticeReplayEmpty)
             MacroStopReadOnly ->

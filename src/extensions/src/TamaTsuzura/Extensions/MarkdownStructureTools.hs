@@ -53,8 +53,10 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , countBacktickRuns
+    , formatCountEn
     , hasLeadingHorizontalSpace
     , isClosingFence
+    , isEnglishLocale
     , isHorizontalSpace
     , isThematicBreak
     , joinLinesPreservingEnd
@@ -105,6 +107,10 @@ markdownStructureToolsExtension = Extension
 
                     summaryTxt :: Text
                     summaryTxt
+                        | isEnglishLocale ctx.locale && changed > 0 =
+                            "Shifted heading levels (" <> formatCountEn changed "heading" "headings" <> ")."
+                        | isEnglishLocale ctx.locale =
+                            "No headings to shift."
                         | changed > 0 =
                             "見出しレベルを変更しました（" <> Txt.pack (show changed) <> " 件）。"
                         | otherwise =
@@ -135,6 +141,14 @@ markdownStructureToolsExtension = Extension
 
                     summaryTxt :: Text
                     summaryTxt
+                        | isEnglishLocale ctx.locale && linkCount > 0 =
+                            "Converted inline links to reference links ("
+                                <> formatCountEn linkCount "link" "links"
+                                <> ", "
+                                <> formatCountEn defCount "definition" "definitions"
+                                <> ")."
+                        | isEnglishLocale ctx.locale =
+                            "No inline links found to convert."
                         | linkCount > 0 =
                             "参照リンクへ変換しました（"
                                 <> Txt.pack (show linkCount)
@@ -169,7 +183,7 @@ markdownStructureToolsExtension = Extension
                             (\ initFence startsAtBol allowFm b -> (stripMarkdownWithCtx initFence startsAtBol allowFm keepRuby b, ()))
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just "Markdown 記法を除去しました。"
+                        { summary       = Just (if isEnglishLocale ctx.locale then "Stripped Markdown syntax." else "Markdown 記法を除去しました。")
                         , nextSelection = nextSel
                         })
         , defaultExtensionCommand
@@ -183,12 +197,22 @@ markdownStructureToolsExtension = Extension
                 let removeFm :: Bool
                     removeFm = parseBoolParam False (fromMaybe "false" (Map.lookup "remove_frontmatter" ctx.params))
                 in  case syncFrontmatterToMetadataBody removeFm ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
+                        Left errMsg -> Left (ExtensionCommandFailed (localizeStructureError (isEnglishLocale ctx.locale) errMsg))
                         Right (nextBody, mPatch, syncedFields) ->
-                            let summaryTxt :: Text
+                            let isEn :: Bool
+                                isEn = isEnglishLocale ctx.locale
+
+                                localizedFields :: [Text]
+                                localizedFields = map (localizeFieldName isEn) syncedFields
+
+                                summaryTxt :: Text
                                 summaryTxt
+                                    | null syncedFields && isEn =
+                                        "No syncable keys (title / folder / tags) found in Frontmatter."
                                     | null syncedFields =
                                         "Frontmatter に同期対象キー (title / folder / tags) が見つかりませんでした。"
+                                    | isEn =
+                                        "Applied Frontmatter to document metadata (" <> Txt.intercalate ", " localizedFields <> ")."
                                     | otherwise =
                                         "Frontmatter からメタデータへ反映しました（" <> Txt.intercalate "・" syncedFields <> "）。"
                             in  Right (defaultExtensionResult nextBody)
@@ -204,17 +228,37 @@ markdownStructureToolsExtension = Extension
             ]
             (\ ctx -> case ctx.docMeta of
                 Nothing ->
-                    Left (ExtensionCommandFailed "文書メタデータが取得できないため Frontmatter を書き出せません。")
+                    Left (ExtensionCommandFailed
+                        (if isEnglishLocale ctx.locale
+                            then "Cannot write Frontmatter because document metadata is unavailable."
+                            else "文書メタデータが取得できないため Frontmatter を書き出せません。"))
                 Just meta ->
                     let includeEmpty :: Bool
                         includeEmpty = parseBoolParam False (fromMaybe "false" (Map.lookup "include_empty_fields" ctx.params))
                         nextBody :: DocumentBody
                         nextBody = syncMetadataToFrontmatterBody includeEmpty meta ctx.body
                     in  Right (defaultExtensionResult nextBody)
-                            { summary = Just "文書メタデータを先頭 YAML Frontmatter へ反映しました。" })
+                            { summary = Just (if isEnglishLocale ctx.locale then "Updated leading YAML Frontmatter from document metadata." else "文書メタデータを先頭 YAML Frontmatter へ反映しました。") })
         ]
     , transformBuffer = shiftMarkdownHeadingsBody 1
     }
+  where
+    localizeFieldName :: Bool -> Text -> Text
+    localizeFieldName False f = f
+    localizeFieldName True  f = case f of
+        "タイトル" -> "title"
+        "フォルダ" -> "folder"
+        "タグ"     -> "tags"
+        other      -> other
+
+    localizeStructureError :: Bool -> Text -> Text
+    localizeStructureError False msg = msg
+    localizeStructureError True  msg = case msg of
+        "先頭に有効な YAML Frontmatter（--- で囲まれたヘッダ）が見つかりません。" ->
+            "No valid leading YAML Frontmatter (--- header) found."
+        "先頭のブロックは有効な YAML Frontmatter ではありません。" ->
+            "The leading block is not valid YAML Frontmatter."
+        other -> other
 
 -- | 文書内の ATX 見出しレベルを一括で @delta@ 段変更する (1〜6 の範囲で安全クランプ、コード・Frontmatter 保護)。
 shiftMarkdownHeadingsBody :: Int -> DocumentBody -> DocumentBody

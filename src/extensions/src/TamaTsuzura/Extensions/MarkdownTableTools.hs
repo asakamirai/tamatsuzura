@@ -45,7 +45,9 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , countBacktickRuns
+    , formatCountEn
     , isClosingFence
+    , isEnglishLocale
     , joinLinesPreservingEnd
     , matchExactBacktickSpan
     , normalizeLineEndings
@@ -100,6 +102,10 @@ markdownTableToolsExtension = Extension
                             ctx.body
                     summaryTxt :: Text
                     summaryTxt
+                        | isEnglishLocale ctx.locale && tableCount > 0 =
+                            "Aligned GFM tables (" <> formatCountEn tableCount "table" "tables" <> ")."
+                        | isEnglishLocale ctx.locale =
+                            "No GFM tables found to align."
                         | tableCount > 0 =
                             "GFM テーブルを列揃え整形しました（" <> Txt.pack (show tableCount) <> " 個のテーブル）。"
                         | otherwise =
@@ -130,10 +136,10 @@ markdownTableToolsExtension = Extension
                         Just "tsv" -> DelimTsv
                         _          -> DelimAuto
                 in  case transformSelectionEitherWithContext ctx.selection False (\ _ _ _ -> csvTsvToMarkdownTable delim) ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
+                        Left errMsg -> Left (ExtensionCommandFailed (localizeTableError (isEnglishLocale ctx.locale) errMsg))
                         Right (nextBody, nextSel) ->
                             Right (defaultExtensionResult nextBody)
-                                { summary       = Just "CSV / TSV を Markdown テーブルへ変換しました。"
+                                { summary       = Just (if isEnglishLocale ctx.locale then "Converted CSV / TSV to Markdown table." else "CSV / TSV を Markdown テーブルへ変換しました。")
                                 , nextSelection = nextSel
                                 })
         , defaultExtensionCommand
@@ -153,15 +159,38 @@ markdownTableToolsExtension = Extension
                 let delim :: TableDelimiter
                     delim = if Map.lookup "delimiter" ctx.params == Just "tsv" then DelimTsv else DelimCsv
                 in  case transformSelectionEitherWithContext ctx.selection True (markdownTableToCsvTsvWithCtx delim) ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
+                        Left errMsg -> Left (ExtensionCommandFailed (localizeTableError (isEnglishLocale ctx.locale) errMsg))
                         Right (nextBody, nextSel) ->
-                            Right (defaultExtensionResult nextBody)
-                                { summary       = Just (if delim == DelimTsv then "Markdown テーブルを TSV へ変換しました。" else "Markdown テーブルを CSV へ変換しました。")
-                                , nextSelection = nextSel
-                                })
+                            let summaryTxt :: Text
+                                summaryTxt
+                                    | isEnglishLocale ctx.locale =
+                                        if delim == DelimTsv
+                                            then "Converted Markdown table to TSV."
+                                            else "Converted Markdown table to CSV."
+                                    | otherwise =
+                                        if delim == DelimTsv
+                                            then "Markdown テーブルを TSV へ変換しました。"
+                                            else "Markdown テーブルを CSV へ変換しました。"
+                            in  Right (defaultExtensionResult nextBody)
+                                    { summary       = Just summaryTxt
+                                    , nextSelection = nextSel
+                                    })
         ]
     , transformBuffer = alignMarkdownTablesBody
     }
+  where
+    localizeTableError :: Bool -> Text -> Text
+    localizeTableError False msg = msg
+    localizeTableError True msg = case msg of
+        "変換対象の CSV / TSV 行がありません。" ->
+            "No CSV / TSV rows found to convert."
+        "変換対象の Markdown テーブルが見つかりませんでした。" ->
+            "No Markdown tables found to convert."
+        "CSV の引用符の閉じ位置が不正です。" ->
+            "Invalid closing quote position in CSV."
+        "CSV の引用符が閉じられていません。" ->
+            "Unclosed quote in CSV."
+        other -> other
 
 -- | 東アジア文字幅を考慮したテキスト表示幅を算出する (結合文字 = 0、全角・絵文字 = 2、半角 = 1)。
 eastAsianTextWidth :: Text -> Int

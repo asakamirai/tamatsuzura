@@ -121,10 +121,16 @@ import           TamaTsuzura.Client.I18n
     , formatBackupEntryIssue
     , formatDocumentFormat
     , formatExportSiteWarning
+    , formatGoToLineConfirm
+    , formatGoToLinePrompt
+    , formatMergeCleanFolded
+    , formatPaletteMatchesCount
+    , formatRestoreIssuesMore
     , localizeCommandDescription
     , localizeCommandLabel
     , localizeParamLabel
     , localizeParamOptionLabel
+    , localizeParamPlaceholder
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
@@ -1024,7 +1030,7 @@ viewBackupZipModal msgs state =
                                             (map (\ iss -> H.li_ [] [ text (ms (formatBackupEntryIssue msgs iss)) ]) shownIssues)
                                       ]
                                         <> [ H.p_ [ HP.class_ "tt-backup-issues-more" ]
-                                                [ text (ms (bUi.restoreIssuesMorePrefix <> Txt.pack (show hiddenIssueCount) <> bUi.restoreIssuesMoreSuffix)) ]
+                                                [ text (ms (formatRestoreIssuesMore msgs hiddenIssueCount)) ]
                                            | hiddenIssueCount > 0
                                            ]
                                     )
@@ -1340,12 +1346,7 @@ viewCommandPaletteModal msgs state =
         currentCursorLine = max 1 state.editorStats.cursorLine
 
         lineRangeGuideText :: Text
-        lineRangeGuideText =
-            pUi.goToLinePromptHintPrefix
-                <> Txt.pack (show totalDocLines)
-                <> pUi.goToLinePromptHintSuffix
-                <> Txt.pack (show currentCursorLine)
-                <> pUi.goToLinePromptCurrentSuffix
+        lineRangeGuideText = formatGoToLinePrompt msgs totalDocLines currentCursorLine
 
         emptyMsg :: Text
         emptyMsg = case effectiveInput of
@@ -1603,14 +1604,11 @@ viewCommandPaletteModal msgs state =
 
         renderGoToLineOption :: Int -> Int -> View () () ClientState ClientAction
         renderGoToLineOption rawLine clampedLine =
-            let labelTxt :: Text
-                labelTxt = pUi.goToLineConfirmPrefix <> Txt.pack (show clampedLine) <> pUi.goToLineConfirmSuffix
+            let mClamped :: Maybe Int
+                mClamped = if rawLine > totalDocLines then Just totalDocLines else Nothing
 
-                clampedNote :: Text
-                clampedNote =
-                    if rawLine > totalDocLines
-                        then pUi.goToLineClampedNotePrefix <> Txt.pack (show totalDocLines) <> pUi.goToLineClampedNoteSuffix
-                        else ""
+                labelTxt :: Text
+                labelTxt = formatGoToLineConfirm msgs clampedLine mClamped
             in  H.li_
                     [ HP.id_ (ms (optionIdFor 0))
                     , HP.class_ "tt-command-palette-option"
@@ -1631,7 +1629,7 @@ viewCommandPaletteModal msgs state =
                                 ]
                             ]
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms (lineRangeGuideText <> clampedNote)) ]
+                            [ text (ms lineRangeGuideText) ]
                         ]
                     ]
 
@@ -1648,7 +1646,7 @@ viewCommandPaletteModal msgs state =
             _                  -> False
 
         statusCountText :: Text
-        statusCountText = Txt.pack (show totalCount) <> pUi.statusMatchesSuffix
+        statusCountText = formatPaletteMatchesCount msgs totalCount
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
@@ -2304,7 +2302,7 @@ viewConflictMergeModal msgs state mergeState =
                                 [ H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat headLines)) ]
                                 , H.div_ [ HP.class_ "tt-merge-clean-fold-bar" ]
                                     [ H.span_ []
-                                        [ text (ms (msgs.mergeCleanFoldedPrefix <> Txt.pack (show hiddenCount) <> msgs.mergeCleanFoldedSuffix)) ]
+                                        [ text (ms (formatMergeCleanFolded msgs hiddenCount)) ]
                                     , H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
@@ -3281,7 +3279,7 @@ viewExtensionParamPromptModal msgs state pr =
                               , HP.value_ (ms curVal)
                               , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
                               ]
-                                <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) mPh
+                                <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) (localizeParamPlaceholder msgs pr.promptExtId cmd.commandId spec.paramKey mPh)
                             )
                         ]
                 ParamKindSelect ->

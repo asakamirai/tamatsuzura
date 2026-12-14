@@ -48,6 +48,7 @@ import           TamaTsuzura.Extensions.Internal
     ( FenceState(..)
     , hasLeadingHorizontalSpace
     , isClosingFence
+    , isEnglishLocale
     , isHorizontalSpace
     , isThematicBreak
     , mapLinesPreservingEnd
@@ -87,7 +88,7 @@ markdownFormatterExtension = Extension
                         Just "*" -> "*"
                         _        -> "-"
                 in  Right (defaultExtensionResult (formatMarkdownBodyWithMarker marker ctx.body))
-                        { summary = Just "Markdown の書式を整形しました。" }))
+                        { summary = Just (if isEnglishLocale ctx.locale then "Formatted Markdown." else "Markdown の書式を整形しました。") }))
             { supportsSaveHook = True }
         , defaultExtensionCommand
             (CommandId "insert-toc")
@@ -112,7 +113,7 @@ markdownFormatterExtension = Extension
                 in  case insertOrUpdateTocWithDepth maxDepth ctx.body of
                         Left errMsg -> Left (ExtensionCommandFailed errMsg)
                         Right next  -> Right (defaultExtensionResult next)
-                            { summary = Just "目次 (TOC) を生成・更新しました。" })
+                            { summary = Just (if isEnglishLocale ctx.locale then "Generated/updated Table of Contents (TOC)." else "目次 (TOC) を生成・更新しました。") })
         ]
     , transformBuffer = formatMarkdownBody
     }

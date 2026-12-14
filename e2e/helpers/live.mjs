@@ -408,6 +408,7 @@ export class LiveApiClient {
       show_invisibles: false,
       scroll_sync_enabled: true,
       preview_writing_direction: 'horizontal',
+      locale: 'auto',
     };
   }
 

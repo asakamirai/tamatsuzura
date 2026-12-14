@@ -933,7 +933,7 @@ export const macroRunnerMethods = {
     session.waitingExtension = false;
 
     if (!res.ok) {
-      const errDetail = typeof res.error === "string" ? res.error : "Extension command failed";
+      const errDetail = typeof res.error === "string" ? res.error : "";
       // Roll back the incomplete iteration so only completed iterations commit atomically.
       session.workState = session.iterStartWorkState;
       this.finishMacroReplay("extension_error", errDetail);

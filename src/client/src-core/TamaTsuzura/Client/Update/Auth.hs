@@ -75,6 +75,7 @@ import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , formatApiClientError
     , formatValidationError
+    , parseBrowserLocale
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
@@ -206,6 +207,7 @@ handleInitialize env = do
     io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
     io (CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
     io (PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
+    io (BrowserLocaleDetected . parseBrowserLocale <$> env.offlineStore.readBrowserLocale)
     io (InitialRouteLoaded <$> env.router.readPathname)
     triggerSessionBootstrap env
 

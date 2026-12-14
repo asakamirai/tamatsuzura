@@ -11,6 +11,7 @@ const SEPIA_THEME_COLOR = "#7a4419";
 const HIGH_CONTRAST_THEME_COLOR = "#000000";
 const VALID_THEMES = new Set(["system", "light", "dark", "sepia", "high-contrast"]);
 const VALID_FONT_SIZES = new Set(["small", "medium", "large", "xlarge"]);
+const VALID_LOCALES = new Set(["auto", "ja", "en"]);
 const MIN_SPLIT_RATIO_PERCENT = 20;
 const MAX_SPLIT_RATIO_PERCENT = 80;
 const DEFAULT_SPLIT_RATIO_PERCENT = 50;
@@ -442,6 +443,58 @@ function updateThemeColorMeta(theme) {
   }
 }
 
+function resolveEffectiveLocale(rawLocale, navigatorLanguages) {
+  if (rawLocale === "en") {
+    return "en";
+  }
+  if (rawLocale === "ja") {
+    return "ja";
+  }
+  let candidates = null;
+  if (Array.isArray(navigatorLanguages)) {
+    candidates = navigatorLanguages;
+  } else if (typeof navigatorLanguages === "string") {
+    candidates = [navigatorLanguages];
+  } else if (
+    typeof navigator !== "undefined" &&
+    (typeof window !== "undefined" || typeof document !== "undefined")
+  ) {
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+      candidates = navigator.languages;
+    } else if (typeof navigator.language === "string" && navigator.language) {
+      candidates = [navigator.language];
+    }
+  }
+  if (candidates) {
+    for (const entry of candidates) {
+      if (typeof entry !== "string") {
+        continue;
+      }
+      const norm = entry.trim().toLowerCase().replace(/_/g, "-");
+      if (norm === "ja" || norm.startsWith("ja-")) {
+        return "ja";
+      }
+      if (norm === "en" || norm.startsWith("en-")) {
+        return "en";
+      }
+    }
+  }
+  return "ja";
+}
+
+function readBrowserLocale(navOverride) {
+  if (navOverride && typeof navOverride === "object") {
+    const langs =
+      Array.isArray(navOverride.languages) && navOverride.languages.length > 0
+        ? navOverride.languages
+        : typeof navOverride.language === "string"
+          ? [navOverride.language]
+          : [];
+    return resolveEffectiveLocale("auto", langs);
+  }
+  return resolveEffectiveLocale("auto");
+}
+
 function normalizeDisplaySettings(raw) {
   const theme = raw && VALID_THEMES.has(raw.theme)
     ? raw.theme
@@ -449,6 +502,9 @@ function normalizeDisplaySettings(raw) {
   const fontSize = raw && VALID_FONT_SIZES.has(raw.fontSize)
     ? raw.fontSize
     : "medium";
+  const locale = raw && VALID_LOCALES.has(raw.locale)
+    ? raw.locale
+    : "auto";
   const fontFamily = raw && (raw.fontFamily === "mono" || raw.fontFamily === "sans" || raw.fontFamily === "serif")
     ? raw.fontFamily
     : "mono";
@@ -530,6 +586,7 @@ function normalizeDisplaySettings(raw) {
     readingSpeedCpm,
     lastExportOptions,
     idleAutoSaveInterval,
+    locale,
   };
 }
 
@@ -541,6 +598,8 @@ function applyDisplaySettingsToDom(settings) {
   lastAppliedThemeSetting = normalized.theme;
   document.documentElement.dataset.theme = normalized.theme;
   document.documentElement.dataset.fontSize = normalized.fontSize;
+  document.documentElement.dataset.locale = normalized.locale;
+  document.documentElement.lang = resolveEffectiveLocale(normalized.locale);
   document.documentElement.dataset.fontFamily = normalized.fontFamily;
   document.documentElement.dataset.lineHeight = normalized.lineHeight;
   document.documentElement.dataset.contentWidth = normalized.contentWidth;
@@ -1105,7 +1164,7 @@ function readGuestDisplaySettingsFromStorage() {
 function scrubSyncedDisplaySettingsToGuest() {
   const current = readDisplaySettingsFromStorage();
   const guest = readGuestDisplaySettingsFromStorage();
-  // Preserve the 8 device-local layout/behavior settings while restoring the 11 synced fields
+  // Preserve the device-local layout/behavior settings while restoring the 12 synced fields
   // to the unauthenticated guest baseline so User A's display overrides never leak after logout.
   const scrubbed = normalizeDisplaySettings({
     ...guest,
@@ -1167,9 +1226,11 @@ export {
   isVerticalWheelListenerAttached,
   normalizeDisplaySettings,
   previewScrollSyncGuard,
+  readBrowserLocale,
   readDisplaySettingsFromStorage,
   readGuestDisplaySettingsFromStorage,
   resetVerticalWheelListenerForTest,
+  resolveEffectiveLocale,
   scheduleEditorToPreviewScrollSync,
   schedulePreviewToEditorScrollSync,
   scrollPreviewToAnchorById,

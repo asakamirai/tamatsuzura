@@ -226,7 +226,9 @@ data AppCommandId
     | AppCmdToggleDesktopSidebar
       -- ^ デスクトップサイドバーの折りたたみ／展開
     | AppCmdCycleTheme
-      -- ^ 配色テーマを切替 (自動 → ライト → ダーク)
+      -- ^ 配色テーマを切替 (自動 → ライト → ダーク → セピア → ハイコントラスト)
+    | AppCmdCycleLocale
+      -- ^ UI 表示言語を切替 (自動 → 日本語 → English) (M70 Phase 3)
     | AppCmdCycleLayoutDensity
       -- ^ レイアウト密度を切替 (自動 → 標準 → コンパクト)
     | AppCmdToggleDisplaySettings

@@ -5,7 +5,13 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
-import { getBootMessages } from "./messages.js";
+import {
+  BOOT_MESSAGES,
+  BOOT_MESSAGES_EN,
+  detectActiveUiLocale,
+  getBootMessages,
+  resolveEffectiveLocale,
+} from "./messages.js";
 
 const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
@@ -678,5 +684,39 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
         }),
       /editor-bridge network error/
     );
+  });
+
+  it("M70 Phase 3: BOOT_MESSAGES_EN matches BOOT_MESSAGES keys and getBootMessages switches cleanly to English", () => {
+    assert.deepEqual(
+      Object.keys(BOOT_MESSAGES_EN).sort(),
+      Object.keys(BOOT_MESSAGES).sort(),
+      "BOOT_MESSAGES_EN must define the exact same keys as BOOT_MESSAGES"
+    );
+    for (const [k, v] of Object.entries(BOOT_MESSAGES_EN)) {
+      assert.equal(typeof v, "string", `BOOT_MESSAGES_EN.${k} must be a string`);
+      assert.ok(v.length > 0, `BOOT_MESSAGES_EN.${k} must not be empty`);
+    }
+
+    assert.equal(resolveEffectiveLocale("en", ["ja-JP"]), "en");
+    assert.equal(resolveEffectiveLocale("auto", ["en-US"]), "en");
+    assert.equal(resolveEffectiveLocale("auto", ["ja-JP"]), "ja");
+    assert.equal(resolveEffectiveLocale("auto", ["es-ES"]), "ja");
+
+    assert.equal(getBootMessages("en").bootPhaseStartingApp, "Starting TamaTsuzura...");
+    assert.equal(getBootMessages("ja").bootPhaseStartingApp, "TamaTsuzura を起動しています...");
+
+    const prevDoc = globalThis.document;
+    try {
+      globalThis.document = { documentElement: { dataset: { locale: "en" }, lang: "en" } };
+      assert.equal(detectActiveUiLocale(), "en");
+      assert.equal(getBootMessages().bootReloadButton, "Reload");
+
+      const enDoc = createFakeDocument({ withBootStatus: true });
+      const { updateBootProgressUi } = loadIndexBootHelpers({ doc: enDoc });
+      updateBootProgressUi({ phase: "starting" });
+      assert.equal(enDoc.getElementById("tt-boot-phase").textContent, "Starting TamaTsuzura...");
+    } finally {
+      globalThis.document = prevDoc;
+    }
   });
 });

@@ -70,6 +70,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , SyncStatus(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , computeSyncStatus
     , isMergeableConflict
     )
@@ -272,6 +273,14 @@ viewDisplaySettingsBar msgs state =
                     , sizeBtn FontMedium msgs.displayFontMedium
                     , sizeBtn FontLarge  msgs.displayFontLarge
                     , sizeBtn FontXLarge toolsUi.displayFontXLarge
+                    ]
+                ]
+          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-locale-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLocaleLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLocaleLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
+                    , localeBtn LocaleJa   toolsUi.displayLocaleJa
+                    , localeBtn LocaleEn   toolsUi.displayLocaleEn
                     ]
                 ]
           , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]
@@ -508,6 +517,20 @@ viewDisplaySettingsBar msgs state =
                 , HP.class_ (ms cls)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetEditorFontSize sz)
+                ]
+                [ text (ms labelTxt) ]
+
+    localeBtn :: UiLocale -> Text -> View () () ClientState ClientAction
+    localeBtn loc labelTxt =
+        let active :: Bool
+            active = ds.locale == loc
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetUiLocale loc)
                 ]
                 [ text (ms labelTxt) ]
 

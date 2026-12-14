@@ -44,6 +44,7 @@ import           TamaTsuzura.ExtensionApi
     , mkSelectParam
     , selectionRange
     )
+import           TamaTsuzura.Extensions.Internal (isEnglishLocale)
 
 -- | ルビ・傍点記法の統一変換および一括除去を提供する同梱拡張。
 rubyToolsExtension :: Extension
@@ -97,7 +98,7 @@ rubyToolsExtension = Extension
 
                     (nextBody', nextSel) = normalizeRubyBody opts ctx.selection ctx.body
                 in  Right (defaultExtensionResult nextBody')
-                        { summary       = Just "ルビ・傍点記法を統一しました。"
+                        { summary       = Just (if isEnglishLocale ctx.locale then "Normalized ruby and emphasis dot notation." else "ルビ・傍点記法を統一しました。")
                         , nextSelection = nextSel
                         })
         , defaultExtensionCommand
@@ -118,8 +119,14 @@ rubyToolsExtension = Extension
                     stripBouten = Map.lookup "strip_bouten" ctx.params == Just "true"
 
                     (nextBody', nextSel) = stripRubyBody stripBouten ctx.selection ctx.body
+                    summaryTxt :: Text
+                    summaryTxt
+                        | isEnglishLocale ctx.locale =
+                            if stripBouten then "Stripped ruby and emphasis dots." else "Stripped ruby annotations."
+                        | otherwise =
+                            if stripBouten then "ルビと傍点を除去しました。" else "ルビを除去しました。"
                 in  Right (defaultExtensionResult nextBody')
-                        { summary       = Just (if stripBouten then "ルビと傍点を除去しました。" else "ルビを除去しました。")
+                        { summary       = Just summaryTxt
                         , nextSelection = nextSel
                         })
         ]

@@ -2629,7 +2629,7 @@ components:
 
     SyncedDisplaySettings:
       type: object
-      description: Device-common display preferences synced across devices (11 fields; excludes device-local layout settings)
+      description: Device-common display preferences synced across devices (12 fields; excludes device-local layout settings)
       properties:
         theme:
           type: string
@@ -2689,6 +2689,13 @@ components:
             - horizontal
             - vertical
           default: horizontal
+        locale:
+          type: string
+          enum:
+            - auto
+            - ja
+            - en
+          default: auto
 
     UserPreferencesPayload:
       type: object

@@ -31,7 +31,15 @@ import {
   parseExtensionTarget,
   parseMacroTarget,
 } from "../shortcut-keymap.js";
-import { getMarkdownFoldIndex, isImeComposing, isMacPlatform, isNativeInputTarget } from "./extensions.js";
+import {
+  buildFoldingExt,
+  buildRubyBoutenHighlightExt,
+  getCurrentEditorLocale,
+  getMarkdownFoldIndex,
+  isImeComposing,
+  isMacPlatform,
+  isNativeInputTarget,
+} from "./extensions.js";
 
 export const shortcutMethods = {
   isEditorEditableForShortcuts() {
@@ -286,7 +294,9 @@ export const shortcutMethods = {
       return false;
     }
     const sel = this.view.state.selection.main;
-    const res = computeInsertMarkdownTable(this.view.state.doc, sel.from, sel.to, 3, 2);
+    const res = computeInsertMarkdownTable(this.view.state.doc, sel.from, sel.to, 3, 2, {
+      locale: getCurrentEditorLocale(),
+    });
     if (!res) {
       return false;
     }
@@ -316,7 +326,9 @@ export const shortcutMethods = {
         res = computeTableDeleteRow(doc, head, foldIndex);
         break;
       case "addColumnRight":
-        res = computeTableAddColumnRight(doc, head, foldIndex);
+        res = computeTableAddColumnRight(doc, head, foldIndex, {
+          locale: getCurrentEditorLocale(),
+        });
         break;
       case "deleteColumn":
         res = computeTableDeleteColumn(doc, head, foldIndex);
@@ -368,12 +380,27 @@ export const shortcutMethods = {
         this.pendingSync = { ...this.pendingSync, placeholder: payload.placeholder };
       }
     }
+    const nextLocale = getCurrentEditorLocale();
+    const localeChanged = this.currentLocale !== nextLocale;
+    if (localeChanged) {
+      this.currentLocale = nextLocale;
+    }
     if (this.view) {
       const effects = [this.shortcutGuardCompartment.reconfigure(this.buildShortcutGuardExtension())];
       if (hasPlaceholder) {
         effects.push(
           this.placeholderCompartment.reconfigure(
             this.currentPlaceholder ? placeholder(this.currentPlaceholder) : []
+          )
+        );
+      }
+      if (localeChanged) {
+        effects.push(
+          this.foldingCompartment.reconfigure(buildFoldingExt(this.currentFormat, this.currentLocale))
+        );
+        effects.push(
+          this.rubyHighlightCompartment.reconfigure(
+            buildRubyBoutenHighlightExt(this.currentFormat, this.currentLocale)
           )
         );
       }
