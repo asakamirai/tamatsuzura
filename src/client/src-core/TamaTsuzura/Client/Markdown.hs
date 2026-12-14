@@ -2452,40 +2452,41 @@ parseInlinesWithEnv pEnv allowLinks src = mergeAdjacentText (go initScan False 0
                                 Nothing ->
                                     flushPending pending (InlineText "!" : go scan False (pos + 1) "" rest)
             | allowLinks && ch == '[' ->
-                if IntSet.member pos scan.unmatchedOpens
-                    then flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
-                    else case parseWikiLinkAt txt of
-                        Just (wl, afterWl) ->
-                            let consumed :: Int
-                                consumed = Txt.length txt - Txt.length afterWl
-                            in  flushPending pending
-                                    (InlineWikiLink wl.wikiTargetTitle wl.wikiAnchor wl.wikiDisplayLabel
-                                        : go scan False (pos + consumed) "" afterWl)
-                        Nothing -> case parseFootnoteRef pEnv.footnoteKeys txt of
-                            Just (fnLbl, afterFn) ->
-                                let consumed :: Int
-                                    consumed = Txt.length txt - Txt.length afterFn
-                                in  flushPending pending (InlineFootnoteRef fnLbl 0 0 : go scan False (pos + consumed) "" afterFn)
-                            Nothing ->
-                                case parseBracketAndParen txt of
-                                    Just (labelText, urlRaw, mTitle, afterLink) ->
-                                        let consumed :: Int
-                                            consumed = Txt.length txt - Txt.length afterLink
-                                            labelNodes :: [MarkdownInline]
-                                            labelNodes = parseInlinesWithEnv pEnv False labelText
-                                        in  case mkSafeUrl urlRaw of
-                                                Just safeUrl -> flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
-                                                Nothing      -> flushPending pending (labelNodes <> go scan False (pos + consumed) "" afterLink)
-                                    Nothing ->
-                                        case parseReferenceBracket pEnv.refLinks txt of
-                                            Just (labelText, safeUrl, mTitle, afterLink) ->
-                                                let consumed :: Int
-                                                    consumed = Txt.length txt - Txt.length afterLink
-                                                    labelNodes :: [MarkdownInline]
-                                                    labelNodes = parseInlinesWithEnv pEnv False labelText
-                                                in  flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
-                                            Nothing ->
-                                                flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
+                case parseWikiLinkAt txt of
+                    Just (wl, afterWl) ->
+                        let consumed :: Int
+                            consumed = Txt.length txt - Txt.length afterWl
+                        in  flushPending pending
+                                (InlineWikiLink wl.wikiTargetTitle wl.wikiAnchor wl.wikiDisplayLabel
+                                    : go scan False (pos + consumed) "" afterWl)
+                    Nothing ->
+                        if IntSet.member pos scan.unmatchedOpens
+                            then flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
+                            else case parseFootnoteRef pEnv.footnoteKeys txt of
+                                Just (fnLbl, afterFn) ->
+                                    let consumed :: Int
+                                        consumed = Txt.length txt - Txt.length afterFn
+                                    in  flushPending pending (InlineFootnoteRef fnLbl 0 0 : go scan False (pos + consumed) "" afterFn)
+                                Nothing ->
+                                    case parseBracketAndParen txt of
+                                        Just (labelText, urlRaw, mTitle, afterLink) ->
+                                            let consumed :: Int
+                                                consumed = Txt.length txt - Txt.length afterLink
+                                                labelNodes :: [MarkdownInline]
+                                                labelNodes = parseInlinesWithEnv pEnv False labelText
+                                            in  case mkSafeUrl urlRaw of
+                                                    Just safeUrl -> flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
+                                                    Nothing      -> flushPending pending (labelNodes <> go scan False (pos + consumed) "" afterLink)
+                                        Nothing ->
+                                            case parseReferenceBracket pEnv.refLinks txt of
+                                                Just (labelText, safeUrl, mTitle, afterLink) ->
+                                                    let consumed :: Int
+                                                        consumed = Txt.length txt - Txt.length afterLink
+                                                        labelNodes :: [MarkdownInline]
+                                                        labelNodes = parseInlinesWithEnv pEnv False labelText
+                                                    in  flushPending pending (InlineLink safeUrl mTitle labelNodes : go scan False (pos + consumed) "" afterLink)
+                                                Nothing ->
+                                                    flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
             | Txt.isPrefixOf "***" txt ->
                 flushPending pending (handleDelim scan pos "***" False (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWithEnv pEnv allowLinks inner)]))
             | Txt.isPrefixOf "___" txt && not prevWord ->

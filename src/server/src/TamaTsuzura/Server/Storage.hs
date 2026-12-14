@@ -13,6 +13,11 @@ module TamaTsuzura.Server.Storage
     , checkStorageHealth
     , inspectStoragePragmas
     , backupDatabase
+    , walCheckpointDatabase
+    , vacuumDatabase
+    , checkDatabaseIntegrity
+    , inspectDatabaseInfo
+    , inspectDatabaseInfoAt
     , getUserStorageUsage
     , getUserStorageUsageSummary
     , getUserStorageUsageSummaryAt
@@ -82,11 +87,33 @@ module TamaTsuzura.Server.Storage
     , updateUserTemplateAt
     , deleteUserTemplate
       -- re-export
+    , PoolSize
+    , minPoolSize
+    , maxPoolSize
+    , defaultPoolSize
+    , mkPoolSize
+    , poolSizeValue
+    , StoragePool
+    , PoolMetrics(..)
+    , newStoragePool
+    , closeStoragePool
+    , withStoragePool
+    , withPooledConnection
+    , withPooledRequestStorage
+    , inspectPoolMetrics
     , StorageTarget(..)
     , JournalMode(..)
     , defaultJournalMode
     , journalModeToSql
     , parseJournalMode
+    , WalCheckpointMode(..)
+    , defaultWalCheckpointMode
+    , walCheckpointModeToSql
+    , parseWalCheckpointMode
+    , WalCheckpointReport(..)
+    , DatabaseIntegrityReport(..)
+    , UserDbInfoRow(..)
+    , DatabaseInfoReport(..)
     , BusyTimeoutMs
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -129,8 +156,6 @@ import qualified Data.UUID                           as UUID
 import qualified Data.UUID.V4                        as UUID4
 import           Database.SQLite.Simple              (NamedParam(..), Only(..))
 import qualified Database.SQLite.Simple              as SQLite
-import qualified System.Directory.OsPath             as DirOS
-import qualified System.OsPath                       as OS
 import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DeleteFolderRequest(..)
@@ -208,7 +233,23 @@ import           TamaTsuzura.Common.Search
     )
 import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Common.Validation       (ValidationError(..), maxTagsPerDocument)
-import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
+import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
+import           TamaTsuzura.Server.Storage.Pool
+    ( PoolMetrics(..)
+    , PoolSize
+    , StoragePool
+    , closeStoragePool
+    , defaultPoolSize
+    , inspectPoolMetrics
+    , maxPoolSize
+    , minPoolSize
+    , mkPoolSize
+    , newStoragePool
+    , poolSizeValue
+    , withPooledConnection
+    , withPooledRequestStorage
+    , withStoragePool
+    )
 import           TamaTsuzura.Server.Storage.Preferences
     ( getUserPreferences
     , listUserCursorPositions
@@ -236,29 +277,37 @@ import           TamaTsuzura.Server.Storage.Revision
     )
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
+    , StorageRunner(..)
     , adjustUserStorageUsageInTx
     , adjustUserStorageUsageRawInTx
     , backupDatabase
     , catchSqliteErrors
+    , checkDatabaseIntegrity
     , checkStorageHealth
     , configureConnection
     , escapeLikePattern
     , formatSqliteUtcTime
     , getUserStorageUsageInTx
     , initializeSchema
+    , inspectDatabaseInfo
+    , inspectDatabaseInfoAt
     , inspectPragmas
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , prepareTargetPath
     , purgeExpiredTrashForRawOwnerWithDaysInTx
     , purgeExpiredTrashIfConfiguredInTx
     , readUserTrashRetentionInTx
-    , syncDocumentLinksInTx
     , recalculateStorageUsageInTx
     , runImmediateTx
     , runReadTx
+    , runStorageWith
+    , syncDocumentLinksInTx
     , trashRetentionCutoffSql
     , truncateToMicros
     , userStorageBytesInTx
+    , vacuumDatabase
+    , walCheckpointDatabase
     , withImmediateTransaction
     , withReadTransaction
     )
@@ -272,19 +321,25 @@ import           TamaTsuzura.Server.Storage.Templates
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs
+    , DatabaseInfoReport(..)
+    , DatabaseIntegrityReport(..)
     , JournalMode(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageRecalculateReport(..)
     , StorageTarget(..)
+    , UserDbInfoRow(..)
     , UserStorageQuotas(..)
     , UserStorageUsage(..)
+    , WalCheckpointMode(..)
+    , WalCheckpointReport(..)
     , busyTimeoutMsValue
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
     , defaultUserStorageQuotas
+    , defaultWalCheckpointMode
     , inMemoryStorageConfig
     , journalModeToSql
     , maxBusyTimeoutMs
@@ -297,8 +352,10 @@ import           TamaTsuzura.Server.Storage.Types
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
     , parseJournalMode
+    , parseWalCheckpointMode
     , storageErrorToApiError
     , totalStorageBytes
+    , walCheckpointModeToSql
     )
 
 type DocumentRow = (Text, Text, Text, Text, Maybe Text, Int, Int, Text, Text, Maybe Text)
@@ -332,22 +389,6 @@ withStorage cfg action = catchSqliteErrors $ do
                         { connection = conn
                         , quotas     = cfg.quotas
                         }
-
--- | 1 HTTP リクエスト内で単一の SQLite 接続 ('StorageHandle') を遅延初期化・再利用するためのランナー。
--- 初回 DB アクセス時のみ接続・PRAGMA 適用・スキーマ確認を行い、同一リクエスト内の後続認証・ハンドラ・
--- スライディングセッション延長で接続を共有する。DB 非参照リクエストでは接続を開かない。
-newtype StorageRunner = StorageRunner
-    { runWithStorage :: forall a. (StorageHandle -> IO (Either StorageError a)) -> IO (Either StorageError a)
-      -- ^ 1 リクエスト内で共有される遅延オープン済み 'StorageHandle' を用いて操作を実行する
-    }
-
--- | 'StorageRunner' 経由で SQLite ストレージ操作を実行する。
--- 高ランクフィールドに対する 'OverloadedRecordDot' 制約を回避するためのヘルパ。
-runStorageWith ::
-       StorageRunner
-    -> (StorageHandle -> IO (Either StorageError a))
-    -> IO (Either StorageError a)
-runStorageWith (StorageRunner fn) = fn
 
 -- | 1 HTTP リクエストのスコープで 'StorageRunner' を提供し、リクエスト終了時 (正常・例外問わず) に
 -- 遅延オープンされた SQLite 接続があれば確実に閉じる。
@@ -2046,41 +2087,6 @@ listFolders handle ownerId statusFilter = catchSqliteErrors $ do
             { folder = fp
             , count  = cnt
             }
-
-prepareTargetPath :: StorageTarget -> IO (String, Bool)
-prepareTargetPath StorageMemory      = pure (":memory:", True)
-prepareTargetPath (StorageFile path) = do
-    let parentDir :: OS.OsPath
-        parentDir = OS.takeDirectory path
-    unless (parentDir == mempty) $ do
-        missingDirs <- collectMissingDirs parentDir
-        DirOS.createDirectoryIfMissing True parentDir
-        forM_ missingDirs $ \ createdDir -> do
-            -- FileMode.setOwnerOnlyDirMode は POSIX/Windows ポータビリティのため FilePath を受け取る境界関数
-            dirStr <- OS.decodeFS createdDir
-            setOwnerOnlyDirMode dirStr
-    existedBefore <- DirOS.doesFileExist path
-    -- sqlite-simple の open には OsPath 版が存在しないため、境界でのみ String へ変換する
-    decoded <- OS.decodeFS path
-    pure (decoded, existedBefore)
-  where
-    -- 新規作成対象となる未存在親ディレクトリのみを列挙し、既存ディレクトリ (例: /tmp や group 権限の data/)
-    -- のパーミッションを上書きせずに自動作成ディレクトリへ 0700 を適用する。
-    collectMissingDirs :: OS.OsPath -> IO [OS.OsPath]
-    collectMissingDirs dir
-        | dir == mempty = pure []
-        | otherwise = do
-            exists <- DirOS.doesDirectoryExist dir
-            if exists
-                then pure []
-                else do
-                    let up :: OS.OsPath
-                        up = OS.takeDirectory dir
-                    rest <-
-                        if up == dir || up == mempty
-                            then pure []
-                            else collectMissingDirs up
-                    pure (dir : rest)
 
 ownerExists :: SQLite.Connection -> UserId -> IO Bool
 ownerExists conn ownerId = do

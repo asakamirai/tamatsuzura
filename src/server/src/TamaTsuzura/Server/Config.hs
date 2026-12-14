@@ -4,16 +4,25 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Config
-    ( -- * ポート設定
+    ( -- * ポート・シャットダウン設定
       ServerPort
     , mkServerPort
     , serverPortValue
     , defaultServerPort
     , parsePortArgs
+    , GracefulShutdownSeconds
+    , minGracefulShutdownSeconds
+    , maxGracefulShutdownSeconds
+    , defaultGracefulShutdownSeconds
+    , mkGracefulShutdownSeconds
+    , gracefulShutdownSecondsValue
       -- * 環境変数・既定値定数
     , envDbPath
     , envDbBusyTimeoutMs
+    , envDbPoolSize
     , envSqliteJournalMode
+    , envGracefulShutdownSeconds
+    , envAccessLog
     , envMaxDocumentsPerUser
     , envMaxRevisionsPerDocument
     , envMaxUserStorageBytes
@@ -58,6 +67,13 @@ module TamaTsuzura.Server.Config
     , resolveCgiConfig
     , loadWarpConfig
     , loadCgiConfig
+      -- re-export
+    , PoolSize
+    , minPoolSize
+    , maxPoolSize
+    , defaultPoolSize
+    , mkPoolSize
+    , poolSizeValue
     ) where
 
 import           Control.Exception                (IOException, try)
@@ -104,6 +120,14 @@ import           TamaTsuzura.Server.Storage.Auth
     , mkSessionTtlSeconds
     , parseCanonicalIp
     , parseTrustedProxiesList
+    )
+import           TamaTsuzura.Server.Storage.Pool
+    ( PoolSize
+    , defaultPoolSize
+    , maxPoolSize
+    , minPoolSize
+    , mkPoolSize
+    , poolSizeValue
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs
@@ -152,6 +176,48 @@ serverPortValue port = port.unWrap
 defaultServerPort :: ServerPort
 defaultServerPort = ServerPort 8080
 
+-- | Warp サーバのグレースフルシャットダウン待機上限秒数 (0〜'maxGracefulShutdownSeconds')。
+-- @0@ は即座に終了する設定として許可する。
+newtype GracefulShutdownSeconds = GracefulShutdownSeconds
+    { unWrap :: Int
+    } deriving (Eq, Ord)
+
+instance ToText GracefulShutdownSeconds where
+    toText secs = Txt.pack (show secs.unWrap) <> "s"
+
+instance Show GracefulShutdownSeconds where
+    show = Txt.unpack . toText
+
+-- | グレースフルシャットダウン待機秒数の下限 (0 秒)。
+minGracefulShutdownSeconds :: Int
+minGracefulShutdownSeconds = 0
+
+-- | グレースフルシャットダウン待機秒数の上限 (300 秒 = 5 分)。
+maxGracefulShutdownSeconds :: Int
+maxGracefulShutdownSeconds = 300
+
+-- | Warp 常駐モードの既定グレースフルシャットダウン待機秒数 (15 秒)。
+defaultGracefulShutdownSeconds :: GracefulShutdownSeconds
+defaultGracefulShutdownSeconds = GracefulShutdownSeconds 15
+
+-- | 'minGracefulShutdownSeconds'〜'maxGracefulShutdownSeconds' の範囲を検証して 'GracefulShutdownSeconds' を構築する。
+mkGracefulShutdownSeconds :: Int -> Either Text GracefulShutdownSeconds
+mkGracefulShutdownSeconds secs
+    | secs < minGracefulShutdownSeconds || secs > maxGracefulShutdownSeconds =
+        Left
+            ( "Graceful shutdown timeout must be between "
+                <> Txt.pack (show minGracefulShutdownSeconds)
+                <> " and "
+                <> Txt.pack (show maxGracefulShutdownSeconds)
+                <> " seconds, got "
+                <> Txt.pack (show secs)
+            )
+    | otherwise = Right (GracefulShutdownSeconds secs)
+
+-- | 検証済み 'GracefulShutdownSeconds' から生の秒数を取り出す。
+gracefulShutdownSecondsValue :: GracefulShutdownSeconds -> Int
+gracefulShutdownSecondsValue secs = secs.unWrap
+
 -- | SQLite データベースファイルパスを指定する環境変数名。
 envDbPath :: String
 envDbPath = "TAMATSUZURA_DB_PATH"
@@ -160,9 +226,21 @@ envDbPath = "TAMATSUZURA_DB_PATH"
 envDbBusyTimeoutMs :: String
 envDbBusyTimeoutMs = "TAMATSUZURA_DB_BUSY_TIMEOUT_MS"
 
+-- | Warp 常駐モードの SQLite 接続プール上限 (1〜64、既定 8) を指定する環境変数名。
+envDbPoolSize :: String
+envDbPoolSize = "TAMATSUZURA_DB_POOL_SIZE"
+
 -- | SQLite ジャーナルモード (@wal@ / @delete@、既定 @wal@) を指定する環境変数名。
 envSqliteJournalMode :: String
 envSqliteJournalMode = "TAMATSUZURA_SQLITE_JOURNAL_MODE"
+
+-- | Warp 常駐モードのグレースフルシャットダウン待機秒数 (0〜300、既定 15) を指定する環境変数名。
+envGracefulShutdownSeconds :: String
+envGracefulShutdownSeconds = "TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS"
+
+-- | Warp 常駐モードの構造化 JSONL アクセスログ出力可否 (@true@ / @false@、既定 @true@) を指定する環境変数名。
+envAccessLog :: String
+envAccessLog = "TAMATSUZURA_ACCESS_LOG"
 
 -- | 1 ユーザーあたりの最大文書数 (既定 5,000) を指定する環境変数名。
 envMaxDocumentsPerUser :: String
@@ -275,41 +353,56 @@ defaultDbRelativePath = "data/tamatsuzura.sqlite3"
 
 -- | Warp エントリポイントのコマンドライン引数から解釈した生オプション。
 data RawWarpOptions = RawWarpOptions
-    { rawPort          :: !(Maybe String)
+    { rawPort                    :: !(Maybe String)
       -- ^ @--port@ 引数の生文字列
-    , rawBindHost      :: !(Maybe String)
+    , rawBindHost                :: !(Maybe String)
       -- ^ @--host@ 引数の生文字列
-    , rawDbPath        :: !(Maybe String)
+    , rawDbPath                  :: !(Maybe String)
       -- ^ @--db-path@ 引数の生文字列
-    , rawBusyTimeoutMs :: !(Maybe String)
+    , rawBusyTimeoutMs           :: !(Maybe String)
       -- ^ @--busy-timeout-ms@ 引数の生文字列
-    , rawStaticDir     :: !(Maybe String)
+    , rawStaticDir               :: !(Maybe String)
       -- ^ @--static-dir@ 引数の生文字列
+    , rawDbPoolSize              :: !(Maybe String)
+      -- ^ @--db-pool-size@ 引数の生文字列
+    , rawGracefulShutdownSeconds :: !(Maybe String)
+      -- ^ @--graceful-shutdown-seconds@ 引数の生文字列
+    , rawAccessLog               :: !(Maybe Bool)
+      -- ^ @--no-access-log@ 引数による明示的アクセスログ抑止指定
     } deriving (Eq, Show)
 
 -- | 全項目未指定の 'RawWarpOptions'。
 emptyRawWarpOptions :: RawWarpOptions
 emptyRawWarpOptions = RawWarpOptions
-    { rawPort          = Nothing
-    , rawBindHost      = Nothing
-    , rawDbPath        = Nothing
-    , rawBusyTimeoutMs = Nothing
-    , rawStaticDir     = Nothing
+    { rawPort                    = Nothing
+    , rawBindHost                = Nothing
+    , rawDbPath                  = Nothing
+    , rawBusyTimeoutMs           = Nothing
+    , rawStaticDir               = Nothing
+    , rawDbPoolSize              = Nothing
+    , rawGracefulShutdownSeconds = Nothing
+    , rawAccessLog               = Nothing
     }
 
 -- | Warp スタンドアロンサーバの検証済み起動設定。
 data WarpConfig = WarpConfig
-    { port        :: !ServerPort
+    { port                    :: !ServerPort
       -- ^ 待受ポート番号
-    , bindHost    :: !Text
+    , bindHost                :: !Text
       -- ^ 待受バインドホスト (@*@ / @127.0.0.1@ 等)
-    , storage     :: !StorageConfig
+    , storage                 :: !StorageConfig
       -- ^ SQLite ストレージ設定
-    , staticDir   :: !(Maybe OS.OsPath)
+    , dbPoolSize              :: !PoolSize
+      -- ^ SQLite 接続プール上限 (1〜64、既定 8)
+    , gracefulShutdownSeconds :: !GracefulShutdownSeconds
+      -- ^ グレースフルシャットダウン待機上限秒数 (0〜300、既定 15)
+    , accessLogEnabled        :: !Bool
+      -- ^ 構造化 JSONL アクセスログを標準エラー出力へ出力するか (既定 'True')
+    , staticDir               :: !(Maybe OS.OsPath)
       -- ^ 静的アセット配信ルートディレクトリ (未指定時は API 専用)
-    , auth        :: !AuthConfig
+    , auth                    :: !AuthConfig
       -- ^ 認証・セッション・登録ポリシー設定
-    , versionInfo :: !SystemVersionInfo
+    , versionInfo             :: !SystemVersionInfo
       -- ^ ビルド・デプロイバージョン情報 (環境変数由来、未設定項目は @Nothing@)
     } deriving (Eq, Show)
 
@@ -338,7 +431,7 @@ parsePortArgs _               = Left "Usage: tamatsuzura-server [--port PORT]"
 
 -- | Warp スタンドアロンサーバの利用法メッセージ (@--help@ / @-h@ および引数エラー時に出力)。
 warpUsageText :: Text
-warpUsageText = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--static-dir DIR]"
+warpUsageText = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--db-pool-size N] [--graceful-shutdown-seconds SEC] [--no-access-log] [--static-dir DIR]"
 
 -- | Warp サーバの全コマンドライン引数を検証・解釈する。
 -- 重複フラグ・値欠落・未知フラグは利用法メッセージ付きのエラーとして拒否する。
@@ -366,6 +459,18 @@ parseWarpArgs = go emptyRawWarpOptions
         case opts.rawBusyTimeoutMs of
             Just _  -> Left "Duplicate option: --busy-timeout-ms"
             Nothing -> go opts { rawBusyTimeoutMs = Just val } rest
+    go opts ("--db-pool-size" : val : rest) =
+        case opts.rawDbPoolSize of
+            Just _  -> Left "Duplicate option: --db-pool-size"
+            Nothing -> go opts { rawDbPoolSize = Just val } rest
+    go opts ("--graceful-shutdown-seconds" : val : rest) =
+        case opts.rawGracefulShutdownSeconds of
+            Just _  -> Left "Duplicate option: --graceful-shutdown-seconds"
+            Nothing -> go opts { rawGracefulShutdownSeconds = Just val } rest
+    go opts ("--no-access-log" : rest) =
+        case opts.rawAccessLog of
+            Just _  -> Left "Duplicate option: --no-access-log"
+            Nothing -> go opts { rawAccessLog = Just False } rest
     go opts ("--static-dir" : val : rest) =
         case opts.rawStaticDir of
             Just _  -> Left "Duplicate option: --static-dir"
@@ -681,10 +786,18 @@ resolveWarpConfig args envList =
 
                                 mJournal :: Maybe String
                                 mJournal = lookup envSqliteJournalMode envList
-                            case (resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList), resolveStorageQuotas envList) of
-                                (Left err, _) -> pure (Left err)
-                                (_, Left err) -> pure (Left err)
-                                (Right bindHostVal, Right quotasCfg) -> do
+
+                                eRuntimeExtras :: Either Text (Text, UserStorageQuotas, PoolSize, GracefulShutdownSeconds, Bool)
+                                eRuntimeExtras = do
+                                    bindHostVal <- resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList)
+                                    quotasCfg   <- resolveStorageQuotas envList
+                                    poolSz      <- resolvePoolSize rawOpts.rawDbPoolSize (lookup envDbPoolSize envList)
+                                    shutdownSec <- resolveShutdownSeconds rawOpts.rawGracefulShutdownSeconds (lookup envGracefulShutdownSeconds envList)
+                                    accessLogOn <- resolveAccessLog rawOpts.rawAccessLog (lookup envAccessLog envList)
+                                    Right (bindHostVal, quotasCfg, poolSz, shutdownSec, accessLogOn)
+                            case eRuntimeExtras of
+                                Left err -> pure (Left err)
+                                Right (bindHostVal, quotasCfg, poolSz, shutdownSec, accessLogOn) -> do
                                     eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
                                     case eStorage of
                                         Left err         -> pure (Left err)
@@ -692,12 +805,15 @@ resolveWarpConfig args envList =
                                             eStatic <- resolveStaticDir mStaticDir
                                             pure $ fmap
                                                 (\ mDir -> WarpConfig
-                                                    { port        = port
-                                                    , bindHost    = bindHostVal
-                                                    , storage     = storageCfg { quotas = quotasCfg }
-                                                    , staticDir   = mDir
-                                                    , auth        = authCfg
-                                                    , versionInfo = resolveSystemVersionInfo envList
+                                                    { port                    = port
+                                                    , bindHost                = bindHostVal
+                                                    , storage                 = storageCfg { quotas = quotasCfg }
+                                                    , dbPoolSize              = poolSz
+                                                    , gracefulShutdownSeconds = shutdownSec
+                                                    , accessLogEnabled        = accessLogOn
+                                                    , staticDir               = mDir
+                                                    , auth                    = authCfg
+                                                    , versionInfo             = resolveSystemVersionInfo envList
                                                     }
                                                 )
                                                 eStatic
@@ -706,6 +822,47 @@ resolveWarpConfig args envList =
     resolvePort mCli mEnv = case firstJust mCli mEnv of
         Nothing  -> Right defaultServerPort
         Just raw -> parsePortString raw
+
+    resolvePoolSize :: Maybe String -> Maybe String -> Either Text PoolSize
+    resolvePoolSize mCli mEnv = case firstJust mCli mEnv of
+        Nothing  -> Right defaultPoolSize
+        Just raw ->
+            case parseStrictInteger raw of
+                Nothing -> Left ("Invalid " <> Txt.pack envDbPoolSize <> " value: " <> Txt.pack raw)
+                Just n
+                    | n < toInteger minPoolSize || n > toInteger maxPoolSize ->
+                        Left
+                            ( "Database pool size must be between "
+                                <> Txt.pack (show minPoolSize)
+                                <> " and "
+                                <> Txt.pack (show maxPoolSize)
+                                <> ", got "
+                                <> Txt.pack raw
+                            )
+                    | otherwise -> mkPoolSize (fromInteger n)
+
+    resolveShutdownSeconds :: Maybe String -> Maybe String -> Either Text GracefulShutdownSeconds
+    resolveShutdownSeconds mCli mEnv = case firstJust mCli mEnv of
+        Nothing  -> Right defaultGracefulShutdownSeconds
+        Just raw ->
+            case parseStrictInteger raw of
+                Nothing -> Left ("Invalid " <> Txt.pack envGracefulShutdownSeconds <> " value: " <> Txt.pack raw)
+                Just n
+                    | n < toInteger minGracefulShutdownSeconds || n > toInteger maxGracefulShutdownSeconds ->
+                        Left
+                            ( "Graceful shutdown timeout must be between "
+                                <> Txt.pack (show minGracefulShutdownSeconds)
+                                <> " and "
+                                <> Txt.pack (show maxGracefulShutdownSeconds)
+                                <> " seconds, got "
+                                <> Txt.pack raw
+                            )
+                    | otherwise -> mkGracefulShutdownSeconds (fromInteger n)
+
+    resolveAccessLog :: Maybe Bool -> Maybe String -> Either Text Bool
+    resolveAccessLog (Just cliVal) _          = Right cliVal
+    resolveAccessLog Nothing       Nothing    = Right True
+    resolveAccessLog Nothing       (Just raw) = parseBoolEnv envAccessLog raw
 
     resolveBindHost :: Maybe String -> Maybe String -> Either Text Text
     resolveBindHost mCli mEnv = case firstJust mCli mEnv of

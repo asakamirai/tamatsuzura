@@ -180,11 +180,33 @@ validate_uint_range "MAX_USER_STORAGE_BYTES" "${MAX_USER_STORAGE_BYTES}" 1024 10
 
 TRUSTED_PROXIES="${TRUSTED_PROXIES:-}"
 validate_no_single_quote_or_newline "TRUSTED_PROXIES" "${TRUSTED_PROXIES}"
+TRUSTED_PROXIES="${TRUSTED_PROXIES#"${TRUSTED_PROXIES%%[![:space:]]*}"}"
+TRUSTED_PROXIES="${TRUSTED_PROXIES%"${TRUSTED_PROXIES##*[![:space:]]}"}"
+TRUSTED_PROXY_ENTRIES=()
 if [ -n "${TRUSTED_PROXIES}" ]; then
   trusted_proxies_re='^[]0-9A-Fa-f.:/,[:space:][]+$'
   if [[ ! "${TRUSTED_PROXIES}" =~ ${trusted_proxies_re} ]]; then
     die "TRUSTED_PROXIES contains disallowed characters (expected comma-separated IPs/CIDRs): ${TRUSTED_PROXIES}"
   fi
+  case "${TRUSTED_PROXIES}" in
+    *,) die "TRUSTED_PROXIES contains an empty trailing entry: ${TRUSTED_PROXIES}" ;;
+  esac
+  IFS=',' read -r -a raw_proxy_items <<<"${TRUSTED_PROXIES}"
+  for raw_proxy_item in "${raw_proxy_items[@]}"; do
+    trimmed_proxy="${raw_proxy_item#"${raw_proxy_item%%[![:space:]]*}"}"
+    trimmed_proxy="${trimmed_proxy%"${trimmed_proxy##*[![:space:]]}"}"
+    if [ -z "${trimmed_proxy}" ]; then
+      die "TRUSTED_PROXIES contains an empty entry (check leading/trailing/consecutive commas): ${TRUSTED_PROXIES}"
+    fi
+    # Strip optional brackets on IPv6 literals / CIDRs (e.g. [::1], [::ffff:127.0.0.1], [2001:db8::]/32) for Apache ap_expr -ipmatch
+    if [[ "${trimmed_proxy}" =~ ^\[([0-9A-Fa-f:.]+)\]((/[0-9]{1,3})?)$ ]]; then
+      trimmed_proxy="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+    if [[ ! "${trimmed_proxy}" =~ ^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$ ]]; then
+      die "TRUSTED_PROXIES contains an invalid IP/CIDR entry: ${trimmed_proxy}"
+    fi
+    TRUSTED_PROXY_ENTRIES+=("${trimmed_proxy}")
+  done
 elif [ "${TRUST_PROXY_HEADERS}" = "true" ]; then
   warn "TRUST_PROXY_HEADERS=true with empty TRUSTED_PROXIES accepts X-Forwarded-* from any direct peer (backward-compatible single-hop mode). Set TRUSTED_PROXIES to your reverse-proxy IP/CIDR allowlist for fail-closed protection."
 fi
@@ -620,10 +642,27 @@ fi
 
 if [ "${USE_HTTPS}" = "true" ]; then
   if [ "${TRUST_PROXY_HEADERS}" = "true" ]; then
-    https_redirect_directive="$(printf '%s\n%s\n%s' \
-      'RewriteCond %{HTTPS} !=on' \
-      'RewriteCond %{HTTP:X-Forwarded-Proto} !^https$ [NC]' \
-      "RewriteRule \"^(.*)\$\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\$1\" [R=301,L]")"
+    if [ "${#TRUSTED_PROXY_ENTRIES[@]}" -gt 0 ]; then
+      trusted_proxy_expr=""
+      for proxy_cidr in "${TRUSTED_PROXY_ENTRIES[@]}"; do
+        if [ -n "${trusted_proxy_expr}" ]; then
+          trusted_proxy_expr="${trusted_proxy_expr} || "
+        fi
+        trusted_proxy_expr="${trusted_proxy_expr}%{REMOTE_ADDR} -ipmatch '${proxy_cidr}'"
+      done
+      https_redirect_directive="$(printf '%s\n%s\n%s\n%s\n%s\n%s' \
+        "RewriteCond expr \"${trusted_proxy_expr}\"" \
+        'RewriteCond %{HTTP:X-Forwarded-Proto} (^|[,\s])https$ [NC]' \
+        'RewriteRule "^" "-" [E=TT_TRUSTED_HTTPS:1]' \
+        'RewriteCond %{HTTPS} !=on' \
+        'RewriteCond %{ENV:TT_TRUSTED_HTTPS} !=1' \
+        "RewriteRule \"^(.*)\$\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\$1\" [R=301,L]")"
+    else
+      https_redirect_directive="$(printf '%s\n%s\n%s' \
+        'RewriteCond %{HTTPS} !=on' \
+        'RewriteCond %{HTTP:X-Forwarded-Proto} !(^|[,\s])https$ [NC]' \
+        "RewriteRule \"^(.*)\$\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\$1\" [R=301,L]")"
+    fi
   else
     https_redirect_directive="$(printf '%s\n%s' \
       'RewriteCond %{HTTPS} !=on' \

@@ -1488,3 +1488,106 @@ describe("M71 Phase 3: Service Worker /shared/<token> route handling & /api/publ
     );
   });
 });
+
+describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP headers, and icons/* cache control", () => {
+  it("renders fail-closed TRUSTED_PROXIES RewriteCond expr, COOP/CORP headers, and 1-day icon Cache-Control in .htaccess", () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "tt-m72-setup-"));
+    try {
+      const bundleDir = path.join(tmpBase, "bundle");
+      fs.mkdirSync(path.join(bundleDir, "dist/server"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "dist/web/icons"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "templates"), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, "deploy_assets/setup.sh"), path.join(bundleDir, "setup.sh"));
+      fs.copyFileSync(
+        path.join(REPO_ROOT, "deploy_assets/templates/api.cgi.in"),
+        path.join(bundleDir, "templates/api.cgi.in")
+      );
+      fs.copyFileSync(
+        path.join(REPO_ROOT, "deploy_assets/templates/admin-wrapper.sh.in"),
+        path.join(bundleDir, "templates/admin-wrapper.sh.in")
+      );
+      fs.copyFileSync(
+        path.join(REPO_ROOT, "deploy_assets/templates/htaccess.in"),
+        path.join(bundleDir, "templates/htaccess.in")
+      );
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-cgi"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-admin"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.copyFileSync(path.join(WEB_DIR, "index.html"), path.join(bundleDir, "dist/web/index.html"));
+      fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(bundleDir, "dist/web/sw.js"));
+      fs.copyFileSync(path.join(WEB_DIR, "icons/icon.svg"), path.join(bundleDir, "dist/web/icons/icon.svg"));
+
+      const runCase = (name, extraConfLines) => {
+        const internalDir = path.join(tmpBase, `${name}-internal`);
+        const publicDir = path.join(tmpBase, `${name}-public`);
+        fs.writeFileSync(
+          path.join(bundleDir, "deploy.conf"),
+          [
+            `INTERNAL_DIR="${internalDir}"`,
+            `PUBLIC_DIR="${publicDir}"`,
+            `PUBLIC_URL_PATH="/editor"`,
+            `PUBLIC_ORIGIN="https://example.com"`,
+            `USE_HTTPS=true`,
+            `ALLOW_REGISTRATION=false`,
+            `COOKIE_NAME="tamatsuzura_session"`,
+            `SESSION_TTL_SECONDS=604800`,
+            `DB_BUSY_TIMEOUT_MS=5000`,
+            ...extraConfLines,
+          ].join("\n") + "\n",
+          "utf8"
+        );
+        const res = spawnSync("bash", [path.join(bundleDir, "setup.sh")], {
+          cwd: bundleDir,
+          encoding: "utf8",
+        });
+        return { res, publicDir };
+      };
+
+      // 1. TRUST_PROXY_HEADERS=true + TRUSTED_PROXIES -> fail-closed RewriteCond expr with stripped IPv6 brackets (bare & CIDR)
+      const proxyCase = runCase("trusted", [
+        `TRUST_PROXY_HEADERS=true`,
+        `TRUSTED_PROXIES="127.0.0.1, 10.0.0.0/8, [::1], [2001:db8::]/32"`,
+      ]);
+      assert.equal(proxyCase.res.status, 0, proxyCase.res.stderr);
+      const htTrusted = fs.readFileSync(path.join(proxyCase.publicDir, ".htaccess"), "utf8");
+      assert.ok(
+        htTrusted.includes(
+          `RewriteCond expr "%{REMOTE_ADDR} -ipmatch '127.0.0.1' || %{REMOTE_ADDR} -ipmatch '10.0.0.0/8' || %{REMOTE_ADDR} -ipmatch '::1' || %{REMOTE_ADDR} -ipmatch '2001:db8::/32'"`
+        ),
+        "expected fail-closed Apache ap_expr -ipmatch for all TRUSTED_PROXIES"
+      );
+      assert.ok(htTrusted.includes('RewriteRule "^" "-" [E=TT_TRUSTED_HTTPS:1]'));
+      assert.ok(htTrusted.includes("RewriteCond %{ENV:TT_TRUSTED_HTTPS} !=1"));
+      assert.ok(htTrusted.includes('Header always set Cross-Origin-Opener-Policy "same-origin"'));
+      assert.ok(htTrusted.includes('Header always set Cross-Origin-Resource-Policy "same-origin"'));
+      assert.ok(
+        htTrusted.includes('<FilesMatch "\\.(png|ico|svg)(\\.(br|gz))?$">') &&
+          htTrusted.includes('Header set Cache-Control "public, max-age=86400"'),
+        "expected 1-day Cache-Control for icon assets"
+      );
+
+      // 2. TRUST_PROXY_HEADERS=true with empty TRUSTED_PROXIES -> backward-compatible single-hop redirect
+      const compatCase = runCase("compat", [`TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXIES=""`]);
+      assert.equal(compatCase.res.status, 0, compatCase.res.stderr);
+      const htCompat = fs.readFileSync(path.join(compatCase.publicDir, ".htaccess"), "utf8");
+      assert.ok(htCompat.includes("RewriteCond %{HTTP:X-Forwarded-Proto} !(^|[,\\s])https$ [NC]"));
+      assert.equal(htCompat.includes("TT_TRUSTED_HTTPS"), false);
+
+      // 3. Malformed TRUSTED_PROXIES (trailing comma / empty segment) rejected loudly
+      const badTrailing = runCase("bad-trailing", [
+        `TRUST_PROXY_HEADERS=true`,
+        `TRUSTED_PROXIES="127.0.0.1,"`,
+      ]);
+      assert.notEqual(badTrailing.res.status, 0);
+      assert.match(badTrailing.res.stderr, /empty trailing entry/);
+
+      const badEmptyMid = runCase("bad-empty-mid", [
+        `TRUST_PROXY_HEADERS=true`,
+        `TRUSTED_PROXIES="127.0.0.1,,10.0.0.1"`,
+      ]);
+      assert.notEqual(badEmptyMid.res.status, 0);
+      assert.match(badEmptyMid.res.stderr, /empty entry/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});

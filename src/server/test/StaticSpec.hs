@@ -142,11 +142,19 @@ staticSpec = describe "Warp development static asset serving" $ do
             WaiTest.simpleStatus resSvg `shouldBe` Http.status200
             lookup Http.hContentType (WaiTest.simpleHeaders resSvg)
                 `shouldBe` Just "image/svg+xml"
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resSvg)
+                `shouldBe` Just "public, max-age=86400"
+            lookup "Cross-Origin-Opener-Policy" (WaiTest.simpleHeaders resSvg)
+                `shouldBe` Just "same-origin"
+            lookup "Cross-Origin-Resource-Policy" (WaiTest.simpleHeaders resSvg)
+                `shouldBe` Just "same-origin"
 
             resPng <- runWaiRequest app Http.methodGet "/icons/icon-192.png"
             WaiTest.simpleStatus resPng `shouldBe` Http.status200
             lookup Http.hContentType (WaiTest.simpleHeaders resPng)
                 `shouldBe` Just "image/png"
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resPng)
+                `shouldBe` Just "public, max-age=86400"
 
             -- 3. HEAD returns headers with empty body, plus ETag / If-None-Match 304 and security headers
             resHead <- runWaiRequest app Http.methodHead "/index.js"

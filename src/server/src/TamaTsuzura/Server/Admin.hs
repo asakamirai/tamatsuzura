@@ -36,14 +36,29 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassword)
 import           TamaTsuzura.Server.Storage
-    ( StorageConfig(..)
+    ( DatabaseInfoReport(..)
+    , DatabaseIntegrityReport(..)
+    , SqlitePragmas(..)
+    , StorageConfig(..)
     , StorageError(..)
     , StorageRecalculateReport(..)
     , StorageTarget(..)
+    , UserDbInfoRow(..)
+    , UserStorageUsage(..)
+    , WalCheckpointMode(..)
+    , WalCheckpointReport(..)
     , backupDatabase
+    , checkDatabaseIntegrity
+    , defaultWalCheckpointMode
+    , inspectDatabaseInfo
+    , parseWalCheckpointMode
     , purgeTrashedDocuments
     , purgeTrashedDocumentsByUserRetention
     , recalculateStorageUsage
+    , totalStorageBytes
+    , vacuumDatabase
+    , walCheckpointDatabase
+    , walCheckpointModeToSql
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
@@ -52,6 +67,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , createUser
     , defaultIpv6RateLimitPrefixBits
     , deleteUserById
+    , deleteUserSessions
     , getUserByUsername
     , listUsers
     , normalizeIpAddress
@@ -96,6 +112,16 @@ data AdminCommand
       -- ^ 全文書および全ユーザーのストレージ使用バイトカウンタを再集計して整合性を修復する
     | AdminBackup !String
       -- ^ SQLite @VACUUM INTO@ によるオンラインバックアップ出力先ファイルパス (0600 権限強制)
+    | AdminWalCheckpoint !WalCheckpointMode
+      -- ^ @PRAGMA wal_checkpoint(...)@ による WAL フレームの本体 DB への書き戻し
+    | AdminVacuum
+      -- ^ SQLite @VACUUM@ による削除済み領域の回収と断片化解消
+    | AdminIntegrityCheck
+      -- ^ @PRAGMA integrity_check@ による物理・索引整合性の検証
+    | AdminDbInfo
+      -- ^ DB/WAL サイズ・PRAGMA・ユーザー別使用量・期限切れセッション数等の運用診断表示
+    | AdminRevokeSessions !Text
+      -- ^ 指定ユーザーの全アクティブセッションを強制失効する (username)
     deriving (Eq, Show)
 
 -- | パース済みの管理 CLI オプション。
@@ -113,15 +139,20 @@ adminUsageText = Txt.unlines
     , ""
     , "Commands:"
     , "  list-users"
-    , "  create-user       --username <name> [--display-name <name>] --password-stdin"
-    , "  reset-password    --username <name> --password-stdin"
-    , "  delete-user       --username <name>"
-    , "  unlock-user       --username <name>"
-    , "  unlock-ip         --ip <addr|cidr>"
+    , "  create-user         --username <name> [--display-name <name>] --password-stdin"
+    , "  reset-password      --username <name> --password-stdin"
+    , "  delete-user         --username <name>"
+    , "  revoke-sessions     --username <name>"
+    , "  unlock-user         --username <name>"
+    , "  unlock-ip           --ip <addr|cidr>"
     , "  purge-sessions"
     , "  purge-rate-limits"
     , "  purge-trash         [--older-than-days <0..3650> | --user-retention] (default: --older-than-days 30)"
     , "  recalculate-storage"
+    , "  wal-checkpoint      [--mode passive|full|restart|truncate] (default: passive)"
+    , "  vacuum"
+    , "  integrity-check"
+    , "  db-info"
     , "  backup              --output <path> (writes file with 0600 permissions)"
     , ""
     , "Security note: Passwords must be provided via --password-stdin (pipe or hidden TTY prompt) to avoid exposing secrets in argv or shell history."
@@ -168,6 +199,24 @@ parseAdminArgs rawArgs = do
             Left ("Unexpected argument for recalculate-storage: " <> Txt.pack extra)
         ("backup" : subArgs) -> do
             cmd <- parseBackup subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ("wal-checkpoint" : subArgs) -> do
+            cmd <- parseWalCheckpoint subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ["vacuum"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminVacuum }
+        ("vacuum" : extra : _) ->
+            Left ("Unexpected argument for vacuum: " <> Txt.pack extra)
+        ["integrity-check"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminIntegrityCheck }
+        ("integrity-check" : extra : _) ->
+            Left ("Unexpected argument for integrity-check: " <> Txt.pack extra)
+        ["db-info"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminDbInfo }
+        ("db-info" : extra : _) ->
+            Left ("Unexpected argument for db-info: " <> Txt.pack extra)
+        ("revoke-sessions" : subArgs) -> do
+            cmd <- parseRevokeSessions subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         [] ->
             Left ("Missing command.\n" <> adminUsageText)
@@ -307,6 +356,28 @@ parseAdminArgs rawArgs = do
         | otherwise                         = parseBackup xs (Just p)
     parseBackup (flag : _) _ =
         Left ("Unknown or incomplete option for backup: " <> Txt.pack flag)
+
+    parseWalCheckpoint :: [String] -> Maybe WalCheckpointMode -> Either Text AdminCommand
+    parseWalCheckpoint [] Nothing     = Right (AdminWalCheckpoint defaultWalCheckpointMode)
+    parseWalCheckpoint [] (Just mode) = Right (AdminWalCheckpoint mode)
+    parseWalCheckpoint ("--mode" : _ : _) (Just _) =
+        Left "Duplicate option: --mode"
+    parseWalCheckpoint ("--mode" : rawMode : xs) Nothing =
+        case parseWalCheckpointMode (Txt.pack rawMode) of
+            Left err   -> Left err
+            Right mode -> parseWalCheckpoint xs (Just mode)
+    parseWalCheckpoint (flag : _) _ =
+        Left ("Unknown or incomplete option for wal-checkpoint: " <> Txt.pack flag)
+
+    parseRevokeSessions :: [String] -> Maybe Text -> Either Text AdminCommand
+    parseRevokeSessions [] (Just uname) = Right (AdminRevokeSessions uname)
+    parseRevokeSessions [] Nothing      = Left "revoke-sessions requires --username <name>"
+    parseRevokeSessions ("--username" : _ : _) (Just _) =
+        Left "Duplicate option: --username"
+    parseRevokeSessions ("--username" : u : xs) Nothing =
+        parseRevokeSessions xs (Just (Txt.pack u))
+    parseRevokeSessions (flag : _) _ =
+        Left ("Unknown or incomplete option for revoke-sessions: " <> Txt.pack flag)
 
 -- | 既定の IPv6 レート制限プレフィックス長 (@/64@) で管理 CLI コマンドを実行し、
 -- 成功メッセージまたはエラーメッセージを返す。
@@ -493,6 +564,54 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
                     pure $ case eRes of
                         Left storageErr -> Left (formatStorageErr storageErr)
                         Right ()        -> Right ("Backed up database to " <> Txt.pack rawOutPath)
+        AdminWalCheckpoint cpMode -> do
+            eRes <- withStorage storageCfg (`walCheckpointDatabase` cpMode)
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right report ->
+                    Right
+                        ( "WAL checkpoint completed (mode="
+                            <> walCheckpointModeToSql report.mode
+                            <> ", busy="
+                            <> Txt.pack (show report.busy)
+                            <> ", log_frames="
+                            <> Txt.pack (show report.logFrames)
+                            <> ", checkpointed_frames="
+                            <> Txt.pack (show report.checkpointedFrames)
+                            <> ")"
+                        )
+        AdminVacuum -> do
+            eRes <- withStorage storageCfg vacuumDatabase
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right ()        -> Right "Database VACUUM completed"
+        AdminIntegrityCheck -> do
+            eRes <- withStorage storageCfg checkDatabaseIntegrity
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right report
+                    | report.isOk -> Right "Database integrity check passed (ok)"
+                    | otherwise   -> Left ("Database integrity check failed:\n" <> Txt.intercalate "\n" report.messages)
+        AdminDbInfo -> do
+            eRes <- withStorage storageCfg (`inspectDatabaseInfo` storageCfg.target)
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right report    -> Right (formatDbInfoReport report)
+        AdminRevokeSessions rawUname ->
+            case mkUsername rawUname of
+                Left vErr -> pure (Left (toText vErr))
+                Right uname -> do
+                    eRes <- withStorage storageCfg $ \ h -> do
+                        eUser <- getUserByUsername h uname
+                        case eUser of
+                            Left err            -> pure (Left err)
+                            Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                            Right (Just stored) -> fmap Right <$> deleteUserSessions h stored.profile.id
+                    pure $ case eRes of
+                        Left storageErr  -> Left (formatStorageErr storageErr)
+                        Right (Left err) -> Left err
+                        Right (Right count) ->
+                            Right ("Revoked " <> Txt.pack (show count) <> " session(s) for @" <> toText uname)
 
     resolvePassword :: IO Text -> PasswordInputSource -> IO (Either Text Text)
     resolvePassword readStdin PasswordFromStdin = do
@@ -535,6 +654,71 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
             <> maybe "-" toText prof.displayName
             <> "\tcreated_at="
             <> Txt.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" prof.createdAt)
+
+    formatDbInfoReport :: DatabaseInfoReport -> Text
+    formatDbInfoReport report =
+        let summaryLines :: [Text]
+            summaryLines =
+                [ "schema_version="
+                    <> Txt.pack (show report.pragmas.userVersion)
+                    <> " journal_mode="
+                    <> report.pragmas.journalMode
+                    <> " busy_timeout_ms="
+                    <> Txt.pack (show report.pragmas.busyTimeoutMs)
+                    <> " foreign_keys="
+                    <> (if report.pragmas.foreignKeys then "on" else "off")
+                , "db_file_bytes="
+                    <> formatMaybeInt64 report.dbFileBytes
+                    <> " wal_file_bytes="
+                    <> formatMaybeInt64 report.walFileBytes
+                    <> " shm_file_bytes="
+                    <> formatMaybeInt64 report.shmFileBytes
+                , "pages="
+                    <> Txt.pack (show report.pageCount)
+                    <> " page_size="
+                    <> Txt.pack (show report.pageSize)
+                    <> " freelist_pages="
+                    <> Txt.pack (show report.freelistCount)
+                , "users="
+                    <> Txt.pack (show report.userCount)
+                    <> " documents="
+                    <> Txt.pack (show report.documentCount)
+                    <> " trashed_documents="
+                    <> Txt.pack (show report.trashedDocumentCount)
+                    <> " active_sessions="
+                    <> Txt.pack (show report.activeSessionCount)
+                    <> " expired_sessions="
+                    <> Txt.pack (show report.expiredSessionCount)
+                    <> " active_shares="
+                    <> Txt.pack (show report.activeShareCount)
+                ]
+
+            userLines :: [Text]
+            userLines = case report.users of
+                []   -> ["users_detail=none"]
+                rows -> map formatUserDbRow rows
+        in  Txt.intercalate "\n" (summaryLines <> userLines)
+
+    formatMaybeInt64 :: Show a => Maybe a -> Text
+    formatMaybeInt64 Nothing  = "n/a"
+    formatMaybeInt64 (Just n) = Txt.pack (show n)
+
+    formatUserDbRow :: UserDbInfoRow -> Text
+    formatUserDbRow row =
+        "@"
+            <> row.username
+            <> "\tactive_docs="
+            <> Txt.pack (show row.activeDocuments)
+            <> "\ttrashed_docs="
+            <> Txt.pack (show row.trashedDocuments)
+            <> "\tactive_bytes="
+            <> Txt.pack (show row.usage.activeBytes)
+            <> "\ttrashed_bytes="
+            <> Txt.pack (show row.usage.trashedBytes)
+            <> "\tpreferences_bytes="
+            <> Txt.pack (show row.usage.preferencesBytes)
+            <> "\ttotal_bytes="
+            <> Txt.pack (show (totalStorageBytes row.usage))
 
     formatStorageErr :: StorageError -> Text
     formatStorageErr (UsernameAlreadyExists u)  = "Username already exists: @" <> toText u

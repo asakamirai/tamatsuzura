@@ -77,6 +77,7 @@ done
 for req in \
   "${ASSETS_DIR}/setup.sh" \
   "${ASSETS_DIR}/deploy.conf.example" \
+  "${ASSETS_DIR}/crontab.example" \
   "${ASSETS_DIR}/templates/api.cgi.in" \
   "${ASSETS_DIR}/templates/admin-wrapper.sh.in" \
   "${ASSETS_DIR}/templates/htaccess.in"; do
@@ -92,6 +93,7 @@ mkdir -p "${STAGE_DIR}/dist/server" "${STAGE_DIR}/dist/web" "${STAGE_DIR}/templa
 cp "${ASSETS_DIR}/setup.sh" "${STAGE_DIR}/setup.sh"
 chmod 755 "${STAGE_DIR}/setup.sh"
 cp "${ASSETS_DIR}/deploy.conf.example" "${STAGE_DIR}/deploy.conf.example"
+cp "${ASSETS_DIR}/crontab.example" "${STAGE_DIR}/crontab.example"
 cp "${ASSETS_DIR}/templates/api.cgi.in" "${STAGE_DIR}/templates/api.cgi.in"
 cp "${ASSETS_DIR}/templates/admin-wrapper.sh.in" "${STAGE_DIR}/templates/admin-wrapper.sh.in"
 cp "${ASSETS_DIR}/templates/htaccess.in" "${STAGE_DIR}/templates/htaccess.in"

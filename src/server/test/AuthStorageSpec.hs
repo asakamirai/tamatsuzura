@@ -7,9 +7,16 @@ module AuthStorageSpec
     ( authStorageSpec
     ) where
 
-import           Control.Concurrent                (forkIO, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import           Control.Exception                 (bracket, finally, try)
+import           Control.Concurrent                (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
+import           Control.Exception                 (SomeException, bracket, finally, try)
+import           Control.Monad                     (forM_, replicateM, void)
+import qualified Data.Aeson                        as Aeson
+import qualified Data.Aeson.KeyMap                 as KeyMap
+import           Data.ByteString                   (ByteString)
+import qualified Data.ByteString                   as BS
+import qualified Data.ByteString.Lazy              as LazyBS
 import           Data.Either                       (isLeft)
+import           Data.IORef                        (atomicModifyIORef', newIORef, readIORef)
 import           Data.Maybe                        (isJust)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
@@ -17,16 +24,27 @@ import           Data.Time.Calendar                (fromGregorian)
 import           Data.Time.Clock                   (UTCTime(..), addUTCTime, picosecondsToDiffTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
-import           Database.SQLite.Simple              (Only(..))
-import qualified Database.SQLite.Simple              as SQLite
-import qualified Network.Wai                         as Wai
-import qualified System.Directory.OsPath             as DirOS
-import           System.OsPath                       (OsPath)
-import qualified System.OsPath                       as OS
-import           TamaTsuzura.Server.Auth.Middleware  (resolveClientIp)
-import           TamaTsuzura.Server.Config           (parseWarpArgs, warpUsageText)
+import           Database.SQLite.Simple            (Only(..))
+import qualified Database.SQLite.Simple            as SQLite
+import qualified Network.HTTP.Types                as Http
+import qualified Network.Wai                       as Wai
+import qualified Network.Wai.Test                  as WaiTest
+import qualified System.Directory.OsPath           as DirOS
+import           System.OsPath                     (OsPath)
+import qualified System.OsPath                     as OS
+import           TamaTsuzura.Server.Auth.Middleware (clientIpInternalHeaderName, resolveClientIp)
+import           TamaTsuzura.Server.Config         (parseWarpArgs, warpUsageText)
+import           TamaTsuzura.Server.Logging
+    ( formatAccessLogLine
+    , formatErrorLogLine
+    , formatLifecycleLogLine
+    , sanitizeLogPath
+    , structuredAccessLogMiddleware
+    )
 import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
-import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest)
+import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest, emptySystemVersionInfo)
+import           TamaTsuzura.Server.App            (mkWarpApplicationWithPoolIO)
+import           TamaTsuzura.Server.Auth.Cookie    (defaultAuthConfig)
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , UserProfile(..)
@@ -67,12 +85,19 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifySharePasscode
     )
 import           TamaTsuzura.Server.Storage
-    ( JournalMode(..)
+    ( DatabaseInfoReport(..)
+    , DatabaseIntegrityReport(..)
+    , JournalMode(..)
+    , PoolMetrics(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
     , StorageTarget(..)
+    , WalCheckpointMode(..)
+    , WalCheckpointReport(..)
+    , checkDatabaseIntegrity
+    , closeStoragePool
     , createDocument
     , defaultBusyTimeoutMs
     , defaultJournalMode
@@ -80,14 +105,23 @@ import           TamaTsuzura.Server.Storage
     , defaultUserStorageQuotas
     , getDocument
     , inMemoryStorageConfig
+    , inspectDatabaseInfoAt
+    , inspectPoolMetrics
     , inspectStoragePragmas
     , mkBusyTimeoutMs
+    , mkPoolSize
+    , newStoragePool
     , purgeTrashedDocumentsAt
     , runStorageWith
     , softDeleteDocumentAt
     , updateUserTrashRetentionAt
+    , vacuumDatabase
+    , walCheckpointDatabase
+    , withPooledConnection
+    , withPooledRequestStorage
     , withRequestStorage
     , withStorage
+    , withStoragePool
     )
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
@@ -118,6 +152,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , getUserById
     , getUserByUsername
     , listUserActiveSessionsAt
+    , listUsers
     , loginRateLimitBackoffSeconds
     , lookupValidSession
     , lookupValidSessionAt
@@ -1468,6 +1503,369 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             -- Dummy unused check for mkShareToken import
             _ <- mustRight (mkShareToken (toText tok2))
             pure ()
+
+    it "supports M72 admin maintenance subcommands (wal-checkpoint, vacuum, integrity-check, db-info, revoke-sessions)" $
+        withTempDbPath "m72-admin-ops.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+
+            -- CLI argument parsing for new subcommands & validation
+            parseAdminArgs ["wal-checkpoint"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminWalCheckpoint WalCheckpointPassive }
+            parseAdminArgs ["wal-checkpoint", "--mode", "truncate"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminWalCheckpoint WalCheckpointTruncate }
+            parseAdminArgs ["wal-checkpoint", "--mode", "FULL"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminWalCheckpoint WalCheckpointFull }
+            parseAdminArgs ["wal-checkpoint", "--mode", "restart"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminWalCheckpoint WalCheckpointRestart }
+            parseAdminArgs ["wal-checkpoint", "--mode", "invalid"] `shouldSatisfy` isLeft
+            parseAdminArgs ["wal-checkpoint", "--mode", "passive", "--mode", "full"] `shouldSatisfy` isLeft
+            parseAdminArgs ["vacuum"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminVacuum }
+            parseAdminArgs ["vacuum", "extra"] `shouldSatisfy` isLeft
+            parseAdminArgs ["integrity-check"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminIntegrityCheck }
+            parseAdminArgs ["db-info"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminDbInfo }
+            parseAdminArgs ["revoke-sessions", "--username", "alice"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminRevokeSessions "alice" }
+            parseAdminArgs ["revoke-sessions"] `shouldSatisfy` isLeft
+
+            -- Seed two users, documents, one active session each, plus one expired session for Alice
+            aliceName <- mustRight (mkUsername "alice")
+            bobName <- mustRight (mkUsername "bob")
+            pw <- mustRight (mkPassword "MaintSecret123!")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "m72-admin-salt-01" pw)
+            let tPast :: UTCTime
+                tPast = utcAt 2026 1 1 0 0 0 0
+                tNow :: UTCTime
+                tNow = utcAt 2026 6 1 0 0 0 0
+                tFuture :: UTCTime
+                tFuture = utcAt 2026 12 31 0 0 0 0
+            aliceU <- mustRight =<< withStorage cfg (\ h -> createUser h aliceName Nothing pwHash)
+            bobU <- mustRight =<< withStorage cfg (\ h -> createUser h bobName Nothing pwHash)
+            doc <- mustRight =<< withStorage cfg (\ h -> createDocument h aliceU.profile.id defaultCreateDocumentRequest)
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h aliceU.profile.id doc.id tNow)
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocument h bobU.profile.id defaultCreateDocumentRequest)
+
+            tokAliceActive <- mustRight (mkSessionToken "alice-active-token-m72-0000000000000001")
+            tokAliceExpired <- mustRight (mkSessionToken "alice-expired-token-m72-000000000000002")
+            tokBobActive <- mustRight (mkSessionToken "bob-active-token-m72-000000000000000003")
+            csrfA <- mustRight (mkCsrfToken "csrf-alice-m72-0000000000000000000000001")
+            csrfB <- mustRight (mkCsrfToken "csrf-bob-m72-000000000000000000000000002")
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokAliceActive) aliceU.profile.id csrfA tNow tFuture)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokAliceExpired) aliceU.profile.id csrfA tPast (addUTCTime 60 tPast))
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokBobActive) bobU.profile.id csrfB tNow tFuture)
+
+            -- Direct storage diagnostics check
+            infoRep <- mustRight =<< withStorage cfg (\ h -> inspectDatabaseInfoAt h cfg.target tNow)
+            infoRep.pragmas.journalMode `shouldBe` "wal"
+            infoRep.dbFileBytes `shouldSatisfy` maybe False (> 0)
+            infoRep.userCount `shouldBe` 2
+            infoRep.documentCount `shouldBe` 2
+            infoRep.trashedDocumentCount `shouldBe` 1
+            infoRep.activeSessionCount `shouldBe` 2
+            infoRep.expiredSessionCount `shouldBe` 1
+            length infoRep.users `shouldBe` 2
+
+            cpRep <- mustRight =<< withStorage cfg (`walCheckpointDatabase` WalCheckpointTruncate)
+            cpRep.mode `shouldBe` WalCheckpointTruncate
+            cpRep.busy `shouldBe` 0
+
+            intRep <- mustRight =<< withStorage cfg checkDatabaseIntegrity
+            intRep.isOk `shouldBe` True
+            intRep.messages `shouldBe` ["ok"]
+
+            () <- mustRight =<< withStorage cfg vacuumDatabase
+
+            -- Run admin CLI commands end-to-end
+            cpMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminWalCheckpoint WalCheckpointTruncate)
+            cpMsg `shouldSatisfy` Txt.isInfixOf "mode=TRUNCATE"
+            vacMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminVacuum
+            vacMsg `shouldBe` "Database VACUUM completed"
+            intMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminIntegrityCheck
+            intMsg `shouldBe` "Database integrity check passed (ok)"
+            infoMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminDbInfo
+            infoMsg `shouldSatisfy` Txt.isInfixOf "users=2"
+            infoMsg `shouldSatisfy` Txt.isInfixOf "@alice"
+            infoMsg `shouldSatisfy` Txt.isInfixOf "@bob"
+
+            -- revoke-sessions revokes only Alice's sessions and preserves Bob's
+            revMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminRevokeSessions "alice")
+            revMsg `shouldBe` "Revoked 2 session(s) for @alice"
+            eAliceLookup <- withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken tokAliceActive) tNow)
+            eAliceLookup `shouldBe` Right Nothing
+            mBobLookup <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken tokBobActive) tNow)
+            mBobLookup `shouldSatisfy` isJust
+            eMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminRevokeSessions "nobody")
+            eMissing `shouldSatisfy` isLeft
+
+    it "pools SQLite connections safely for Warp with lazy checkout, bounded concurrency, exception discard, and clean shutdown" $
+        withTempDbPath "m72-pool.sqlite3" $ \ dbPath -> do
+            mkPoolSize 0 `shouldSatisfy` isLeft
+            mkPoolSize 65 `shouldSatisfy` isLeft
+            poolSz <- mustRight (mkPoolSize 2)
+
+            -- 1. File-backed pool: lazy checkout, bounded concurrency (4 workers on size-2 pool), exception discard
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            () <- mustRight =<< withStoragePool poolSz cfg (\ pool -> do
+                m0 <- inspectPoolMetrics pool
+                m0.maxConnections `shouldBe` 2
+                m0.idleConnections `shouldBe` 1
+                m0.checkedOutConnections `shouldBe` 0
+                m0.closed `shouldBe` False
+
+                -- Non-DB request checks out 0 connections
+                withPooledRequestStorage pool $ \ _runner -> do
+                    mLazy <- inspectPoolMetrics pool
+                    mLazy.checkedOutConnections `shouldBe` 0
+                    mLazy.idleConnections `shouldBe` 1
+
+                -- Concurrent workers exceeding pool size serialize cleanly without deadlock
+                doneVars <- replicateM 4 newEmptyMVar
+                peakRef <- newIORef (0 :: Int)
+                forM_ doneVars $ \ doneVar ->
+                    void $ forkIO $ do
+                        eRes <- withPooledConnection pool $ \ h -> do
+                            mNow <- inspectPoolMetrics pool
+                            atomicModifyIORef' peakRef (\ p -> (max p mNow.checkedOutConnections, ()))
+                            threadDelay 20000
+                            inspectStoragePragmas h
+                        putMVar doneVar eRes
+                results <- mapM takeMVar doneVars
+                forM_ results $ \ ePrag -> do
+                    prag <- mustRight ePrag
+                    prag.journalMode `shouldBe` "wal"
+                peak <- readIORef peakRef
+                peak `shouldSatisfy` (<= 2)
+                mAfterConcurrent <- inspectPoolMetrics pool
+                mAfterConcurrent.checkedOutConnections `shouldBe` 0
+                mAfterConcurrent.idleConnections `shouldSatisfy` (\ n -> n >= 1 && n <= 2)
+
+                -- Uncaught exception inside request discards handle rather than recycling dirty state
+                eBoom <- (try $ withPooledRequestStorage pool $ \ runner -> do
+                    _ <- mustRight =<< runStorageWith runner inspectStoragePragmas
+                    ioError (userError "simulated handler crash"))
+                    :: IO (Either SomeException ())
+                eBoom `shouldSatisfy` isLeft
+                mAfterCrash <- inspectPoolMetrics pool
+                mAfterCrash.checkedOutConnections `shouldBe` 0
+                -- Pool remains completely usable after discarding crashed connection
+                pragAfter <- mustRight =<< withPooledConnection pool inspectStoragePragmas
+                pragAfter.foreignKeys `shouldBe` True
+                pure (Right ()))
+
+            -- 2. Waiter cancellation (killThread while blocked in AcquireWait) never deadlocks or leaks slots
+            poolCancel <- mustRight =<< newStoragePool poolSz cfg
+            (`finally` closeStoragePool poolCancel) $ do
+                hold1Entered <- newEmptyMVar
+                hold2Entered <- newEmptyMVar
+                releaseHolders <- newEmptyMVar
+                holder1Done <- newEmptyMVar
+                holder2Done <- newEmptyMVar
+                void $ forkIO $ do
+                    _ <- withPooledConnection poolCancel $ \ _ -> do
+                        putMVar hold1Entered ()
+                        takeMVar releaseHolders
+                        pure (Right ())
+                    putMVar holder1Done ()
+                void $ forkIO $ do
+                    _ <- withPooledConnection poolCancel $ \ _ -> do
+                        putMVar hold2Entered ()
+                        takeMVar releaseHolders
+                        pure (Right ())
+                    putMVar holder2Done ()
+                takeMVar hold1Entered
+                takeMVar hold2Entered
+
+                waiterEntered <- newEmptyMVar
+                waiterDone <- newEmptyMVar
+                waiterTid <- forkIO $
+                    (do
+                        putMVar waiterEntered ()
+                        _ <- withPooledConnection poolCancel inspectStoragePragmas
+                        pure ())
+                    `finally` putMVar waiterDone ()
+                takeMVar waiterEntered
+                threadDelay 20000
+                killThread waiterTid
+                takeMVar waiterDone
+
+                putMVar releaseHolders ()
+                putMVar releaseHolders ()
+                takeMVar holder1Done
+                takeMVar holder2Done
+
+                mAfterCancel <- inspectPoolMetrics poolCancel
+                mAfterCancel.checkedOutConnections `shouldBe` 0
+                mAfterCancel.idleConnections `shouldBe` 2
+                pragCancel <- mustRight =<< withPooledConnection poolCancel inspectStoragePragmas
+                pragCancel.foreignKeys `shouldBe` True
+
+            -- 3. closeStoragePool wakes blocked waiters with Left and closes in-flight handles on release
+            pool2 <- mustRight =<< newStoragePool poolSz cfg
+            inflight1Entered <- newEmptyMVar
+            inflight2Entered <- newEmptyMVar
+            releaseInflight <- newEmptyMVar
+            inflight1Done <- newEmptyMVar
+            inflight2Done <- newEmptyMVar
+            void $ forkIO $ do
+                _ <- withPooledConnection pool2 $ \ _ -> do
+                    putMVar inflight1Entered ()
+                    takeMVar releaseInflight
+                    pure (Right ())
+                putMVar inflight1Done ()
+            void $ forkIO $ do
+                _ <- withPooledConnection pool2 $ \ _ -> do
+                    putMVar inflight2Entered ()
+                    takeMVar releaseInflight
+                    pure (Right ())
+                putMVar inflight2Done ()
+            takeMVar inflight1Entered
+            takeMVar inflight2Entered
+
+            blockedStarted <- newEmptyMVar
+            blockedResult <- newEmptyMVar
+            void $ forkIO $ do
+                putMVar blockedStarted ()
+                eBlocked <- withPooledConnection pool2 inspectStoragePragmas
+                putMVar blockedResult eBlocked
+            takeMVar blockedStarted
+            threadDelay 20000
+
+            closeStoragePool pool2
+            eWoken <- takeMVar blockedResult
+            eWoken `shouldSatisfy` isLeft
+
+            putMVar releaseInflight ()
+            putMVar releaseInflight ()
+            takeMVar inflight1Done
+            takeMVar inflight2Done
+
+            mClosed <- inspectPoolMetrics pool2
+            mClosed.closed `shouldBe` True
+            mClosed.checkedOutConnections `shouldBe` 0
+            mClosed.idleConnections `shouldBe` 0
+            eAfterClose <- withPooledConnection pool2 inspectStoragePragmas
+            eAfterClose `shouldSatisfy` isLeft
+
+            -- 4. End-to-end pooled Warp WAI application (mkWarpApplicationWithPoolIO) serves API, icons/*, and /shared/<token> cleanly
+            staticDirName <- OS.encodeFS "static-root"
+            iconsDirName <- OS.encodeFS "icons"
+            indexName <- OS.encodeFS "index.html"
+            iconName <- OS.encodeFS "icon.svg"
+            let staticRoot :: OsPath
+                staticRoot = OS.takeDirectory dbPath OS.</> staticDirName
+                iconsDir :: OsPath
+                iconsDir = staticRoot OS.</> iconsDirName
+            DirOS.createDirectoryIfMissing True iconsDir
+            indexStr <- OS.decodeFS (staticRoot OS.</> indexName)
+            iconStr <- OS.decodeFS (iconsDir OS.</> iconName)
+            BS.writeFile indexStr "<!doctype html><html><body>TamaTsuzura</body></html>"
+            BS.writeFile iconStr "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+
+            mustRight =<< withStoragePool poolSz cfg (\ waiPool -> do
+                warpApp <- mkWarpApplicationWithPoolIO (Just staticRoot) emptySystemVersionInfo defaultAuthConfig waiPool False
+                resHealth <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/api/health")) warpApp
+                WaiTest.simpleStatus resHealth `shouldBe` Http.status200
+                lookup "Cross-Origin-Opener-Policy" (WaiTest.simpleHeaders resHealth) `shouldBe` Just "same-origin"
+                lookup "Cross-Origin-Resource-Policy" (WaiTest.simpleHeaders resHealth) `shouldBe` Just "same-origin"
+                lookup Http.hCacheControl (WaiTest.simpleHeaders resHealth) `shouldBe` Just "no-store"
+
+                resIcon <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/icons/icon.svg")) warpApp
+                WaiTest.simpleStatus resIcon `shouldBe` Http.status200
+                lookup Http.hCacheControl (WaiTest.simpleHeaders resIcon) `shouldBe` Just "public, max-age=86400"
+                lookup "Cross-Origin-Opener-Policy" (WaiTest.simpleHeaders resIcon) `shouldBe` Just "same-origin"
+                lookup "Cross-Origin-Resource-Policy" (WaiTest.simpleHeaders resIcon) `shouldBe` Just "same-origin"
+
+                resShared <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/shared/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-ab")) warpApp
+                WaiTest.simpleStatus resShared `shouldBe` Http.status200
+                lookup "X-Robots-Tag" (WaiTest.simpleHeaders resShared) `shouldBe` Just "noindex, nofollow"
+                lookup "Cross-Origin-Opener-Policy" (WaiTest.simpleHeaders resShared) `shouldBe` Just "same-origin"
+
+                mAfterWai <- inspectPoolMetrics waiPool
+                mAfterWai.checkedOutConnections `shouldBe` 0
+                pure (Right ()))
+
+            -- 5. In-memory pool caps effective max to 1 and preserves state across requests
+            mustRight =<< withStoragePool poolSz inMemoryStorageConfig (\ memPool -> do
+                mMem <- inspectPoolMetrics memPool
+                mMem.maxConnections `shouldBe` 1
+                aliceName <- mustRight (mkUsername "memalice")
+                pw <- mustRight (mkPassword "MemSecret123!")
+                pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "mem-pool-salt-01" pw)
+                _ <- mustRight =<< withPooledConnection memPool (\ h -> createUser h aliceName Nothing pwHash)
+                users <- mustRight =<< withPooledConnection memPool listUsers
+                length users `shouldBe` 1
+                pure (Right ()))
+
+    it "formats structured JSONL access/error/lifecycle logs while redacting share tokens and query strings" $ do
+        sanitizeLogPath "/api/health?verbose=1" `shouldBe` "/api/health"
+        sanitizeLogPath "/api/public/shared/SECRET_TOKEN_0123456789abcdef0123456789" `shouldBe` "/api/public/shared/<redacted>"
+        sanitizeLogPath "/api/public/shared/SECRET_TOKEN_0123456789abcdef0123456789/unlock?foo=bar" `shouldBe` "/api/public/shared/<redacted>/unlock"
+        sanitizeLogPath "/shared/SECRET_TOKEN_0123456789abcdef0123456789?pass=1" `shouldBe` "/shared/<redacted>"
+        sanitizeLogPath "/api/docs\r\nX-Injected: 1" `shouldBe` "/api/docsX-Injected: 1"
+
+        let ts :: UTCTime
+            ts = utcAt 2026 12 14 10 20 30 123456
+
+            accessJson :: ByteString
+            accessJson = formatAccessLogLine ts "GET" "/shared/<redacted>" 200 12.345 (Just "127.0.0.1")
+
+            errorJson :: ByteString
+            errorJson = formatErrorLogLine ts "http_error" (Just "POST") (Just "/api/documents") "boom\nline2"
+
+            lifeJson :: ByteString
+            lifeJson = formatLifecycleLogLine ts "info" "server_start" []
+
+        case Aeson.decode (LazyBS.fromStrict accessJson) of
+            Just (Aeson.Object obj) -> do
+                KeyMap.lookup "event" obj `shouldBe` Just (Aeson.String "http_access")
+                KeyMap.lookup "status" obj `shouldBe` Just (Aeson.Number 200)
+                KeyMap.lookup "path" obj `shouldBe` Just (Aeson.String "/shared/<redacted>")
+                KeyMap.lookup "client_ip" obj `shouldBe` Just (Aeson.String "127.0.0.1")
+            other -> fail ("Expected JSON object for access log, got: " <> show other)
+
+        case Aeson.decode (LazyBS.fromStrict errorJson) of
+            Just (Aeson.Object obj) -> do
+                KeyMap.lookup "event" obj `shouldBe` Just (Aeson.String "http_error")
+                KeyMap.lookup "level" obj `shouldBe` Just (Aeson.String "error")
+                KeyMap.lookup "error" obj `shouldBe` Just (Aeson.String "boom line2")
+            other -> fail ("Expected JSON object for error log, got: " <> show other)
+
+        case Aeson.decode (LazyBS.fromStrict lifeJson) of
+            Just (Aeson.Object obj) ->
+                KeyMap.lookup "event" obj `shouldBe` Just (Aeson.String "server_start")
+            other -> fail ("Expected JSON object for lifecycle log, got: " <> show other)
+
+        -- structuredAccessLogMiddleware records JSONL line with redacted share token & client IP
+        linesRef <- newIORef ([] :: [ByteString])
+        let emit :: ByteString -> IO ()
+            emit ln = atomicModifyIORef' linesRef (\ acc -> (ln : acc, ()))
+
+            app :: Wai.Application
+            app = structuredAccessLogMiddleware emit $ \ _ respond ->
+                respond (Wai.responseLBS Http.status204 [] LazyBS.empty)
+
+            req :: Wai.Request
+            req = (WaiTest.setPath WaiTest.defaultRequest "/api/public/shared/TOP_SECRET_SHARE_TOKEN_999999999999/unlock?leak=1")
+                { Wai.requestMethod  = Http.methodPost
+                , Wai.requestHeaders = [(clientIpInternalHeaderName, "203.0.113.42")]
+                }
+        res <- WaiTest.runSession (WaiTest.request req) app
+        WaiTest.simpleStatus res `shouldBe` Http.status204
+        logged <- readIORef linesRef
+        length logged `shouldBe` 1
+        case logged of
+            [line] -> case Aeson.decode (LazyBS.fromStrict line) of
+                Just (Aeson.Object obj) -> do
+                    KeyMap.lookup "method" obj `shouldBe` Just (Aeson.String "POST")
+                    KeyMap.lookup "path" obj `shouldBe` Just (Aeson.String "/api/public/shared/<redacted>/unlock")
+                    KeyMap.lookup "status" obj `shouldBe` Just (Aeson.Number 204)
+                    KeyMap.lookup "client_ip" obj `shouldBe` Just (Aeson.String "203.0.113.42")
+                other -> fail ("Expected JSON object from middleware, got: " <> show other)
+            _ -> fail "Expected exactly one access log line"
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

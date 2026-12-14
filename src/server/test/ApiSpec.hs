@@ -103,6 +103,7 @@ import           TamaTsuzura.Server.Config
     , RawWarpOptions(..)
     , WarpConfig(..)
     , defaultServerPort
+    , envAccessLog
     , envAllowRegistration
     , envBuildBuiltAt
     , envBuildCommit
@@ -111,7 +112,9 @@ import           TamaTsuzura.Server.Config
     , envCookieSecure
     , envDbBusyTimeoutMs
     , envDbPath
+    , envDbPoolSize
     , envDeployedAt
+    , envGracefulShutdownSeconds
     , envHstsIncludeSubDomains
     , envHttps
     , envMaxDocumentsPerUser
@@ -127,9 +130,11 @@ import           TamaTsuzura.Server.Config
     , envSessionTtlSeconds
     , envTrustProxyHeaders
     , envTrustedProxies
+    , gracefulShutdownSecondsValue
     , mkServerPort
     , parsePortArgs
     , parseWarpArgs
+    , poolSizeValue
     , resolveAuthConfig
     , resolveCgiConfig
     , resolveStorageQuotas
@@ -179,16 +184,30 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         parsePortArgs ["--foo"] `shouldBe` Left "Usage: tamatsuzura-server [--port PORT]"
 
     it "parses extended Warp CLI flags and rejects duplicates or malformed flags" $ do
-        parseWarpArgs ["--port", "9090", "--host", "127.0.0.1", "--db-path", "tmp/app.sqlite3", "--busy-timeout-ms", "2500"]
+        parseWarpArgs
+            [ "--port", "9090"
+            , "--host", "127.0.0.1"
+            , "--db-path", "tmp/app.sqlite3"
+            , "--busy-timeout-ms", "2500"
+            , "--db-pool-size", "12"
+            , "--graceful-shutdown-seconds", "30"
+            , "--no-access-log"
+            ]
             `shouldBe` Right RawWarpOptions
-                { rawPort          = Just "9090"
-                , rawBindHost      = Just "127.0.0.1"
-                , rawDbPath        = Just "tmp/app.sqlite3"
-                , rawBusyTimeoutMs = Just "2500"
-                , rawStaticDir     = Nothing
+                { rawPort                    = Just "9090"
+                , rawBindHost                = Just "127.0.0.1"
+                , rawDbPath                  = Just "tmp/app.sqlite3"
+                , rawBusyTimeoutMs           = Just "2500"
+                , rawStaticDir               = Nothing
+                , rawDbPoolSize              = Just "12"
+                , rawGracefulShutdownSeconds = Just "30"
+                , rawAccessLog               = Just False
                 }
         parseWarpArgs ["--host", "127.0.0.1", "--host", "0.0.0.0"] `shouldSatisfy` isLeft
         parseWarpArgs ["--port", "8080", "--port", "9090"] `shouldSatisfy` isLeft
+        parseWarpArgs ["--db-pool-size", "4", "--db-pool-size", "8"] `shouldSatisfy` isLeft
+        parseWarpArgs ["--graceful-shutdown-seconds", "5", "--graceful-shutdown-seconds", "10"] `shouldSatisfy` isLeft
+        parseWarpArgs ["--no-access-log", "--no-access-log"] `shouldSatisfy` isLeft
         parseWarpArgs ["--db-path"] `shouldSatisfy` isLeft
         parseWarpArgs ["--unknown", "1"] `shouldSatisfy` isLeft
 
@@ -277,6 +296,9 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         serverPortValue cfgDefault.port `shouldBe` 8080
         cfgDefault.bindHost `shouldBe` "127.0.0.1"
         busyTimeoutMsValue cfgDefault.storage.busyTimeoutMs `shouldBe` 5000
+        poolSizeValue cfgDefault.dbPoolSize `shouldBe` 8
+        gracefulShutdownSecondsValue cfgDefault.gracefulShutdownSeconds `shouldBe` 15
+        cfgDefault.accessLogEnabled `shouldBe` True
         cfgDefault.auth `shouldBe` defaultAuthConfig
 
         let envVars :: [(String, String)]
@@ -284,21 +306,36 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
                 [ (envPort, "4000")
                 , (envDbPath, "/tmp/env.sqlite3")
                 , (envDbBusyTimeoutMs, "1200")
+                , (envDbPoolSize, "16")
+                , (envGracefulShutdownSeconds, "45")
+                , (envAccessLog, "false")
                 , (envAllowRegistration, "false")
                 ]
         cfgFromEnv <- mustRight =<< resolveWarpConfig [] envVars
         serverPortValue cfgFromEnv.port `shouldBe` 4000
         busyTimeoutMsValue cfgFromEnv.storage.busyTimeoutMs `shouldBe` 1200
+        poolSizeValue cfgFromEnv.dbPoolSize `shouldBe` 16
+        gracefulShutdownSecondsValue cfgFromEnv.gracefulShutdownSeconds `shouldBe` 45
+        cfgFromEnv.accessLogEnabled `shouldBe` False
         cfgFromEnv.auth.registrationPolicy `shouldBe` RegistrationClosed
 
-        cfgCliOverride <- mustRight =<< resolveWarpConfig ["--port", "5000", "--busy-timeout-ms", "0"] envVars
+        cfgCliOverride <- mustRight =<< resolveWarpConfig
+            ["--port", "5000", "--busy-timeout-ms", "0", "--db-pool-size", "4", "--graceful-shutdown-seconds", "0", "--no-access-log"]
+            ((envAccessLog, "true") : envVars)
         serverPortValue cfgCliOverride.port `shouldBe` 5000
         busyTimeoutMsValue cfgCliOverride.storage.busyTimeoutMs `shouldBe` 0
+        poolSizeValue cfgCliOverride.dbPoolSize `shouldBe` 4
+        gracefulShutdownSecondsValue cfgCliOverride.gracefulShutdownSeconds `shouldBe` 0
+        cfgCliOverride.accessLogEnabled `shouldBe` False
 
         eEmptyPath <- resolveWarpConfig ["--db-path", "   "] []
         eEmptyPath `shouldSatisfy` isLeft
         eBadTimeout <- resolveWarpConfig [] [(envDbBusyTimeoutMs, "99999999999999999999")]
         eBadTimeout `shouldSatisfy` isLeft
+        resolveWarpConfig [] [(envDbPoolSize, "0")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envDbPoolSize, "65")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envGracefulShutdownSeconds, "301")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envAccessLog, "yes")] >>= (`shouldSatisfy` isLeft)
 
     it "resolves CgiConfig from CGI environment variables including HTTPS detection" $ do
         cfg <- mustRight =<< resolveCgiConfig

@@ -884,6 +884,8 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             lookup "Referrer-Policy" hdrs `shouldBe` Just "no-referrer"
             lookup "Content-Security-Policy" hdrs `shouldBe` Just "default-src 'none'; frame-ancestors 'none'"
             lookup "Permissions-Policy" hdrs `shouldBe` Just "camera=(), microphone=(), geolocation=(), payment=()"
+            lookup "Cross-Origin-Opener-Policy" hdrs `shouldBe` Just "same-origin"
+            lookup "Cross-Origin-Resource-Policy" hdrs `shouldBe` Just "same-origin"
             lookup "Strict-Transport-Security" hdrs `shouldBe` Just "max-age=31536000"
 
             -- Oversized auth body (>16 KiB) rejected with 413

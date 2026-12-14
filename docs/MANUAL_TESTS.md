@@ -2914,6 +2914,33 @@
 
 ---
 
+### MT-101: 管理 CLI 保守・`.htaccess` セキュリティヘッダ＆プロキシ整合・Warp 接続プール／構造化ログ／グレースフルシャットダウン（M72 Phase 1）
+
+**確認したいこと**: （1）`tamatsuzura-admin` の新設サブコマンド（`wal-checkpoint [--mode passive|full|restart|truncate]`・`vacuum`・`integrity-check`・`db-info`・`revoke-sessions --username <name>`）および `deploy_assets/crontab.example` が実 DB で正常に動作し、`db-info` が本体／`-wal`／`-shm` サイズ・ユーザー別使用量・有効／期限切れセッション数を報告すること、（2）Apache `.htaccess` および Warp の双方で `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` と `icons/*` の `Cache-Control: public, max-age=86400` が付与され、`setup.sh` で `USE_HTTPS=true`・`TRUST_PROXY_HEADERS=true`・`TRUSTED_PROXIES` 非空時に未信頼ピアからの偽装 `X-Forwarded-Proto: https` でも HTTP→HTTPS 301 リダイレクトが強制されること、（3）`scripts/build-server.sh` が `MAX_GLIBC_VERSION=2.34` 上限検証を実行すること、ならびに（4）Warp 常駐サーバ（`tamatsuzura-server`）が SQLite 接続プール・標準エラー出力への構造化 JSONL ログ（公開共有トークンとクエリ文字列の秘匿マスク付き）・`SIGTERM` 時のグレースフルシャットダウン（`server_shutdown_start` → 処理中リクエスト完了 → `server_shutdown_complete`）で安全に停止すること。
+
+**手順**:
+1. **管理 CLI 保守サブコマンド検証**:
+   - 稼働または検証用 SQLite DB に対し、以下を順に実行する:
+     - `tamatsuzura-admin --db-path <db> db-info`（`schema_version=17`・`db_file_bytes`・`wal_file_bytes`・`users`・`active_sessions`・`expired_sessions`・`@<user>` 行が出力されること）
+     - `tamatsuzura-admin --db-path <db> wal-checkpoint --mode truncate`（`busy=0`・`mode=TRUNCATE` で完了すること）
+     - `tamatsuzura-admin --db-path <db> integrity-check`（`Database integrity check passed (ok)` で終了コード 0 となること）
+     - `tamatsuzura-admin --db-path <db> vacuum`（`Database VACUUM completed` で終了コード 0 となること）
+     - `tamatsuzura-admin --db-path <db> revoke-sessions --username <user>`（対象ユーザーのセッションのみ失効し、次回 API 呼び出しで 401 となること）
+2. **Warp 常駐サーバの接続プール・JSONL ログ・SIGTERM グレースフルシャットダウン・ヘッダ確認**:
+   - `tamatsuzura-server --host 127.0.0.1 --port 18080 --db-path <tmp-db> --static-dir dist/web --db-pool-size 4 --graceful-shutdown-seconds 5 2> warp.jsonl &` で起動する。
+   - `curl -i http://127.0.0.1:18080/api/health`・`curl -i http://127.0.0.1:18080/`・`curl -i http://127.0.0.1:18080/icons/icon.svg`・`curl -i "http://127.0.0.1:18080/shared/SECRET_TOKEN_012345678901234567890123456?foo=bar"` を実行する。
+   - 確認項目:
+     - `/api/health` と `/` 双方に `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` が付与され、`/icons/icon.svg` に `Cache-Control: public, max-age=86400` が付与されること。
+     - `warp.jsonl` の各行が有効な JSON オブジェクトであり、`server_start`・`http_access` が記録され、`/shared/...` の `path` が `"/shared/<redacted>"` にマスクされてトークンや `?foo=bar`・Cookie が一切出力されないこと。
+   - 起動中プロセスへ `kill -TERM <pid>` を送信し、`warp.jsonl` に `server_shutdown_start` (`"signal":"SIGTERM"`) と `server_shutdown_complete` が記録されて終了コード 0 で停止することを確認する。
+3. **Apache CGI `setup.sh` の `TRUSTED_PROXIES` リダイレクト整合・`crontab.example`・glibc 上限確認**:
+   - `deploy.conf` に `USE_HTTPS=true`, `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXIES="127.0.0.1, 10.0.0.0/8"` を設定して `./setup.sh` を実行し、生成された `.htaccess` に `RewriteCond expr "%{REMOTE_ADDR} -ipmatch '127.0.0.1' || %{REMOTE_ADDR} -ipmatch '10.0.0.0/8'"`・`TT_TRUSTED_HTTPS`・COOP/CORP・`icons/*` の `max-age=86400` が含まれること、および `scripts/package-deploy.sh` 展開後に `crontab.example` が同梱されていることを確認する。
+   - Docker 環境で `USE_DOCKER=1 scripts/build-server.sh` を実行し、`tamatsuzura-cgi` / `tamatsuzura-admin` が最大 `GLIBC_2.34` 以下で検証通過することを確認する。
+
+**再実施が必要になる変更**: `src/server/src/TamaTsuzura/Server/{Admin,App,Config,Logging,Static,Auth/Middleware,Storage,Storage/Pool,Storage/Schema,Storage/Types}.hs`、`src/server/app/WarpMain.hs`、`deploy_assets/{setup.sh,crontab.example,templates/htaccess.in}`、`scripts/{build-server.sh,package-deploy.sh}`、`.github/workflows/ci.yml` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

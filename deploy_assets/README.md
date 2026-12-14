@@ -27,6 +27,7 @@ Web 公開ディレクトリ (`PUBLIC_DIR`) と Web ルート外の内部ディ�
 | --- | --- |
 | `setup.sh` | デプロイ先ホスト上で実行するインストーラ (`--dry-run` 対応) |
 | `deploy.conf.example` | 環境固有設定のテンプレート (`deploy.conf` へコピーして使用。`deploy.conf` は `.gitignore` 済み) |
+| `crontab.example` | 定期保守・バックアップ用の cron 設定サンプル (`tamatsuzura-admin` の各種メンテコマンド例を収録) |
 | `templates/api.cgi.in` | 公開ディレクトリへ生成する `api.cgi` のテンプレート（ビルド・デプロイメタデータ環境変数含む） |
 | `templates/admin-wrapper.sh.in` | 内部ディレクトリへ生成する `tamatsuzura-admin` 環境変数ラッパのテンプレート |
 | `templates/htaccess.in` | 公開ディレクトリへ生成する `.htaccess` のテンプレート |
@@ -75,7 +76,7 @@ scripts/package-deploy.sh
 # => dist/tamatsuzura-deploy.tar.gz
 ```
 
-`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`scripts/build-client.sh` はクライアントビルド情報（Git コミット・最終コミット日時・ビルド日時・SW キャッシュ世代）を `dist/web/index.html` へ自動埋め込みし、`scripts/package-deploy.sh` はバンドルへ `build-meta.env` を自動同梱します。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ `0600` で自動同梱され、生成された `dist/tamatsuzura-deploy.tar.gz` も `0600` に制限されます。
+`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドし（最大 `GLIBC_2.34` 上限を自動検証、`MAX_GLIBC_VERSION` で上書き可）、ホスト `stack` 強制は `USE_DOCKER=0` を指定します。`scripts/build-client.sh` はクライアントビルド情報（Git コミット・最終コミット日時・ビルド日時・SW キャッシュ世代）を `dist/web/index.html` へ自動埋め込みし、`scripts/package-deploy.sh` はバンドルへ `build-meta.env` と `crontab.example` を自動同梱します。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ `0600` で自動同梱され、生成された `dist/tamatsuzura-deploy.tar.gz` も `0600` に制限されます。
 
 ### 3. 転送とインストール (デプロイ先ホスト)
 
@@ -122,15 +123,25 @@ printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin create
 # パスワード強制リセット (全セッション失効＋レート制限ロック自動解除)
 printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin reset-password --username alice --password-stdin
 
-# ロック解除 (ユーザー / IP) / 期限切れ掃除 / カウンタ再計算 / バックアップ (出力ファイルは自動で 0600 に保護)
+# ロック解除 (ユーザー / IP) / セッション強制失効 / 期限切れ掃除 / カウンタ再計算
 <INTERNAL_DIR>/bin/tamatsuzura-admin unlock-user --username alice
 <INTERNAL_DIR>/bin/tamatsuzura-admin unlock-ip --ip 203.0.113.10
+<INTERNAL_DIR>/bin/tamatsuzura-admin revoke-sessions --username alice
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-sessions
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-rate-limits
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-trash --older-than-days 30
+<INTERNAL_DIR>/bin/tamatsuzura-admin purge-trash --user-retention
 <INTERNAL_DIR>/bin/tamatsuzura-admin recalculate-storage
+
+# SQLite 運用保守・診断・オンラインバックアップ (出力ファイルは自動で 0600 に保護)
+<INTERNAL_DIR>/bin/tamatsuzura-admin wal-checkpoint --mode truncate
+<INTERNAL_DIR>/bin/tamatsuzura-admin vacuum
+<INTERNAL_DIR>/bin/tamatsuzura-admin integrity-check
+<INTERNAL_DIR>/bin/tamatsuzura-admin db-info
 <INTERNAL_DIR>/bin/tamatsuzura-admin backup --output ~/tamatsuzura-backup.sqlite3
 ```
+
+定期保守ジョブの雛形はバンドル同梱の `crontab.example` を参照してください。
 
 ### `PERMISSION_PRESET="group"` / `"other"` 時の DB / WAL 権限運用ガイド
 

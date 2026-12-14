@@ -31,8 +31,16 @@ module TamaTsuzura.Server.Storage.Types
     , UserStorageUsage(..)
     , totalStorageBytes
     , StorageRecalculateReport(..)
-      -- * SQLite ランタイム設定診断
+      -- * SQLite ランタイム設定診断・保守レポート
     , SqlitePragmas(..)
+    , WalCheckpointMode(..)
+    , defaultWalCheckpointMode
+    , walCheckpointModeToSql
+    , parseWalCheckpointMode
+    , WalCheckpointReport(..)
+    , DatabaseIntegrityReport(..)
+    , UserDbInfoRow(..)
+    , DatabaseInfoReport(..)
       -- * ストレージエラー型
     , StorageError(..)
     , storageErrorToApiError
@@ -256,6 +264,102 @@ data SqlitePragmas = SqlitePragmas
       -- ^ 現在の @PRAGMA foreign_keys@ 有効状態
     , userVersion   :: !Int
       -- ^ 現在の @PRAGMA user_version@ (スキーマバージョン)
+    } deriving (Eq, Show)
+
+-- | @PRAGMA wal_checkpoint(...)@ のチェックポイント実行モード。
+data WalCheckpointMode
+    = WalCheckpointPassive
+      -- ^ 他接続をブロックせず可能なフレームのみ書き戻す (既定・安全)
+    | WalCheckpointFull
+      -- ^ 実行中の読み取り・書き込みを待機し全フレームを書き戻す
+    | WalCheckpointRestart
+      -- ^ FULL に加え WAL の先頭から再利用できるよう待機する
+    | WalCheckpointTruncate
+      -- ^ RESTART に加え WAL ファイルを 0 バイトへ切り詰める (定期保守向け)
+    deriving (Eq, Show)
+
+-- | 既定の WAL チェックポイントモード ('WalCheckpointPassive')。
+defaultWalCheckpointMode :: WalCheckpointMode
+defaultWalCheckpointMode = WalCheckpointPassive
+
+-- | 'WalCheckpointMode' を SQLite PRAGMA 用の大文字トークンへ変換する。
+walCheckpointModeToSql :: WalCheckpointMode -> Text
+walCheckpointModeToSql WalCheckpointPassive  = "PASSIVE"
+walCheckpointModeToSql WalCheckpointFull     = "FULL"
+walCheckpointModeToSql WalCheckpointRestart  = "RESTART"
+walCheckpointModeToSql WalCheckpointTruncate = "TRUNCATE"
+
+-- | CLI / 設定文字列から 'WalCheckpointMode' を解釈する (大文字小文字不問)。
+parseWalCheckpointMode :: Text -> Either Text WalCheckpointMode
+parseWalCheckpointMode raw = case Txt.toLower (Txt.strip raw) of
+    "passive"  -> Right WalCheckpointPassive
+    "full"     -> Right WalCheckpointFull
+    "restart"  -> Right WalCheckpointRestart
+    "truncate" -> Right WalCheckpointTruncate
+    other      -> Left ("Invalid WAL checkpoint mode (expected passive, full, restart, or truncate): " <> other)
+
+-- | @PRAGMA wal_checkpoint(...)@ の実行結果レポート。
+data WalCheckpointReport = WalCheckpointReport
+    { mode               :: !WalCheckpointMode
+      -- ^ 実行したチェックポイントモード
+    , busy               :: !Int
+      -- ^ @0@: 完了、@1@: 他接続のロックにより中断または制限された
+    , logFrames          :: !Int
+      -- ^ WAL ファイル内の総フレーム数 (WAL 非使用時は @-1@)
+    , checkpointedFrames :: !Int
+      -- ^ 本体 DB へ書き戻されたフレーム数 (WAL 非使用時は @-1@)
+    } deriving (Eq, Show)
+
+-- | @PRAGMA integrity_check@ の検査結果レポート。
+data DatabaseIntegrityReport = DatabaseIntegrityReport
+    { isOk     :: !Bool
+      -- ^ 返却行が @"ok"@ のみ 1 件であれば 'True'
+    , messages :: ![Text]
+      -- ^ @PRAGMA integrity_check@ が返した生メッセージ一覧
+    } deriving (Eq, Show)
+
+-- | @db-info@ サブコマンド向けのユーザー別使用量・文書件数行。
+data UserDbInfoRow = UserDbInfoRow
+    { username         :: !Text
+      -- ^ ユーザー名
+    , activeDocuments  :: !Int
+      -- ^ 稼働中文書数
+    , trashedDocuments :: !Int
+      -- ^ ゴミ箱内文書数
+    , usage            :: !UserStorageUsage
+      -- ^ ユーザー別ストレージ使用量内訳 (UTF-8 バイト)
+    } deriving (Eq, Show)
+
+-- | @db-info@ サブコマンド向けのデータベース運用状態サマリレポート。
+data DatabaseInfoReport = DatabaseInfoReport
+    { pragmas              :: !SqlitePragmas
+      -- ^ 主要 PRAGMA 値スナップショット
+    , dbFileBytes          :: !(Maybe Int64)
+      -- ^ 本体 SQLite ファイルサイズ (バイト、インメモリ DB または未存在時は 'Nothing')
+    , walFileBytes         :: !(Maybe Int64)
+      -- ^ @-wal@ サイドカーファイルサイズ (バイト、未存在時は 'Nothing')
+    , shmFileBytes         :: !(Maybe Int64)
+      -- ^ @-shm@ サイドカーファイルサイズ (バイト、未存在時は 'Nothing')
+    , pageCount            :: !Int64
+      -- ^ @PRAGMA page_count@
+    , pageSize             :: !Int64
+      -- ^ @PRAGMA page_size@ (バイト)
+    , freelistCount        :: !Int64
+      -- ^ @PRAGMA freelist_count@ (再利用待ち空きページ数)
+    , userCount            :: !Int
+      -- ^ 登録ユーザー数
+    , documentCount        :: !Int
+      -- ^ 総文書数 (稼働中＋ゴミ箱)
+    , trashedDocumentCount :: !Int
+      -- ^ ゴミ箱内文書数
+    , activeSessionCount   :: !Int
+      -- ^ 有効なアクティブセッション数
+    , expiredSessionCount  :: !Int
+      -- ^ 期限切れ未掃除セッション数
+    , activeShareCount     :: !Int
+      -- ^ 有効な公開共有リンク数
+    , users                :: ![UserDbInfoRow]
+      -- ^ ユーザー名昇順のユーザー別使用量一覧
     } deriving (Eq, Show)
 
 -- | SQLite 永続化層で発生しうる失敗理由。

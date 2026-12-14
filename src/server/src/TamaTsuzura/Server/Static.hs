@@ -605,12 +605,24 @@ contentTypeForOsPath path =
             _              -> "application/octet-stream"
 
 -- | 静的アセットに付与する @Cache-Control@ ヘッダ値を返す。
--- @sw.js@・HTML・Web App Manifest およびハッシュ非付与アセットは再検証漏れ防止のため @no-cache@ とし、
+-- @sw.js@・HTML・Web App Manifest およびハッシュ非付与コードアセットは再検証漏れ防止のため @no-cache@ とし、
+-- アイコン画像 (@.png@ / @.ico@ / @.svg@) には 1 日キャッシュ (@public, max-age=86400@)、
 -- 12 桁のコンテンツハッシュを含む JS / CSS / Wasm アセットへは長期イミュータブルキャッシュを付与する。
 cacheControlForOsPath :: OS.OsPath -> ByteString
 cacheControlForOsPath path
     | isContentHashedOsPath path = "public, max-age=31536000, immutable"
+    | isCacheableIconOsPath path = "public, max-age=86400"
     | otherwise                  = "no-cache"
+
+isCacheableIconOsPath :: OS.OsPath -> Bool
+isCacheableIconOsPath path =
+    case OS.decodeUtf (OS.takeExtension path) of
+        Left _    -> False
+        Right ext -> case Txt.toLower (Txt.pack ext) of
+            ".png" -> True
+            ".ico" -> True
+            ".svg" -> True
+            _      -> False
 
 -- | ファイルサイズと更新日時 (マイクロ秒) から Weak @ETag@ ヘッダ値を生成する。
 formatWeakETag :: Integer -> Integer -> ByteString

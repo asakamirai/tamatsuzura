@@ -81,8 +81,8 @@ jobs:
           pnpm --dir src/client/web test
 
   native-check:
-    name: Native Haskell Build, Test, HLint & Server Binaries
-    runs-on: ubuntu-24.04
+    name: Native Haskell Build, Test, HLint & Server Binaries (Ubuntu 22.04 / GLIBC <= 2.34)
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -115,7 +115,7 @@ jobs:
             ~/.local/bin/stack
             ~/.local/bin/hlint
             ~/.local/opt/hlint
-          key: native-tools-${{ runner.os }}-stack-${{ env.STACK_VERSION }}-hlint-${{ env.HLINT_VERSION }}
+          key: native-tools-ubuntu2204-${{ runner.os }}-stack-${{ env.STACK_VERSION }}-hlint-${{ env.HLINT_VERSION }}
 
       - name: Install pinned Stack and HLint (SHA-256 verified)
         shell: bash
@@ -156,10 +156,10 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.stack
-          key: stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-${{ hashFiles('src/**/*.cabal') }}
+          key: stack-root-ubuntu2204-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-${{ hashFiles('src/**/*.cabal') }}
           restore-keys: |
-            stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-
-            stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-
+            stack-root-ubuntu2204-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-
+            stack-root-ubuntu2204-${{ runner.os }}-${{ env.STACK_VERSION }}-
 
       - name: Cache Stack build work directories
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -169,10 +169,10 @@ jobs:
             src/*/.stack-work
             .stack-work-release
             src/*/.stack-work-release
-          key: stack-work-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-${{ hashFiles('src/**/*.hs') }}
+          key: stack-work-ubuntu2204-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-${{ hashFiles('src/**/*.hs') }}
           restore-keys: |
-            stack-work-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-
-            stack-work-${{ runner.os }}-
+            stack-work-ubuntu2204-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-
+            stack-work-ubuntu2204-${{ runner.os }}-
 
       - name: Build native Haskell packages (SKIP_WASM=1)
         shell: bash
@@ -193,10 +193,11 @@ jobs:
           USE_DOCKER: "0"
         run: scripts/lint.sh
 
-      - name: Stage Warp server binary and build deployable CGI/Admin binaries
+      - name: Stage Warp server binary and build deployable CGI/Admin binaries (verify GLIBC <= 2.34)
         shell: bash
         env:
           USE_DOCKER: "0"
+          MAX_GLIBC_VERSION: "2.34"
         run: |
           set -euo pipefail
           install_root="$(stack path --local-install-root)"

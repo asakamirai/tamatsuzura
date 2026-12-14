@@ -24,6 +24,8 @@ module TamaTsuzura.Server.Auth.Middleware
     , defaultContentSecurityPolicy
     , defaultApiContentSecurityPolicy
     , defaultPermissionsPolicy
+    , defaultCrossOriginOpenerPolicy
+    , defaultCrossOriginResourcePolicy
     , validateRequestOrigin
     , validateRequestOriginWith
     , originCheckMiddleware
@@ -56,14 +58,12 @@ import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
-import qualified Data.Text.IO                     as TxtIO
 import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
 import           Servant                          (Handler)
 import qualified Servant
 import           Servant.Server.Experimental.Auth (AuthHandler, mkAuthHandler)
-import qualified System.IO                        as Sys
 import           TamaTsuzura.Common.Api           (ApiError(..), ApiErrorCode(..))
 import           TamaTsuzura.Common.Auth          (CsrfToken, UserId, mkCsrfToken)
 import           TamaTsuzura.Common.Text          (ToText(..))
@@ -88,6 +88,11 @@ import           TamaTsuzura.Server.Auth.Crypto
     ( SessionToken
     , mkSessionToken
     , verifyCsrfToken
+    )
+import           TamaTsuzura.Server.Logging
+    ( clientIpInternalHeaderName
+    , formatErrorLogLine
+    , writeLogLineStderr
     )
 import           TamaTsuzura.Server.Storage
     ( StorageConfig
@@ -114,11 +119,6 @@ import           Text.Read                        (readMaybe)
 -- | 状態変更リクエストに付与する CSRF トークン HTTP ヘッダ名 (@X-CSRF-Token@)。
 csrfHeaderName :: Http.HeaderName
 csrfHeaderName = "X-CSRF-Token"
-
--- | ミドルウェアで正規化したクライアント IP を Servant ハンドラへ渡すための内部ヘッダ名。
--- 'normalizeRequestSecurityMiddleware' がクライアント送信値を必ず除去して上書きするため、スプーフィング不可。
-clientIpInternalHeaderName :: Http.HeaderName
-clientIpInternalHeaderName = "X-TamaTsuzura-Client-IP"
 
 -- | 認証済み API レスポンスへ付与する認証済みユーザー ID ヘッダ名 (@X-TamaTsuzura-User-Id@)。
 -- マルチタブでのアカウント切替時にクライアント側が別ユーザー応答の取り込み・IndexedDB 汚染を検知するための多層防御として使用する。
@@ -302,6 +302,14 @@ defaultPermissionsPolicy :: ByteString
 defaultPermissionsPolicy =
     "camera=(), microphone=(), geolocation=(), payment=()"
 
+-- | 既定の @Cross-Origin-Opener-Policy@ ヘッダ値 (他オリジンウィンドウとのブラウジングコンテキスト分離)。
+defaultCrossOriginOpenerPolicy :: ByteString
+defaultCrossOriginOpenerPolicy = "same-origin"
+
+-- | 既定の @Cross-Origin-Resource-Policy@ ヘッダ値 (他オリジンからのリソース埋込・読込を遮断)。
+defaultCrossOriginResourcePolicy :: ByteString
+defaultCrossOriginResourcePolicy = "same-origin"
+
 -- | 既定設定 (@includeSubDomains@ 無効) で基本的なセキュリティヘッダを付与するミドルウェア。
 securityHeadersMiddleware :: Wai.Middleware
 securityHeadersMiddleware = securityHeadersMiddlewareWith False
@@ -331,6 +339,8 @@ securityHeadersMiddlewareForPolicy cspPolicy includeSubDomains app req respond =
     baseHeaders =
         [ ("Content-Security-Policy", cspPolicy)
         , ("Permissions-Policy", defaultPermissionsPolicy)
+        , ("Cross-Origin-Opener-Policy", defaultCrossOriginOpenerPolicy)
+        , ("Cross-Origin-Resource-Policy", defaultCrossOriginResourcePolicy)
         , ("X-Content-Type-Options", "nosniff")
         , ("X-Frame-Options", "DENY")
         , ("Referrer-Policy", "no-referrer")
@@ -903,5 +913,7 @@ logIfInternalError storageErr = case storageErr of
   where
     logStderr :: StorageError -> Handler ()
     logStderr err =
-        -- CGI 環境では stdout が HTTP レスポンス本体となるため、診断ログは必ず stderr へ出力する
-        liftIO (TxtIO.hPutStrLn Sys.stderr ("[tamatsuzura] " <> toText err))
+        -- CGI 環境では stdout が HTTP レスポンス本体となるため、診断ログは必ず stderr へ構造化 JSONL で出力する
+        liftIO $ do
+            now <- getCurrentTime
+            writeLogLineStderr (formatErrorLogLine now "auth_storage_error" Nothing Nothing (toText err))

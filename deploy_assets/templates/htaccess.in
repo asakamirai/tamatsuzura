@@ -110,6 +110,8 @@ RewriteRule "^shared/[A-Za-z0-9_-]{32,128}/?$" "@PUBLIC_URL_PATH@/index.html" [E
     Header always set X-Frame-Options "DENY"
     Header always set Referrer-Policy "no-referrer"
     Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+    Header always set Cross-Origin-Opener-Policy "same-origin"
+    Header always set Cross-Origin-Resource-Policy "same-origin"
     Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; require-trusted-types-for 'script'; trusted-types tamatsuzura-sw"
     @HSTS_DIRECTIVE@
   </FilesMatch>
@@ -128,6 +130,10 @@ RewriteRule "^shared/[A-Za-z0-9_-]{32,128}/?$" "@PUBLIC_URL_PATH@/index.html" [E
 
   <FilesMatch "^(sw\.js|.*\.(html|m?js|css|wasm|webmanifest)(\.(br|gz))?)$">
     Header set Cache-Control "no-cache"
+  </FilesMatch>
+
+  <FilesMatch "\.(png|ico|svg)(\.(br|gz))?$">
+    Header set Cache-Control "public, max-age=86400"
   </FilesMatch>
 
   <FilesMatch "^.+\.[0-9a-f]{12}\.(m?js|css|wasm)(\.(br|gz))?$">

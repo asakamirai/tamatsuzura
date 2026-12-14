@@ -6,14 +6,22 @@
 module TamaTsuzura.Server.Storage.Schema
     ( -- * ストレージハンドル (内部共有)
       StorageHandle(..)
+    , StorageRunner(..)
+    , runStorageWith
       -- * スキーマバージョンと初期化
     , currentSchemaVersion
+    , prepareTargetPath
     , configureConnection
     , synchronousPragmaForJournalMode
     , initializeSchema
     , checkStorageHealth
     , inspectPragmas
     , backupDatabase
+    , walCheckpointDatabase
+    , vacuumDatabase
+    , checkDatabaseIntegrity
+    , inspectDatabaseInfo
+    , inspectDatabaseInfoAt
       -- * トランザクション・例外境界
     , withImmediateTransaction
     , withReadTransaction
@@ -51,6 +59,7 @@ module TamaTsuzura.Server.Storage.Schema
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
 import           Control.Monad                      (forM_, unless, void, when)
 import           Data.Bifunctor                     (first)
+import           Data.Either                        (fromRight)
 import           Data.Int                           (Int64)
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
@@ -58,6 +67,7 @@ import           Data.Time.Clock
     ( UTCTime(..)
     , addUTCTime
     , diffTimeToPicoseconds
+    , getCurrentTime
     , picosecondsToDiffTime
     )
 import           Data.Time.Format                   (defaultTimeLocale, formatTime, parseTimeM)
@@ -93,16 +103,22 @@ import           TamaTsuzura.Server.Storage.FileMode
     )
 import           TamaTsuzura.Common.Validation    (ValidationError)
 import           TamaTsuzura.Server.Storage.Types
-    ( JournalMode(..)
+    ( DatabaseInfoReport(..)
+    , DatabaseIntegrityReport(..)
+    , JournalMode(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageRecalculateReport(..)
     , StorageTarget(..)
+    , UserDbInfoRow(..)
     , UserStorageQuotas(..)
     , UserStorageUsage(..)
+    , WalCheckpointMode(..)
+    , WalCheckpointReport(..)
     , busyTimeoutMsValue
     , journalModeToSql
+    , walCheckpointModeToSql
     )
 
 -- | 初期化済み SQLite 接続を内包するストレージハンドル。
@@ -118,6 +134,23 @@ data StorageHandle = StorageHandle
     , quotas     :: !UserStorageQuotas
       -- ^ 当該ストレージ設定のユーザー別クォータ上限
     }
+
+-- | 1 HTTP リクエスト内で単一の SQLite 接続 ('StorageHandle') を遅延初期化・再利用するためのランナー。
+-- 初回 DB アクセス時のみ接続・PRAGMA 適用・スキーマ確認 (またはプールからの借用) を行い、
+-- 同一リクエスト内の後続認証・ハンドラ・スライディングセッション延長で接続を共有する。
+-- DB 非参照リクエストでは接続を開かず／借用しない。
+newtype StorageRunner = StorageRunner
+    { runWithStorage :: forall a. (StorageHandle -> IO (Either StorageError a)) -> IO (Either StorageError a)
+      -- ^ 1 リクエスト内で共有される遅延取得済み 'StorageHandle' を用いて操作を実行する
+    }
+
+-- | 'StorageRunner' 経由で SQLite ストレージ操作を実行する。
+-- 高ランクフィールドに対する 'OverloadedRecordDot' 制約を回避するためのヘルパ。
+runStorageWith ::
+       StorageRunner
+    -> (StorageHandle -> IO (Either StorageError a))
+    -> IO (Either StorageError a)
+runStorageWith (StorageRunner fn) = fn
 
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。
 -- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
@@ -389,6 +422,43 @@ backupDatabase handle destPath = do
                         DirOS.renameFile stageFile destPath
                         pure (Right ())
 
+-- | 'StorageTarget' に対応する SQLite 接続先文字列を準備し、
+-- 新規作成する親ディレクトリへ @0700@ 権限を設定した上で既存の有無と併せて返す。
+prepareTargetPath :: StorageTarget -> IO (String, Bool)
+prepareTargetPath StorageMemory      = pure (":memory:", True)
+prepareTargetPath (StorageFile path) = do
+    let parentDir :: OsPath
+        parentDir = OS.takeDirectory path
+    unless (parentDir == mempty) $ do
+        missingDirs <- collectMissingDirs parentDir
+        DirOS.createDirectoryIfMissing True parentDir
+        forM_ missingDirs $ \ createdDir -> do
+            -- FileMode.setOwnerOnlyDirMode は POSIX/Windows ポータビリティのため FilePath を受け取る境界関数
+            dirStr <- OS.decodeFS createdDir
+            setOwnerOnlyDirMode dirStr
+    existedBefore <- DirOS.doesFileExist path
+    -- sqlite-simple の open には OsPath 版が存在しないため、境界でのみ String へ変換する
+    decoded <- OS.decodeFS path
+    pure (decoded, existedBefore)
+  where
+    -- 新規作成対象となる未存在親ディレクトリのみを列挙し、既存ディレクトリ (例: /tmp や group 権限の data/)
+    -- のパーミッションを上書きせずに自動作成ディレクトリへ 0700 を適用する。
+    collectMissingDirs :: OsPath -> IO [OsPath]
+    collectMissingDirs dir
+        | dir == mempty = pure []
+        | otherwise = do
+            exists <- DirOS.doesDirectoryExist dir
+            if exists
+                then pure []
+                else do
+                    let up :: OsPath
+                        up = OS.takeDirectory dir
+                    rest <-
+                        if up == dir || up == mempty
+                            then pure []
+                            else collectMissingDirs up
+                    pure (dir : rest)
+
 -- | 接続中の SQLite における主要 PRAGMA 設定値を読み取る。
 inspectPragmas :: SQLite.Connection -> IO (Either StorageError SqlitePragmas)
 inspectPragmas conn = catchSqliteErrors $ do
@@ -407,6 +477,176 @@ inspectPragmas conn = catchSqliteErrors $ do
             , foreignKeys   = foreignVal /= 0
             , userVersion   = version
             }
+
+-- | @PRAGMA wal_checkpoint(...)@ を実行して WAL フレームを本体データベースへ書き戻す (管理 CLI 向け)。
+walCheckpointDatabase :: StorageHandle -> WalCheckpointMode -> IO (Either StorageError WalCheckpointReport)
+walCheckpointDatabase handle cpMode = catchSqliteErrors $ do
+    let pragmaSql :: SQLite.Query
+        pragmaSql = SQLite.Query ("PRAGMA wal_checkpoint(" <> walCheckpointModeToSql cpMode <> ")")
+    rows <- SQLite.query_ handle.connection pragmaSql :: IO [(Int, Int, Int)]
+    pure $ case rows of
+        [(busyVal, logVal, cpVal)] ->
+            Right WalCheckpointReport
+                { mode               = cpMode
+                , busy               = busyVal
+                , logFrames          = logVal
+                , checkpointedFrames = cpVal
+                }
+        _ ->
+            Left (SqliteOperationError "PRAGMA wal_checkpoint returned unexpected result")
+
+-- | SQLite の @VACUUM@ を実行して削除済みページの領域回収および断片化解消を行う (管理 CLI 向け)。
+-- @VACUUM@ はトランザクション外で実行する必要がある。
+vacuumDatabase :: StorageHandle -> IO (Either StorageError ())
+vacuumDatabase handle = catchSqliteErrors $ do
+    SQLite.execute_ handle.connection "VACUUM"
+    pure (Right ())
+
+-- | SQLite の @PRAGMA integrity_check@ を実行し、データベースの物理・索引整合性を検証する (管理 CLI 向け)。
+checkDatabaseIntegrity :: StorageHandle -> IO (Either StorageError DatabaseIntegrityReport)
+checkDatabaseIntegrity handle = catchSqliteErrors $ do
+    rows <- SQLite.query_ handle.connection "PRAGMA integrity_check" :: IO [Only Text]
+    let msgs :: [Text]
+        msgs = map (\ (Only m) -> m) rows
+
+        ok :: Bool
+        ok = case msgs of
+            [single] -> Txt.toLower (Txt.strip single) == "ok"
+            _        -> False
+    pure $ Right DatabaseIntegrityReport
+        { isOk     = ok
+        , messages = msgs
+        }
+
+-- | 現在時刻基準で SQLite のファイルサイズ (本体 / @-wal@ / @-shm@)・PRAGMA・
+-- ユーザー別ストレージ使用量・期限切れセッション数等の運用診断サマリを取得する (管理 CLI @db-info@ 向け)。
+inspectDatabaseInfo :: StorageHandle -> StorageTarget -> IO (Either StorageError DatabaseInfoReport)
+inspectDatabaseInfo handle target = do
+    now <- getCurrentTime
+    inspectDatabaseInfoAt handle target now
+
+-- | 明示的な基準時刻で SQLite 運用診断サマリを取得する (決定論テスト向け)。
+inspectDatabaseInfoAt ::
+       StorageHandle
+    -> StorageTarget
+    -> UTCTime
+    -> IO (Either StorageError DatabaseInfoReport)
+inspectDatabaseInfoAt handle target now = do
+    (mDbBytes, mWalBytes, mShmBytes) <- inspectTargetFileSizes target
+    let nowSql :: Text
+        nowSql = formatSqliteUtcTime (truncateToMicros now)
+    runReadTx handle $ do
+        ePragmas <- inspectPragmas handle.connection
+        ePages <- readSingleInt64Pragma handle.connection "PRAGMA page_count"
+        ePageSize <- readSingleInt64Pragma handle.connection "PRAGMA page_size"
+        eFreelist <- readSingleInt64Pragma handle.connection "PRAGMA freelist_count"
+        case (ePragmas, ePages, ePageSize, eFreelist) of
+            (Right pragmasVal, Right pagesVal, Right pageSizeVal, Right freelistVal) -> do
+                userCountRows <- SQLite.query_ handle.connection "SELECT COUNT(*) FROM users" :: IO [Only Int]
+                docCountRows <- SQLite.query_
+                    handle.connection
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) FROM documents"
+                    :: IO [(Int, Int)]
+                sessCountRows <- SQLite.query
+                    handle.connection
+                    "SELECT COALESCE(SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END), 0),\
+                    \       COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END), 0)\
+                    \ FROM sessions"
+                    (nowSql, nowSql)
+                    :: IO [(Int, Int)]
+                shareCountRows <- SQLite.query
+                    handle.connection
+                    "SELECT COUNT(*)\
+                    \ FROM document_shares s\
+                    \ INNER JOIN documents d ON d.id = s.document_id\
+                    \ WHERE d.deleted_at IS NULL\
+                    \   AND (s.expires_at IS NULL OR s.expires_at > ?)"
+                    (Only nowSql)
+                    :: IO [Only Int]
+                perUserRows <- SQLite.query_
+                    handle.connection
+                    "SELECT u.username,\
+                    \       COALESCE((SELECT COUNT(*) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NULL), 0),\
+                    \       COALESCE((SELECT COUNT(*) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NOT NULL), 0),\
+                    \       COALESCE(s.active_bytes, 0),\
+                    \       COALESCE(s.trashed_bytes, 0),\
+                    \       COALESCE(s.preferences_bytes, 0)\
+                    \ FROM users u\
+                    \ LEFT JOIN user_storage_usage s ON s.user_id = u.id\
+                    \ ORDER BY u.username ASC"
+                    :: IO [(Text, Int, Int, Int64, Int64, Int64)]
+                let totalUsers :: Int
+                    totalUsers = case userCountRows of
+                        [Only n] -> n
+                        _        -> 0
+
+                    (totalDocs, trashedDocs) = case docCountRows of
+                        [(d, t)] -> (d, t)
+                        _        -> (0, 0)
+
+                    (activeSessions, expiredSessions) = case sessCountRows of
+                        [(a, e)] -> (a, e)
+                        _        -> (0, 0)
+
+                    activeShares :: Int
+                    activeShares = case shareCountRows of
+                        [Only n] -> n
+                        _        -> 0
+
+                    userInfoRows :: [UserDbInfoRow]
+                    userInfoRows = map toUserRow perUserRows
+                pure $ Right DatabaseInfoReport
+                    { pragmas              = pragmasVal
+                    , dbFileBytes          = mDbBytes
+                    , walFileBytes         = mWalBytes
+                    , shmFileBytes         = mShmBytes
+                    , pageCount            = pagesVal
+                    , pageSize             = pageSizeVal
+                    , freelistCount        = freelistVal
+                    , userCount            = totalUsers
+                    , documentCount        = totalDocs
+                    , trashedDocumentCount = trashedDocs
+                    , activeSessionCount   = activeSessions
+                    , expiredSessionCount  = expiredSessions
+                    , activeShareCount     = activeShares
+                    , users                = userInfoRows
+                    }
+            (Left err, _, _, _) -> pure (Left err)
+            (_, Left err, _, _) -> pure (Left err)
+            (_, _, Left err, _) -> pure (Left err)
+            (_, _, _, Left err) -> pure (Left err)
+  where
+    inspectTargetFileSizes :: StorageTarget -> IO (Maybe Int64, Maybe Int64, Maybe Int64)
+    inspectTargetFileSizes StorageMemory = pure (Nothing, Nothing, Nothing)
+    inspectTargetFileSizes (StorageFile dbPath) = do
+        eWalSuffix <- try (OS.encodeFS "-wal") :: IO (Either IOException OsPath)
+        eShmSuffix <- try (OS.encodeFS "-shm") :: IO (Either IOException OsPath)
+        mDb  <- readOptionalFileSize dbPath
+        mWal <- either (const (pure Nothing)) (\ suf -> readOptionalFileSize (dbPath <> suf)) eWalSuffix
+        mShm <- either (const (pure Nothing)) (\ suf -> readOptionalFileSize (dbPath <> suf)) eShmSuffix
+        pure (mDb, mWal, mShm)
+
+    readOptionalFileSize :: OsPath -> IO (Maybe Int64)
+    readOptionalFileSize p = do
+        eSize <- try $ do
+            exists <- DirOS.doesFileExist p
+            if exists
+                then Just . fromIntegral <$> DirOS.getFileSize p
+                else pure Nothing
+            :: IO (Either IOException (Maybe Int64))
+        pure (fromRight Nothing eSize)
+
+    toUserRow :: (Text, Int, Int, Int64, Int64, Int64) -> UserDbInfoRow
+    toUserRow (uname, activeDocs, trashedDocs, activeB, trashedB, prefsB) = UserDbInfoRow
+        { username         = uname
+        , activeDocuments  = activeDocs
+        , trashedDocuments = trashedDocs
+        , usage            = UserStorageUsage
+            { activeBytes      = activeB
+            , trashedBytes     = trashedB
+            , preferencesBytes = prefsB
+            }
+        }
 
 -- | 書き込みを伴う操作向けに @BEGIN IMMEDIATE@ トランザクションで実行する。
 -- SQLite の @DEFERRED@ トランザクションでは読み取りから書き込みへの昇格時に
@@ -1430,6 +1670,13 @@ createSessionsSessionIdIndexSql =
 readSingleIntPragma :: SQLite.Connection -> SQLite.Query -> IO (Either StorageError Int)
 readSingleIntPragma conn pragmaSql = do
     rows <- SQLite.query_ conn pragmaSql :: IO [Only Int]
+    pure $ case rows of
+        [Only val] -> Right val
+        _          -> Left (CorruptedData ("Unexpected result row count for pragma: " <> SQLite.fromQuery pragmaSql))
+
+readSingleInt64Pragma :: SQLite.Connection -> SQLite.Query -> IO (Either StorageError Int64)
+readSingleInt64Pragma conn pragmaSql = do
+    rows <- SQLite.query_ conn pragmaSql :: IO [Only Int64]
     pure $ case rows of
         [Only val] -> Right val
         _          -> Left (CorruptedData ("Unexpected result row count for pragma: " <> SQLite.fromQuery pragmaSql))

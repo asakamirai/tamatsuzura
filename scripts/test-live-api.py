@@ -303,6 +303,14 @@ def run_suite(ctx: SuiteContext) -> int:
             f"missing Permissions-Policy ({resp.headers.get('permissions-policy')!r})",
         )
         expect(
+            resp.headers.get("cross-origin-opener-policy", "").lower() == "same-origin",
+            f"missing Cross-Origin-Opener-Policy: same-origin ({resp.headers.get('cross-origin-opener-policy')!r})",
+        )
+        expect(
+            resp.headers.get("cross-origin-resource-policy", "").lower() == "same-origin",
+            f"missing Cross-Origin-Resource-Policy: same-origin ({resp.headers.get('cross-origin-resource-policy')!r})",
+        )
+        expect(
             "x-tamatsuzura-user-id" not in resp.headers,
             f"unauthenticated /api/health must not emit X-TamaTsuzura-User-Id ({resp.headers.get('x-tamatsuzura-user-id')!r})",
         )
@@ -349,6 +357,21 @@ def run_suite(ctx: SuiteContext) -> int:
         expect(
             "camera=()" in root_resp.headers.get("permissions-policy", "").lower(),
             f"App response missing Permissions-Policy ({root_resp.headers.get('permissions-policy')!r})",
+        )
+        expect(
+            root_resp.headers.get("cross-origin-opener-policy", "").lower() == "same-origin",
+            f"App response missing Cross-Origin-Opener-Policy: same-origin ({root_resp.headers.get('cross-origin-opener-policy')!r})",
+        )
+        expect(
+            root_resp.headers.get("cross-origin-resource-policy", "").lower() == "same-origin",
+            f"App response missing Cross-Origin-Resource-Policy: same-origin ({root_resp.headers.get('cross-origin-resource-policy')!r})",
+        )
+        icon_resp = anon.request("GET", "/icons/icon.svg")
+        expect_status(icon_resp, 200, "GET /icons/icon.svg")
+        icon_cc = icon_resp.headers.get("cache-control", "").lower()
+        expect(
+            "public" in icon_cc and "max-age=86400" in icon_cc,
+            f"GET /icons/icon.svg must have public, max-age=86400, got {icon_cc!r}",
         )
 
         etag = root_resp.headers.get("etag")

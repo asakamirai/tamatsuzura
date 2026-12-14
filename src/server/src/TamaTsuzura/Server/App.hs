@@ -12,12 +12,14 @@ module TamaTsuzura.Server.App
     , mkApplication
     , mkApplicationWithAuth
     , mkApplicationWithAuthAndVersion
+    , mkApplicationWithPool
     , mkWarpApplication
     , mkWarpApplicationIO
     , mkWarpApplicationWithAuth
     , mkWarpApplicationWithAuthIO
     , mkWarpApplicationWithAuthAndVersion
     , mkWarpApplicationWithAuthAndVersionIO
+    , mkWarpApplicationWithPoolIO
     , mkCgiApplication
     , configErrorApplication
     , catchUncaughtExceptionsMiddleware
@@ -46,7 +48,6 @@ import           Data.Maybe                       (fromMaybe, isJust)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
-import qualified Data.Text.IO                     as TxtIO
 import           Data.Time.Clock                  (getCurrentTime)
 import           Data.Word                        (Word8)
 import qualified Network.HTTP.Types               as Http
@@ -62,7 +63,6 @@ import           Servant
     , (:<|>)(..)
     )
 import qualified Servant
-import qualified System.IO                        as Sys
 import           System.OsPath                    (OsPath)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -209,6 +209,8 @@ import           TamaTsuzura.Server.Auth.Middleware
     , authUserIdResponseHeaderName
     , csrfSessionAuthHandlerWithRunner
     , defaultApiContentSecurityPolicy
+    , defaultCrossOriginOpenerPolicy
+    , defaultCrossOriginResourcePolicy
     , defaultPermissionsPolicy
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
@@ -226,15 +228,23 @@ import           TamaTsuzura.Server.Config
     , parsePortArgs
     , serverPortValue
     )
+import           TamaTsuzura.Server.Logging
+    ( formatErrorLogLine
+    , sanitizeLogPath
+    , structuredAccessLogMiddleware
+    , writeLogLineStderr
+    )
 import           TamaTsuzura.Server.Static        (mkStaticFilesMiddleware, staticFilesMiddleware)
 import           TamaTsuzura.Server.Storage
     ( StorageConfig
     , StorageError(..)
     , StorageHandle
+    , StoragePool
     , StorageRunner
     , checkStorageHealth
     , runStorageWith
     , storageErrorToApiError
+    , withPooledRequestStorage
     , withRequestStorage
     )
 import qualified TamaTsuzura.Server.Storage       as Storage
@@ -411,8 +421,22 @@ mkApplicationWithAuth = mkApplicationWithAuthAndVersion emptySystemVersionInfo
 mkApplicationWithAuthAndVersion :: SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuthAndVersion = mkApplicationWithAuthPeerAndVersion Nothing
 
+-- | 接続プール ('StoragePool') を用いて Warp 常駐サーバ向け WAI / Servant アプリケーションを構築する。
+-- DB 非参照リクエストでは接続を借用せず、DB 参照リクエスト内では 1 本の借用接続を再利用する。
+mkApplicationWithPool :: StoragePool -> SystemVersionInfo -> AuthConfig -> Wai.Application
+mkApplicationWithPool pool = mkApplicationWithRunner (withPooledRequestStorage pool) Nothing
+
 mkApplicationWithAuthPeerAndVersion :: Maybe Text -> SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuthPeerAndVersion mCgiRemoteAddr versionInfo authCfg storageCfg =
+    mkApplicationWithRunner (withRequestStorage storageCfg) mCgiRemoteAddr versionInfo authCfg
+
+mkApplicationWithRunner ::
+       (forall b. (StorageRunner -> IO b) -> IO b)
+    -> Maybe Text
+    -> SystemVersionInfo
+    -> AuthConfig
+    -> Wai.Application
+mkApplicationWithRunner withReqStorage mCgiRemoteAddr versionInfo authCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
         . apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
@@ -423,7 +447,7 @@ mkApplicationWithAuthPeerAndVersion mCgiRemoteAddr versionInfo authCfg storageCf
         . normalizeCookieHeadersMiddleware
         . originCheckMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies authCfg.publicOrigin mCgiRemoteAddr
         $ \ req respond ->
-            withRequestStorage storageCfg $ \ storageRunner -> do
+            withReqStorage $ \ storageRunner -> do
                 extendedCookieRef <- newIORef (Nothing :: Maybe Text)
                 authUserIdRef <- newIORef (Nothing :: Maybe UserId)
                 let respondWithAuthMeta :: Wai.Response -> IO Wai.ResponseReceived
@@ -502,6 +526,38 @@ mkWarpApplicationWithAuthAndVersionIO (Just dir) versionInfo authCfg storageCfg 
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         $ staticMw (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
 
+-- | 接続プール ('StoragePool')・構造化 JSONL アクセスログ・起動時静的ルートキャッシュを統合した
+-- Warp 常駐モード向け WAI アプリケーションを構築する。
+mkWarpApplicationWithPoolIO ::
+       Maybe OsPath
+    -> SystemVersionInfo
+    -> AuthConfig
+    -> StoragePool
+    -> Bool
+    -> IO Wai.Application
+mkWarpApplicationWithPoolIO mStaticDir versionInfo authCfg pool accessLogOn = do
+    let apiApp :: Wai.Application
+        apiApp = mkApplicationWithPool pool versionInfo authCfg
+
+        accessLogMw :: Wai.Middleware
+        accessLogMw =
+            if accessLogOn
+                then structuredAccessLogMiddleware writeLogLineStderr
+                else id
+    case mStaticDir of
+        Nothing ->
+            pure
+                $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
+                . accessLogMw
+                $ apiApp
+        Just dir -> do
+            staticMw <- mkStaticFilesMiddleware dir
+            pure
+                $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
+                . accessLogMw
+                . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
+                $ staticMw apiApp
+
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ / @REMOTE_ADDR@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
 mkCgiApplication :: CgiConfig -> Wai.Application
@@ -531,7 +587,14 @@ catchUncaughtExceptionsMiddleware app req respond = do
         case fromException ex :: Maybe SomeAsyncException of
             Just asyncEx -> throwIO asyncEx
             Nothing -> do
-                TxtIO.hPutStrLn Sys.stderr ("[tamatsuzura] Uncaught exception: " <> Txt.pack (show ex))
+                now <- getCurrentTime
+                let methodTxt :: Text
+                    methodTxt = TxtEnc.decodeUtf8Lenient (Wai.requestMethod req)
+
+                    pathTxt :: Text
+                    pathTxt = sanitizeLogPath (Wai.rawPathInfo req)
+                writeLogLineStderr
+                    (formatErrorLogLine now "http_uncaught_exception" (Just methodTxt) (Just pathTxt) (Txt.pack (show ex)))
                 alreadyStarted <- readIORef responseStartedRef
                 if alreadyStarted
                     then throwIO ex
@@ -565,6 +628,8 @@ hardenedErrorHeaders =
     , ("Cache-Control", "no-store")
     , ("Content-Security-Policy", defaultApiContentSecurityPolicy)
     , ("Permissions-Policy", defaultPermissionsPolicy)
+    , ("Cross-Origin-Opener-Policy", defaultCrossOriginOpenerPolicy)
+    , ("Cross-Origin-Resource-Policy", defaultCrossOriginResourcePolicy)
     , ("X-Content-Type-Options", "nosniff")
     , ("X-Frame-Options", "DENY")
     , ("Referrer-Policy", "no-referrer")
@@ -2003,5 +2068,7 @@ runStorage storageRunner action = do
 
 logStderrText :: Text -> Handler ()
 logStderrText msg =
-    -- CGI 環境では stdout が HTTP レスポンス本体となるため、診断ログは必ず stderr へ出力する
-    liftIO (TxtIO.hPutStrLn Sys.stderr ("[tamatsuzura] " <> msg))
+    -- CGI 環境では stdout が HTTP レスポンス本体となるため、診断ログは必ず stderr へ構造化 JSONL で出力する
+    liftIO $ do
+        now <- getCurrentTime
+        writeLogLineStderr (formatErrorLogLine now "internal_error" Nothing Nothing msg)
