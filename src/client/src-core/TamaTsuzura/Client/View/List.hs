@@ -39,6 +39,7 @@ import           TamaTsuzura.Client.App
     , hasActiveFilters
     , isListFiltersExpanded
     , isMobileBottomToolbarActive
+    , isSwrPending
     , selectedFirstTag
     , selectedFolderPath
     , BulkExportState(..)
@@ -170,7 +171,7 @@ viewListPane msgs state
                               , HP.aria_ "label" (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HP.title_ (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HE.onClick (BackupZipAct OpenBackupZipModal)
-                              ] <> disabledAttr (state.isLoggingOut || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating)
+                              ] <> disabledAttr (state.isLoggingOut || isSwrPending state || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating)
                             )
                             [ text (ms msgs.backupZipUi.actionOpenBackupZipModal) ]
                        | state.filterState.status /= StatusTrashed
@@ -180,7 +181,7 @@ viewListPane msgs state
                               , HP.class_ (if state.bulkOrganize.bulkSelectMode then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-select-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-select-toggle-btn")
                               , HP.aria_ "pressed" (if state.bulkOrganize.bulkSelectMode then "true" else "false")
                               , HE.onClick (BulkOrganizeAct BulkActToggleSelectMode)
-                              ] <> disabledAttr (state.bulkOrganize.isMutating || state.isLoggingOut || state.bulkTrash.isBulkTrashMutating)
+                              ] <> disabledAttr (state.bulkOrganize.isMutating || state.isLoggingOut || isSwrPending state || state.bulkTrash.isBulkTrashMutating)
                             )
                             [ text (ms (if state.bulkOrganize.bulkSelectMode then msgs.organizeUi.actionExitBulkSelect else msgs.organizeUi.actionToggleBulkSelect)) ]
                        | state.bulkOrganize.bulkSelectMode || not (null state.documentSummaries)
@@ -1719,7 +1720,8 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
 
         isPinBusy :: Bool
         isPinBusy =
-            Set.member summary.id state.pinningDocIds
+            isSwrPending state
+                || Set.member summary.id state.pinningDocIds
                 || fmap fst state.savingDocument == Just summary.id
                 || state.restoringRevisionDoc == Just summary.id
                 || isJust state.mutatingDocumentId
@@ -1729,7 +1731,8 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
 
         isDupBusy :: Bool
         isDupBusy =
-            state.isCreatingDocument
+            isSwrPending state
+                || state.isCreatingDocument
                 || state.isImportingDocument
                 || isJust state.duplicatingDocId
                 || isJust state.savingDocument

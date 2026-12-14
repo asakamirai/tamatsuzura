@@ -130,6 +130,9 @@ import           TamaTsuzura.Client.EditorBridge
     , PendingEditorBody(..)
     , computeTextStats
     )
+import           TamaTsuzura.Client.Ffi
+    ( discardBootPrefetch
+    )
 import           TamaTsuzura.Client.FileTransfer
     ( FileTransferClient(..)
     )
@@ -301,6 +304,7 @@ import           TamaTsuzura.Client.State.Helpers
     , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
     , shouldRenderListPane
+    , isSwrPending
     , filterDraftsForOwner
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -350,7 +354,7 @@ triggerRevalidateOfflineAuth :: ClientEnv -> Bool -> Effect () () ClientState Cl
 triggerRevalidateOfflineAuth env isManual = do
     st <- get
     case st.authState of
-        AuthOfflineCached{} | not st.isRevalidatingAuth -> do
+        AuthOfflineCached{} | not st.isRevalidatingAuth && not (isSwrPending st) -> do
             let seqNo :: Int
                 seqNo = st.authSessionSeq
             modify (\ s -> s { isRevalidatingAuth = True })
@@ -465,7 +469,7 @@ loadUserTemplatesFromServer env = do
 executeCreateFromTemplate :: ClientEnv -> DocumentTemplate -> Text -> Effect () () ClientState ClientAction
 executeCreateFromTemplate env tpl customTitle = do
     st <- get
-    when (isJust (currentUserProfile st) && not st.isCreatingDocument && not st.isImportingDocument) $ do
+    when (isJust (currentUserProfile st) && not (isSwrPending st) && not st.isCreatingDocument && not st.isImportingDocument) $ do
         let authSeq :: Int
             authSeq = st.authSessionSeq
 
@@ -940,6 +944,8 @@ handleSessionExpired env = do
                 env.offlineStore.setActiveCursorContext Nothing
                 env.offlineStore.deleteCachedAuthProfile
                 env.offlineStore.clearUserCachedDocs uid
+                env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
+                discardBootPrefetch
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
                 env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -952,6 +958,8 @@ handleSessionExpired env = do
                 env.offlineStore.setActiveCursorContext Nothing
                 env.offlineStore.deleteCachedAuthProfile
                 for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
+                env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
+                discardBootPrefetch
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
                 env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -983,6 +991,8 @@ handleAuthUserMismatch env = do
         for_ mPrevUid env.offlineStore.cancelPendingLocalWrites
         env.draftStorage.setActiveDraftContext Nothing
         env.offlineStore.setActiveCursorContext Nothing
+        env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
+        discardBootPrefetch
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
     syncDisplaySettingsToDomAndEditor env
@@ -1073,6 +1083,8 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
             env.offlineStore.deleteCachedAuthProfile
             env.offlineStore.clearUserOfflineData
             mPrevUid
+        env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
+        discardBootPrefetch
         env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -1164,6 +1176,10 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                     && not ms.isSavingAsNew
             Just MergeLoading{} -> False
     case (currentUserProfile st, st.selectedDocument) of
+        (Just _, Just doc)
+            | isSwrPending st ->
+                when (not (isTrashed doc) && (isCurrentDocumentDirty st || isDraftDirty doc st.draft)) $
+                    modify (\ s -> s { workspaceLoad = s.workspaceLoad { swrPendingSave = True } })
         (Just _, Just doc)
             | not (isTrashed doc)
                 && ( isCurrentDocumentDirty st
@@ -1295,6 +1311,8 @@ markConflictInTrash env docId conflict = do
         , lastError            = Just env.messages.errSyncInTrashReason
         }
     io $ do
+        for_ (currentUserId st) $ \ uid ->
+            env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId)
         eWrite <- env.offlineStore.putSyncConflict updatedConflict
         when (isRight eWrite) $
             for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabPendingUpdated)

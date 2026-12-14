@@ -223,6 +223,7 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
     getBootMessages,
     clearAppShellCacheAndServiceWorkers:
       clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
+    startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     flushPendingDraftsBestEffort: async (storageBridge) => {
       if (storageBridge && typeof storageBridge.flushPending === "function") {
         await storageBridge.flushPending();
@@ -718,5 +719,59 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
     } finally {
       globalThis.document = prevDoc;
     }
+  });
+
+  it("M73 Phase 2: boot() triggers startBootPrefetch before awaiting Wasm and editor-bridge in parallel and tolerates prefetch errors", async () => {
+    const doc = createFakeDocument({ withBootStatus: true });
+    const { boot } = loadIndexBootHelpers({ doc });
+    const order = [];
+    let prefetchArg = null;
+
+    await boot({
+      startBootPrefetchImpl: (opts) => {
+        prefetchArg = opts;
+        order.push("prefetch:start");
+        return { started: true };
+      },
+      instantiateWasmImpl: async () => {
+        order.push("wasm:start");
+        return { instance: { exports: { hs_start: async () => { order.push("hs_start"); } } } };
+      },
+      loadEditorBridgeImpl: async () => {
+        order.push("editor:start");
+      },
+      registerServiceWorkerImpl: () => {
+        order.push("sw:register");
+      },
+    });
+
+    assert.equal(prefetchArg?.derivedAppBase, "/");
+    assert.deepEqual(Object.keys(prefetchArg), ["derivedAppBase"]);
+    assert.equal(order[0], "prefetch:start");
+    assert.ok(order.indexOf("prefetch:start") < order.indexOf("wasm:start"));
+    assert.ok(order.indexOf("prefetch:start") < order.indexOf("editor:start"));
+    assert.equal(order[order.length - 1], "hs_start");
+
+    // Throwing prefetch helper must never block Wasm boot
+    const docSafe = createFakeDocument({ withBootStatus: true });
+    const { boot: bootSafe } = loadIndexBootHelpers({ doc: docSafe });
+    let startedAfterErr = false;
+    await bootSafe({
+      startBootPrefetchImpl: () => {
+        throw new Error("storage blocked");
+      },
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            hs_start: async () => {
+              startedAfterErr = true;
+            },
+          },
+        },
+      }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    assert.equal(startedAfterErr, true);
   });
 });

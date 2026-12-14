@@ -24,6 +24,7 @@ import {
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
+  PWA_LAST_DOC_STORAGE_PREFIX,
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
@@ -36,6 +37,7 @@ import {
   clampSplitRatioPercent,
   classifyDocumentLinkClick,
   clearAppShellCacheAndServiceWorkers,
+  clearPwaLastOpenedDoc,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
@@ -45,7 +47,9 @@ import {
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
+  createBootPrefetchController,
   createScrollSyncGuard,
+  deriveAppBaseFromLocationPathname,
   estimateCachedDocBytes,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
@@ -55,21 +59,31 @@ import {
   invalidatePreviewBlockCache,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
+  isPwaStandaloneMode,
   isSplitScrollSyncActive,
   isTextEntryElement,
+  isValidPwaDocId,
   isVerticalWheelListenerAttached,
   openTamatsuzuraDb,
   normalizeDisplaySettings,
+  normalizePwaAppBasePath,
   ownerDocKeyRange,
+  parseSameOriginAppBase,
+  promotePwaLastOpenedDoc,
+  pwaLastDocStorageKey,
   readBrowserLocale,
   readClientBuildInfoObject,
+  readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForPrefetch,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveBootPrefetchTarget,
   resolveEffectiveLocale,
   resolveMergeModalShortcutSelector,
+  savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
@@ -80,6 +94,7 @@ import {
   shouldExitZenModeOnEscape,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
+  startBootPrefetch,
   syncVerticalWheelListener,
   toCachedDocSummary,
 } from "./browser-bridge.js";
@@ -4858,5 +4873,294 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
       resetSharedDbStateForTest();
       globalThis.indexedDB = prevIndexedDb;
     }
+  });
+});
+
+describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", () => {
+  it("M73 Phase 2 pwa-restore strictly isolates recording/reading to PWA standalone mode, appBasePath, and ownerId", () => {
+    const map = new Map();
+    const fakeStorage = {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)); },
+      removeItem: (k) => { map.delete(k); },
+    };
+
+    // Standalone detector checks both matchMedia(display-mode: standalone) and navigator.standalone
+    assert.equal(
+      isPwaStandaloneMode(
+        { matchMedia: (q) => ({ matches: q === "(display-mode: standalone)" }) },
+        {}
+      ),
+      true
+    );
+    assert.equal(isPwaStandaloneMode({ matchMedia: () => ({ matches: false }) }, { standalone: true }), true);
+    assert.equal(isPwaStandaloneMode({ matchMedia: () => ({ matches: false }) }, { standalone: false }), false);
+
+    assert.equal(normalizePwaAppBasePath("/editor/"), "/editor");
+    assert.equal(normalizePwaAppBasePath("/"), "");
+    assert.equal(normalizePwaAppBasePath("//evil.example"), "");
+    assert.equal(pwaLastDocStorageKey("/editor/"), `${PWA_LAST_DOC_STORAGE_PREFIX}/editor`);
+    assert.equal(isValidPwaDocId("doc_123-abc"), true);
+    assert.equal(isValidPwaDocId("bad/doc"), false);
+
+    // Normal browser mode (standalone=false): save and read are strict no-ops (multi-tab non-interference)
+    assert.equal(savePwaLastOpenedDoc("/", "user-alice", "doc-1", { standalone: false, storage: fakeStorage }), false);
+    assert.equal(map.size, 0);
+
+    // PWA standalone mode: records scoped by (appBasePath, ownerId)
+    assert.equal(
+      savePwaLastOpenedDoc("/", "user-alice", "doc-root-1", { standalone: true, storage: fakeStorage }),
+      true
+    );
+    assert.equal(
+      savePwaLastOpenedDoc("/editor/", "user-alice", "doc-sub-1", { standalone: true, storage: fakeStorage }),
+      true
+    );
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: true, storage: fakeStorage }), "doc-root-1");
+    assert.equal(readPwaLastOpenedDoc("/editor", "user-alice", { standalone: true, storage: fakeStorage }), "doc-sub-1");
+    // Cross-owner isolation
+    assert.equal(readPwaLastOpenedDoc("/", "user-bob", { standalone: true, storage: fakeStorage }), null);
+    // Normal browser mode never reads even when PWA record exists
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: false, storage: fakeStorage }), null);
+    assert.equal(readPwaLastOpenedDocRecordForPrefetch("/", { standalone: false, storage: fakeStorage }), null);
+
+    // local-* promotion updates stored ID and excludes local-* from prefetch before promotion
+    assert.equal(
+      savePwaLastOpenedDoc("/", "user-alice", "local-20261214-1", { standalone: true, storage: fakeStorage }),
+      true
+    );
+    assert.equal(readPwaLastOpenedDocRecordForPrefetch("/", { standalone: true, storage: fakeStorage }), null);
+    assert.equal(
+      promotePwaLastOpenedDoc("/", "user-alice", "local-20261214-1", "doc-promoted-9", { storage: fakeStorage }),
+      true
+    );
+    assert.deepEqual(readPwaLastOpenedDocRecordForPrefetch("/", { standalone: true, storage: fakeStorage }), {
+      ownerId: "user-alice",
+      docId: "doc-promoted-9",
+    });
+
+    // Normal browser ReturnToList (nav clear) does NOT clobber PWA record
+    assert.equal(clearPwaLastOpenedDoc("/", "user-alice", null, { standalone: false, storage: fakeStorage }), false);
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: true, storage: fakeStorage }), "doc-promoted-9");
+
+    // Doc-specific delete clear removes matching doc even outside standalone
+    assert.equal(
+      clearPwaLastOpenedDoc("/", "user-alice", "doc-other", { standalone: false, storage: fakeStorage }),
+      false
+    );
+    assert.equal(
+      clearPwaLastOpenedDoc("/", "user-alice", "doc-promoted-9", { standalone: false, storage: fakeStorage }),
+      true
+    );
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: true, storage: fakeStorage }), null);
+
+    // PWA standalone nav clear and unconditional session clear
+    assert.equal(savePwaLastOpenedDoc("/", "user-alice", "doc-nav", { standalone: true, storage: fakeStorage }), true);
+    assert.equal(clearPwaLastOpenedDoc("/", "user-alice", null, { standalone: true, storage: fakeStorage }), true);
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: true, storage: fakeStorage }), null);
+
+    assert.equal(savePwaLastOpenedDoc("/", "user-alice", "doc-sess", { standalone: true, storage: fakeStorage }), true);
+    assert.equal(clearPwaLastOpenedDoc("/", null, null, { standalone: false, storage: fakeStorage }), true);
+    assert.equal(readPwaLastOpenedDoc("/", "user-alice", { standalone: true, storage: fakeStorage }), null);
+  });
+
+  it("M73 Phase 2 boot-prefetch enforces same-origin, skip guards, cache:no-store, one-shot consumption, and 401/mismatch discard", async () => {
+    assert.equal(parseSameOriginAppBase("/editor/"), "/editor");
+    assert.equal(parseSameOriginAppBase("https://evil.example/editor"), null);
+    assert.equal(deriveAppBaseFromLocationPathname("/editor/documents/doc-1"), "/editor");
+
+    // Direct /documents/<id> on subdirectory deployment
+    const tDirect = resolveBootPrefetchTarget({
+      locationPathname: "/editor/documents/doc-42",
+      locationOrigin: "https://notes.example.com",
+      derivedAppBase: "/editor/",
+      isOnline: true,
+      standalone: false,
+    });
+    assert.equal(tDirect.skipReason, null);
+    assert.equal(tDirect.authUrl, "/editor/api/auth/me");
+    assert.equal(tDirect.docUrl, "/editor/api/documents/doc-42");
+
+    // Skip guards: offline, cross-origin API, /shared/<token>, invalid paths, local-* doc
+    assert.equal(
+      resolveBootPrefetchTarget({
+        locationPathname: "/documents/doc-1",
+        locationOrigin: "https://notes.example.com",
+        isOnline: false,
+      }).skipReason,
+      "offline"
+    );
+    assert.equal(
+      resolveBootPrefetchTarget({
+        locationPathname: "/documents/doc-1",
+        locationOrigin: "https://notes.example.com",
+        configuredApiBase: "https://other.example.com",
+        isOnline: true,
+      }).skipReason,
+      "cross-origin-api"
+    );
+    assert.equal(
+      resolveBootPrefetchTarget({
+        locationPathname: "/shared/tok_0123456789abcdef01234567",
+        locationOrigin: "https://notes.example.com",
+        isOnline: true,
+      }).skipReason,
+      "public-share"
+    );
+    assert.equal(
+      resolveBootPrefetchTarget({
+        locationPathname: "/documents/bad..id",
+        locationOrigin: "https://notes.example.com",
+        isOnline: true,
+      }).skipReason,
+      "invalid-path"
+    );
+    assert.equal(
+      resolveBootPrefetchTarget({
+        locationPathname: "/documents/bad!id",
+        locationOrigin: "https://notes.example.com",
+        derivedAppBase: "/",
+        isOnline: true,
+      }).skipReason,
+      "invalid-document-path"
+    );
+    const tLocal = resolveBootPrefetchTarget({
+      locationPathname: "/documents/local-20261214-1",
+      locationOrigin: "https://notes.example.com",
+      isOnline: true,
+    });
+    assert.equal(tLocal.skipReason, null);
+    assert.equal(tLocal.authUrl, "/api/auth/me");
+    assert.equal(tLocal.docUrl, null);
+
+    // Root '/': normal browser prefetches auth only; PWA standalone prefetches auth + saved doc
+    const tHomeBrowser = resolveBootPrefetchTarget({
+      locationPathname: "/",
+      locationOrigin: "https://notes.example.com",
+      isOnline: true,
+      standalone: false,
+      pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-pwa" },
+    });
+    assert.equal(tHomeBrowser.authUrl, "/api/auth/me");
+    assert.equal(tHomeBrowser.docUrl, null);
+
+    const tHomePwa = resolveBootPrefetchTarget({
+      locationPathname: "/",
+      locationOrigin: "https://notes.example.com",
+      isOnline: true,
+      standalone: true,
+      pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-pwa" },
+    });
+    assert.equal(tHomePwa.authUrl, "/api/auth/me");
+    assert.equal(tHomePwa.docUrl, "/api/documents/doc-pwa");
+    assert.equal(tHomePwa.expectedOwnerId, "user-alice");
+
+    // Controller: cache:"no-store", credentials:"same-origin", X-TamaTsuzura-User-Id, strict one-shot
+    const fetchCalls = [];
+    let fakeNow = 1000;
+    const ctrl = createBootPrefetchController(tDirect, {
+      locationOrigin: "https://notes.example.com",
+      nowImpl: () => fakeNow,
+      fetchImpl: async (url, init) => {
+        fetchCalls.push({ url, init });
+        return {
+          status: 200,
+          headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }),
+          text: async () => (url.endsWith("/me") ? '{"user":{"id":"user-alice"}}' : '{"id":"doc-42"}'),
+        };
+      },
+    });
+    assert.equal(fetchCalls.length, 2);
+    for (const c of fetchCalls) {
+      assert.equal(c.init.method, "GET");
+      assert.equal(c.init.credentials, "same-origin");
+      assert.equal(c.init.cache, "no-store");
+    }
+    const authEnv1 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
+    assert.equal(authEnv1, 'OK2\n200\nuser-alice\n{"user":{"id":"user-alice"}}');
+    // Strictly one-shot: second consume returns null
+    const authEnv2 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
+    assert.equal(authEnv2, null);
+    // Rejects non-GET or custom CSRF/auth headers
+    assert.equal(await ctrl.consume("/editor/api/documents/doc-42", "POST", {}), null);
+    assert.equal(await ctrl.consume("/editor/api/documents/doc-42", "GET", { "X-CSRF-Token": "tok" }), null);
+    const docEnv = await ctrl.consume("/editor/api/documents/doc-42", "GET", { Accept: "application/json" });
+    assert.equal(docEnv, 'OK2\n200\nuser-alice\n{"id":"doc-42"}');
+
+    // 401 on /api/auth/me immediately discards pending doc prefetch
+    let docAborted = false;
+    const ctrl401 = createBootPrefetchController(tDirect, {
+      locationOrigin: "https://notes.example.com",
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/me")) {
+          return { status: 401, headers: new Headers(), text: async () => '{"error":"unauthorized"}' };
+        }
+        if (init.signal) {
+          init.signal.addEventListener("abort", () => { docAborted = true; });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return { status: 200, headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }), text: async () => "{}" };
+      },
+    });
+    const env401 = await ctrl401.consume("/editor/api/auth/me", "GET", {});
+    assert.ok(env401.startsWith("OK2\n401\n"));
+    assert.equal(docAborted, true);
+    assert.equal(await ctrl401.consume("/editor/api/documents/doc-42", "GET", {}), null);
+
+    // User mismatch between /api/auth/me (user-bob) and PWA expectedOwnerId (user-alice) discards doc prefetch
+    const ctrlMismatch = createBootPrefetchController(tHomePwa, {
+      locationOrigin: "https://notes.example.com",
+      fetchImpl: async (url) => ({
+        status: 200,
+        headers: new Headers({ "X-TamaTsuzura-User-Id": "user-bob" }),
+        text: async () => (url.endsWith("/me") ? '{"user":{"id":"user-bob"}}' : '{"id":"doc-pwa"}'),
+      }),
+    });
+    const bobAuth = await ctrlMismatch.consume("/api/auth/me", "GET", {});
+    assert.ok(bobAuth.includes("user-bob"));
+    assert.equal(await ctrlMismatch.consume("/api/documents/doc-pwa", "GET", {}), null);
+
+    // Network/timeout failure during prefetch returns null so Wasm retries via live fetch(), and discards doc prefetch
+    let errDocAborted = false;
+    const ctrlNetErr = createBootPrefetchController(
+      {
+        skipReason: null,
+        authUrl: "/api/auth/me",
+        docUrl: "/api/documents/doc-retry",
+        expectedOwnerId: null,
+      },
+      {
+        locationOrigin: "https://notes.example.com",
+        fetchImpl: (url, init) => {
+          if (url.endsWith("/me")) {
+            return Promise.reject(new TypeError("Failed to fetch"));
+          }
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => {
+              errDocAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        },
+      }
+    );
+    assert.equal(await ctrlNetErr.consume("/api/auth/me", "GET", {}), null);
+    assert.equal(errDocAborted, true);
+    assert.equal(await ctrlNetErr.consume("/api/documents/doc-retry", "GET", {}), null);
+
+    // startBootPrefetch installs controller on globalObj and discardAll clears it
+    const fakeGlobal = {};
+    const started = startBootPrefetch({
+      globalObj: fakeGlobal,
+      locationPathname: "/documents/doc-start",
+      locationOrigin: "https://notes.example.com",
+      isOnline: true,
+      standalone: false,
+      fetchImpl: async () => ({ status: 200, headers: new Headers(), text: async () => "{}" }),
+    });
+    assert.equal(started.started, true);
+    assert.ok(fakeGlobal.__tamatsuzuraBootPrefetch);
+    fakeGlobal.__tamatsuzuraBootPrefetch.discardAll();
+    assert.equal(await fakeGlobal.__tamatsuzuraBootPrefetch.consume("/api/documents/doc-start", "GET", {}), null);
   });
 });

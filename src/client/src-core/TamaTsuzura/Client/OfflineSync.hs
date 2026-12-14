@@ -2342,6 +2342,16 @@ data OfflineStore = OfflineStore
       -- ^ 対象文書 1 件のローカル起動状態 (キャッシュ・ドラフト・未同期保存・競合・カーソル・表示モード・ユーザー設定) を単一トランザクションで取得する ('Nothing' のテストモック時は各リスト API からフォールバック)
     , checkLocalProtectedData     :: !(Maybe (UserId -> IO (Either Text LocalProtectedDataSummary)))
       -- ^ ユーザー所有の保護対象ローカル件数 (ドラフト・未同期保存・競合) を軽量カウント集計する ('Nothing' のテストモック時は各リスト API からフォールバック)
+    , isPwaStandalone             :: !(IO Bool)
+      -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
+    , loadPwaLastOpenedDoc        :: !(Text -> UserId -> IO (Maybe DocumentId))
+      -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
+    , savePwaLastOpenedDoc        :: !(Text -> UserId -> DocumentId -> IO ())
+      -- ^ PWA スタンドアロンモード限定で最終閲覧文書 ID を記録する (通常ブラウザ時は何もしない)
+    , clearPwaLastOpenedDoc       :: !(Text -> Maybe UserId -> Maybe DocumentId -> IO ())
+      -- ^ PWA スタンドアロン最終閲覧文書記憶を消去する (引数両方 'Nothing' でセッション終了時無条件消去、所有者のみ指定で PWA 内一覧遷移消去、文書 ID 指定で対象一致時のみ消去)
+    , promotePwaLastOpenedDoc     :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン仮 ID (@local-*@) の同期昇格時に PWA 最終閲覧文書記憶の文書 ID を追従更新する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -3253,6 +3263,11 @@ noopOfflineStore = OfflineStore
     , renameDocViewMode           = \ _ _ _ -> pure ()
     , loadDocumentLocalBootstrap  = Nothing
     , checkLocalProtectedData     = Nothing
+    , isPwaStandalone             = pure False
+    , loadPwaLastOpenedDoc        = \ _ _ -> pure Nothing
+    , savePwaLastOpenedDoc        = \ _ _ _ -> pure ()
+    , clearPwaLastOpenedDoc       = \ _ _ _ -> pure ()
+    , promotePwaLastOpenedDoc     = \ _ _ _ _ -> pure ()
     }
 
 #ifdef WASM
@@ -3479,6 +3494,26 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData === 'function') { return await globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsHasAnyProtectedLocalData :: JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.isStandalone === 'function') ? Boolean(globalThis.__tamatsuzuraPwa.isStandalone()) : false"
+    jsIsPwaStandalone :: IO Bool
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.readLastOpenedDoc === 'function') ? String(globalThis.__tamatsuzuraPwa.readLastOpenedDoc($1, $2) || '') : ''"
+    jsReadPwaLastOpenedDoc :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.saveLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.saveLastOpenedDoc($1, $2, $3); }"
+    jsSavePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.clearLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.clearLastOpenedDoc($1, $2, $3); }"
+    jsClearPwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.promoteLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.promoteLastOpenedDoc($1, $2, $3, $4); }"
+    jsPromotePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -3537,6 +3572,11 @@ browserOfflineStore = OfflineStore
     , renameDocViewMode           = renameDocViewModeBrowser
     , loadDocumentLocalBootstrap  = Just loadDocumentLocalBootstrapBrowser
     , checkLocalProtectedData     = Just checkLocalProtectedDataBrowser
+    , isPwaStandalone             = jsIsPwaStandalone
+    , loadPwaLastOpenedDoc        = loadPwaLastOpenedDocBrowser
+    , savePwaLastOpenedDoc        = savePwaLastOpenedDocBrowser
+    , clearPwaLastOpenedDoc       = clearPwaLastOpenedDocBrowser
+    , promotePwaLastOpenedDoc     = promotePwaLastOpenedDocBrowser
     }
   where
     readBrowserLocaleBrowser :: IO Text
@@ -3853,6 +3893,39 @@ browserOfflineStore = OfflineStore
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI hasAnyProtectedLocalData returned a non-string value"
             Just rawTxt -> decodeLocalProtectedDataSummaryJson rawTxt
+
+    loadPwaLastOpenedDocBrowser :: Text -> UserId -> IO (Maybe DocumentId)
+    loadPwaLastOpenedDocBrowser appBase uid = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsReadPwaLastOpenedDoc baseVal uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Just txt | not (Txt.null txt) ->
+                either (const Nothing) Just (mkDocumentId txt)
+            _ -> Nothing
+
+    savePwaLastOpenedDocBrowser :: Text -> UserId -> DocumentId -> IO ()
+    savePwaLastOpenedDocBrowser appBase uid docId = do
+        baseVal  <- toJSVal appBase
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        jsSavePwaLastOpenedDoc baseVal uidVal docIdVal
+
+    clearPwaLastOpenedDocBrowser :: Text -> Maybe UserId -> Maybe DocumentId -> IO ()
+    clearPwaLastOpenedDocBrowser appBase mUid mDocId = do
+        baseVal  <- toJSVal appBase
+        uidVal   <- toJSVal (maybe "" toText mUid)
+        docIdVal <- toJSVal (maybe "" toText mDocId)
+        jsClearPwaLastOpenedDoc baseVal uidVal docIdVal
+
+    promotePwaLastOpenedDocBrowser :: Text -> UserId -> DocumentId -> DocumentId -> IO ()
+    promotePwaLastOpenedDocBrowser appBase uid oldId newId = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (toText uid)
+        oldVal  <- toJSVal (toText oldId)
+        newVal  <- toJSVal (toText newId)
+        jsPromotePwaLastOpenedDoc baseVal uidVal oldVal newVal
 #else
 browserOfflineStore = noopOfflineStore
 #endif

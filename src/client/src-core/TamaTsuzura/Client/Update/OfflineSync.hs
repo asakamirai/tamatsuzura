@@ -271,6 +271,7 @@ import           TamaTsuzura.Client.State.Helpers
     , filterOfflineSummariesForState
     , syncPreviewSearchStatus
     , isCurrentDocumentDirty
+    , isSwrPending
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
     , clearDirtyFlags
@@ -497,12 +498,13 @@ handleOrphanDraftRecovered env seqNo oldDocId eDoc =
 handleDiscardOrphanedDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleDiscardOrphanedDraft env docId = do
     st <- get
-    for_ (Map.lookup docId st.orphanedDrafts) $ \ sd -> do
-        modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
-            { orphanedDrafts = Map.delete sd.docId s.orphanedDrafts
-            , storedDrafts   = Map.delete sd.docId s.storedDrafts
-            }
-        for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid sd.docId))
+    unless (isSwrPending st) $
+        for_ (Map.lookup docId st.orphanedDrafts) $ \ sd -> do
+            modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
+                { orphanedDrafts = Map.delete sd.docId s.orphanedDrafts
+                , storedDrafts   = Map.delete sd.docId s.storedDrafts
+                }
+            for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid sd.docId))
 
 -- | 'NetworkStatusChanged' アクションを処理する: ブラウザのオンライン / オフライン状態変化通知
 handleNetworkStatusChanged :: ClientEnv -> NetworkStatus -> Effect () () ClientState ClientAction
@@ -518,13 +520,15 @@ handleNetworkStatusChanged env nextStatus = do
             modify (\ s -> s { syncSkippedDocIds = Set.empty })
             let isRedundantOnlineEvent :: Bool
                 isRedundantOnlineEvent =
-                    stBefore.networkStatus == NetworkOnline
-                        && (case stBefore.connectionStatus of
-                                ConnError{} -> False
-                                _           -> True)
-                        && (case stBefore.authState of
-                                AuthOfflineCached{} -> False
-                                _                   -> True)
+                    isSwrPending stBefore
+                        || ( stBefore.networkStatus == NetworkOnline
+                                && (case stBefore.connectionStatus of
+                                        ConnError{} -> False
+                                        _           -> True)
+                                && (case stBefore.authState of
+                                        AuthOfflineCached{} -> False
+                                        _                   -> True)
+                           )
             unless isRedundantOnlineEvent $ do
                 io (HealthChecked <$> fetchHealth env.apiClient)
                 st <- get
@@ -533,8 +537,9 @@ handleNetworkStatusChanged env nextStatus = do
                         unless (Map.null st.pendingSaves) (triggerSyncNext env)
                         triggerPreferencesAndCursorsSync env
                         loadUserTemplatesFromServer env
-                    AuthOfflineCached{} ->
-                        triggerRevalidateOfflineAuth env False
+                    AuthOfflineCached{}
+                        | not (isSwrPending st) -> triggerRevalidateOfflineAuth env False
+                        | otherwise             -> pure ()
                     _ -> pure ()
 
 -- | 'OfflineStoreLoaded' アクションを処理する: IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
@@ -746,7 +751,10 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
                                     then s.lastError
                                     else Just errDetail
                             }
-                        when wasDeepLink (reconcileFailedDeepLinkRoute env)
+                        when wasDeepLink $ do
+                            for_ (currentUserId st) $ \ uid ->
+                                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
+                            reconcileFailedDeepLinkRoute env
 
 -- | 'OfflineWriteChecked' アクションを処理する: IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知 (認証世代, 対象文書 ID, 結果)
 handleOfflineWriteChecked ::
@@ -880,25 +888,27 @@ handleCachedDocWriteChecked env seqNo eRes = do
 -- | 'TriggerSyncQueue' アクションを処理する: 未同期保存キューの同期を手動または自動で開始する
 handleTriggerSyncQueue :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSyncQueue env = do
-    modify $ \ s -> s
-        { syncSkippedDocIds = Set.empty
-        , syncRetryAttempt  = 0
-        , syncRetrySeq      = s.syncRetrySeq + 1
-        }
-    st <- get
-    case st.authState of
-        AuthOfflineCached{} ->
-            triggerRevalidateOfflineAuth env True
-        _ ->
-            if st.networkStatus == NetworkOffline
-                then io (HealthChecked <$> fetchHealth env.apiClient)
-                else do
-                    case st.connectionStatus of
-                        ConnError{} -> io (HealthChecked <$> fetchHealth env.apiClient)
-                        _           -> pure ()
-                    triggerSyncNext env
-                    when (st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
-                        triggerPreferencesAndCursorsSync env
+    st0 <- get
+    unless (isSwrPending st0) $ do
+        modify $ \ s -> s
+            { syncSkippedDocIds = Set.empty
+            , syncRetryAttempt  = 0
+            , syncRetrySeq      = s.syncRetrySeq + 1
+            }
+        st <- get
+        case st.authState of
+            AuthOfflineCached{} ->
+                triggerRevalidateOfflineAuth env True
+            _ ->
+                if st.networkStatus == NetworkOffline
+                    then io (HealthChecked <$> fetchHealth env.apiClient)
+                    else do
+                        case st.connectionStatus of
+                            ConnError{} -> io (HealthChecked <$> fetchHealth env.apiClient)
+                            _           -> pure ()
+                        triggerSyncNext env
+                        when (st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
+                            triggerPreferencesAndCursorsSync env
 
 -- | 'SyncLockAcquired' アクションを処理する: タブ間排他同期ロックの取得結果 (認証世代, 取得成功か)
 handleSyncLockAcquired :: ClientEnv -> Int -> Bool -> Effect () () ClientState ClientAction
@@ -994,6 +1004,8 @@ handleTabEventReceived env ev = do
                 io_ $ do
                     env.offlineStore.renameCursorPosition uid oldId newDocId
                     env.offlineStore.renameDocViewMode uid oldId newDocId
+                    when (oldId /= newDocId) $
+                        env.offlineStore.promotePwaLastOpenedDoc (toText st.routing.appBasePath) uid oldId newDocId
             when promotedSelected $
                 for_ mOldId $ \ oldId -> do
                     io_ (env.sendEditorCmd (CmdRenameDocumentId (toText oldId) (toText newDocId)))
@@ -1009,6 +1021,7 @@ handleTabEventReceived env ev = do
         (Just uid, TabDocPinned evUid docId nextPinned) | uid == evUid ->
             modify (applyPinFlagToState docId nextPinned)
         (Just uid, TabDocDeleted evUid docId deleteKind) | uid == evUid -> do
+            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
             let matchSelected :: Bool
                 matchSelected = fmap (.id) st.selectedDocument == Just docId
 
@@ -1228,6 +1241,8 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                             when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
                 Left err | fromDelete && isNotFoundError err -> do
+                    for_ (currentUserId st) $ \ uid ->
+                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
                     modify $ \ s -> clearDirtyFlags s
                         { selectedDocument        = Nothing
                         , draft                   = emptyEditorDraft
@@ -1722,7 +1737,9 @@ handleSyncItemCompleted env seqNo docId eDoc =
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument doc.id))
                     syncEditorForOpen env False
                 stAfter <- get
-                for_ (currentUserId stAfter) $ \ uid ->
+                for_ (currentUserId stAfter) $ \ uid -> do
+                    when idChanged $
+                        io_ (env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.routing.appBasePath) uid docId doc.id)
                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                 flushDirtyCursorsToServer env
                 if Map.null stAfter.pendingSaves
@@ -1778,6 +1795,8 @@ handleSyncItemCompleted env seqNo docId eDoc =
                                 , lastError              = Nothing
                                 }
                             io $ do
+                                when (isNotFoundError err || isDocumentInTrashError err) $
+                                    env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just pendingItem.ownerId) (Just docId)
                                 now <- env.getCurrentUtcTime
                                 eWrite <- env.offlineStore.putSyncConflict provisionalConflict { detectedAt = now }
                                 when (isRight eWrite) $ do
@@ -1849,8 +1868,9 @@ handleSyncReconnectProbed env authSeq retrySeq _attempt eHealth = do
                         unless (Map.null stOnline.pendingSaves) (triggerSyncNext env)
                         when (stOnline.prefsSync.prefsLocalLoaded || stOnline.prefsSync.prefsDirty || not (Set.null stOnline.dirtyCursorDocIds)) $
                             triggerPreferencesAndCursorsSync env
-                    AuthOfflineCached{} ->
-                        triggerRevalidateOfflineAuth env False
+                    AuthOfflineCached{}
+                        | not (isSwrPending stOnline) -> triggerRevalidateOfflineAuth env False
+                        | otherwise                   -> pure ()
                     _ -> pure ()
             Left err -> do
                 modify (applyHealthResult env.messages (Left err))
@@ -1971,29 +1991,30 @@ handleConflictRecoveredAsNew env seqNo oldDocId eDoc =
 handleDismissSyncConflict :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleDismissSyncConflict env docId = do
     st <- get
-    let shouldDeleteDraft :: Bool
-        shouldDeleteDraft =
-            fmap (.id) st.selectedDocument /= Just docId || not (isCurrentDocumentDirty st)
-    modify $ \ s -> s
-        { syncConflicts            = Map.delete docId s.syncConflicts
-        , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-        , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
-        , storedDrafts             = if shouldDeleteDraft then Map.delete docId s.storedDrafts else s.storedDrafts
-        , restoredDraftDocId       = if shouldDeleteDraft && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
-        , staleDraftPrompt         = case s.staleDraftPrompt of
-            Just sd | shouldDeleteDraft && sd.docId == docId -> Nothing
-            other                                            -> other
-        , conflictMerge            = case s.conflictMerge of
-            Just (MergeLoading _ mid) | mid == docId      -> Nothing
-            Just (MergeReady ms)      | ms.docId == docId -> Nothing
-            other                                         -> other
-        }
-        & setAutoDismissNotice env.messages.noticeConflictDismissed
-    for_ (currentUserId st) $ \ uid ->
-        io_ $ do
-            env.offlineStore.deleteSyncConflict uid docId
-            when shouldDeleteDraft (env.draftStorage.deleteStoredDraft uid docId)
-            env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
+    unless (isSwrPending st) $ do
+        let shouldDeleteDraft :: Bool
+            shouldDeleteDraft =
+                fmap (.id) st.selectedDocument /= Just docId || not (isCurrentDocumentDirty st)
+        modify $ \ s -> s
+            { syncConflicts            = Map.delete docId s.syncConflicts
+            , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+            , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
+            , storedDrafts             = if shouldDeleteDraft then Map.delete docId s.storedDrafts else s.storedDrafts
+            , restoredDraftDocId       = if shouldDeleteDraft && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
+            , staleDraftPrompt         = case s.staleDraftPrompt of
+                Just sd | shouldDeleteDraft && sd.docId == docId -> Nothing
+                other                                            -> other
+            , conflictMerge            = case s.conflictMerge of
+                Just (MergeLoading _ mid) | mid == docId      -> Nothing
+                Just (MergeReady ms)      | ms.docId == docId -> Nothing
+                other                                         -> other
+            }
+            & setAutoDismissNotice env.messages.noticeConflictDismissed
+        for_ (currentUserId st) $ \ uid ->
+            io_ $ do
+                env.offlineStore.deleteSyncConflict uid docId
+                when shouldDeleteDraft (env.draftStorage.deleteStoredDraft uid docId)
+                env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
 
 -- | 'OpenConflictMerge' アクションを処理する: 競合退避レコードに対して 3-way マージ解決モーダルを開く
 handleOpenConflictMerge :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -2471,6 +2492,7 @@ handleOpenDraftCenter env = do
     st <- get
     when (isJust (currentUserProfile st)
             && not st.isLoggingOut
+            && not (isSwrPending st)
             && (not (hasBlockingModalOpen st) || st.draftCenter.draftCenterOpen)) $ do
         modify $ \ s -> s
             { draftCenter = s.draftCenter
@@ -2504,7 +2526,7 @@ handleCloseDraftCenter =
 handleDraftCenterDiscardDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleDraftCenterDiscardDraft env docId = do
     st <- get
-    when (isNothing st.savingDocument && not st.isLoggingOut) $ do
+    when (isNothing st.savingDocument && not st.isLoggingOut && not (isSwrPending st)) $ do
         case st.selectedDocument of
             Just doc | doc.id == docId -> do
                 let serverDraft :: EditorDraft
@@ -2552,7 +2574,7 @@ handleDraftCenterCancelDiscardAllDrafts =
 handleDraftCenterConfirmDiscardAllDrafts :: ClientEnv -> Effect () () ClientState ClientAction
 handleDraftCenterConfirmDiscardAllDrafts env = do
     st <- get
-    when (isNothing st.savingDocument && not st.isLoggingOut) $ do
+    when (isNothing st.savingDocument && not st.isLoggingOut && not (isSwrPending st)) $ do
         let targetIds :: [DocumentId]
             targetIds = map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts st)
 

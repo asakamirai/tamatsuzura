@@ -2,6 +2,15 @@
 // Re-exports all bridge utilities for unit tests and registers global JSFFI bridges.
 
 import {
+  DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
+  DEFAULT_BOOT_PREFETCH_TTL_MS,
+  createBootPrefetchController,
+  deriveAppBaseFromLocationPathname,
+  parseSameOriginAppBase,
+  resolveBootPrefetchTarget,
+  startBootPrefetch,
+} from "./bridge/boot-prefetch.js";
+import {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
@@ -110,6 +119,18 @@ import {
 } from "./bridge/mobile-viewport.js";
 import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
 import {
+  PWA_LAST_DOC_STORAGE_PREFIX,
+  clearPwaLastOpenedDoc,
+  isPwaStandaloneMode,
+  isValidPwaDocId,
+  normalizePwaAppBasePath,
+  promotePwaLastOpenedDoc,
+  pwaLastDocStorageKey,
+  readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForPrefetch,
+  savePwaLastOpenedDoc,
+} from "./bridge/pwa-restore.js";
+import {
   MIN_TOAST_RESUME_MS,
   TamaTsuzuraToastBridge,
   computeRovingTabIndex,
@@ -131,6 +152,15 @@ globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
 });
 globalThis.__tamatsuzuraToast = new TamaTsuzuraToastBridge();
 globalThis.__tamatsuzuraDiagnostics = new TamaTsuzuraDiagnosticsBridge();
+globalThis.__tamatsuzuraPwa = {
+  isStandalone: () => isPwaStandaloneMode(),
+  saveLastOpenedDoc: (appBase, ownerId, docId) => savePwaLastOpenedDoc(appBase, ownerId, docId),
+  readLastOpenedDoc: (appBase, ownerId) => readPwaLastOpenedDoc(appBase, ownerId) || "",
+  clearLastOpenedDoc: (appBase, ownerId, docId) =>
+    clearPwaLastOpenedDoc(appBase, ownerId || null, docId || null),
+  promoteLastOpenedDoc: (appBase, ownerId, oldDocId, newDocId) =>
+    promotePwaLastOpenedDoc(appBase, ownerId, oldDocId, newDocId),
+};
 globalThis.__tamatsuzuraPreviewBridge = {
   scrollToAnchor: (targetId) =>
     scrollPreviewToAnchorById(targetId, {
@@ -152,6 +182,8 @@ export {
   CURSOR_POSITIONS_STORE,
   DB_NAME,
   DB_VERSION,
+  DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
+  DEFAULT_BOOT_PREFETCH_TTL_MS,
   DEFAULT_SPLIT_RATIO_PERCENT,
   DISPLAY_SETTINGS_STORAGE_KEY,
   DOC_VIEW_MODES_STORE,
@@ -162,6 +194,7 @@ export {
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
+  PWA_LAST_DOC_STORAGE_PREFIX,
   SHELL_CACHE_PREFIX,
   SUPPORTED_TEXT_EXTENSIONS,
   SYNC_CONFLICTS_STORE,
@@ -186,6 +219,7 @@ export {
   classifyDocumentLinkClick,
   classifyDroppedFiles,
   clearAppShellCacheAndServiceWorkers,
+  clearPwaLastOpenedDoc,
   compositeDocKey,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
@@ -197,6 +231,8 @@ export {
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
+  createBootPrefetchController,
+  deriveAppBaseFromLocationPathname,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
   eventHasFiles,
@@ -215,22 +251,32 @@ export {
   isInsideScrollableHorizontalIsland,
   isMacOsJunkPath,
   isOwnedShellCacheName,
+  isPwaStandaloneMode,
   isSplitScrollSyncActive,
   isTextEntryElement,
+  isValidPwaDocId,
   isVerticalWheelListenerAttached,
   normalizeCompositeStoreRecord,
   normalizeDisplaySettings,
+  normalizePwaAppBasePath,
   openTamatsuzuraDb,
   ownerDocKeyRange,
+  parseSameOriginAppBase,
+  promotePwaLastOpenedDoc,
+  pwaLastDocStorageKey,
   readBrowserLocale,
   readClientBuildInfoObject,
+  readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForPrefetch,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveBootPrefetchTarget,
   resolveEffectiveLocale,
   resolveMergeModalShortcutSelector,
+  savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
@@ -241,6 +287,7 @@ export {
   shouldExitZenModeOnEscape,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
+  startBootPrefetch,
   syncVerticalWheelListener,
   toCachedDocSummary,
   upgradeTamatsuzuraDb,

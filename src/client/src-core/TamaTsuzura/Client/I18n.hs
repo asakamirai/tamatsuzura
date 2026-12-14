@@ -206,6 +206,10 @@ data UiMessages = UiMessages
       -- ^ 他タブで現在編集中の文書が更新されたことを知らせる注意通知
     , noticeOtherTabDeleted      :: !Text
       -- ^ 他タブで現在開いている文書が削除されたことを知らせる注意通知
+    , noticeSwrServerUpdated     :: !Text
+      -- ^ キャッシュ即時表示 (SWR) の裏検証でサーバ側に新しい版が見つかり、ローカル入力を保護中である通知 (M73 Phase 2)
+    , noticeSwrServerTrashed     :: !Text
+      -- ^ キャッシュ即時表示 (SWR) の裏検証でサーバ側のゴミ箱移動を検知し、ローカル入力を保護中である通知 (M73 Phase 2)
     , errSyncPermanentPrefix     :: !Text
       -- ^ 4xx 恒久エラーによる安全退避時の理由接頭辞
     , errOfflinePersistPrefix    :: !Text
@@ -3520,6 +3524,8 @@ jaMessages = UiMessages
     , errSyncNotFoundReason      = "対象文書がサーバ上に見つからないためローカル変更を退避しました。"
     , noticeOtherTabUpdated      = "別のタブでこの文書が更新されました。上書きを防ぐため、保存前に内容を確認してください。"
     , noticeOtherTabDeleted      = "別のタブでこの文書が削除されました。"
+    , noticeSwrServerUpdated     = "サーバ側に新しい版があります。入力内容を保護しているため、保存時に競合解決または内容を確認してください。"
+    , noticeSwrServerTrashed     = "この文書はサーバ側でゴミ箱へ移動されました。入力中の内容はローカルドラフトとして保護されています。"
     , errSyncPermanentPrefix     = "サーバで変更が拒否されたため安全に退避しました: "
     , errOfflinePersistPrefix    = "オフラインデータの保存に失敗しました"
     , actionReload               = "再読込"

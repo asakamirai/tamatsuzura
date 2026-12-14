@@ -260,6 +260,7 @@ import           TamaTsuzura.Client.State.Helpers
     ( insertCachedDocWithLru
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
+    , isSwrPending
     , findOwnedPendingSave
     , overlayPendingSaveOnDocument
     , pendingSaveToDocument
@@ -784,7 +785,7 @@ handleOpenBackupZipModal env = do
                 || isJust st.duplicatingDocId
                 || st.bulkOrganize.isMutating
                 || st.bulkTrash.isBulkTrashMutating
-    when (isJust (currentUserProfile st) && not st.isLoggingOut && not isOtherImportBusy && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)) $ do
+    when (isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st) && not isOtherImportBusy && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)) $ do
         let shouldRefreshExisting :: Bool
             shouldRefreshExisting =
                 not st.backupZip.backupModalOpen
@@ -1189,7 +1190,7 @@ handleZipExportFinished env seqNo zipSeq eResult = do
 handleRequestPickBackupJsonFile :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestPickBackupJsonFile env = do
     st <- get
-    when (isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.bulkTrash.isBulkTrashMutating && not st.isLoggingOut) $ do
+    when (isJust (currentUserProfile st) && not (isSwrPending st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.bulkTrash.isBulkTrashMutating && not st.isLoggingOut) $ do
         let seqNo :: Int
             seqNo = st.authSessionSeq
         io (BackupZipAct . BackupOrZipFilePicked seqNo <$> env.fileTransfer.pickBackupOrZipFile)
@@ -1394,7 +1395,7 @@ handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
 handleStartBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
 handleStartBackupRestore env = do
     st <- get
-    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.bulkExport.isBulkExporting && not st.backupZip.isLoadingExisting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.bulkTrash.isBulkTrashMutating && not st.isLoggingOut) $ do
+    when (isJust (currentUserId st) && not (isSwrPending st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.bulkExport.isBulkExporting && not st.backupZip.isLoadingExisting && not st.isImportingDocument && not st.isCreatingDocument && isNothing st.duplicatingDocId && not st.bulkOrganize.isMutating && not st.bulkTrash.isBulkTrashMutating && not st.isLoggingOut) $ do
         let existing :: [DocumentSummary]
             existing = fromMaybe st.documentSummaries st.backupZip.existingSummaries
 
@@ -2144,7 +2145,7 @@ handleFileDropped :: ClientEnv -> FileDropEvent -> Effect () () ClientState Clie
 handleFileDropped env dropEvt = do
     st <- get
     let isAuthed :: Bool
-        isAuthed = isJust (currentUserProfile st) && isNothing st.publicShareView
+        isAuthed = isJust (currentUserProfile st) && isNothing st.publicShareView && not (isSwrPending st)
 
         canAcceptBackupDrop :: Bool
         canAcceptBackupDrop =
@@ -2372,6 +2373,7 @@ handleRequestImportDocument :: ClientEnv -> Effect () () ClientState ClientActio
 handleRequestImportDocument env = do
     st <- get
     if isNothing (currentUserProfile st)
+        || isSwrPending st
         || st.isImportingDocument
         || st.isCreatingDocument
         || isJust st.duplicatingDocId
@@ -3421,8 +3423,9 @@ stepBackupRestore env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirst
                     , stoppedOffline = False
                     , firstError     = mFirstErr
                     }
-            (entry : rest) ->
-                case st.authState of
+            (entry : rest)
+                | isSwrPending st -> pure ()
+                | otherwise       -> case st.authState of
                     AuthAuthenticated session | st.networkStatus == NetworkOnline ->
                         let req :: CreateDocumentRequest
                             req = backupEntryToCreateRequest entry

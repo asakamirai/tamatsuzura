@@ -74,6 +74,7 @@ import           TamaTsuzura.Client.App
     , hasActiveFilters
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
+    , isSwrPending
     , shouldGuardUnload
     , BulkExportState(..)
     , BulkTrashState(..)
@@ -1274,7 +1275,7 @@ viewBackupZipModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
                               , HE.onClick RequestImportDocument
-                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating || state.isLoggingOut)
+                              ] <> disabledAttr (isBusy || isSwrPending state || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating || state.isLoggingOut)
                             )
                             [ text (ms msgs.actionImport) ]
                         ]
@@ -3384,7 +3385,8 @@ viewTemplateModal msgs state =
 
         isDocBusy :: Bool
         isDocBusy =
-            state.isCreatingDocument
+            isSwrPending state
+                || state.isCreatingDocument
                 || state.isImportingDocument
                 || isJust state.duplicatingDocId
                 || state.bulkOrganize.isMutating

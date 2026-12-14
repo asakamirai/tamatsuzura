@@ -15,6 +15,7 @@ module TamaTsuzura.Client.Ffi
     , decodeFetchEnvelope
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
+    , discardBootPrefetch
     , readConfiguredApiBaseUrl
     , readConfiguredAppBasePath
     , readDerivedAppBasePath
@@ -221,8 +222,12 @@ normalizeAuthUserIdHeader mRaw = case fmap Txt.strip mRaw of
 
 #ifdef WASM
 foreign import javascript safe
-    "(async () => { const meta = JSON.parse($2); const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK2\\n' + res.status + '\\n' + authUserId + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
+    "(async () => { const meta = JSON.parse($2); if (meta.method === 'GET' && !$3 && globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.consume === 'function') { try { const prefetched = await globalThis.__tamatsuzuraBootPrefetch.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK2\\n' + res.status + '\\n' + authUserId + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { try { if (globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.discardAll === 'function') { globalThis.__tamatsuzuraBootPrefetch.discardAll(); globalThis.__tamatsuzuraBootPrefetch = null; } } catch (_err) {} })()"
+    jsDiscardBootPrefetch :: IO ()
 
 foreign import javascript unsafe
     "(() => { if (typeof globalThis.__TAMATSUZURA_API_BASE__ === 'string') { return globalThis.__TAMATSUZURA_API_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-api-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
@@ -329,6 +334,15 @@ fetchRaw url methodName reqHeaders mBodyBytes = do
 #else
 fetchRaw _url _methodName _reqHeaders _mBodyBytes =
     pure (RawFetchFailed "Browser Fetch API is only available in the WebAssembly runtime")
+#endif
+
+-- | Wasm 起動中の JS 先行プリフェッチ応答の未消費キャッシュを即座に破棄・中断する (M73 Phase 2)。
+-- 認証失敗 (401)・別ユーザー検知・ログアウト・新規ログイン切替時に古いプリフェッチ残留を防ぐ。
+discardBootPrefetch :: IO ()
+#ifdef WASM
+discardBootPrefetch = jsDiscardBootPrefetch
+#else
+discardBootPrefetch = pure ()
 #endif
 
 -- | HTML の @\<meta name="tamatsuzura-api-base"\>@ または @globalThis.__TAMATSUZURA_API_BASE__@ から

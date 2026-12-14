@@ -60,6 +60,7 @@ library client-core
     TamaTsuzura.Client.Update.PrefsSync
     TamaTsuzura.Client.Update.Revisions
     TamaTsuzura.Client.Update.Share
+    TamaTsuzura.Client.Update.Swr
     TamaTsuzura.Client.Update.Templates
     TamaTsuzura.Client.View.Chrome
     TamaTsuzura.Client.View.Common

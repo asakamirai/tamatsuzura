@@ -10,7 +10,7 @@ module ApiRoutingSpec
 
 import           Control.Monad                        (foldM, foldM_)
 import qualified Data.ByteString.Lazy                 as LazyBS
-import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
+import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
@@ -85,7 +85,14 @@ import           TamaTsuzura.Client.App
     , MobilePane(..)
     , PendingNavigation(..)
     , WorkspaceLoadState(..)
+    , SwrStatus(..)
+    , SwrBootPayload(..)
+    , isSwrAuthUnconfirmed
+    , isSwrPending
     , shouldRenderListPane
+    , TemplateModalState(..)
+    , BackupZipModalState(..)
+    , DiffBeforeSaveState(..)
     , applyAuthSessionChecked
     , applyDocumentCreated
     , computeBrowserTitle
@@ -139,6 +146,7 @@ import           TamaTsuzura.Client.App
     , shouldCloseOverflowMenus
     , mayChangeSelectedDocument
     , mayAffectDocLinkCandidates
+    , statusNoticeMessage
     )
 import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge      (EditorEvent(..), PendingEditorBody(..), emptyEditorStats)
@@ -171,12 +179,14 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentCursorPosition(..)
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
+    , IdleAutoSaveInterval(..)
     , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , TabSyncEvent(..)
+    , TabDeleteKind(..)
     , decodeDocumentLocalBootstrapJson
     , decodeLocalProtectedDataSummaryJson
     , defaultDisplaySettings
@@ -244,6 +254,7 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , initialRevisionNumber
     , isTrashed
+    , nextRevisionNumber
     , mkDocumentId
     , mkFolderPath
     , mkTag
@@ -2917,5 +2928,443 @@ spec = do
             fmap (.id) stWikiDirty.selectedDocument `shouldBe` Just docMain.id
             stWikiDirty.pendingNavigation `shouldBe` Just (NavOpenDocument docTarget.id)
 
+    describe "M73 Phase 2: Decoupled SWR cache-first rendering, CSRF guards, M33 defense-in-depth, and PWA standalone-only restore" $ do
+        it "renders cached document immediately via SWR before auth confirms, guards CSRF mutations, promotes non-destructively, and handles all revalidation outcomes" $ do
+            sessionAlice <- mkSampleAuthSession "user-swr-alice" "alice" (Just "アリス")
+            sessionBob   <- mkSampleAuthSession "user-swr-bob" "bob" (Just "ボブ")
+            docBase      <- mkSampleDocument "doc-swr-1" "キャッシュ済みの文書"
+            let docNewer :: Document
+                docNewer = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "サーバ側の最新更新本文"
+                    , format    = docBase.format
+                    , folder    = docBase.folder
+                    , tags      = docBase.tags
+                    , isPinned  = docBase.isPinned
+                    , revision  = nextRevisionNumber docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
 
+                docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docNewer
 
+                cachedAlice :: CachedAuthProfile
+                cachedAlice = CachedAuthProfile
+                    { user             = sessionAlice.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just sampleLaterUtcTime
+                    }
+
+                pendingOverlay :: PendingSyncSave
+                pendingOverlay = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = sessionAlice.user.id
+                    , title         = docBase.title
+                    , body          = DocumentBody "未同期ローカル編集本文"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = docBase.revision
+                    , baseUpdatedAt = Just docBase.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+
+            cancelRef      <- newIORef ([] :: [Text])
+            clearCacheRef  <- newIORef ([] :: [Text])
+            delAuthRef     <- newIORef (0 :: Int)
+            clearPwaRef    <- newIORef ([] :: [(Text, Maybe Text, Maybe Text)])
+            savedDraftsRef <- newIORef ([] :: [StoredDraft])
+            savePwaRef     <- newIORef ([] :: [(Text, Text, Text)])
+
+            let mkSwrEnv :: (HttpRequest -> IO (Either Text HttpResponse)) -> DocumentLocalBootstrap -> IO (ClientEnv, IORef [HttpRequest])
+                mkSwrEnv handler bootData = do
+                    (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv handler (pure (Right [])) (pure FilePickCancelled)
+                    let env :: ClientEnv
+                        env = baseEnv
+                            { getCurrentUtcTime = pure sampleUtcTime
+                            , router            = baseEnv.router { readPathname = pure "/documents/doc-swr-1" }
+                            , draftStorage      = baseEnv.draftStorage
+                                { saveDraftImmediately = \ sd -> modifyIORef' savedDraftsRef (<> [sd])
+                                }
+                            , offlineStore      = noopOfflineStore
+                                { isViewportNarrow           = pure True
+                                , loadCachedAuthProfile      = pure (Right (Just cachedAlice))
+                                , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right bootData))
+                                , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                                , cancelPendingLocalWrites   = \ uid -> modifyIORef' cancelRef (<> [toText uid])
+                                , clearUserCachedDocs        = \ uid -> modifyIORef' clearCacheRef (<> [toText uid])
+                                , deleteCachedAuthProfile    = modifyIORef' delAuthRef (+ 1)
+                                , savePwaLastOpenedDoc       = \ b u d -> modifyIORef' savePwaRef (<> [(b, toText u, toText d)])
+                                , clearPwaLastOpenedDoc      = \ b mu md -> modifyIORef' clearPwaRef (<> [(b, fmap toText mu, fmap toText md)])
+                                }
+                            }
+                    pure (env, reqRef)
+
+            -- 1. SWR activates immediately on SwrBootProbeLoaded with pendingSave overlay, guards CSRF mutations,
+            --    queues SaveCurrentDocument, and promotes non-destructively on same-user AuthSessionChecked
+            (env1, reqRef1) <- mkSwrEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-swr-1") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docBase)))
+                    (MethodPut, "/api/documents/doc-swr-1") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docNewer)))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                emptyDocumentLocalBootstrap
+                    { cachedDocument = Just (CachedDocument sessionAlice.user.id docBase sampleUtcTime)
+                    , pendingSave    = Just pendingOverlay
+                    }
+
+            let swrPayload :: SwrBootPayload
+                swrPayload = SwrBootPayload
+                    { cachedProfile  = cachedAlice
+                    , targetDocId    = docBase.id
+                    , fromPwaRestore = False
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id docBase sampleUtcTime)
+                        , pendingSave    = Just pendingOverlay
+                        }
+                    }
+                stChecking :: ClientState
+                stChecking = (initialClientState bundledExtensions)
+                    { authState     = AuthChecking
+                    , authSessionSeq = 1
+                    }
+            (stSwrActive, _) <- runActionQueue env1 [SwrBootProbeLoaded 1 0 Nothing (Just swrPayload)] stChecking
+            stSwrActive.workspaceLoad.swrStatus `shouldBe` SwrActive sessionAlice.user docBase.id
+            isSwrAuthUnconfirmed stSwrActive `shouldBe` True
+            -- PendingSave overlaid immediately so old cached doc never hides unsynced local edits
+            fmap (.body) stSwrActive.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル編集本文")
+            -- CSRF-requiring mutations MUST be blocked while SwrActive auth is unconfirmed
+            writeIORef reqRef1 []
+            (stBlockedMut, _) <- runActionQueue env1
+                [ TogglePinDocument docBase.id
+                , DuplicateDocument docBase.id
+                , SoftDeleteDocument docBase.id
+                , RequestCreateDocument
+                , RequestLogout
+                , TemplateAct TplActOpenModal
+                , BackupZipAct OpenBackupZipModal
+                , RevisionDiffAct OpenDiffBeforeSaveModal
+                , DraftCenterMergeAct OpenDraftCenter
+                , ShareAct ShareActOpenModal
+                , NetworkStatusChanged NetworkOnline
+                , RefreshAll
+                , TriggerSyncQueue
+                ]
+                stSwrActive
+            stBlockedMut.isCreatingDocument `shouldBe` False
+            stBlockedMut.isLoggingOut `shouldBe` False
+            stBlockedMut.pendingNavigation `shouldBe` Nothing
+            stBlockedMut.templateModal.tplModalOpen `shouldBe` False
+            stBlockedMut.backupZip.backupModalOpen `shouldBe` False
+            stBlockedMut.diffBeforeSave.diffModalOpen `shouldBe` False
+            stBlockedMut.draftCenter.draftCenterOpen `shouldBe` False
+            stBlockedMut.isRevalidatingAuth `shouldBe` False
+            readIORef reqRef1 >>= (`shouldBe` [])
+
+            -- View disables mutating buttons while SWR is pending (aligned with MT-104)
+            let stSwrMenu :: ClientState
+                stSwrMenu = stSwrActive { toolbarMenuOpen = True }
+                swrHtml :: Text
+                swrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSwrMenu (viewClient jaMessages stSwrMenu)))
+                btnTagAfter :: Text -> Text
+                btnTagAfter cls = Txt.takeWhile (/= '>') (snd (Txt.breakOn cls swrHtml))
+            btnTagAfter "tt-toolbar-pin-btn" `shouldSatisfy` Txt.isInfixOf "disabled"
+            btnTagAfter "tt-toolbar-dup-btn" `shouldSatisfy` Txt.isInfixOf "disabled"
+            isSwrPending stSwrActive `shouldBe` True
+
+            -- IdleAutoSaveTimerFired does NOT queue swrPendingSave while SWR is pending
+            let stSwrIdle :: ClientState
+                stSwrIdle = stSwrActive
+                    { displaySettings = stSwrActive.displaySettings { idleAutoSaveInterval = IdleAutoSave60s }
+                    , draftBodyDirty  = True
+                    }
+            (stAfterIdleSwr, _) <- runUpdateStep env1 (IdleAutoSaveTimerFired stSwrIdle.authSessionSeq stSwrIdle.draftCenter.idleAutoSaveSeq docBase.id) stSwrIdle
+            stAfterIdleSwr.workspaceLoad.swrPendingSave `shouldBe` False
+
+            -- Local editing works immediately and Save queues swrPendingSave instead of firing un-CSRF'd PUT
+            (stSwrDirty, _) <- runUpdateStep env1 (UpdateDraftTitle "SWR 中のローカル入力") stSwrActive
+            let syncVerBeforePromote :: Int
+                syncVerBeforePromote = stSwrDirty.editorSyncVersion
+            (stSwrSaveQueued, _) <- runUpdateStep env1 SaveCurrentDocument stSwrDirty
+            stSwrSaveQueued.workspaceLoad.swrPendingSave `shouldBe` True
+            readIORef reqRef1 >>= (`shouldBe` [])
+
+            -- Same-user AuthSessionChecked promotes non-destructively (keeps draft, syncVersion, Undo) and revalidates
+            writeIORef savePwaRef []
+            (stPromoted, promoEffs) <- runUpdateStep env1 (AuthSessionChecked 1 (Right sessionAlice)) stSwrSaveQueued
+            stPromoted.authState `shouldBe` AuthAuthenticated sessionAlice
+            stPromoted.draft.titleInput `shouldBe` "SWR 中のローカル入力"
+            stPromoted.editorSyncVersion `shouldBe` syncVerBeforePromote
+            stPromoted.workspaceLoad.swrRevalidateDocPending `shouldBe` True
+            isSwrPending stPromoted `shouldBe` True
+            -- Before SwrDocumentRevalidated arrives, PWA save and mutating actions remain blocked
+            readIORef savePwaRef >>= (`shouldBe` [])
+            (stBlockedPostPromo, _) <- runActionQueue env1
+                [ TogglePinDocument docBase.id
+                , DuplicateDocument docBase.id
+                , SoftDeleteDocument docBase.id
+                , RevisionDiffAct OpenDiffBeforeSaveModal
+                , TemplateAct TplActOpenModal
+                , SaveCurrentDocument
+                ]
+                stPromoted
+            stBlockedPostPromo.workspaceLoad.swrPendingSave `shouldBe` True
+            stBlockedPostPromo.diffBeforeSave.diffModalOpen `shouldBe` False
+            stBlockedPostPromo.templateModal.tplModalOpen `shouldBe` False
+            -- Only the single background revalidation GET was issued; zero mutating PUT/POST/DELETE requests
+            readIORef reqRef1 >>= (\ reqs -> map (\ r -> (r.method, r.url)) reqs `shouldBe` [(MethodGet, "/api/documents/doc-swr-1")])
+            -- Running revalidation fires GET /api/documents/doc-swr-1, persists PWA doc, then flushes queued swrPendingSave via PUT
+            (stAfterReval, _) <- runActionQueue env1 promoEffs stPromoted
+            stAfterReval.workspaceLoad.swrStatus `shouldBe` SwrInactive
+            stAfterReval.workspaceLoad.swrPendingSave `shouldBe` False
+            isSwrPending stAfterReval `shouldBe` False
+            readIORef savePwaRef >>= (`shouldSatisfy` elem ("", toText sessionAlice.user.id, toText docBase.id))
+            revalReqs <- readIORef reqRef1
+            map (\ r -> (r.method, r.url)) revalReqs `shouldSatisfy` elem (MethodGet, "/api/documents/doc-swr-1")
+            map (\ r -> (r.method, r.url)) revalReqs `shouldSatisfy` elem (MethodPut, "/api/documents/doc-swr-1")
+
+            -- 2. Revalidation outcomes: exact match (no editorSyncVersion bump), newer+clean (quiet update),
+            --    newer+dirty (never overwrite + sticky notice), trashed+dirty (protect + sticky notice), 404+dirty (orphanedDraft)
+            (envClean, _) <- mkSwrEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}"))) emptyDocumentLocalBootstrap
+            let swrCleanBase :: ClientState
+                swrCleanBase = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docBase
+                    , draft            = draftFromDocument docBase
+                    , mobilePane       = PaneEditor
+                    , canUndo          = True
+                    , workspaceLoad    = (mkAuthenticatedStateFor sessionAlice).workspaceLoad
+                        { isDocumentFirstBoot     = True
+                        , swrStatus               = SwrActive sessionAlice.user docBase.id
+                        , swrRevalidateDocPending = True
+                        }
+                    }
+            -- Exact match: keeps editorSyncVersion and canUndo intact
+            (stMatch, _) <- runUpdateStep envClean (SwrDocumentRevalidated swrCleanBase.authSessionSeq docBase.id (Right docBase)) swrCleanBase
+            stMatch.editorSyncVersion `shouldBe` swrCleanBase.editorSyncVersion
+            stMatch.canUndo `shouldBe` True
+            stMatch.workspaceLoad.swrStatus `shouldBe` SwrInactive
+
+            -- Newer + clean: quietly updates body to newer server revision
+            (stQuietUpd, _) <- runUpdateStep envClean (SwrDocumentRevalidated swrCleanBase.authSessionSeq docBase.id (Right docNewer)) swrCleanBase
+            fmap (.body) stQuietUpd.selectedDocument `shouldBe` Just (DocumentBody "サーバ側の最新更新本文")
+            stQuietUpd.draft.body `shouldBe` DocumentBody "サーバ側の最新更新本文"
+
+            -- Newer + dirty: NEVER overwrites user's edits; preserves curDoc revision base and sets sticky notice
+            (stDirtyBase, _) <- runUpdateStep envClean (UpdateDraftTitle "編集開始済みのタイトル") swrCleanBase
+            (stDirtyNewer, _) <- runUpdateStep envClean (SwrDocumentRevalidated stDirtyBase.authSessionSeq docBase.id (Right docNewer)) stDirtyBase
+            stDirtyNewer.draft.titleInput `shouldBe` "編集開始済みのタイトル"
+            fmap (.revision) stDirtyNewer.selectedDocument `shouldBe` Just docBase.revision
+            statusNoticeMessage stDirtyNewer `shouldBe` Just jaMessages.noticeSwrServerUpdated
+
+            -- Trashed + dirty: preserves edits and surfaces trashed protection notice
+            (stDirtyTrash, _) <- runUpdateStep envClean (SwrDocumentRevalidated stDirtyBase.authSessionSeq docBase.id (Right docTrashed)) stDirtyBase
+            stDirtyTrash.draft.titleInput `shouldBe` "編集開始済みのタイトル"
+            statusNoticeMessage stDirtyTrash `shouldBe` Just jaMessages.noticeSwrServerTrashed
+
+            -- 404 + dirty with un-flushed pending editor body: flushes pending body before saving orphanedDraft
+            writeIORef clearPwaRef []
+            writeIORef savedDraftsRef []
+            let pendingBodyEnv :: ClientEnv
+                pendingBodyEnv = envClean
+                    { consumePendingBody = pure (Just PendingEditorBody
+                        { body        = "直前にCodeMirrorへ入力した未フラッシュ本文"
+                        , stats       = emptyEditorStats
+                        , docId       = Just (toText docBase.id)
+                        , syncVersion = Just stDirtyBase.editorSyncVersion
+                        })
+                    }
+                stDirtyPendingBody :: ClientState
+                stDirtyPendingBody = stDirtyBase { hasPendingEditorBody = True }
+            (stDirty404, _) <- runActionQueue pendingBodyEnv
+                [SwrDocumentRevalidated stDirtyPendingBody.authSessionSeq docBase.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing)))]
+                stDirtyPendingBody
+            Map.member docBase.id stDirty404.orphanedDrafts `shouldBe` True
+            fmap (.body) (Map.lookup docBase.id stDirty404.orphanedDrafts) `shouldBe` Just (DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文")
+            stDirty404.mobilePane `shouldBe` PaneList
+            stDirty404.selectedDocument `shouldBe` Nothing
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText sessionAlice.user.id), Just (toText docBase.id)))
+            readIORef savedDraftsRef >>= (`shouldSatisfy` any (\ sd -> sd.docId == docBase.id && sd.body == DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文"))
+
+            -- 3. Non-destructive demotion to AuthOfflineCached on network failure preserves edits & Undo
+            let stSwrWithUndo :: ClientState
+                stSwrWithUndo = stSwrDirty { canUndo = True }
+            (stDemoted, _) <- runUpdateStep env1 (OfflineAuthProfileLoaded 1 sampleUtcTime (Right (Just cachedAlice))) stSwrWithUndo
+            stDemoted.authState `shouldBe` AuthOfflineCached sessionAlice.user
+            stDemoted.draft.titleInput `shouldBe` "SWR 中のローカル入力"
+            stDemoted.canUndo `shouldBe` True
+            stDemoted.workspaceLoad.swrStatus `shouldBe` SwrInactive
+
+            -- 4. 401 and different-user AuthSessionChecked during SWR trigger full M33 defense-in-depth teardown
+            writeIORef cancelRef []
+            writeIORef clearCacheRef []
+            writeIORef delAuthRef 0
+            writeIORef clearPwaRef []
+            writeIORef savedDraftsRef []
+            (st401Swr, _) <- runActionQueue env1
+                [AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing)))]
+                stSwrDirty
+            case st401Swr.authState of
+                AuthUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected AuthUnauthenticated after SWR 401, got: " <> show other)
+            st401Swr.selectedDocument `shouldBe` Nothing
+            st401Swr.workspaceLoad.swrStatus `shouldBe` SwrInactive
+            readIORef cancelRef `shouldReturn` [toText sessionAlice.user.id]
+            readIORef clearCacheRef `shouldReturn` [toText sessionAlice.user.id]
+            readIORef delAuthRef `shouldReturn` 1
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Nothing, Nothing))
+            -- Unsaved edits typed during SWR were preserved via saveDraftImmediately before reset
+            readIORef savedDraftsRef >>= (`shouldSatisfy` any (\ sd -> sd.docId == docBase.id && sd.titleInput == "SWR 中のローカル入力"))
+
+            -- Different user (Bob) tears down Alice's SWR cache before signing in Bob
+            writeIORef cancelRef []
+            writeIORef clearCacheRef []
+            writeIORef delAuthRef 0
+            (stDiffUser, _) <- runUpdateStep env1 (AuthSessionChecked 1 (Right sessionBob)) stSwrActive
+            stDiffUser.authState `shouldBe` AuthAuthenticated sessionBob
+            stDiffUser.selectedDocument `shouldBe` Nothing
+            readIORef cancelRef `shouldReturn` [toText sessionAlice.user.id]
+            readIORef clearCacheRef >>= (`shouldSatisfy` elem (toText sessionAlice.user.id))
+            -- Bob's putCachedAuthProfile atomically overwrites auth_profile without a racing deleteCachedAuthProfile
+            readIORef delAuthRef `shouldReturn` 0
+
+        it "restores last-opened document on '/' strictly in PWA standalone mode, enforces priority order, tracks local-* promotion, and clears on all exit triggers" $ do
+            session     <- mkSampleAuthSession "user-pwa" "alice" (Just "アリス")
+            docPwa      <- mkSampleDocument "doc-pwa-last" "前回閲覧文書"
+            docExplicit <- mkSampleDocument "doc-explicit-url" "明示URL文書"
+            localId     <- either (fail . show) pure (mkDocumentId "local-20261214-7")
+            docLocal    <- mkSampleDocument "local-20261214-7" "ローカル新規文書"
+            docPromoted <- mkSampleDocument "doc-promoted-7" "ローカル新規文書"
+
+            savePwaRef    <- newIORef ([] :: [(Text, Text, Text)])
+            clearPwaRef   <- newIORef ([] :: [(Text, Maybe Text, Maybe Text)])
+            promotePwaRef <- newIORef ([] :: [(Text, Text, Text, Text)])
+
+            let serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                serverHandler req = case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/documents/doc-pwa-last") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docPwa)))
+                    (MethodGet, "/api/documents/doc-explicit-url") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docExplicit)))
+                    (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docPwa] 1))))
+                    (MethodGet, url) | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, "/api/templates") ->
+                        pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    (MethodGet, "/api/auth/preferences/cursors") ->
+                        pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv serverHandler (pure (Right [])) (pure FilePickCancelled)
+
+            let mkPwaEnv :: Bool -> Text -> Maybe DocumentId -> ClientEnv
+                mkPwaEnv standalone pathVal mSavedPwaDoc = baseEnv
+                    { router       = baseEnv.router { readPathname = pure pathVal }
+                    , offlineStore = noopOfflineStore
+                        { isViewportNarrow           = pure True
+                        , isPwaStandalone            = pure standalone
+                        , loadPwaLastOpenedDoc       = \ _ uid ->
+                            pure (if standalone && uid == session.user.id then mSavedPwaDoc else Nothing)
+                        , savePwaLastOpenedDoc       = \ b u d -> modifyIORef' savePwaRef (<> [(b, toText u, toText d)])
+                        , clearPwaLastOpenedDoc      = \ b mu md -> modifyIORef' clearPwaRef (<> [(b, fmap toText mu, fmap toText md)])
+                        , promotePwaLastOpenedDoc    = \ b u oldD newD -> modifyIORef' promotePwaRef (<> [(b, toText u, toText oldD, toText newD)])
+                        , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+
+            -- 1. PWA standalone '/': restores last-opened doc directly WITHOUT list APIs and saves on open
+            writeIORef reqRef []
+            writeIORef savePwaRef []
+            let pwaHomeEnv :: ClientEnv
+                pwaHomeEnv = mkPwaEnv True "/" (Just docPwa.id)
+            (stPwaHome, _) <- runActionQueue pwaHomeEnv [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stPwaHome.selectedDocument `shouldBe` Just docPwa.id
+            stPwaHome.workspaceLoad.pwaStandaloneMode `shouldBe` True
+            stPwaHome.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            stPwaHome.workspaceLoad.listDataRequested `shouldBe` False
+            pwaHomeUrls <- map (.url) <$> readIORef reqRef
+            take 2 pwaHomeUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pwa-last"]
+            pwaHomeUrls `shouldNotSatisfy` any (\ u -> u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u)
+            readIORef savePwaRef >>= (`shouldSatisfy` elem ("", toText session.user.id, toText docPwa.id))
+
+            -- 2. Priority order: explicit /documents/<id> beats PWA standalone last-opened doc
+            writeIORef reqRef []
+            let pwaExplicitEnv :: ClientEnv
+                pwaExplicitEnv = mkPwaEnv True "/documents/doc-explicit-url" (Just docPwa.id)
+            (stPwaExplicit, _) <- runActionQueue pwaExplicitEnv [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stPwaExplicit.selectedDocument `shouldBe` Just docExplicit.id
+
+            -- 3. Normal browser mode (standalone = False) on '/': does NOT restore PWA last-opened doc (multi-tab non-interference)
+            writeIORef reqRef []
+            let browserHomeEnv :: ClientEnv
+                browserHomeEnv = mkPwaEnv False "/" (Just docPwa.id)
+            (stBrowserHome, _) <- runActionQueue browserHomeEnv [Initialize] (initialClientState bundledExtensions)
+            stBrowserHome.selectedDocument `shouldBe` Nothing
+            stBrowserHome.workspaceLoad.pwaStandaloneMode `shouldBe` False
+            stBrowserHome.workspaceLoad.listDataRequested `shouldBe` True
+
+            -- 4. local-* promotion tracks to server ID via DocumentSaved and TabDocSaved
+            writeIORef promotePwaRef []
+            let stSavingLocal :: ClientState
+                stSavingLocal = stPwaHome
+                    { selectedDocument = Just docLocal
+                    , draft            = draftFromDocument docLocal
+                    , savingDocument   = Just (localId, draftFromDocument docLocal)
+                    }
+            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingLocal.authSessionSeq localId (Right docPromoted)) stSavingLocal
+            readIORef promotePwaRef >>= (`shouldSatisfy` elem ("", toText session.user.id, toText localId, toText docPromoted.id))
+
+            writeIORef promotePwaRef []
+            _ <- runUpdateStep pwaHomeEnv (TabEventReceived (TabDocSaved session.user.id (Just localId) docPromoted.id docPromoted.revision)) stPwaHome
+            readIORef promotePwaRef >>= (`shouldSatisfy` elem ("", toText session.user.id, toText localId, toText docPromoted.id))
+
+            -- 5. All clear triggers: ReturnToList, PopState RouteHome, Trash tab switch, TabDocDeleted, SoftDelete
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv ReturnToList stPwaHome
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Nothing))
+
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (BrowserPopState "/") stPwaHome
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Nothing))
+
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (RequestStatusFilter StatusTrashed) stPwaHome
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Nothing))
+
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (TabEventReceived (TabDocDeleted session.user.id docPwa.id TabPermanentDelete)) stPwaHome
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
+
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (DocumentSoftDeleted stPwaHome.authSessionSeq docPwa.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docPwa))) stPwaHome
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
+
+            -- Saving a document that was deleted (404) or moved to trash (409 document_in_trash) clears PWA restore target
+            let stSavingPwa :: ClientState
+                stSavingPwa = stPwaHome { savingDocument = Just (docPwa.id, draftFromDocument docPwa) }
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing)))) stSavingPwa
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
+
+            writeIORef clearPwaRef []
+            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 409 (ApiError ErrConflict "Document is in trash" (Just "deleted_at"))))) stSavingPwa
+            readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))

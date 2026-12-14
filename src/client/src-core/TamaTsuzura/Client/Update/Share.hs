@@ -56,6 +56,7 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
+    , isSwrPending
     , setAutoDismissNotice
     )
 import           TamaTsuzura.Client.Update.Core
@@ -196,7 +197,7 @@ handleShareAction env act = case act of
 handleOpenShareModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenShareModal env = do
     st <- get
-    when (not st.isLoggingOut && (not (hasBlockingModalOpen st) || st.shareModal.shareModalOpen)) $
+    when (not st.isLoggingOut && not (isSwrPending st) && (not (hasBlockingModalOpen st) || st.shareModal.shareModalOpen)) $
         case st.selectedDocument of
             Nothing -> pure ()
             Just doc

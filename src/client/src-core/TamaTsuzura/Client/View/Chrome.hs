@@ -43,6 +43,8 @@ import           TamaTsuzura.Client.App
     , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
+    , isSwrAuthUnconfirmed
+    , isSwrPending
     , DraftCenterState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
@@ -930,7 +932,7 @@ viewHeader msgs state =
             else msgs.actionNewDocumentCompact
 
     isCreatingOrImporting :: Bool
-    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut
+    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut || isSwrPending state
 
 -- | ヘッダおよび狭幅モバイル文書一覧下部メニューで共有するオーバーフロー項目一覧を描画する (M70 Phase 1)。
 viewHeaderMenuItems :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
@@ -976,7 +978,7 @@ viewHeaderMenuItems msgs state =
                   , HP.title_ (ms msgs.templateUi.actionOpenTemplateModalAria)
                   , HP.aria_ "expanded" (if state.templateModal.tplModalOpen then "true" else "false")
                   , HE.onClick (TemplateAct TplActOpenModal)
-                  ] <> disabledAttr state.isLoggingOut
+                  ] <> disabledAttr (state.isLoggingOut || isSwrPending state)
                 )
                 [ text (ms msgs.templateUi.actionOpenTemplateModal) ]
 
@@ -997,7 +999,7 @@ viewHeaderMenuItems msgs state =
                   , HP.title_ (ms msgs.diffUi.actionOpenDraftCenterAria)
                   , HP.aria_ "expanded" (if state.draftCenter.draftCenterOpen then "true" else "false")
                   , HE.onClick (DraftCenterMergeAct OpenDraftCenter)
-                  ] <> disabledAttr state.isLoggingOut
+                  ] <> disabledAttr (state.isLoggingOut || isSwrPending state)
                 )
                 [ H.span_ [] [ text (ms msgs.diffUi.actionOpenDraftCenter) ]
                 , if itemCount > 0
@@ -1079,7 +1081,7 @@ viewHeaderMenuItems msgs state =
               , HE.onClick RequestLogout
               ]
                 <> [ HP.title_ (ms msgs.tooltipLogoutOfflineLocal) | isOfflineMode ]
-                <> disabledAttr state.isLoggingOut
+                <> disabledAttr (state.isLoggingOut || isSwrAuthUnconfirmed state)
             )
             [ text (ms logoutLabel) ]
         ]
@@ -1110,7 +1112,7 @@ viewHeaderMenuItems msgs state =
             else msgs.actionLogout
 
     isCreatingOrImporting :: Bool
-    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut
+    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut || isSwrPending state
 
     isRefreshing :: Bool
     isRefreshing = state.isLoadingDocuments || state.connectionStatus == ConnChecking || state.isLoggingOut
@@ -1155,7 +1157,7 @@ viewSyncStatusIndicator msgs state = case state.authState of
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                   , HE.onClick TriggerSyncQueue
-                  ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId)
+                  ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId || isSwrPending state)
                 )
                 [ text (ms msgs.actionSyncNow) ]
             ]
@@ -1172,7 +1174,7 @@ viewSyncStatusIndicator msgs state = case state.authState of
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                               , HE.onClick TriggerSyncQueue
-                              ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId)
+                              ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId || isSwrPending state)
                             )
                             [ text (ms msgs.actionSyncNow) ]
                         ]
@@ -1258,7 +1260,7 @@ viewSyncConflictBanner msgs state conflict =
                   ( [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
                     , HE.onClick (DraftCenterMergeAct (OpenConflictMerge conflict.docId))
-                    ] <> disabledAttr (state.networkStatus == NetworkOffline || isJust state.conflictMerge)
+                    ] <> disabledAttr (state.networkStatus == NetworkOffline || isNothing (currentAuthSession state) || isSwrPending state || isJust state.conflictMerge)
                   )
                   [ text (ms msgs.actionOpenConflictMerge) ]
               | isMergeableConflict conflict
@@ -1267,7 +1269,7 @@ viewSyncConflictBanner msgs state conflict =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                           , HE.onClick (RecoverConflictAsNewDocument conflict.docId)
-                          ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument)
+                          ] <> disabledAttr (state.networkStatus == NetworkOffline || isNothing (currentAuthSession state) || isSwrPending state || state.isCreatingDocument || state.isImportingDocument)
                         )
                         [ text (ms msgs.actionRecoverConflictAsNew) ]
                    ]
@@ -1280,10 +1282,11 @@ viewSyncConflictBanner msgs state conflict =
                    | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash
                    ]
                 <> [ H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                        , HE.onClick (DismissSyncConflict conflict.docId)
-                        ]
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                          , HE.onClick (DismissSyncConflict conflict.docId)
+                          ] <> disabledAttr (isSwrPending state)
+                        )
                         [ text (ms msgs.actionDismissConflict) ]
                    ]
             )

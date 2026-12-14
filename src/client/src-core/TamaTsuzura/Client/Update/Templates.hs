@@ -62,6 +62,7 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
     , isCurrentDocumentDirty
+    , isSwrPending
     , parseFolderInput
     , parseTagsInput
     , resetQuickSwitcherSearchState
@@ -104,6 +105,7 @@ handleTemplateAction env act = case act of
         st <- get
         when (isJust (currentUserProfile st)
                 && not st.isLoggingOut
+                && not (isSwrPending st)
                 && (st.templateModal.tplModalOpen || not (hasBlockingModalOpen st))) $ do
             let authSeq :: Int
                 authSeq = st.authSessionSeq
@@ -167,6 +169,7 @@ handleTemplateAction env act = case act of
         let isBusy :: Bool
             isBusy =
                 isNothing (currentUserProfile st)
+                    || isSwrPending st
                     || st.isCreatingDocument
                     || st.isImportingDocument
                     || isJust st.duplicatingDocId
@@ -270,7 +273,7 @@ handleTemplateAction env act = case act of
         modify (\ s -> s { templateModal = s.templateModal { tplTagsInput = txt, tplFormError = Nothing } })
     TplActSubmitForm -> do
         st <- get
-        when (not st.templateModal.tplSaving && isNothing st.templateModal.tplDeletingId) $
+        when (not st.templateModal.tplSaving && isNothing st.templateModal.tplDeletingId && not (isSwrPending st)) $
             case currentAuthSession st of
                 Just session | st.networkStatus == NetworkOnline ->
                     case validateTemplateForm st.templateModal of
@@ -310,7 +313,7 @@ handleTemplateAction env act = case act of
         modify (\ s -> s { templateModal = s.templateModal { tplConfirmDeleteId = Nothing } })
     TplActConfirmDelete tid -> do
         st <- get
-        when (not st.templateModal.tplSaving && isNothing st.templateModal.tplDeletingId) $
+        when (not st.templateModal.tplSaving && isNothing st.templateModal.tplDeletingId && not (isSwrPending st)) $
             case currentAuthSession st of
                 Just session | st.networkStatus == NetworkOnline -> do
                     let authSeq :: Int
@@ -455,7 +458,7 @@ handleTemplateDocReadyToCreate ::
     -> Effect () () ClientState ClientAction
 handleTemplateDocReadyToCreate env authSeq createReq = do
     st <- get
-    when (authSeq == st.authSessionSeq && not st.isCreatingDocument && not st.isImportingDocument) $
+    when (authSeq == st.authSessionSeq && not (isSwrPending st) && not st.isCreatingDocument && not st.isImportingDocument) $
         case st.authState of
             AuthAuthenticated session
                 | st.networkStatus == NetworkOnline -> do

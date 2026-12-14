@@ -65,6 +65,8 @@ module TamaTsuzura.Client.State.Helpers
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldRenderListPane
+    , isSwrAuthUnconfirmed
+    , isSwrPending
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -388,6 +390,7 @@ import           TamaTsuzura.Client.State
     , resetPrefsSyncState
     , RoutingState(..)
     , resetRoutingTransientState
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , resetWorkspaceLoadForSession
     , emptySavedSearchState
@@ -1356,6 +1359,21 @@ shouldRenderListPane st = case st.authState of
                 || isJust st.openingDocumentId
                 || st.mobilePane == PaneEditor) = False
         | otherwise = True
+
+-- | キャッシュ先行表示 (SWR) 中で、まだ @AuthAuthenticated@ (CSRF トークン) が確定していない状態か判定する (M73 Phase 2)。
+-- @True@ の間はセッション・ログアウト等の認証確定前ガードとして機能する。
+isSwrAuthUnconfirmed :: ClientState -> Bool
+isSwrAuthUnconfirmed st = case st.workspaceLoad.swrStatus of
+    SwrActive{} -> isNothing (currentAuthSession st)
+    SwrInactive -> False
+
+-- | キャッシュ先行表示 (SWR) の認証確認または昇格後の対象文書再検証が完了待ちか判定する (M73 Phase 2)。
+-- @True@ の間はローカル編集・ドラフト自動退避および保存予約 ('swrPendingSave') のみを許可し、
+-- CSRF 必須の状態変更操作・再認証・保護データ破棄・未確定文書への PWA 記憶書込を抑止／待機する。
+isSwrPending :: ClientState -> Bool
+isSwrPending st = case st.workspaceLoad.swrStatus of
+    SwrActive{} -> True
+    SwrInactive -> st.workspaceLoad.swrRevalidateDocPending
 
 -- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery

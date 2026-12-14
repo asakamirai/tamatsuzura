@@ -318,6 +318,7 @@ import           TamaTsuzura.Client.State.Helpers
     , touchCachedDoc
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
+    , isSwrPending
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
     , syncMetaDirtyFlag
@@ -766,7 +767,8 @@ handleTogglePinDocument env docId = do
     case currentUserId st of
         Nothing -> pure ()
         Just uid
-            | Set.member docId st.pinningDocIds
+            | isSwrPending st
+                || Set.member docId st.pinningDocIds
                 || fmap fst st.savingDocument == Just docId
                 || st.restoringRevisionDoc == Just docId
                 || isJust st.mutatingDocumentId
@@ -864,6 +866,7 @@ handleDuplicateDocument :: ClientEnv -> DocumentId -> Effect () () ClientState C
 handleDuplicateDocument env docId = do
     st <- get
     if isNothing (currentUserProfile st)
+        || isSwrPending st
         || st.isCreatingDocument
         || st.isImportingDocument
         || isJust st.duplicatingDocId
@@ -1414,6 +1417,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                     io_ $
                                         for_ (currentUserId st) $ \ uid -> do
                                             env.offlineStore.deleteCachedDocument uid docId
+                                            env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId)
                                             when (isNothing mOrphanDraft) (env.draftStorage.deleteStoredDraft uid docId)
                                     resetEditorForDocumentLeave env
                                     syncBrowserUrl env HistoryReplace RouteHome
@@ -1497,6 +1501,9 @@ handleDocumentLoaded env seqNo docId eDoc =
                         wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
                     in  io (CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument uid docId)
                 | otherwise -> do
+                    when (isNotFoundError err) $
+                        for_ (currentUserId stBefore) $ \ uid ->
+                            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId))
                     modify (applyDocumentLoaded env.messages docId (Left err))
                     if isCurrentOpen && wasDeepLink
                         then reconcileFailedDeepLinkRoute env
@@ -1506,7 +1513,7 @@ handleDocumentLoaded env seqNo docId eDoc =
 handleRequestCreateDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestCreateDocument env = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
+    if isNothing (currentUserProfile st) || isSwrPending st || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavCreateDocument })
@@ -1516,7 +1523,7 @@ handleRequestCreateDocument env = do
 handleRequestCreateDocumentInFolder :: ClientEnv -> FolderPath -> Effect () () ClientState ClientAction
 handleRequestCreateDocumentInFolder env targetFolder = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
+    if isNothing (currentUserProfile st) || isSwrPending st || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just (NavCreateInFolder targetFolder) })
@@ -1649,6 +1656,8 @@ handleReturnToList env = do
         then modify (\ s -> s { pendingNavigation = Just NavReturnToList })
         else do
             flushSelectedCursorPosition env
+            for_ (currentUserId st) $ \ uid ->
+                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) Nothing)
             modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, quickPalette = s.quickPalette { commandPaletteOpen = False }, routing = s.routing { pendingDeepLinkDocId = Nothing } })
             syncBrowserUrl env HistoryPush RouteHome
             ensureSidebarWorkspaceLoaded env
@@ -1733,17 +1742,17 @@ handleCancelPendingNavigation env = do
     abortPendingNavHandle env st.pendingNavigation
     abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
     modify $ \ s -> s
-        { pendingNavigation = Nothing
+        { pendingNavigation   = Nothing
         , pendingNavAfterSave = Nothing
-        , savedSearch = s.savedSearch { pendingSearchJump = Nothing }
-        , workspaceLoad = s.workspaceLoad { logoutProtectedWarning = False }
+        , savedSearch         = s.savedSearch { pendingSearchJump = Nothing }
+        , workspaceLoad       = s.workspaceLoad { logoutProtectedWarning = False }
         }
 
 -- | 'ConfirmSaveAndNavigate' アクションを処理する: 未保存変更を保存してから保留中の遷移を実行する
 handleConfirmSaveAndNavigate :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmSaveAndNavigate env = do
     st <- get
-    case st.pendingNavigation of
+    unless (isSwrPending st) $ case st.pendingNavigation of
         Nothing -> pure ()
         Just NavLogout
             | isOfflineLogoutContext st -> pure ()
@@ -2092,6 +2101,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                 env.draftStorage.deleteStoredDraft uid docId
                                 env.offlineStore.renameCursorPosition uid docId doc.id
                                 env.offlineStore.renameDocViewMode uid docId doc.id
+                                when idChanged $
+                                    env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.routing.appBasePath) uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                             when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                 env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
@@ -2178,6 +2189,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                     env.draftStorage.deleteStoredDraft uid docId
                                     env.offlineStore.renameCursorPosition uid docId doc.id
                                     env.offlineStore.renameDocViewMode uid docId doc.id
+                                    env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.routing.appBasePath) uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
                             modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
@@ -2238,10 +2250,15 @@ handleDocumentSaved env seqNo docId eDoc =
                             if isDocumentInTrashError err
                                 then (ConflictInTrash, env.messages.errSyncInTrashReason)
                                 else (ConflictRevisionMismatch, env.messages.errSyncConflictReason)
+                    when (isDocumentInTrashError err) $
+                        for_ (currentUserId stBefore) $ \ uid ->
+                            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId))
                     modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Nothing })
                     stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel conflictKind reasonText
                 | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
+                    for_ (currentUserId stBefore) $ \ uid ->
+                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId))
                     modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Nothing })
                     stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel ConflictServerNotFound env.messages.errSyncNotFoundReason
                 | otherwise -> do
@@ -2252,21 +2269,24 @@ handleDocumentSaved env seqNo docId eDoc =
 handleSoftDeleteDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleSoftDeleteDocument env docId = do
     st <- get
-    let hasUnsaved :: Bool
-        hasUnsaved =
-            isLocalDocumentId docId
-                || Map.member docId st.storedDrafts
-                || Map.member docId st.pendingSaves
-                || (fmap (.id) st.selectedDocument == Just docId && isCurrentDocumentDirty st)
-    if hasUnsaved
-        then modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Just docId } })
-        else executeSoftDelete env docId
+    unless (isSwrPending st) $ do
+        let hasUnsaved :: Bool
+            hasUnsaved =
+                isLocalDocumentId docId
+                    || Map.member docId st.storedDrafts
+                    || Map.member docId st.pendingSaves
+                    || (fmap (.id) st.selectedDocument == Just docId && isCurrentDocumentDirty st)
+        if hasUnsaved
+            then modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Just docId } })
+            else executeSoftDelete env docId
 
 -- | 'ConfirmSoftDeleteDocument' アクションを処理する: 未保存ドラフト破棄を承認して指定文書をゴミ箱へ移動する
 handleConfirmSoftDeleteDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleConfirmSoftDeleteDocument env docId = do
-    modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Nothing } })
-    executeSoftDelete env docId
+    st <- get
+    unless (isSwrPending st) $ do
+        modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Nothing } })
+        executeSoftDelete env docId
 
 -- | 'CancelSoftDeleteDocument' アクションを処理する: 未保存ドラフト付き文書のゴミ箱移動確認モーダルを閉じる
 handleCancelSoftDeleteDocument :: Effect () () ClientState ClientAction
@@ -2303,6 +2323,7 @@ handleDocumentSoftDeleted env seqNo docId eDoc =
                 for_ (currentUserId stBefore) $ \ uid -> do
                     io_ (env.offlineStore.deletePendingSave uid docId)
                     io_ (env.draftStorage.deleteStoredDraft uid docId)
+                    io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId))
                     io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId (TabSoftDelete doc.deletedAt)))
                 when wasSelected $ do
                     resetEditorForDocumentLeave env
@@ -2361,7 +2382,7 @@ handleDocumentRestored env seqNo docId eDoc =
 handleRequestPermanentDelete :: DocumentId -> Effect () () ClientState ClientAction
 handleRequestPermanentDelete docId = do
     st <- get
-    when ((isLocalDocumentId docId && isJust (currentUserProfile st)) || (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline)) $
+    when (not (isSwrPending st) && ((isLocalDocumentId docId && isJust (currentUserProfile st)) || (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline))) $
         modify (\ s -> s { confirmPermanentDelete = Just docId })
 
 -- | 'CancelPermanentDelete' アクションを処理する: 完全削除の確認ダイアログを閉じる
@@ -2373,7 +2394,7 @@ handleCancelPermanentDelete =
 handleConfirmPermanentDelete :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleConfirmPermanentDelete env docId = do
     st <- get
-    if isLocalDocumentId docId && isJust (currentUserProfile st)
+    unless (isSwrPending st) $ if isLocalDocumentId docId && isJust (currentUserProfile st)
         then do
             modify (\ s -> s { confirmPermanentDelete = Nothing })
             when (isNothing st.savingDocument && st.syncingDocId /= Just docId) $
@@ -2443,6 +2464,7 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                     io_ (env.draftStorage.deleteStoredDraft uid docId)
                     io_ (env.offlineStore.deleteCursorPosition uid docId)
                     io_ (env.offlineStore.deleteDocViewMode uid docId)
+                    io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId))
                     io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
                 when wasSelected $ do
                     resetEditorForDocumentLeave env
@@ -2875,7 +2897,7 @@ handleBulkOrganizeAction env op = do
         org = env.messages.organizeUi
     case op of
         BulkActToggleSelectMode ->
-            when (isJust (currentUserProfile st) && not bo.isMutating && not st.bulkTrash.isBulkTrashMutating) $
+            when (isJust (currentUserProfile st) && not (isSwrPending st) && not bo.isMutating && not st.bulkTrash.isBulkTrashMutating) $
                 if bo.bulkSelectMode
                     then modify $ \ s -> s
                         { bulkOrganize = s.bulkOrganize
@@ -3514,6 +3536,7 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
             io_ (env.draftStorage.deleteStoredDraft uid did)
             io_ (env.offlineStore.deleteCursorPosition uid did)
             io_ (env.offlineStore.deleteDocViewMode uid did)
+            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just did))
             io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
     when clearSelected $ do
         resetEditorForDocumentLeave env
@@ -3577,6 +3600,7 @@ cleanupSoftDeletedDocs env affectedIds = do
             io_ (env.offlineStore.deletePendingSave uid did)
             io_ (env.offlineStore.deleteSyncConflict uid did)
             io_ (env.draftStorage.deleteStoredDraft uid did)
+            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just did))
             io_ $ do
                 now <- env.getCurrentUtcTime
                 env.offlineStore.broadcastTabEvent (TabDocDeleted uid did (TabSoftDelete (Just now)))

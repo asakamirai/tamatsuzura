@@ -42,6 +42,7 @@ module TamaTsuzura.Client.State.SubStates
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -95,6 +96,7 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Common.Auth
     ( UserId
+    , UserProfile
     )
 import           TamaTsuzura.Common.Document
     ( Document
@@ -451,9 +453,19 @@ resetRoutingTransientState rt = rt
     , pendingRouteError   = Nothing
     }
 
--- | 文書ダイレクト起動時のオンデマンド遅延ロードおよび初期化確定状態 (M73 Phase 1)。
+-- | キャッシュ先行表示 (Stale-While-Revalidate: SWR) の稼働状態 (M73 Phase 2)。
+-- 将来的な SWR 無効化や設定切替へ移行しやすいよう、通常の認証状態から疎結合な独立値として管理する。
+data SwrStatus
+    = SwrInactive
+      -- ^ SWR キャッシュ先行表示は非稼働
+    | SwrActive !UserProfile !DocumentId
+      -- ^ 有効期限内 @CachedAuthProfile@ の所有者および対象文書で先行表示中 (裏で認証・最新版を再検証中)
+    deriving (Eq)
+
+-- | 文書ダイレクト起動時のオンデマンド遅延ロードおよび初期化確定状態 (M73 Phase 1 / Phase 2)。
 -- モバイル表示・PC サイドバー折りたたみ時の不要な一覧取得・VDOM 構築を抑止しつつ、
--- 必要な導線でのオンデマンド読込・未読込ログアウト保護・未認証時の @registrationEnabled@ 反映を制御する。
+-- 必要な導線でのオンデマンド読込・未読込ログアウト保護・未認証時の @registrationEnabled@ 反映・
+-- SWR キャッシュ先行表示・PWA スタンドアロン限定復帰を制御する。
 data WorkspaceLoadState = WorkspaceLoadState
     { viewportNarrowResolved   :: !Bool
       -- ^ 初回の 'ViewportNarrowChanged' が到着済みか ('Initialize' 時のみ @False@ とし、純粋ビューテスト互換を維持)
@@ -461,6 +473,16 @@ data WorkspaceLoadState = WorkspaceLoadState
       -- ^ 初回の 'ClientPreferencesLoaded' が到着済みか (PC サイドバー折りたたみ状態の確定待ち)
     , healthFetched            :: !Bool
       -- ^ アプリ実行中に @GET /api/health@ の成功応答を 1 回以上受信済みか (未認証遷移時の @registrationEnabled@ 取得制御用)
+    , pwaStandaloneMode        :: !Bool
+      -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動しているか (M73 Phase 2)
+    , pwaRestoreDocId          :: !(Maybe DocumentId)
+      -- ^ PWA スタンドアロンモードでルート (@/@) 起動した際に復元対象として読み取った前回閲覧文書 ID
+    , swrStatus                :: !SwrStatus
+      -- ^ キャッシュ先行表示 (SWR) の稼働状態および先行表示中の所有者／対象文書 ID
+    , swrPendingSave           :: !Bool
+      -- ^ SWR 認証確認完了前 (@AuthAuthenticated@ 未確定) に押下された保存要求を認証確定後に自動実行するための待機フラグ
+    , swrRevalidateDocPending  :: !Bool
+      -- ^ SWR 同一ユーザー昇格後の裏 @GET /api/documents/\<id\>@ 最新版再検証が進行中か
     , bootAuthScrubPending     :: !Bool
       -- ^ 起動時 @GET /api/auth/me@ 成功後の別ユーザーキャッシュ・表示設定スクラブ ('BootCachedAuthScrubChecked') 待ち中か
     , workspaceBootstrapped    :: !Bool
@@ -504,6 +526,11 @@ initialWorkspaceLoadState = WorkspaceLoadState
     { viewportNarrowResolved   = True
     , displaySettingsResolved  = True
     , healthFetched            = False
+    , pwaStandaloneMode        = False
+    , pwaRestoreDocId          = Nothing
+    , swrStatus                = SwrInactive
+    , swrPendingSave           = False
+    , swrRevalidateDocPending  = False
     , bootAuthScrubPending     = False
     , workspaceBootstrapped    = False
     , isDocumentFirstBoot      = False
@@ -530,6 +557,7 @@ resetWorkspaceLoadForSession wl = initialWorkspaceLoadState
     { viewportNarrowResolved  = wl.viewportNarrowResolved
     , displaySettingsResolved = wl.displaySettingsResolved
     , healthFetched           = wl.healthFetched
+    , pwaStandaloneMode       = wl.pwaStandaloneMode
     , wikiLinkLookupSeq       = wl.wikiLinkLookupSeq + 1
     }
 
@@ -722,6 +750,7 @@ deriving instance Show WritingStatsState
 deriving instance Show PrefsSyncStatus
 deriving instance Show PrefsSyncState
 deriving instance Show RoutingState
+deriving instance Show SwrStatus
 deriving instance Show WorkspaceLoadState
 deriving instance Show PendingSearchJump
 deriving instance Show SavedSearchState

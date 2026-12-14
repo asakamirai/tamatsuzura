@@ -45,6 +45,7 @@ import           TamaTsuzura.Client.App
     , currentDocWritingGoal
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
+    , isSwrPending
     , effectiveQuickBarCommands
     , isMobileBottomToolbarActive
     , resolveWikiLinkTitleInState
@@ -573,14 +574,14 @@ viewEditorToolbar msgs state doc
                                       , HP.class_ (if state.diffBeforeSave.diffModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
                                       , HP.title_ (ms msgs.diffUi.actionOpenDiffBeforeSaveTitle)
                                       , HE.onClick (RevisionDiffAct OpenDiffBeforeSaveModal)
-                                      ] <> disabledAttr (readOnly || isBusy || not isDirty)
+                                      ] <> disabledAttr (readOnly || isBusy || isSwrLocked || not isDirty)
                                     )
                                     [ text (ms msgs.diffUi.actionOpenDiffBeforeSave) ]
                                , H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ (ms historyBtnClass)
                                       , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
-                                      ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
+                                      ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth || isSwrLocked)
                                     )
                                     [ text (ms msgs.actionHistoryToggle) ]
                                , H.button_
@@ -694,7 +695,7 @@ viewEditorToolbar msgs state doc
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-share-btn"
                                       , HE.onClick (ShareAct ShareActOpenModal)
-                                      ] <> disabledAttr (readOnly || isBusy || isOfflineAuth || isLocalDocumentId doc.id)
+                                      ] <> disabledAttr (readOnly || isBusy || isOfflineAuth || isSwrLocked || isLocalDocumentId doc.id)
                                     )
                                     [ text (ms msgs.shareUi.actionOpenShareModal) ]
                                ]
@@ -718,12 +719,14 @@ viewEditorToolbar msgs state doc
                                             pinDisabled :: Bool
                                             pinDisabled =
                                                 isBusy
+                                                    || isSwrLocked
                                                     || Set.member doc.id state.pinningDocIds
                                                     || state.bulkTrash.isBulkTrashMutating
 
                                             dupDisabled :: Bool
                                             dupDisabled =
                                                 isBusy
+                                                    || isSwrLocked
                                                     || state.isCreatingDocument
                                                     || state.isImportingDocument
                                                     || isJust state.duplicatingDocId
@@ -757,7 +760,7 @@ viewEditorToolbar msgs state doc
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
                                                   , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
-                                                  ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
+                                                  ] <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
                                                 )
                                                 [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
                                             ]
@@ -836,6 +839,9 @@ viewEditorToolbar msgs state doc
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
+
+    isSwrLocked :: Bool
+    isSwrLocked = isSwrPending state
 
     searchBtnClass :: Text
     searchBtnClass =

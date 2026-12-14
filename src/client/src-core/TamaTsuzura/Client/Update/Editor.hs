@@ -374,6 +374,7 @@ import           TamaTsuzura.Client.State.Helpers
     , isEditorEditableForMacro
     , shouldAutoFocusModalInput
     , hasBlockingModalOpen
+    , isSwrPending
     , setSearchQueryText
     , setSearchReplaceText
     , toggleSearchCase
@@ -2939,7 +2940,7 @@ handleMacrosJsonExported env seqNo res = do
 handleRequestImportMacrosJson :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestImportMacrosJson env = do
     st <- get
-    when (st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && isNothing st.macroUiState.macroActiveReplayId) $ do
+    when (st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st) && isNothing st.macroUiState.macroActiveReplayId) $ do
         let seqNo :: Int
             seqNo = st.authSessionSeq
         io (MacroAct . MacrosJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
@@ -2948,7 +2949,7 @@ handleRequestImportMacrosJson env = do
 handleMacrosJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
 handleMacrosJsonFilePicked env seqNo pickRes = do
     st <- get
-    when (st.authSessionSeq == seqNo && st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && isNothing st.macroUiState.macroActiveReplayId) $
+    when (st.authSessionSeq == seqNo && st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st) && isNothing st.macroUiState.macroActiveReplayId) $
         case pickRes of
             FilePickCancelled -> pure ()
             FilePickError importErr ->
@@ -2983,7 +2984,7 @@ handleShortcutsJsonExported env seqNo res = do
 handleShortcutsJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
 handleShortcutsJsonFilePicked env seqNo pickRes = do
     st <- get
-    when (st.authSessionSeq == seqNo && st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $
+    when (st.authSessionSeq == seqNo && st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st)) $
         case pickRes of
             FilePickCancelled -> pure ()
             FilePickError importErr ->

@@ -143,6 +143,7 @@ module TamaTsuzura.Client.State
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -239,6 +240,7 @@ import           TamaTsuzura.Client.State.SubStates
     , QuickPaletteState(..)
     , RoutingState(..)
     , SavedSearchState(..)
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , WritingStatsState(..)
     , defaultEnabledExtensions

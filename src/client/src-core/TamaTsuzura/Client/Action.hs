@@ -7,6 +7,7 @@
 
 module TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , SwrBootPayload(..)
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -229,6 +230,7 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
+    , isSwrPending
     )
 
 -- | クライアント MVU ループで処理するアクション。
@@ -779,8 +781,16 @@ data ClientAction
       -- ^ @PUT /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 送信スナップショット, 結果)
     | TriggerSyncPreferencesNow
       -- ^ ユーザー設定・カーソル位置のサーバ同期を手動トリガする
-    | BootCachedAuthScrubChecked !Int !(Maybe UserId)
-      -- ^ 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、残留表示設定をゲスト基準へ戻す (認証世代, 前回キャッシュ所有者)
+    | BootCachedAuthScrubChecked !Int !(Maybe UserId) !(Maybe DocumentId)
+      -- ^ 起動時 401 または別ユーザー認証時の前回キャッシュ所有者検知および PWA 最終閲覧文書読取結果 (認証世代, 前回キャッシュ所有者, PWA 復元対象文書 ID)
+    | PwaStandaloneDetected !Bool
+      -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) の起動時判定結果 (M73 Phase 2)
+    | PwaRestoreTargetLoaded !Int !(Maybe DocumentId)
+      -- ^ オフラインキャッシュ認証等の起動時 PWA スタンドアロン最終閲覧文書 ID 読込結果 (認証世代, 対象文書 ID)
+    | SwrBootProbeLoaded !Int !Int !(Maybe DocumentId) !(Maybe SwrBootPayload)
+      -- ^ キャッシュ即時表示 (SWR) 起動プローブ結果 (認証世代, 設定変更世代, PWA 復元対象文書 ID, 先行表示ペイロード)
+    | SwrDocumentRevalidated !Int !DocumentId !(Either ApiClientError Document)
+      -- ^ SWR 先行表示後に同一ユーザー昇格して実施した @GET /api/documents/\<id\>@ 最新版再検証応答 (認証世代, 文書 ID, 結果)
     | DocumentLocalBootstrapLoaded !Int !Int !DocumentId !(Either Text DocumentLocalBootstrap)
       -- ^ 文書ダイレクト起動時の対象文書 1 件ポイント IDB 読込結果 (認証世代, ローカル設定変更世代, 対象文書 ID, 結果)
     | PostOpenIdleHydrationFired !Int
@@ -856,8 +866,21 @@ data ClientAction
       -- ^ ドラフトセンターおよび 3-way 競合マージモーダル操作 (M7 / M68 / M72 Phase 3)
     deriving (Eq)
 
+-- | SWR キャッシュ先行表示プローブが返す所有者検証済みローカル起動ペイロード (M73 Phase 2)。
+data SwrBootPayload = SwrBootPayload
+    { cachedProfile  :: !CachedAuthProfile
+      -- ^ 有効期限内のローカルキャッシュ認証プロフィール
+    , targetDocId    :: !DocumentId
+      -- ^ 先行表示対象の文書 ID (明示 URL または PWA スタンドアロン最終閲覧文書)
+    , fromPwaRestore :: !Bool
+      -- ^ PWA スタンドアロンモードのルート (@/@) 復元由来か
+    , bootstrap      :: !DocumentLocalBootstrap
+      -- ^ 単一トランザクションで読み込んだ対象文書 1 件のローカル起動状態
+    } deriving (Eq)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
+deriving instance Show SwrBootPayload
 deriving instance Show ClientAction
 #endif
 
@@ -907,6 +930,8 @@ isAppCommandDisabled state appCmdId =
                 || state.bulkTrash.isBulkTrashMutating
         isOffline :: Bool
         isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        swrPending :: Bool
+        swrPending = isSwrPending state
         isLocalDoc :: Bool
         isLocalDoc = maybe False (isLocalDocumentId . (.id)) state.selectedDocument
         isPinningSelected :: Bool
@@ -917,24 +942,24 @@ isAppCommandDisabled state appCmdId =
         sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extRuntime.extensionsPanelOpen
     in  case appCmdId of
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
-            AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
-            AppCmdOpenTemplateModal     -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.templateModal.tplModalOpen)
+            AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting || swrPending
+            AppCmdOpenTemplateModal     -> not isAuthed || state.isLoggingOut || swrPending || (hasBlockingModalOpen state && not state.templateModal.tplModalOpen)
             AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
-            AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || (hasBlockingModalOpen state && not state.diffBeforeSave.diffModalOpen)
-            AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.bulkTrash.isBulkTrashMutating || isSyncingSelected
-            AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || isCreatingOrImporting || state.bulkTrash.isBulkTrashMutating
-            AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || (isOffline && not isLocalDoc)
+            AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || swrPending || (hasBlockingModalOpen state && not state.diffBeforeSave.diffModalOpen)
+            AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || swrPending || isPinningSelected || state.bulkTrash.isBulkTrashMutating || isSyncingSelected
+            AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || swrPending || isCreatingOrImporting || state.bulkTrash.isBulkTrashMutating
+            AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || swrPending || (isOffline && not isLocalDoc)
             AppCmdExportOriginal        -> not hasDoc
             AppCmdOpenExportModal       -> not hasDoc
-            AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
-            AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || isCreatingOrImporting || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
-            AppCmdOpenDraftCenter       -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.draftCenter.draftCenterOpen)
+            AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting || swrPending
+            AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || isCreatingOrImporting || swrPending || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
+            AppCmdOpenDraftCenter       -> not isAuthed || state.isLoggingOut || swrPending || (hasBlockingModalOpen state && not state.draftCenter.draftCenterOpen)
             AppCmdPrintDocument         -> not hasDoc
             AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
             AppCmdGoToLine              -> not hasDoc || sidePanelOpen
             AppCmdToggleMetadata        -> not hasDoc
-            AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc
+            AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc || swrPending
             AppCmdToggleExtensions      -> not isAuthed
             AppCmdToggleOutline         -> not isMarkdown || sidePanelOpen
             AppCmdFoldAll               -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
@@ -956,10 +981,10 @@ isAppCommandDisabled state appCmdId =
             AppCmdCycleLocale           -> not isAuthed
             AppCmdCycleLayoutDensity    -> not isAuthed
             AppCmdToggleDisplaySettings -> not isAuthed
-            AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId
+            AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId || swrPending
             AppCmdOpenShortcutsHelp     -> not isAuthed
             AppCmdOpenAccountSettings   -> not isAuthed || state.isLoggingOut || state.versionInfo.isRebuildingCache
-            AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || (hasBlockingModalOpen state && not state.shareModal.shareModalOpen)
+            AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || swrPending || (hasBlockingModalOpen state && not state.shareModal.shareModalOpen)
             AppCmdOpenVersionInfo       -> not isAuthed
 
 -- | 指定した同梱拡張コマンドが現在のクライアント状態で実行不可か判定する。
@@ -1579,6 +1604,10 @@ requiresPendingBodyFlush action = case action of
     ServerCursorPositionsSaved{}                   -> False
     TriggerSyncPreferencesNow                      -> False
     BootCachedAuthScrubChecked{}                   -> False
+    PwaStandaloneDetected{}                        -> False
+    PwaRestoreTargetLoaded{}                       -> False
+    SwrBootProbeLoaded{}                           -> False
+    SwrDocumentRevalidated{}                       -> True
     DocumentLocalBootstrapLoaded{}                 -> False
     PostOpenIdleHydrationFired{}                   -> False
     LogoutProtectedDataChecked{}                   -> False
@@ -1923,6 +1952,10 @@ mayAffectPreview action = case action of
     ServerCursorPositionsSaved{}                        -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
+    PwaStandaloneDetected{}                             -> False
+    PwaRestoreTargetLoaded{}                            -> False
+    SwrBootProbeLoaded{}                                -> True
+    SwrDocumentRevalidated{}                            -> True
     DocumentLocalBootstrapLoaded{}                      -> True
     PostOpenIdleHydrationFired{}                        -> False
     LogoutProtectedDataChecked{}                        -> False
@@ -2253,6 +2286,10 @@ mayAffectWritingStats action = case action of
     ServerCursorPositionsSaved{}                    -> True
     TriggerSyncPreferencesNow                       -> True
     BootCachedAuthScrubChecked{}                    -> True
+    PwaStandaloneDetected{}                         -> False
+    PwaRestoreTargetLoaded{}                        -> False
+    SwrBootProbeLoaded{}                            -> True
+    SwrDocumentRevalidated{}                        -> True
     DocumentLocalBootstrapLoaded{}                  -> True
     PostOpenIdleHydrationFired{}                    -> False
     LogoutProtectedDataChecked{}                    -> False
@@ -2576,6 +2613,10 @@ shouldCloseOverflowMenus action = case action of
     ServerCursorPositionsSaved{}                    -> False
     TriggerSyncPreferencesNow                       -> False
     BootCachedAuthScrubChecked{}                    -> False
+    PwaStandaloneDetected{}                         -> False
+    PwaRestoreTargetLoaded{}                        -> False
+    SwrBootProbeLoaded{}                            -> False
+    SwrDocumentRevalidated{}                        -> False
     DocumentLocalBootstrapLoaded{}                  -> False
     PostOpenIdleHydrationFired{}                    -> False
     LogoutProtectedDataChecked{}                    -> False
@@ -2921,6 +2962,10 @@ mayChangeSelectedDocument action = case action of
     ServerCursorPositionsSaved{}                        -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
+    PwaStandaloneDetected{}                             -> False
+    PwaRestoreTargetLoaded{}                            -> False
+    SwrBootProbeLoaded{}                                -> True
+    SwrDocumentRevalidated{}                            -> True
     DocumentLocalBootstrapLoaded{}                      -> True
     PostOpenIdleHydrationFired{}                        -> False
     LogoutProtectedDataChecked{}                        -> False
@@ -3238,6 +3283,10 @@ mayAffectDocLinkCandidates action = case action of
     ServerCursorPositionsSaved{}        -> True
     TriggerSyncPreferencesNow           -> False
     BootCachedAuthScrubChecked{}        -> False
+    PwaStandaloneDetected{}             -> False
+    PwaRestoreTargetLoaded{}            -> False
+    SwrBootProbeLoaded{}                -> True
+    SwrDocumentRevalidated{}            -> True
     DocumentLocalBootstrapLoaded{}      -> True
     PostOpenIdleHydrationFired{}        -> False
     LogoutProtectedDataChecked{}        -> False

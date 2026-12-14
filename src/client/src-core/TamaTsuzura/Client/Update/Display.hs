@@ -239,6 +239,7 @@ import           TamaTsuzura.Client.State.Helpers
     , toggleZenModeState
     , hasBlockingModalOpen
     , isCurrentDocumentDirty
+    , isSwrPending
     , validateEditorDraft
     , syncWritingStatsCache
     )
@@ -656,6 +657,7 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
             && st.displaySettings.idleAutoSaveInterval /= IdleAutoSaveOff
             && isJust (currentUserProfile st)
             && not st.isLoggingOut
+            && not (isSwrPending st)
             && not isBusy) $
         case st.selectedDocument of
             Just doc
@@ -1174,25 +1176,26 @@ handleShortcutEditorOp env op = do
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
 
         commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
-        commitCustomMap nextCustom = do
-            modify $ \ s -> s
-                { customShortcuts        = nextCustom
-                , prefsSync = s.prefsSync { userPrefsMutationSeq   = s.prefsSync.userPrefsMutationSeq + 1 }
-                , shortcutsTransferError = Nothing
-                , shortcutEditor         = s.shortcutEditor
-                    { recordingTarget     = Nothing
-                    , reverseLookupActive = False
-                    , pendingConflict     = Nothing
-                    , validationError     = Nothing
-                    , confirmingResetAll  = False
+        commitCustomMap nextCustom =
+            unless (isSwrPending st) $ do
+                modify $ \ s -> s
+                    { customShortcuts        = nextCustom
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq   = s.prefsSync.userPrefsMutationSeq + 1 }
+                    , shortcutsTransferError = Nothing
+                    , shortcutEditor         = s.shortcutEditor
+                        { recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , pendingConflict     = Nothing
+                        , validationError     = Nothing
+                        , confirmingResetAll  = False
+                        }
                     }
-                }
-            stopRecordingIfNeeded
-            persistCurrentUserPrefs env
-            syncEditorShortcuts env
+                stopRecordingIfNeeded
+                persistCurrentUserPrefs env
+                syncEditorShortcuts env
     case op of
         OpToggleEditMode ->
-            when st.shortcutsModalOpen $ do
+            when (st.shortcutsModalOpen && not (isSwrPending st)) $ do
                 let canEnter :: Bool
                     canEnter = canCustomizeShortcuts st
 

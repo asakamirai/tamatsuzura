@@ -166,6 +166,7 @@ import           TamaTsuzura.Client.State.Helpers
     ( buildDiffBeforeSaveState
     , computeRevisionDraftDiff
     , isCurrentDocumentDirty
+    , isSwrPending
     , validateEditorDraft
     , validateRevisionMetaInputs
     , hasBlockingModalOpen
@@ -198,7 +199,7 @@ handleToggleRevisionHistory env = do
                     then modify $ \ s -> s
                         { revisionHistory = resetRevisionHistory s.revisionHistory
                         }
-                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $ do
+                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not (isSwrPending st)) $ do
                         modify $ \ s -> s
                             { extRuntime = s.extRuntime { extensionsPanelOpen = False }
                             , revisionHistory     = (resetRevisionHistory s.revisionHistory)
@@ -407,6 +408,7 @@ handleOpenDiffBeforeSaveModal = do
     case (currentUserProfile st, st.selectedDocument) of
         (Just _, Just doc)
             | not (isTrashed doc)
+                && not (isSwrPending st)
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc
@@ -526,6 +528,7 @@ handleSaveFromDiffBeforeSave env = do
         (Just _, Just doc)
             | st.diffBeforeSave.diffModalOpen
                 && not (isTrashed doc)
+                && not (isSwrPending st)
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc
@@ -933,6 +936,7 @@ handleRequestRestoreRevision revNo = do
     case (currentAuthSession st, st.selectedDocument) of
         (Just _, Just doc)
             | not (isTrashed doc)
+                && not (isSwrPending st)
                 && isNothing st.restoringRevisionDoc
                 && isNothing st.mutatingDocumentId
                 && isNothing st.savingDocument
@@ -957,6 +961,7 @@ handleConfirmRestoreRevision env revNo = do
     case (currentAuthSession st, st.selectedDocument) of
         (Just session, Just doc)
             | not (isTrashed doc)
+                && not (isSwrPending st)
                 && isNothing st.restoringRevisionDoc
                 && isNothing st.mutatingDocumentId
                 && isNothing st.savingDocument

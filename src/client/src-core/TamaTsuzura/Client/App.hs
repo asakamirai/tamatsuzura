@@ -153,6 +153,7 @@ module TamaTsuzura.Client.App
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -172,6 +173,7 @@ module TamaTsuzura.Client.App
     , setSaveHookCommands
     , ClientState(..)
     , ClientAction(..)
+    , SwrBootPayload(..)
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -203,6 +205,8 @@ module TamaTsuzura.Client.App
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldRenderListPane
+    , isSwrAuthUnconfirmed
+    , isSwrPending
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -346,9 +350,11 @@ import           TamaTsuzura.Common.Document
     , isSummaryTrashed
     , isTrashed
     )
+import           TamaTsuzura.Common.Text                (ToText(..))
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , SwrBootPayload(..)
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -535,6 +541,7 @@ import           TamaTsuzura.Client.State
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , SwrStatus(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -595,6 +602,8 @@ import           TamaTsuzura.Client.State.Helpers
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldRenderListPane
+    , isSwrAuthUnconfirmed
+    , isSwrPending
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -650,6 +659,7 @@ import qualified TamaTsuzura.Client.Update.OfflineSync  as UpdateOffline
 import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
 import qualified TamaTsuzura.Client.Update.Share        as UpdateShare
+import qualified TamaTsuzura.Client.Update.Swr          as UpdateSwr
 import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -690,6 +700,11 @@ updateClient rawEnv action = do
                         then s { shareModal = resetDocumentShareModalState s.shareModal }
                         else s
             when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $ do
+                when (isNothing stAfterDocCheck.publicShareView && not (isSwrPending stAfterDocCheck)) $
+                    for_ (currentUserId stAfterDocCheck) $ \ uid ->
+                        for_ stAfterDocCheck.selectedDocument $ \ selDoc ->
+                            unless (isTrashed selDoc) $
+                                io_ (env.offlineStore.savePwaLastOpenedDoc (toText stAfterDocCheck.routing.appBasePath) uid selDoc.id)
                 modify $ \ s ->
                     let nextGoalTxt :: Text
                         nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
@@ -1485,8 +1500,16 @@ updateClientCore env action = case action of
         UpdatePrefs.handleServerCursorPositionsSaved env a1 a2 a3 a4
     TriggerSyncPreferencesNow ->
         UpdatePrefs.handleTriggerSyncPreferencesNow env
-    BootCachedAuthScrubChecked a1 a2 ->
-        UpdateAuth.handleBootCachedAuthScrubChecked env a1 a2
+    BootCachedAuthScrubChecked a1 a2 a3 ->
+        UpdateAuth.handleBootCachedAuthScrubChecked env a1 a2 a3
+    PwaStandaloneDetected a1 ->
+        UpdateAuth.handlePwaStandaloneDetected a1
+    PwaRestoreTargetLoaded a1 a2 ->
+        UpdateAuth.handlePwaRestoreTargetLoaded env a1 a2
+    SwrBootProbeLoaded a1 a2 a3 a4 ->
+        UpdateSwr.handleSwrBootProbeLoaded env a1 a2 a3 a4
+    SwrDocumentRevalidated a1 a2 a3 ->
+        UpdateSwr.handleSwrDocumentRevalidated env a1 a2 a3
     DocumentLocalBootstrapLoaded a1 a2 a3 a4 ->
         UpdateNav.handleDocumentLocalBootstrapLoaded env a1 a2 a3 a4
     PostOpenIdleHydrationFired a1 ->

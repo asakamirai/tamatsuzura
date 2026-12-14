@@ -1,4 +1,8 @@
-import { clearAppShellCacheAndServiceWorkers, flushPendingDraftsBestEffort } from "./browser-bridge.js";
+import {
+  clearAppShellCacheAndServiceWorkers,
+  flushPendingDraftsBestEffort,
+  startBootPrefetch,
+} from "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
 import ghcWasmJsffi from "./ghc_wasm_jsffi.js";
 import { getBootMessages } from "./messages.js";
@@ -1013,6 +1017,18 @@ async function boot(options = {}) {
     typeof options.registerServiceWorkerImpl === "function"
       ? options.registerServiceWorkerImpl
       : registerServiceWorker;
+  const startBootPrefetchImpl =
+    typeof options.startBootPrefetchImpl === "function"
+      ? options.startBootPrefetchImpl
+      : startBootPrefetch;
+
+  // Kick off same-origin auth (+ target document) prefetch in parallel with Wasm
+  // download/instantiation and editor-bridge dynamic import (M73 Phase 2).
+  try {
+    startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+  } catch (_err) {
+    // Prefetch is strictly opportunistic; never block boot.
+  }
 
   const wasi = new BrowserWasiShim({
     args: ["tamatsuzura-client"],

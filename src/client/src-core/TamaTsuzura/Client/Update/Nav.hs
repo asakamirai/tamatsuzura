@@ -159,6 +159,7 @@ import           TamaTsuzura.Client.State.Helpers
     , touchCachedDoc
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
+    , isSwrPending
     , hasBlockingModalOpen
     , clearDirtyFlags
     , setAutoDismissNotice
@@ -223,7 +224,8 @@ triggerSessionBootstrap env = do
         pure (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline))
     io (AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
 
--- | オンライン認証確立後、初期ルートに応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1)。
+-- | オンライン認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
+-- 起動時オープン優先順位: 明示的 @/documents/\<id\>@ URL > PWA スタンドアロン最終閲覧文書 > 通常一覧＆ドラフト自動復元。
 -- 初期 URL 読み取り ('initialRoutePending') や別ユーザーキャッシュスクラブ ('bootAuthScrubPending') が
 -- 未完了の場合は到着側へ委ね、同一認証セッションで二重起動しないよう冪等化する。
 bootstrapAuthenticatedWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
@@ -232,22 +234,44 @@ bootstrapAuthenticatedWorkspace env = do
     unless (st.routing.initialRoutePending
             || st.workspaceLoad.bootAuthScrubPending
             || st.workspaceLoad.workspaceBootstrapped) $ do
-        modify (\ s -> s { workspaceLoad = s.workspaceLoad { workspaceBootstrapped = True } })
-        case st.routing.pendingDeepLinkDocId of
-            Just deepId -> loadDocumentFirstWorkspace env deepId
-            Nothing     -> loadAuthenticatedWorkspace env
+        let mTargetDoc :: Maybe DocumentId
+            mTargetDoc = resolveBootDocumentTarget st
+        modify $ \ s -> s
+            { workspaceLoad = s.workspaceLoad
+                { workspaceBootstrapped = True
+                , pwaRestoreDocId       = Nothing
+                }
+            }
+        case mTargetDoc of
+            Just targetId -> loadDocumentFirstWorkspace env targetId
+            Nothing       -> loadAuthenticatedWorkspace env
 
--- | オフラインキャッシュ認証確立後、初期ルートに応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1)。
+-- | オフラインキャッシュ認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
 bootstrapOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 bootstrapOfflineWorkspace env = do
     st <- get
     unless (st.routing.initialRoutePending
             || st.workspaceLoad.bootAuthScrubPending
             || st.workspaceLoad.workspaceBootstrapped) $ do
-        modify (\ s -> s { workspaceLoad = s.workspaceLoad { workspaceBootstrapped = True } })
-        case st.routing.pendingDeepLinkDocId of
-            Just deepId -> loadDocumentFirstWorkspace env deepId
-            Nothing     -> loadOfflineWorkspace env
+        let mTargetDoc :: Maybe DocumentId
+            mTargetDoc = resolveBootDocumentTarget st
+        modify $ \ s -> s
+            { workspaceLoad = s.workspaceLoad
+                { workspaceBootstrapped = True
+                , pwaRestoreDocId       = Nothing
+                }
+            }
+        case mTargetDoc of
+            Just targetId -> loadDocumentFirstWorkspace env targetId
+            Nothing       -> loadOfflineWorkspace env
+
+resolveBootDocumentTarget :: ClientState -> Maybe DocumentId
+resolveBootDocumentTarget st = case st.routing.pendingDeepLinkDocId of
+    Just explicitDocId -> Just explicitDocId
+    Nothing
+        | st.workspaceLoad.pwaStandaloneMode && not st.routing.suppressInitialDraftAutoOpen ->
+            st.workspaceLoad.pwaRestoreDocId
+        | otherwise -> Nothing
 
 -- | 個別文書 URL (@/documents/<docId>@) 向けの文書ファースト起動パス (M73 Phase 1)。
 -- 一覧系 API (@documents@ / @tags@ / @folders@ / @templates@ / @preferences@ / @cursors@ / @storage-usage@) および
@@ -470,6 +494,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                         syncEditorForOpen env False
                                         schedulePostOpenIdleHydration env
                                     (Nothing, Nothing) -> do
+                                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stMid.routing.appBasePath) (Just uid) (Just docId))
                                         modify $ \ s -> s
                                             { openingDocumentId  = Nothing
                                             , autoOpeningDraftId = Nothing
@@ -922,6 +947,7 @@ discardLocalUnsyncedDocument env docId = do
             env.draftStorage.deleteStoredDraft uid docId
             env.offlineStore.deleteCursorPosition uid docId
             env.offlineStore.deleteDocViewMode uid docId
+            env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just uid) (Just docId)
             env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
     when wasSelected $ do
         resetEditorForDocumentLeave env
@@ -989,7 +1015,11 @@ executeNavigation env nav = case nav of
     NavCreateInFolder targetFolder ->
         executeCreateDocument env (Just targetFolder)
     NavSwitchStatus nextStatus -> do
+        stNav <- get
         flushSelectedCursorPosition env
+        when (nextStatus == StatusTrashed) $
+            for_ (currentUserId stNav) $ \ uid ->
+                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stNav.routing.appBasePath) (Just uid) Nothing)
         modify $ \ s -> clearDirtyFlags s
             { filterState          = setFilterStatus nextStatus s.filterState
             , bulkOrganize         =
@@ -1042,7 +1072,10 @@ executeNavigation env nav = case nav of
     NavSaveMergedAsNew ->
         executeSaveMergedAsNew env
     NavReturnToList -> do
+        stNav <- get
         flushSelectedCursorPosition env
+        for_ (currentUserId stNav) $ \ uid ->
+            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stNav.routing.appBasePath) (Just uid) Nothing)
         modify $ \ s ->
             let resetDraft :: EditorDraft
                 resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
@@ -1138,7 +1171,10 @@ executeNavigation env nav = case nav of
         modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
         case targetRoute of
             RouteHome -> do
+                stNav <- get
                 flushSelectedCursorPosition env
+                for_ (currentUserId stNav) $ \ uid ->
+                    io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stNav.routing.appBasePath) (Just uid) Nothing)
                 modify $ \ s -> (clearSelectedDocumentState s)
                     { openingDocumentId   = Nothing
                     , autoOpeningDraftId  = Nothing
@@ -1168,7 +1204,7 @@ executeNavigation env nav = case nav of
     executeCreateDocument :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
     executeCreateDocument clientEnv mTargetFolder = do
         st <- get
-        case st.authState of
+        unless (isSwrPending st) $ case st.authState of
             AuthAuthenticated session
                 | st.networkStatus == NetworkOnline -> do
                     let fromTrash :: Bool
