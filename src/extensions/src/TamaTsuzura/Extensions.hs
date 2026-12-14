@@ -7,6 +7,7 @@ import           TamaTsuzura.ExtensionApi                         (Extension)
 import           TamaTsuzura.Extensions.JapaneseManuscriptFormatter
     ( japaneseManuscriptFormatterExtension
     )
+import           TamaTsuzura.Extensions.JapaneseProseLint         (japaneseProseLintExtension)
 import           TamaTsuzura.Extensions.MarkdownFormatter         (markdownFormatterExtension)
 import           TamaTsuzura.Extensions.MarkdownStructureTools    (markdownStructureToolsExtension)
 import           TamaTsuzura.Extensions.MarkdownTableTools        (markdownTableToolsExtension)
@@ -24,4 +25,5 @@ allBundledExtensions =
     , japaneseManuscriptFormatterExtension
     , markdownTableToolsExtension
     , markdownStructureToolsExtension
+    , japaneseProseLintExtension
     ]

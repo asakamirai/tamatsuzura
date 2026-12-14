@@ -71,7 +71,9 @@ import {
   getMarkdownFoldIndex,
   isImeComposing,
   isMacPlatform,
+  lintDiagnosticsField,
   macroReplayAnnotation,
+  setLintDiagnosticsEffect,
   suppressNativeHistoryKeymap,
 } from "./editor/extensions.js";
 import { scrollCursorMethods } from "./editor/scroll-cursor.js";
@@ -147,6 +149,7 @@ class TamaTsuzuraEditorManager {
     this.shortcutDispatchMap = buildDispatchMap(buildDefaultShortcutBindings(isMacPlatform));
     this.activeGuardKeys = buildDefaultGuardKeys(isMacPlatform);
     this.docLinkCandidates = [];
+    this.activeLintDiagnostics = [];
     this.isRecordingShortcut = false;
     this.macroRecording = false;
     this.macroRecordingId = 0;
@@ -978,6 +981,7 @@ class TamaTsuzuraEditorManager {
       this.languageCompartment.of(langExt),
       this.foldingCompartment.of(buildFoldingExt(format)),
       this.rubyHighlightCompartment.of(buildRubyBoutenHighlightExt(format)),
+      lintDiagnosticsField,
       this.invisiblesCompartment.of(buildInvisiblesExt(this.showInvisibles)),
       this.readOnlyCompartment.of(EditorState.readOnly.of(Boolean(readOnly))),
       this.editableCompartment.of(EditorView.editable.of(!readOnly)),
@@ -1122,6 +1126,9 @@ class TamaTsuzuraEditorManager {
     if (this.activeSearch) {
       this.applySearchState(this.activeSearch);
     }
+    if (this.activeLintDiagnostics.length > 0) {
+      this.applyLintDiagnostics(this.activeLintDiagnostics);
+    }
     if (this.pendingJumpLine) {
       const target = this.pendingJumpLine;
       this.pendingJumpLine = null;
@@ -1222,6 +1229,7 @@ class TamaTsuzuraEditorManager {
     this.currentDocId = null;
     this.currentSyncVersion = -1;
     this.activeSearch = null;
+    this.activeLintDiagnostics = [];
     this.pendingJumpLine = null;
     this.isRecordingShortcut = false;
     this.macroRecording = false;
@@ -1325,6 +1333,9 @@ class TamaTsuzuraEditorManager {
       this.pendingJumpLine = null;
     }
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
+    if (mustResetState) {
+      this.activeLintDiagnostics = [];
+    }
     if (this.macroReplaySession && (mustResetState || Boolean(payload.readOnly))) {
       this.cancelMacroReplay(true);
     }
@@ -1373,6 +1384,9 @@ class TamaTsuzuraEditorManager {
       this.lastEmittedSearchStatusKey = null;
       if (this.activeSearch) {
         this.applySearchState(this.activeSearch);
+      }
+      if (this.activeLintDiagnostics.length > 0) {
+        this.applyLintDiagnostics(this.activeLintDiagnostics);
       }
       this.emitCursorMovedIfChanged(this.view.state, true);
       this.emitHistory(this.view.state);
@@ -1501,6 +1515,38 @@ class TamaTsuzuraEditorManager {
       }
     }
     this.emitSearchStatus(this.view.state);
+  }
+
+  applyLintDiagnostics(diagnostics) {
+    const nextItems = Array.isArray(diagnostics) ? diagnostics : [];
+    this.activeLintDiagnostics = nextItems;
+    if (!this.view) {
+      return;
+    }
+    this.isApplyingRemote = true;
+    try {
+      this.view.dispatch({
+        effects: setLintDiagnosticsEffect.of(nextItems),
+      });
+    } finally {
+      this.isApplyingRemote = false;
+    }
+  }
+
+  selectUtf16Range(rawStart, rawEnd, shouldFocus) {
+    if (!this.view) {
+      return;
+    }
+    const doc = this.view.state.doc;
+    const from = clampUtf16Offset(doc, rawStart);
+    const to = Math.max(from, clampUtf16Offset(doc, rawEnd));
+    this.view.dispatch({
+      selection: { anchor: from, head: to },
+      effects: EditorView.scrollIntoView(from, { y: "center" }),
+    });
+    if (shouldFocus) {
+      this.view.focus();
+    }
   }
 }
 

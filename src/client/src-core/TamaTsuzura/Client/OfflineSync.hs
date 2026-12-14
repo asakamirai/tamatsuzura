@@ -55,6 +55,7 @@ module TamaTsuzura.Client.OfflineSync
     , serverPayloadToUserExtensionPrefs
     , sanitizeSavedSearches
     , sanitizePinnedQuickCommands
+    , sanitizeSaveHookCommands
     , sanitizeRecentDocIds
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
@@ -261,7 +262,9 @@ import           TamaTsuzura.Common.Preferences
     , SyncedWritingDirection(..)
     , UserPreferencesPayload(..)
     , maxCursorOffsetValue
+    , maxExtensionParamValueLength
     , maxQuickBarCommandsCount
+    , maxSaveHookCommandsCount
     , maxSavedSearchIdLength
     , maxSavedSearchNameLength
     , maxSavedSearchesCount
@@ -1266,6 +1269,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
     , pinnedQuickCommands :: !(Maybe [(ExtensionId, CommandId)])
       -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
+    , saveHookCommands    :: ![(ExtensionId, CommandId)]
+      -- ^ オプトインの保存前自動整形 (Format on Save) コマンド順 (最大 'maxSaveHookCommandsCount' 件)
     , savedRecentDocIds :: ![DocumentId]
       -- ^ 端末ローカルの最近開いた文書 ID 履歴 (MRU、最大 'maxRecentDocuments' 件、サーバ同期対象外)
     , cachedTemplates   :: ![DocumentTemplate]
@@ -1290,6 +1295,7 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , writingGoals      = Map.empty
     , savedSearches     = []
     , pinnedQuickCommands = Nothing
+    , saveHookCommands    = []
     , savedRecentDocIds = []
     , cachedTemplates   = []
     , syncedDisplay     = Nothing
@@ -1305,9 +1311,10 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
     { display           = prefs.syncedDisplay
     , enabledExtensions = map toText (Set.toAscList prefs.enabledIds)
     , extensionParams   = Map.fromList
-        [ (toText extId <> "/" <> toText cmdId, pMap)
+        [ (toText extId <> "/" <> toText cmdId, sanitizedMap)
         | ((extId, cmdId), pMap) <- Map.toList prefs.commandParams
-        , not (Map.null pMap)
+        , let sanitizedMap = Map.map (Txt.take maxExtensionParamValueLength . Txt.filter (/= '\0')) pMap
+        , not (Map.null sanitizedMap)
         ]
     , customShortcuts   = Map.fromList
         [ (encodeShortcutTarget target, val)
@@ -1319,6 +1326,7 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
         (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) prefs.writingGoals)
     , savedSearches     = sanitizeSavedSearches prefs.savedSearches
     , quickBarCommands  = fmap (take maxQuickBarCommandsCount . map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId)) prefs.pinnedQuickCommands
+    , saveHookCommands  = take maxSaveHookCommandsCount (map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId) prefs.saveHookCommands)
     }
   where
     encodeOverrideMaybe :: ShortcutTarget -> ShortcutOverride -> Maybe (Maybe Text)
@@ -1357,6 +1365,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
             , pinnedQuickCommands = fmap decodeQuickBarKeys payload.quickBarCommands
+            , saveHookCommands    = decodeSaveHookKeys payload.saveHookCommands
             , savedRecentDocIds = []
             , cachedTemplates   = []
             , syncedDisplay     = payload.display
@@ -1385,8 +1394,27 @@ sanitizePinnedQuickCommands knownKeys (Just cmds) =
         | not (Set.member k knownKeys) || Set.member k seen = go seen ks
         | otherwise = k : go (Set.insert k seen) ks
 
+-- | 保存前自動整形 (Format on Save) コマンド一覧を許可済みコマンド集合と件数上限 ('maxSaveHookCommandsCount') 内へ正規化する。
+sanitizeSaveHookCommands ::
+       Set (ExtensionId, CommandId)
+    -> [(ExtensionId, CommandId)]
+    -> [(ExtensionId, CommandId)]
+sanitizeSaveHookCommands eligibleKeys = take maxSaveHookCommandsCount . go Set.empty
+  where
+    go :: Set (ExtensionId, CommandId) -> [(ExtensionId, CommandId)] -> [(ExtensionId, CommandId)]
+    go _    []       = []
+    go seen (k : ks)
+        | not (Set.member k eligibleKeys) || Set.member k seen = go seen ks
+        | otherwise = k : go (Set.insert k seen) ks
+
+decodeSaveHookKeys :: [Text] -> [(ExtensionId, CommandId)]
+decodeSaveHookKeys = take maxSaveHookCommandsCount . decodeCmdPairKeys
+
 decodeQuickBarKeys :: [Text] -> [(ExtensionId, CommandId)]
-decodeQuickBarKeys = take maxQuickBarCommandsCount . go Set.empty
+decodeQuickBarKeys = take maxQuickBarCommandsCount . decodeCmdPairKeys
+
+decodeCmdPairKeys :: [Text] -> [(ExtensionId, CommandId)]
+decodeCmdPairKeys = go Set.empty
   where
     go :: Set (ExtensionId, CommandId) -> [Text] -> [(ExtensionId, CommandId)]
     go _    []             = []
@@ -1529,6 +1557,9 @@ encodeUserExtensionPrefsJson uid prefs =
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
             <> maybe [] (\ pins -> ["pinnedQuickCommands" Aeson..= map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId) (take maxQuickBarCommandsCount pins)]) prefs.pinnedQuickCommands
+            <> [ "saveHookCommands" Aeson..= map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId) (take maxSaveHookCommandsCount prefs.saveHookCommands)
+               | not (null prefs.saveHookCommands)
+               ]
             <> maybe [] (\ sd -> ["syncedDisplay" Aeson..= sd]) prefs.syncedDisplay
             <> maybe [] (\ bp -> ["lastSyncedPayload" Aeson..= bp]) prefs.lastSyncedPayload
   where
@@ -1565,6 +1596,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , goalsRaw          :: !(Maybe Aeson.Value)
     , savedSearchesRaw  :: !(Maybe Aeson.Value)
     , pinnedQuickRaw    :: !(Maybe Aeson.Value)
+    , saveHooksRaw      :: !(Maybe Aeson.Value)
     , recentDocIdsRaw   :: !(Maybe Aeson.Value)
     , templatesRaw      :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
@@ -1583,6 +1615,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "writingGoals"
             <*> obj Aeson..:? "savedSearches"
             <*> obj Aeson..:? "pinnedQuickCommands"
+            <*> obj Aeson..:? "saveHookCommands"
             <*> obj Aeson..:? "recentDocIds"
             <*> obj Aeson..:? "cachedTemplates"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
@@ -1637,6 +1670,7 @@ decodeUserExtensionPrefsJson rawJson =
         , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
         , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
         , pinnedQuickCommands = decodePinnedQuickValue rec.pinnedQuickRaw
+        , saveHookCommands    = decodeSaveHooksValue rec.saveHooksRaw
         , savedRecentDocIds = decodeRecentDocIdsValue rec.recentDocIdsRaw
         , cachedTemplates   = decodeCachedTemplatesValue rec.templatesRaw
         , syncedDisplay     = rec.syncedDisplayRaw
@@ -1677,6 +1711,12 @@ decodeUserExtensionPrefsJson rawJson =
         Just xs -> Just (decodeQuickBarKeys [ s | Aeson.String s <- xs ])
         Nothing -> Nothing
     decodePinnedQuickValue Nothing = Nothing
+
+    decodeSaveHooksValue :: Maybe Aeson.Value -> [(ExtensionId, CommandId)]
+    decodeSaveHooksValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
+        Just xs -> decodeSaveHookKeys [ s | Aeson.String s <- xs ]
+        Nothing -> []
+    decodeSaveHooksValue Nothing = []
 
     decodeCachedTemplatesValue :: Maybe Aeson.Value -> [DocumentTemplate]
     decodeCachedTemplatesValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of

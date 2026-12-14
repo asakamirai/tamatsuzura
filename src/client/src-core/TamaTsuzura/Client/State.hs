@@ -78,6 +78,7 @@ module TamaTsuzura.Client.State
     , resolveMergeMetadata
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
     , ShortcutEditorOp(..)
@@ -284,6 +285,7 @@ import           TamaTsuzura.ExtensionApi
     ( CommandId
     , Extension(..)
     , ExtensionCommandInfo(..)
+    , ExtensionDiagnostic(..)
     , ExtensionId
     , ExtensionMetadata(..)
     , toExtensionCommandInfo
@@ -1421,6 +1423,16 @@ data ConflictMergeState
       -- ^ 3-way マージ結果を表示・手動解決中
     deriving (Eq)
 
+-- | 拡張コマンド実行時の対話パラメータ入力モーダル状態 (M69 Phase 2)。
+data ExtensionParamPromptState = ExtensionParamPromptState
+    { promptExtId  :: !ExtensionId
+      -- ^ 実行対象の拡張機能 ID
+    , promptCmdId  :: !CommandId
+      -- ^ 実行対象のコマンド ID
+    , promptValues :: !(Map Text Text)
+      -- ^ モーダル内で編集中のパラメータ値マップ
+    } deriving (Eq)
+
 -- | Miso Model 内で保持する拡張機能の純粋カタログエントリ (メタデータ＋コマンドメタデータ)。
 -- 実行関数を含めないことで 'ClientState' の 'Eq' / 'Show' 導出を維持する。
 data ExtensionCatalogEntry = ExtensionCatalogEntry
@@ -1978,8 +1990,18 @@ data ClientState = ClientState
       -- ^ 現在有効化されている拡張機能 ID の集合
     , pinnedQuickCommands          :: !(Maybe [(ExtensionId, CommandId)])
       -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
+    , saveHookCommands             :: ![(ExtensionId, CommandId)]
+      -- ^ オプトインの保存前自動整形 (Format on Save) コマンド順 (M69 Phase 2)
     , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ 拡張コマンドごとのユーザー設定パラメータ値
+    , lintDiagnostics              :: ![ExtensionDiagnostic]
+      -- ^ 直近の校正・診断コマンドが返した診断結果一覧 (M69 Phase 2)
+    , lintPanelOpen                :: !Bool
+      -- ^ 校正・診断結果パネルを展開しているか (M69 Phase 2)
+    , lastLintCommand              :: !(Maybe (ExtensionId, CommandId))
+      -- ^ Quick Fix 後や再チェック時に再実行する直近の診断コマンド (M69 Phase 2)
+    , extParamPrompt               :: !(Maybe ExtensionParamPromptState)
+      -- ^ 実行時対話パラメータ入力モーダルの状態 (M69 Phase 2)
     , commandPaletteOpen           :: !Bool
       -- ^ 統合コマンドパレット／文書クイックスイッチャーモーダルを開いているか
     , commandPaletteQuery          :: !Text
@@ -2278,7 +2300,12 @@ initialClientStateWithBase initBasePath exts =
             , extensionsPanelOpen          = False
             , enabledExtensions            = defaultEnabledExtensions catalog
             , pinnedQuickCommands          = Nothing
+            , saveHookCommands             = []
             , extensionParams              = Map.empty
+            , lintDiagnostics              = []
+            , lintPanelOpen                = False
+            , lastLintCommand              = Nothing
+            , extParamPrompt               = Nothing
             , commandPaletteOpen           = False
             , commandPaletteQuery          = ""
             , paletteMode                  = PaletteModeCommands
@@ -2696,6 +2723,7 @@ deriving instance Show MergePreviewBaseline
 deriving instance Show MergeSession
 deriving instance Show ConflictMergeState
 deriving instance Show ExtensionCatalogEntry
+deriving instance Show ExtensionParamPromptState
 deriving instance Show PendingShortcutConflict
 deriving instance Show ShortcutEditorOp
 deriving instance Show ShortcutEditorState

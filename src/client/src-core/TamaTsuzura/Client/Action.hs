@@ -562,6 +562,28 @@ data ClientAction
       -- ^ ピン留め済みクイックバーコマンドの表示順を移動する (@-1@: 前へ, @+1@: 後へ、M69 Phase 1)
     | ResetQuickBarCommands
       -- ^ クイックバー配置を既定（各有効拡張の先頭 1 件）へ戻す (M69 Phase 1)
+    | ToggleSaveHookCommand !ExtensionId !CommandId
+      -- ^ 指定した拡張コマンドの保存前自動実行 (Format on Save) フックをトグルする (M69 Phase 2)
+    | OpenExtensionParamPrompt !ExtensionId !CommandId
+      -- ^ パラメータ付き拡張コマンドの実行時対話入力モーダルを開く (M69 Phase 2)
+    | UpdateExtensionParamPromptValue !Text !Text
+      -- ^ 対話パラメータモーダル内の入力値を更新する (キー, 値) (M69 Phase 2)
+    | ConfirmExtensionParamPrompt
+      -- ^ 対話パラメータモーダルの入力値を保存して対象コマンドを実行する (M69 Phase 2)
+    | CancelExtensionParamPrompt
+      -- ^ 対話パラメータモーダルを実行せずに閉じる (M69 Phase 2)
+    | ToggleLintPanel
+      -- ^ 校正・診断結果パネルの開閉を切り替える (M69 Phase 2)
+    | ClearLintDiagnostics
+      -- ^ 校正・診断結果およびエディタ波線をクリアしてパネルを閉じる (M69 Phase 2)
+    | JumpToDiagnostic !Int
+      -- ^ 指定インデックスの診断箇所へエディタのカーソル・選択範囲を移動する (M69 Phase 2)
+    | ApplyDiagnosticQuickFix !Int
+      -- ^ 指定インデックスの診断が持つ自動修正 (Quick Fix) を適用する (M69 Phase 2)
+    | ApplyAllDiagnosticQuickFixes
+      -- ^ 現在の診断一覧に含まれる自動修正 (Quick Fix) を一括適用する (M69 Phase 2)
+    | RerunLastLintCommand
+      -- ^ 直近に実行した校正・診断コマンドを再実行して診断一覧を更新する (M69 Phase 2)
     | ToggleCommandPalette
       -- ^ 拡張コマンドパレットモーダルの開閉
     | OpenQuickSwitcher
@@ -1615,6 +1637,11 @@ requiresPendingBodyFlush action = case action of
     OpenInternalDocumentLink{}           -> True
     OpenWikiLinkTitle{}                  -> True
     RunExtensionCommand{}                -> True
+    ConfirmExtensionParamPrompt          -> True
+    ApplyDiagnosticQuickFix{}            -> True
+    ApplyAllDiagnosticQuickFixes         -> True
+    JumpToDiagnostic{}                   -> True
+    RerunLastLintCommand                 -> True
     TogglePreviewTaskCheckbox{}          -> True
     UpdateDraftFormat{}                  -> True
     ConfirmSaveAndNavigate               -> True
@@ -1658,7 +1685,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtOpenSearch{}                -> False
     EditorEventReceived EvtCloseSearch                 -> False
     EditorEventReceived EvtPreviewFindStep{}           -> False
-    EditorEventReceived EvtSaveShortcut                -> False
+    EditorEventReceived EvtSaveShortcut                -> True
     EditorEventReceived EvtOpenCommandPalette          -> False
     EditorEventReceived EvtOpenQuickSwitcher           -> False
     EditorEventReceived EvtPaletteKeyNav{}             -> False
@@ -1734,6 +1761,14 @@ mayAffectPreview action = case action of
     TogglePinQuickBarCommand{}            -> False
     MovePinQuickBarCommand{}              -> False
     ResetQuickBarCommands                 -> False
+    ToggleSaveHookCommand{}               -> False
+    OpenExtensionParamPrompt{}            -> False
+    UpdateExtensionParamPromptValue{}     -> False
+    CancelExtensionParamPrompt            -> False
+    ToggleLintPanel                       -> False
+    ClearLintDiagnostics                  -> False
+    JumpToDiagnostic{}                    -> False
+    RerunLastLintCommand                  -> False
     ToggleCommandPalette                  -> False
     OpenQuickSwitcher                     -> False
     OpenGoToLinePalette                   -> False
@@ -1931,7 +1966,7 @@ mayAffectPreview action = case action of
     InsertConflictCustomTemplate{}        -> False
     SaveMergedAsNewDocument               -> False
     SetIdleAutoSaveInterval{}             -> False
-    IdleAutoSaveTimerFired{}              -> False
+    IdleAutoSaveTimerFired{}              -> True
     ToggleBackupIncludeTrashed            -> False
     ToggleBackupIncludeRevisions          -> False
     BulkExportDocRevisionsLoaded{}        -> False
@@ -2120,8 +2155,16 @@ mayAffectWritingStats action = case action of
     JumpToMergeConflictStep{}                      -> False
     InsertConflictCustomTemplate{}                 -> False
     SaveMergedAsNewDocument                        -> False
+    ToggleSaveHookCommand{}                        -> False
+    OpenExtensionParamPrompt{}                     -> False
+    UpdateExtensionParamPromptValue{}              -> False
+    CancelExtensionParamPrompt                     -> False
+    ToggleLintPanel                                -> False
+    ClearLintDiagnostics                           -> False
+    JumpToDiagnostic{}                             -> False
+    RerunLastLintCommand                           -> False
     SetIdleAutoSaveInterval{}                      -> False
-    IdleAutoSaveTimerFired{}                       -> False
+    IdleAutoSaveTimerFired{}                       -> True
     ToggleBackupIncludeTrashed                     -> False
     ToggleBackupIncludeRevisions                   -> False
     BulkExportDocRevisionsLoaded{}                 -> False
@@ -2358,6 +2401,17 @@ mayChangeSelectedDocument action = case action of
     TogglePinQuickBarCommand{}                -> False
     MovePinQuickBarCommand{}                  -> False
     ResetQuickBarCommands                     -> False
+    ToggleSaveHookCommand{}                   -> False
+    OpenExtensionParamPrompt{}                -> False
+    UpdateExtensionParamPromptValue{}         -> False
+    ConfirmExtensionParamPrompt               -> False
+    CancelExtensionParamPrompt                -> False
+    ToggleLintPanel                           -> False
+    ClearLintDiagnostics                      -> False
+    JumpToDiagnostic{}                        -> False
+    ApplyDiagnosticQuickFix{}                 -> False
+    ApplyAllDiagnosticQuickFixes              -> False
+    RerunLastLintCommand                      -> False
     ToggleCommandPalette                      -> False
     OpenQuickSwitcher                         -> False
     SetPaletteMode{}                          -> False

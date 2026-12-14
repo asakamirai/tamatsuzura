@@ -1,13 +1,20 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
     , applyAuthSubmitted
     , applySessionExpired
+    , ExtensionApplyResult(..)
     , applyExtensionCommand
+    , applyExtensionCommandFull
+    , runSaveHooksBeforeSave
+    , applyDiagnosticQuickFixToBody
+    , applyAllDiagnosticQuickFixesToBody
     , runExtensionCommandForMacroReplay
     , formatMacroReplayFinishNotice
     , applyHealthResult
@@ -37,11 +44,12 @@ module TamaTsuzura.Client.Logic
     , applyEditorEvent
     ) where
 
+import qualified Data.Char                       as Char
 import           Data.Function                   ((&))
-import           Data.List                       (find)
+import           Data.List                       (find, sortOn)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust, isNothing)
+import           Data.Maybe                      (fromMaybe, isJust, isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -138,13 +146,21 @@ import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
+    , DiagnosticQuickFix(..)
+    , DiagnosticRange(..)
     , Extension(..)
+    , ExtensionCommand(..)
     , ExtensionContext(..)
+    , ExtensionDiagnostic(..)
+    , ExtensionDocumentMeta(..)
     , ExtensionError(..)
     , ExtensionId
     , ExtensionMetadata(..)
+    , ExtensionMetadataPatch(..)
     , ExtensionResult(..)
     , TextSelection(..)
+    , findExtensionCommand
+    , hasMetadataPatchChanges
     , runExtensionCommand
     )
 
@@ -293,6 +309,42 @@ applySessionExpired msgs state = case state.authState of
             state
     _ -> state
 
+-- | 拡張コマンド適用結果の詳細ペイロード (M69 Phase 2)。
+data ExtensionApplyResult = ExtensionApplyResult
+    { nextState           :: !ClientState
+      -- ^ 本文・メタデータ・選択範囲・ダーティフラグを更新した次状態
+    , summary             :: !(Maybe Text)
+      -- ^ コマンドが返した任意の実行サマリ
+    , nextSelection       :: !(Maybe TextSelection)
+      -- ^ コマンドが返した任意の適用後選択範囲
+    , metaChanged         :: !Bool
+      -- ^ 'ExtensionMetadataPatch' によりタイトル・フォルダ・タグのいずれかが更新されたか
+    , diagnostics         :: ![ExtensionDiagnostic]
+      -- ^ コマンドが返した校正・診断結果一覧
+    , producesDiagnostics :: !Bool
+      -- ^ 対象コマンドが診断コマンド ('ExtensionCommand.producesDiagnostics') か
+    } deriving (Eq)
+
+#ifndef WASM
+deriving instance Show ExtensionApplyResult
+#endif
+
+-- | 現在のエディタドラフトから拡張へ渡す文書メタデータスナップショットを生成する。
+buildExtensionDocumentMeta :: EditorDraft -> ExtensionDocumentMeta
+buildExtensionDocumentMeta dr =
+    let cleanFolder :: Maybe Text
+        cleanFolder =
+            let f :: Text
+                f = Txt.strip dr.folderInput
+            in  if Txt.null f then Nothing else Just f
+        rawTags :: [Text]
+        rawTags = filter (not . Txt.null) (map Txt.strip (Txt.split (\ c -> c == ',' || c == '、') dr.tagsInput))
+    in  ExtensionDocumentMeta
+            { title  = dr.titleInput
+            , folder = cleanFolder
+            , tags   = rawTags
+            }
+
 -- | 拡張レジストリ内の該当コマンドを検索し、フォーマット制約を検証した上で現在の本文へ純粋に適用する。
 -- 有効化状態 ('enabledExtensions') および選択文書・ゴミ箱・通信中ガードの判定は
 -- 'updateClient' の 'RunExtensionCommand' 側で実施する。
@@ -305,6 +357,19 @@ applyExtensionCommand ::
     -> ClientState
     -> Either ExtensionError (ClientState, Maybe Text, Maybe TextSelection)
 applyExtensionCommand exts targetExtId targetCmdId state =
+    case applyExtensionCommandFull exts targetExtId targetCmdId Nothing state of
+        Left err  -> Left err
+        Right res -> Right (res.nextState, res.summary, res.nextSelection)
+
+-- | 拡張コマンド v2 フル適用（メタデータ参照／更新・診断結果・任意パラメータ上書きに対応）。
+applyExtensionCommandFull ::
+       [Extension]
+    -> ExtensionId
+    -> CommandId
+    -> Maybe (Map Text Text)
+    -> ClientState
+    -> Either ExtensionError ExtensionApplyResult
+applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
     case find (\ ext -> ext.metadata.extensionId == targetExtId) exts of
         Nothing ->
             Left (ExtensionCommandNotFound targetExtId targetCmdId)
@@ -316,7 +381,10 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                     }
 
                 cmdParams :: Map Text Text
-                cmdParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+                cmdParams = fromMaybe (Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams) mOverrideParams
+
+                isDiagCmd :: Bool
+                isDiagCmd = maybe False (.producesDiagnostics) (findExtensionCommand ext targetCmdId)
 
                 ctx :: ExtensionContext
                 ctx = ExtensionContext
@@ -324,6 +392,7 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                     , format    = state.draft.format
                     , selection = Just currentSel
                     , params    = cmdParams
+                    , docMeta   = Just (buildExtensionDocumentMeta state.draft)
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
@@ -369,16 +438,180 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                                                 , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
                                                 }
 
+                            draftWithBody :: EditorDraft
+                            draftWithBody = setDraftBody res.nextBody state.draft
+
+                            (draftFinal, metaDidChange) = case res.metaPatch of
+                                Just patch | hasMetadataPatchChanges patch ->
+                                    let patched :: EditorDraft
+                                        patched = EditorDraft
+                                            { titleInput  = fromMaybe draftWithBody.titleInput patch.patchTitle
+                                            , body        = draftWithBody.body
+                                            , format      = draftWithBody.format
+                                            , folderInput = case patch.patchFolder of
+                                                Nothing       -> draftWithBody.folderInput
+                                                Just Nothing  -> ""
+                                                Just (Just f) -> f
+                                            , tagsInput   = case patch.patchTags of
+                                                Nothing -> draftWithBody.tagsInput
+                                                Just ts -> Txt.intercalate ", " (filter (not . Txt.null) (map Txt.strip ts))
+                                            }
+                                    in  (patched, patched /= draftWithBody)
+                                _ -> (draftWithBody, False)
+
                             shouldSyncEditor :: Bool
                             shouldSyncEditor = not bodyUnchanged || isJust res.nextSelection
 
-                            nextState :: ClientState
-                            nextState = syncBodyDirtyFlag state
-                                { draft             = setDraftBody res.nextBody state.draft
+                            syncDirty :: ClientState -> ClientState
+                            syncDirty = if metaDidChange then syncAllDirtyFlags else syncBodyDirtyFlag
+
+                            nextSt :: ClientState
+                            nextSt = syncDirty state
+                                { draft             = draftFinal
                                 , editorSyncVersion = if shouldSyncEditor then state.editorSyncVersion + 1 else state.editorSyncVersion
                                 , editorStats       = nextStats
                                 }
-                        in  Right (nextState, res.summary, res.nextSelection)
+                        in  Right ExtensionApplyResult
+                                { nextState           = nextSt
+                                , summary             = res.summary
+                                , nextSelection       = res.nextSelection
+                                , metaChanged         = metaDidChange
+                                , diagnostics         = res.diagnostics
+                                , producesDiagnostics = isDiagCmd
+                                }
+
+-- | ユーザーがオプトイン登録した保存前自動整形 (Format on Save) フックを登録順に安全実行する (M69 Phase 2)。
+-- 有効化済みかつ 'supportsSaveHook == True' で文書フォーマットが適合するコマンドのみを全文対象 ('selection = Nothing') で適用し、
+-- エラー時は保存自体を阻害せずスキップする。変更が発生したコマンド件数を併せて返す。
+runSaveHooksBeforeSave :: [Extension] -> ClientState -> (ClientState, Int)
+runSaveHooksBeforeSave exts initState =
+    foldl' stepHook (initState, 0) initState.saveHookCommands
+  where
+    stepHook :: (ClientState, Int) -> (ExtensionId, CommandId) -> (ClientState, Int)
+    stepHook (st, !changedCount) (extId, cmdId)
+        | not (Set.member extId st.enabledExtensions) = (st, changedCount)
+        | otherwise = case find (\ ext -> ext.metadata.extensionId == extId) exts of
+            Nothing -> (st, changedCount)
+            Just ext -> case findExtensionCommand ext cmdId of
+                Nothing -> (st, changedCount)
+                Just cmd
+                    | not cmd.supportsSaveHook -> (st, changedCount)
+                    | cmd.markdownOnly && st.draft.format /= FormatMarkdown -> (st, changedCount)
+                    | otherwise ->
+                        let ctx :: ExtensionContext
+                            ctx = ExtensionContext
+                                { body      = st.draft.body
+                                , format    = st.draft.format
+                                , selection = Nothing
+                                , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+                                , docMeta   = Just (buildExtensionDocumentMeta st.draft)
+                                }
+                        in  case runExtensionCommand ext cmdId ctx of
+                                Right res | res.nextBody /= st.draft.body ->
+                                    let nextBodyText :: Text
+                                        nextBodyText = toText res.nextBody
+                                        nextSt :: ClientState
+                                        nextSt = syncBodyDirtyFlag st
+                                            { draft             = setDraftBody res.nextBody st.draft
+                                            , editorSyncVersion = st.editorSyncVersion + 1
+                                            , editorStats       = computeTextStats nextBodyText
+                                            }
+                                    in  (nextSt, changedCount + 1)
+                                _ -> (st, changedCount)
+
+-- | 診断一覧の指定インデックスにある Quick Fix を本文へ適用し、更新後本文と置換後選択範囲を返す (M69 Phase 2)。
+applyDiagnosticQuickFixToBody ::
+       Int
+    -> [ExtensionDiagnostic]
+    -> DocumentBody
+    -> Maybe (DocumentBody, TextSelection)
+applyDiagnosticQuickFixToBody idx diags body
+    | idx < 0 = Nothing
+    | otherwise = case drop idx diags of
+        (diag : _) -> case diag.quickFix of
+            Nothing -> Nothing
+            Just qf ->
+                let normalized :: Text
+                    normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" (toText body))
+                    (nextText, selStart, selEnd) = replaceUtf16Range normalized diag.range.startUtf16 diag.range.endUtf16 qf.replacement
+                in  Just (DocumentBody nextText, TextSelection selStart selEnd)
+        [] -> Nothing
+
+-- | 診断一覧に含まれる重複しない Quick Fix を昇順 1 パス (@O(N)@) で一括適用する (M69 Phase 2)。
+-- 1 件以上適用された場合のみ @(更新後本文, 適用件数)@ を返す。
+applyAllDiagnosticQuickFixesToBody ::
+       [ExtensionDiagnostic]
+    -> DocumentBody
+    -> Maybe (DocumentBody, Int)
+applyAllDiagnosticQuickFixesToBody diags body =
+    let fixable :: [(Int, Int, Text)]
+        fixable =
+            [ (d.range.startUtf16, d.range.endUtf16, qf.replacement)
+            | d <- diags
+            , d.range.startUtf16 >= 0
+            , d.range.endUtf16 >= d.range.startUtf16
+            , Just qf <- [d.quickFix]
+            ]
+
+        -- 昇順に整列して重複範囲を除外したのち、単一線形パスで置換する
+        nonOverlapping :: [(Int, Int, Text)]
+        nonOverlapping = dropOverlaps 0 (sortOn (\ (s, e, _) -> (s, e)) fixable)
+    in  if null nonOverlapping
+            then Nothing
+            else
+                let normalized :: Text
+                    normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" (toText body))
+                    finalText :: Text
+                    finalText = applyAscending 0 normalized nonOverlapping []
+                in  Just (DocumentBody finalText, length nonOverlapping)
+  where
+    dropOverlaps :: Int -> [(Int, Int, Text)] -> [(Int, Int, Text)]
+    dropOverlaps _ [] = []
+    dropOverlaps !minNext ((s, e, rep) : rest)
+        | s < minNext = dropOverlaps minNext rest
+        | otherwise   = (s, e, rep) : dropOverlaps e rest
+
+    applyAscending :: Int -> Text -> [(Int, Int, Text)] -> [Text] -> Text
+    applyAscending !_ remaining [] acc =
+        Txt.concat (reverse (remaining : acc))
+    applyAscending !cursor remaining ((s, e, rep) : rest) acc =
+        let (beforeFix, afterStart, beforeU16) = splitAtUtf16Advance (max 0 (s - cursor)) remaining
+            afterStartCursor :: Int
+            afterStartCursor = cursor + beforeU16
+            (_, afterFix, skippedU16) = splitAtUtf16Advance (max 0 (e - afterStartCursor)) afterStart
+        in  applyAscending (afterStartCursor + skippedU16) afterFix rest (rep : beforeFix : acc)
+
+replaceUtf16Range :: Text -> Int -> Int -> Text -> (Text, Int, Int)
+replaceUtf16Range txt rawStart rawEnd replacement =
+    let startU16 :: Int
+        startU16 = max 0 rawStart
+        endU16 :: Int
+        endU16 = max startU16 rawEnd
+        (prefix, afterStart, actualStart) = splitAtUtf16Advance startU16 txt
+        (_, suffix, _) = splitAtUtf16Advance (max 0 (endU16 - actualStart)) afterStart
+        repU16 :: Int
+        repU16 = utf16LenText replacement
+    in  (prefix <> replacement <> suffix, actualStart, actualStart + repU16)
+  where
+    utf16LenText :: Text -> Int
+    utf16LenText = Txt.foldl' (\ acc ch -> acc + if Char.ord ch > 0xFFFF then 2 else 1) 0
+
+splitAtUtf16Advance :: Int -> Text -> (Text, Text, Int)
+splitAtUtf16Advance targetU16 input
+    | targetU16 <= 0 = ("", input, 0)
+    | otherwise      = go 0 0 input
+  where
+    go :: Int -> Int -> Text -> (Text, Text, Int)
+    go !u16 !cp remT
+        | u16 >= targetU16 =
+            let (pref, suff) = Txt.splitAt cp input
+            in  (pref, suff, u16)
+        | otherwise = case Txt.uncons remT of
+            Nothing -> (input, "", u16)
+            Just (ch, more) ->
+                let w :: Int
+                    w = if Char.ord ch > 0xFFFF then 2 else 1
+                in  go (u16 + w) (cp + 1) more
 
 -- | 協調マクロリプレイ中の 1 拡張ステップを純粋に実行し、JS 側へ返す結果ペイロードを生成する。
 -- 有効化状態・コマンド存在・フォーマット制約 (@markdownOnly@)・コマンドパラメータを検証する。
@@ -418,6 +651,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId currentB
                     , format    = state.draft.format
                     , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
                     , params    = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+                    , docMeta   = Just (buildExtensionDocumentMeta state.draft)
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err ->
@@ -941,6 +1175,10 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen     = False
+                        , lintDiagnostics         = []
+                        , lintPanelOpen           = False
+                        , lastLintCommand         = Nothing
+                        , extParamPrompt          = Nothing
                         , commandPaletteOpen      = False
                         , commandPaletteQuery     = ""
                         , paletteActiveIndex      = 0
@@ -971,6 +1209,10 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen     = False
+                        , lintDiagnostics         = []
+                        , lintPanelOpen           = False
+                        , lastLintCommand         = Nothing
+                        , extParamPrompt          = Nothing
                         , commandPaletteOpen      = False
                         , commandPaletteQuery     = ""
                         , paletteActiveIndex      = 0
@@ -1002,6 +1244,10 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen     = False
+                        , lintDiagnostics         = []
+                        , lintPanelOpen           = False
+                        , lastLintCommand         = Nothing
+                        , extParamPrompt          = Nothing
                         , commandPaletteOpen      = False
                         , commandPaletteQuery     = ""
                         , paletteActiveIndex      = 0
@@ -1032,6 +1278,10 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen     = False
+                        , lintDiagnostics         = []
+                        , lintPanelOpen           = False
+                        , lastLintCommand         = Nothing
+                        , extParamPrompt          = Nothing
                         , commandPaletteOpen      = False
                         , commandPaletteQuery     = ""
                         , paletteActiveIndex      = 0
@@ -1139,6 +1389,10 @@ applyDocumentCreated _ (Right doc) state =
             , canRedo                 = False
             , revisionHistory         = resetRevisionHistory state.revisionHistory
             , extensionsPanelOpen     = False
+            , lintDiagnostics         = []
+            , lintPanelOpen           = False
+            , lastLintCommand         = Nothing
+            , extParamPrompt          = Nothing
             , commandPaletteOpen      = False
             , commandPaletteQuery     = ""
             , exportModalOpen         = False
@@ -1438,6 +1692,9 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , canRedo             = not wasSelected && state.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
                 , extensionsPanelOpen = not wasSelected && state.extensionsPanelOpen
+                , lintDiagnostics     = if wasSelected then [] else state.lintDiagnostics
+                , lintPanelOpen       = not wasSelected && state.lintPanelOpen
+                , extParamPrompt      = if wasSelected then Nothing else state.extParamPrompt
                 , diffBeforeSave      = if wasSelected then closeDiffBeforeSaveState state.diffBeforeSave else state.diffBeforeSave
                 , mobilePane          = if wasSelected then PaneList else state.mobilePane
                 , lastError          = Nothing
@@ -1836,6 +2093,8 @@ applyRevisionRestored msgs targetId result state
                     , canUndo                 = not isSameSelected && state.canUndo
                     , canRedo              = not isSameSelected && state.canRedo
                     , revisionHistory      = nextRevisionHistory
+                    , lintDiagnostics      = if isSameSelected then [] else state.lintDiagnostics
+                    , extParamPrompt       = if isSameSelected then Nothing else state.extParamPrompt
                     , lastError            = Nothing
                     }
                     & setAutoDismissNotice msgs.noticeRevisionRestored
@@ -1878,10 +2137,15 @@ applyEditorEvent evt state = case evt of
         case state.selectedDocument of
             Just doc
                 | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
-                    clearAutoDismissNotice $ syncBodyDirtyFlag state
-                        { draft       = setDraftBody (DocumentBody nextBodyText) state.draft
-                        , editorStats = stats
-                        }
+                    let nextBody :: DocumentBody
+                        nextBody = DocumentBody nextBodyText
+                        bodyChanged :: Bool
+                        bodyChanged = nextBody /= state.draft.body
+                    in  clearAutoDismissNotice $ syncBodyDirtyFlag state
+                            { draft           = setDraftBody nextBody state.draft
+                            , editorStats     = stats
+                            , lintDiagnostics = if bodyChanged then [] else state.lintDiagnostics
+                            }
             _ ->
                 state
     EvtCursorMoved stats ->

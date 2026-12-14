@@ -384,9 +384,12 @@ handleApplyStaleDraft env = do
                     , commandPaletteQuery = ""
                     , exportModalOpen     = False
                     , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
+                    , lintDiagnostics     = []
+                    , extParamPrompt      = Nothing
                     , restoredDraftDocId  = Just doc.id
                     , staleDraftPrompt    = Nothing
                     }
+                unless (null st.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
                 syncLocalDraftForCurrentState env
                 syncEditorFromCurrentState env True
         _ -> pure ()
@@ -421,9 +424,12 @@ handleDiscardCurrentDraft env = do
                             , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
                             , splitFallbackSuppressed = s.splitFallbackSuppressed
                             , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
+                            , lintDiagnostics         = []
+                            , extParamPrompt          = Nothing
                             , canUndo            = False
                             , canRedo            = False
                             }
+                        unless (null st.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
                         syncEditorFromCurrentState env True
                 for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
 
@@ -1193,9 +1199,12 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                 , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
                                 , splitFallbackSuppressed = s.splitFallbackSuppressed
                                 , editorSyncVersion       = if bodyUnchanged && not editorConfigChanged then s.editorSyncVersion else s.editorSyncVersion + 1
+                                , lintDiagnostics         = if bodyUnchanged then s.lintDiagnostics else []
                                 , canUndo           = bodyUnchanged && s.canUndo
                                 , canRedo           = bodyUnchanged && s.canRedo
                                 }
+                            when (not bodyUnchanged && not (null st.lintDiagnostics)) $
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                             when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
                 Left err | fromDelete && isNotFoundError err -> do
                     modify $ \ s -> clearDirtyFlags s
@@ -1212,6 +1221,9 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                         , viewModeTouchedDocIds  = Set.delete docId s.viewModeTouchedDocIds
                         , writingGoals           = Map.delete docId s.writingGoals
                         , extensionsPanelOpen = False
+                        , lintDiagnostics     = []
+                        , lintPanelOpen       = False
+                        , extParamPrompt      = Nothing
                         , mobilePane          = PaneList
                         }
                         & setStickyNotice env.messages.noticeOtherTabDeleted

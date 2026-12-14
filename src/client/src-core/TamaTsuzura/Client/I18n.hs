@@ -1833,6 +1833,48 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ クイックバー配置: ピン留めを解除するボタンの aria-label (M69 Phase 1)
     , extQuickBarMaxLimitErr          :: !Text
       -- ^ クイックバーのピン留め上限超過エラー (M69 Phase 1)
+    , extCatLint                      :: !Text
+      -- ^ 拡張カテゴリ: 校正・診断 (M69 Phase 2)
+    , extSaveHookToggleLabel          :: !Text
+      -- ^ 拡張コマンド行: 保存前自動実行トグルのラベル (M69 Phase 2)
+    , extSaveHookActiveBadge          :: !Text
+      -- ^ 拡張コマンド行: 保存前自動実行が有効であることを示すバッジ (M69 Phase 2)
+    , extSaveHookMaxLimitErr          :: !Text
+      -- ^ 保存前フックの上限超過エラー (M69 Phase 2)
+    , extParamPromptOpenLabel         :: !Text
+      -- ^ パラメータ付きコマンドの対話入力実行ボタンラベル (M69 Phase 2)
+    , extParamPromptTitlePrefix       :: !Text
+      -- ^ 対話パラメータモーダルの見出し接頭辞 (M69 Phase 2)
+    , extParamPromptRunLabel          :: !Text
+      -- ^ 対話パラメータモーダルの実行ボタンラベル (M69 Phase 2)
+    , lintPanelTitle                  :: !Text
+      -- ^ 校正結果パネルの見出し (M69 Phase 2)
+    , lintPanelEmpty                  :: !Text
+      -- ^ 校正結果が 0 件のときのメッセージ (M69 Phase 2)
+    , lintPanelRerunLabel             :: !Text
+      -- ^ 校正結果パネル: 再チェックボタンラベル (M69 Phase 2)
+    , lintPanelFixAllLabel            :: !Text
+      -- ^ 校正結果パネル: すべて自動修正ボタンラベル (M69 Phase 2)
+    , lintPanelClearLabel             :: !Text
+      -- ^ 校正結果パネル: クリアボタンラベル (M69 Phase 2)
+    , lintPanelCloseLabel             :: !Text
+      -- ^ 校正結果パネル: 閉じるボタンラベル (M69 Phase 2)
+    , lintBadgeError                  :: !Text
+      -- ^ 診断深刻度ラベル: エラー (M69 Phase 2)
+    , lintBadgeWarning                :: !Text
+      -- ^ 診断深刻度ラベル: 警告 (M69 Phase 2)
+    , lintBadgeInfo                   :: !Text
+      -- ^ 診断深刻度ラベル: 情報 (M69 Phase 2)
+    , lintJumpAriaPrefix              :: !Text
+      -- ^ 診断箇所へジャンプボタンの aria-label 接頭辞 (M69 Phase 2)
+    , lintStatusBarPrefix             :: !Text
+      -- ^ ステータスバーの校正件数トグル接頭辞 (M69 Phase 2)
+    , lintNoticeFixApplied            :: !Text
+      -- ^ 単一 Quick Fix 適用完了通知 (M69 Phase 2)
+    , lintNoticeFixAllPrefix          :: !Text
+      -- ^ 一括 Quick Fix 適用完了通知の接頭辞 (M69 Phase 2)
+    , lintNoticeFixAllSuffix          :: !Text
+      -- ^ 一括 Quick Fix 適用完了通知の接尾辞 (M69 Phase 2)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -3853,6 +3895,27 @@ jaMessages = UiMessages
         , extQuickBarMoveDownAria         = "クイックバーで右（末尾側）へ移動"
         , extQuickBarUnpinAria            = "クイックバーから外す"
         , extQuickBarMaxLimitErr          = "クイックバーにピン留めできるコマンドは最大 32 件までです。"
+        , extCatLint                      = "校正・診断"
+        , extSaveHookToggleLabel          = "保存時に自動実行"
+        , extSaveHookActiveBadge          = "保存時自動"
+        , extSaveHookMaxLimitErr          = "保存前自動実行に登録できるコマンドは最大 16 件までです。"
+        , extParamPromptOpenLabel         = "指定して実行"
+        , extParamPromptTitlePrefix       = "パラメータを指定して実行: "
+        , extParamPromptRunLabel          = "実行"
+        , lintPanelTitle                  = "校正・診断結果"
+        , lintPanelEmpty                  = "問題は見つかりませんでした。"
+        , lintPanelRerunLabel             = "再チェック"
+        , lintPanelFixAllLabel            = "すべて自動修正"
+        , lintPanelClearLabel             = "クリア"
+        , lintPanelCloseLabel             = "閉じる"
+        , lintBadgeError                  = "エラー"
+        , lintBadgeWarning                = "警告"
+        , lintBadgeInfo                   = "情報"
+        , lintJumpAriaPrefix              = "該当箇所へ移動: "
+        , lintStatusBarPrefix             = "校正: "
+        , lintNoticeFixApplied            = "自動修正を適用しました。"
+        , lintNoticeFixAllPrefix          = "自動修正を "
+        , lintNoticeFixAllSuffix          = " 件一括適用しました。"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"
@@ -4432,6 +4495,7 @@ formatExtensionCategory :: UiMessages -> ExtensionCategory -> Text
 formatExtensionCategory msgs CategoryFormatting    = msgs.extensionsCatFormatting
 formatExtensionCategory msgs CategoryMarkdown      = msgs.extensionsCatMarkdown
 formatExtensionCategory msgs CategoryTextTransform = msgs.extensionsCatTextTransform
+formatExtensionCategory msgs CategoryLint          = msgs.editorToolsUi.extCatLint
 
 -- | 拡張コマンド実行エラーをユーザー向けの表示文言へ整形する。
 formatExtensionError :: UiMessages -> ExtensionError -> Text

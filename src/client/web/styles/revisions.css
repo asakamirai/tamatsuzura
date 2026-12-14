@@ -228,6 +228,167 @@
   gap: 0.22rem;
 }
 
+/* Format on Save toggle & typed parameters (M69 Phase 2) */
+.tt-ext-save-hook-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  cursor: pointer;
+}
+
+.tt-ext-param-bool {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.tt-ext-param-num {
+  width: 6.5rem;
+}
+
+.tt-ext-param-modal-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin: 0.75rem 0;
+}
+
+.tt-ext-param-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.86rem;
+}
+
+/* Extension Diagnostics / Prose Lint Panel (M69 Phase 2) */
+.tt-lint-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--tt-surface-subtle);
+  border-bottom: 1px solid var(--tt-border);
+  max-height: 220px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.tt-lint-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.tt-lint-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.tt-lint-title {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.tt-lint-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-lint-empty {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--tt-ok-text);
+  font-weight: 600;
+}
+
+.tt-lint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.tt-lint-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.6rem;
+  padding: 0.35rem 0.55rem;
+  background: var(--tt-surface);
+  border: 1px solid var(--tt-border);
+  border-radius: 7px;
+  min-width: 0;
+}
+
+.tt-lint-item-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.tt-lint-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.tt-lint-badge-error {
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+}
+
+.tt-lint-badge-warning {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-lint-badge-info {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-lint-loc {
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  flex-shrink: 0;
+}
+
+.tt-lint-msg {
+  font-size: 0.82rem;
+  color: var(--tt-text);
+  overflow-wrap: anywhere;
+}
+
+.tt-lint-item-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
 .tt-history-header {
   display: flex;
   flex-wrap: wrap;

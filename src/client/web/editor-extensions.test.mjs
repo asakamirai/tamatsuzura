@@ -12,6 +12,7 @@ import {
   createSearchMatchCache,
   findMatchIndexBinarySearch,
   isClosingFence,
+  normalizeLintDiagnosticsForDoc,
   parseAtxHeadingLevel,
   parseOpeningFence,
   shouldTriggerTypewriterScroll,
@@ -509,4 +510,23 @@ test("M64 Phase 1: createCursorMovedThrottle emits leading immediately, coalesce
   throttle.cancel();
   assert.equal(timers.size, 0);
   assert.equal(throttle.hasPending(), false);
+});
+
+test("M69 Phase 2: normalizeLintDiagnosticsForDoc clamps ranges, expands zero-width ranges, sanitizes severities, and sorts ascending", () => {
+  const normalized = normalizeLintDiagnosticsForDoc(
+    [
+      { startUtf16: 12, endUtf16: 18, severity: "warning", message: "ranuki", ruleId: "ranuki-kotoba" },
+      { startUtf16: 4, endUtf16: 4, severity: "error", message: "unclosed", ruleId: "unmatched-bracket" },
+      { startUtf16: -5, endUtf16: 100, severity: "unknown", message: "long", ruleId: "long-sentence" },
+      null,
+    ],
+    20
+  );
+  assert.deepEqual(normalized, [
+    { from: 0, to: 20, severity: "info", message: "long", ruleId: "long-sentence" },
+    { from: 4, to: 5, severity: "error", message: "unclosed", ruleId: "unmatched-bracket" },
+    { from: 12, to: 18, severity: "warning", message: "ranuki", ruleId: "ranuki-kotoba" },
+  ]);
+  assert.deepEqual(normalizeLintDiagnosticsForDoc([], 20), []);
+  assert.deepEqual(normalizeLintDiagnosticsForDoc([{ startUtf16: 0, endUtf16: 1, severity: "error" }], 0), []);
 });

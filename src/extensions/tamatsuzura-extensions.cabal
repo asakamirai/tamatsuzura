@@ -23,6 +23,7 @@ library
   exposed-modules:
     TamaTsuzura.Extensions
     TamaTsuzura.Extensions.JapaneseManuscriptFormatter
+    TamaTsuzura.Extensions.JapaneseProseLint
     TamaTsuzura.Extensions.MarkdownFormatter
     TamaTsuzura.Extensions.MarkdownStructureTools
     TamaTsuzura.Extensions.MarkdownTableTools

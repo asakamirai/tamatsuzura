@@ -27,9 +27,11 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkSelectParam
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
@@ -52,37 +54,33 @@ trimTrailingSpacesExtension = Extension
         , defaultEnabled = True
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "trim"
-            , label        = CommandName "行末空白の除去"
-            , description  = "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
-            , markdownOnly = False
-            , paramSpecs   = []
-            , runCommand   = \ ctx ->
+        [ (defaultExtensionCommand
+            (CommandId "trim")
+            (CommandName "行末空白の除去")
+            "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
+            False
+            []
+            (\ ctx ->
                 let (next, nextSel) = transformSelectedRange ctx.selection trimTrailingSpaces ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = next
-                        , summary       = Just "行末の不要な空白を除去しました。"
+                in  Right (defaultExtensionResult next)
+                        { summary       = Just "行末の不要な空白を除去しました。"
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "normalize-blank-lines"
-            , label        = CommandName "連続空行の整理"
-            , description  = "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "max_blank_lines"
-                    , label        = "許容する連続空行数"
-                    , defaultValue = "1"
-                    , options      =
-                        [ ExtensionParamOption "1" "1 行まで"
-                        , ExtensionParamOption "2" "2 行まで"
-                        ]
-                    }
+                        }))
+            { supportsSaveHook = True }
+        , (defaultExtensionCommand
+            (CommandId "normalize-blank-lines")
+            (CommandName "連続空行の整理")
+            "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します。"
+            False
+            [ mkSelectParam
+                "max_blank_lines"
+                "許容する連続空行数"
+                "1"
+                [ ExtensionParamOption "1" "1 行まで"
+                , ExtensionParamOption "2" "2 行まで"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let maxBlanks :: Int
                     maxBlanks = case Map.lookup "max_blank_lines" ctx.params of
                         Just "2" -> 2
@@ -93,12 +91,11 @@ trimTrailingSpacesExtension = Extension
                             (normalizeBlankLinesWithMax maxBlanks)
                             (normalizeBlankLinesPreservingTrailing maxBlanks)
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = next
-                        , summary       = Just "連続する空行を整理しました。"
+                in  Right (defaultExtensionResult next)
+                        { summary       = Just "連続する空行を整理しました。"
                         , nextSelection = nextSel
-                        }
-            }
+                        }))
+            { supportsSaveHook = True }
         ]
     , transformBuffer = trimTrailingSpaces
     }

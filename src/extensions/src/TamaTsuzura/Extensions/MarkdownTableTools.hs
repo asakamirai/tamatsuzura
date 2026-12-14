@@ -36,9 +36,11 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkSelectParam
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
@@ -83,13 +85,13 @@ markdownTableToolsExtension = Extension
         , defaultEnabled = False
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "align-tables"
-            , label        = CommandName "GFM テーブルを列揃え整形"
-            , description  = "全角文字を幅 2・半角文字を幅 1 として各列の幅を揃え、配置記号（:--- 等）を保ったまま整形します。"
-            , markdownOnly = True
-            , paramSpecs   = []
-            , runCommand   = \ ctx ->
+        [ (defaultExtensionCommand
+            (CommandId "align-tables")
+            (CommandName "GFM テーブルを列揃え整形")
+            "全角文字を幅 2・半角文字を幅 1 として各列の幅を揃え、配置記号（:--- 等）を保ったまま整形します。"
+            True
+            []
+            (\ ctx ->
                 let (nextBody, nextSel, tableCount) =
                         transformSelectionWithContext
                             ctx.selection
@@ -102,30 +104,26 @@ markdownTableToolsExtension = Extension
                             "GFM テーブルを列揃え整形しました（" <> Txt.pack (show tableCount) <> " 個のテーブル）。"
                         | otherwise =
                             "整形対象の GFM テーブルは見つかりませんでした。"
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just summaryTxt
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just summaryTxt
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "csv-tsv-to-table"
-            , label        = CommandName "CSV / TSV → Markdown テーブル"
-            , description  = "選択範囲または本文全体の CSV / TSV を列揃え済み GFM テーブルへ変換します。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "delimiter"
-                    , label        = "区切り形式"
-                    , defaultValue = "auto"
-                    , options      =
-                        [ ExtensionParamOption "auto" "自動判別（タブがあれば TSV）"
-                        , ExtensionParamOption "csv" "CSV（カンマ区切り）"
-                        , ExtensionParamOption "tsv" "TSV（タブ区切り）"
-                        ]
-                    }
+                        }))
+            { supportsSaveHook = True }
+        , defaultExtensionCommand
+            (CommandId "csv-tsv-to-table")
+            (CommandName "CSV / TSV → Markdown テーブル")
+            "選択範囲または本文全体の CSV / TSV を列揃え済み GFM テーブルへ変換します。"
+            True
+            [ mkSelectParam
+                "delimiter"
+                "区切り形式"
+                "auto"
+                [ ExtensionParamOption "auto" "自動判別（タブがあれば TSV）"
+                , ExtensionParamOption "csv" "CSV（カンマ区切り）"
+                , ExtensionParamOption "tsv" "TSV（タブ区切り）"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let delim :: TableDelimiter
                     delim = case Map.lookup "delimiter" ctx.params of
                         Just "csv" -> DelimCsv
@@ -134,40 +132,33 @@ markdownTableToolsExtension = Extension
                 in  case transformSelectionEitherWithContext ctx.selection False (\ _ _ _ -> csvTsvToMarkdownTable delim) ctx.body of
                         Left errMsg -> Left (ExtensionCommandFailed errMsg)
                         Right (nextBody, nextSel) ->
-                            Right ExtensionResult
-                                { nextBody      = nextBody
-                                , summary       = Just "CSV / TSV を Markdown テーブルへ変換しました。"
+                            Right (defaultExtensionResult nextBody)
+                                { summary       = Just "CSV / TSV を Markdown テーブルへ変換しました。"
                                 , nextSelection = nextSel
-                                }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "table-to-csv-tsv"
-            , label        = CommandName "Markdown テーブル → CSV / TSV"
-            , description  = "選択範囲または本文内の GFM テーブルを CSV または TSV 形式へ変換します。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "delimiter"
-                    , label        = "出力形式"
-                    , defaultValue = "csv"
-                    , options      =
-                        [ ExtensionParamOption "csv" "CSV（カンマ区切り）"
-                        , ExtensionParamOption "tsv" "TSV（タブ区切り）"
-                        ]
-                    }
+                                })
+        , defaultExtensionCommand
+            (CommandId "table-to-csv-tsv")
+            (CommandName "Markdown テーブル → CSV / TSV")
+            "選択範囲または本文内の GFM テーブルを CSV または TSV 形式へ変換します。"
+            True
+            [ mkSelectParam
+                "delimiter"
+                "出力形式"
+                "csv"
+                [ ExtensionParamOption "csv" "CSV（カンマ区切り）"
+                , ExtensionParamOption "tsv" "TSV（タブ区切り）"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let delim :: TableDelimiter
                     delim = if Map.lookup "delimiter" ctx.params == Just "tsv" then DelimTsv else DelimCsv
                 in  case transformSelectionEitherWithContext ctx.selection True (markdownTableToCsvTsvWithCtx delim) ctx.body of
                         Left errMsg -> Left (ExtensionCommandFailed errMsg)
                         Right (nextBody, nextSel) ->
-                            Right ExtensionResult
-                                { nextBody      = nextBody
-                                , summary       = Just (if delim == DelimTsv then "Markdown テーブルを TSV へ変換しました。" else "Markdown テーブルを CSV へ変換しました。")
+                            Right (defaultExtensionResult nextBody)
+                                { summary       = Just (if delim == DelimTsv then "Markdown テーブルを TSV へ変換しました。" else "Markdown テーブルを CSV へ変換しました。")
                                 , nextSelection = nextSel
-                                }
-            }
+                                })
         ]
     , transformBuffer = alignMarkdownTablesBody
     }

@@ -16,12 +16,21 @@ import           TamaTsuzura.Common.Ruby                   (defaultRubyConvertOp
 import           TamaTsuzura.Common.Text                   (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
+    , DiagnosticQuickFix(..)
+    , DiagnosticRange(..)
+    , DiagnosticSeverity(..)
     , Extension(..)
+    , ExtensionCommand(..)
     , ExtensionContext(..)
+    , ExtensionDiagnostic(..)
+    , ExtensionDocumentMeta(..)
     , ExtensionError(..)
+    , ExtensionMetadataPatch(..)
     , ExtensionResult(..)
     , TextSelection(..)
     , defaultExtensionContext
+    , defaultExtensionResult
+    , findExtensionCommand
     , runExtensionCommand
     , validateExtensionRegistry
     )
@@ -34,6 +43,11 @@ import           TamaTsuzura.Extensions.JapaneseManuscriptFormatter
     , removeParagraphIndentBody
     , unifyPunctuationBody
     )
+import           TamaTsuzura.Extensions.JapaneseProseLint
+    ( defaultProseLintOptions
+    , japaneseProseLintExtension
+    , lintJapaneseProse
+    )
 import           TamaTsuzura.Extensions.MarkdownFormatter
     ( formatMarkdownBody
     , insertOrUpdateToc
@@ -44,6 +58,8 @@ import           TamaTsuzura.Extensions.MarkdownStructureTools
     , markdownStructureToolsExtension
     , shiftMarkdownHeadingsBody
     , stripMarkdownBody
+    , syncFrontmatterToMetadataBody
+    , syncMetadataToFrontmatterBody
     )
 import           TamaTsuzura.Extensions.MarkdownTableTools
     ( TableDelimiter(..)
@@ -80,7 +96,7 @@ spec :: Spec
 spec = do
     describe "allBundledExtensions registry invariants" $
         it "passes validateExtensionRegistry with unique IDs and non-empty commands" $
-            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 7
+            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 8
 
     describe "trimTrailingSpacesExtension" $ do
         it "removes trailing spaces and tabs, normalizes CRLF, and handles empty/newline boundaries" $ do
@@ -444,15 +460,13 @@ spec = do
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "sort-lines") sortDescCtx)
                 `shouldBe` Right (DocumentBody "b\na\n")
             runExtensionCommand textTransformExtension (CommandId "sort-lines") selSortCtx
-                `shouldBe` Right ExtensionResult
-                    { nextBody      = DocumentBody "header\na\nb\nc\nfooter"
-                    , summary       = Just "行を昇順ソートしました。"
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "header\na\nb\nc\nfooter"))
+                    { summary       = Just "行を昇順ソートしました。"
                     , nextSelection = Just (TextSelection 7 12)
                     }
             runExtensionCommand textTransformExtension (CommandId "sort-lines") emojiSelCtx
-                `shouldBe` Right ExtensionResult
-                    { nextBody      = DocumentBody "📝\na\nc\n"
-                    , summary       = Just "行を昇順ソートしました。"
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "📝\na\nc\n"))
+                    { summary       = Just "行を昇順ソートしました。"
                     , nextSelection = Just (TextSelection 3 6)
                     }
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "dedupe-lines") dedupeCtx)
@@ -594,9 +608,8 @@ spec = do
             fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxIncompat)
                 `shouldBe` Right (DocumentBody "｜a{b}《r》")
             runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxSel
-                `shouldBe` Right ExtensionResult
-                    { nextBody      = DocumentBody "昨日｜今日《きょう》と{明日|あした}"
-                    , summary       = Just "ルビ・傍点記法を統一しました。"
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "昨日｜今日《きょう》と{明日|あした}"))
+                    { summary       = Just "ルビ・傍点記法を統一しました。"
                     , nextSelection = Just (TextSelection 2 10)
                     }
 
@@ -931,6 +944,154 @@ spec = do
                             toText back `shouldSatisfy` Txt.isInfixOf "a\\|b,line1  line2"
             csvTsvToMarkdownTable DelimCsv (DocumentBody "\"foo\"bar,baz\nnext,row\n")
                 `shouldSatisfy` isLeft
+
+    describe "M69 Phase 2: Frontmatter sync, interactive prefix/suffix, and JapaneseProseLint" $ do
+        it "syncs YAML Frontmatter bidirectionally with ExtensionDocumentMeta while preserving custom keys" $ do
+            let meta :: ExtensionDocumentMeta
+                meta = ExtensionDocumentMeta
+                    { title  = "第一章 \"旅立ち\""
+                    , folder = Just "novel/arc1"
+                    , tags   = ["小説", "長編"]
+                    }
+                docWithCustom :: DocumentBody
+                docWithCustom = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: 旧タイトル"
+                    , "author: テスト作者"
+                    , "tags:"
+                    , "  - 旧タグ"
+                    , "custom_note: 保持対象"
+                    , "---"
+                    , ""
+                    , "本文スタート。"
+                    ]
+                written :: DocumentBody
+                written = syncMetadataToFrontmatterBody False meta docWithCustom
+            toText written `shouldSatisfy` Txt.isInfixOf "author: テスト作者"
+            toText written `shouldSatisfy` Txt.isInfixOf "custom_note: 保持対象"
+            toText written `shouldSatisfy` Txt.isInfixOf "folder: \"novel/arc1\""
+            toText written `shouldSatisfy` Txt.isInfixOf "  - \"小説\""
+            toText written `shouldSatisfy` Txt.isInfixOf "本文スタート。"
+            -- Idempotent on second write
+            syncMetadataToFrontmatterBody False meta written `shouldBe` written
+
+            -- Read back via sync-frontmatter-to-meta
+            case syncFrontmatterToMetadataBody False written of
+                Left err -> fail ("Expected Frontmatter parse success, got: " <> Txt.unpack err)
+                Right (keptBody, mPatch, fields) -> do
+                    keptBody `shouldBe` written
+                    fields `shouldBe` ["タイトル", "フォルダ", "タグ"]
+                    mPatch `shouldBe` Just ExtensionMetadataPatch
+                        { patchTitle  = Just "第一章 \"旅立ち\""
+                        , patchFolder = Just (Just "novel/arc1")
+                        , patchTags   = Just ["小説", "長編"]
+                        }
+
+            -- Remove frontmatter option strips header and single blank line
+            case syncFrontmatterToMetadataBody True written of
+                Left err -> fail ("Expected Frontmatter removal success, got: " <> Txt.unpack err)
+                Right (strippedBody, _, _) ->
+                    strippedBody `shouldBe` DocumentBody "本文スタート。\n"
+
+            -- Missing or non-YAML thematic break fails cleanly
+            let plainMdCtx :: ExtensionContext
+                plainMdCtx = defaultExtensionContext (DocumentBody "# 見出しのみ\n") FormatMarkdown
+            runExtensionCommand markdownStructureToolsExtension (CommandId "sync-frontmatter-to-meta") plainMdCtx
+                `shouldSatisfy` isCommandFailed
+
+            -- Writing frontmatter to a plain body without existing header prepends cleanly
+            let freshCtx :: ExtensionContext
+                freshCtx = (defaultExtensionContext (DocumentBody "初稿です。\n") FormatMarkdown) { docMeta = Just meta }
+            case runExtensionCommand markdownStructureToolsExtension (CommandId "sync-meta-to-frontmatter") freshCtx of
+                Left err -> fail ("Expected sync-meta-to-frontmatter success, got: " <> show err)
+                Right res -> do
+                    toText res.nextBody `shouldSatisfy` Txt.isPrefixOf "---\ntitle: "
+                    toText res.nextBody `shouldSatisfy` Txt.isSuffixOf "---\n\n初稿です。\n"
+
+        it "applies interactive prefix-suffix-lines command with promptOnRun flag and blank-line skipping" $ do
+            fmap (.promptOnRun) (findExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines"))
+                `shouldBe` Just True
+            let ctx :: ExtensionContext
+                ctx = (defaultExtensionContext (DocumentBody "一行目\n\n二行目\n") FormatPlainText)
+                    { params = Map.fromList [("prefix", "> "), ("suffix", "。"), ("skip_blank", "true")]
+                    }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines") ctx)
+                `shouldBe` Right (DocumentBody "> 一行目。\n\n> 二行目。\n")
+
+        it "detects brackets, ranuki (excluding conditionals), repeated endings, long sentences, variants, custom NG words, and respects UTF-16 & Markdown protection" $ do
+            -- 1. Unmatched brackets (valid ruby/bouten must NOT trigger; unclosed & stray must trigger)
+            let bracketDoc :: DocumentBody
+                bracketDoc = DocumentBody "｜漢字《かんじ》と《《傍点》》と「未閉鎖と』です。\n"
+                bracketDiags :: [ExtensionDiagnostic]
+                bracketDiags = filter (\ d -> d.ruleId == "unmatched-bracket") (lintJapaneseProse defaultProseLintOptions FormatPlainText bracketDoc)
+            length bracketDiags `shouldBe` 2
+            all (\ d -> d.severity == DiagError) bracketDiags `shouldBe` True
+
+            -- 2. Ranuki kotoba + Quick Fix, while excluding valid conditional forms (見れば/食べれば/来れば)
+            let ranukiDoc :: DocumentBody
+                ranukiDoc = DocumentBody "😀見れるし食べれないが、見れば食べれば来れば問題ない。\n"
+                ranukiDiags :: [ExtensionDiagnostic]
+                ranukiDiags = filter (\ d -> d.ruleId == "ranuki-kotoba") (lintJapaneseProse defaultProseLintOptions FormatPlainText ranukiDoc)
+            length ranukiDiags `shouldBe` 2
+            case ranukiDiags of
+                [d1, d2] -> do
+                    -- Emoji 😀 takes 2 UTF-16 code units, so 見れる starts at UTF-16 offset 2, col 2!
+                    d1.range `shouldBe` DiagnosticRange 2 5 1 2
+                    fmap (.replacement) d1.quickFix `shouldBe` Just "見られる"
+                    d2.range `shouldBe` DiagnosticRange 6 11 1 6
+                    fmap (.replacement) d2.quickFix `shouldBe` Just "食べられない"
+                other -> fail ("Expected 2 ranuki diagnostics, got: " <> show other)
+
+            -- 3. Repeated sentence endings & long sentence
+            let proseDoc :: DocumentBody
+                proseDoc = DocumentBody ("走った。歩いた。笑った。\n\n" <> Txt.replicate 45 "あいう" <> "。\n")
+                proseDiags :: [ExtensionDiagnostic]
+                proseDiags = lintJapaneseProse defaultProseLintOptions FormatPlainText proseDoc
+            length (filter (\ d -> d.ruleId == "repeated-sentence-ending") proseDiags) `shouldBe` 1
+            length (filter (\ d -> d.ruleId == "long-sentence") proseDiags) `shouldBe` 1
+
+            -- 4. Orthography variants: mixed triggers Quick Fix to dominant; consistent triggers 0; サーバ vs サーバー respects choon boundary
+            let mixedDoc :: DocumentBody
+                mixedDoc = DocumentBody "できるし、できるけれど、出来る。サーバーとサーバーとサーバ。\n"
+                variantDiags :: [ExtensionDiagnostic]
+                variantDiags = filter (\ d -> d.ruleId == "orthography-variant") (lintJapaneseProse defaultProseLintOptions FormatPlainText mixedDoc)
+            length variantDiags `shouldBe` 2
+            map (fmap (.replacement) . (.quickFix)) variantDiags `shouldBe` [Just "できる", Just "サーバー"]
+            -- Consistent usage of サーバー only must NOT trigger サーバ/サーバー false positive!
+            let consistentDoc :: DocumentBody
+                consistentDoc = DocumentBody "サーバーを構築してサーバーを起動した。\n"
+            filter (\ d -> d.ruleId == "orthography-variant") (lintJapaneseProse defaultProseLintOptions FormatPlainText consistentDoc)
+                `shouldBe` []
+
+            -- Protected spans with inline code, comments containing backticks, and URLs on one line
+            let commentBacktickDoc :: DocumentBody
+                commentBacktickDoc = DocumentBody "<!-- ``見れる`` --> https://example.com/見れる `見れる` 見れる\n"
+                cbDiags :: [ExtensionDiagnostic]
+                cbDiags = filter (\ d -> d.ruleId == "ranuki-kotoba") (lintJapaneseProse defaultProseLintOptions FormatMarkdown commentBacktickDoc)
+            length cbDiags `shouldBe` 1
+
+            -- 5. Custom NG words & Markdown code/frontmatter/URL/HTML comment protection
+            let mdProtected :: DocumentBody
+                mdProtected = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: 見れる「未閉鎖"
+                    , "---"
+                    , ""
+                    , "```"
+                    , "見れる「未閉鎖 とても"
+                    , "```"
+                    , "本文は `見れる` と https://example.com/とても と <!-- 見れる --> だけで、とても良い。"
+                    ]
+                lintCtx :: ExtensionContext
+                lintCtx = (defaultExtensionContext mdProtected FormatMarkdown)
+                    { params = Map.singleton "custom_ng_words" "とても, 非常に"
+                    }
+            case runExtensionCommand japaneseProseLintExtension (CommandId "lint-japanese-prose") lintCtx of
+                Left err -> fail ("Expected lint command success, got: " <> show err)
+                Right res -> do
+                    res.nextBody `shouldBe` mdProtected
+                    map (.ruleId) res.diagnostics `shouldBe` ["custom-ng-word"]
+                    fmap (.line) (take 1 (map (.range) res.diagnostics)) `shouldBe` [8]
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
 isCommandFailed (Left ExtensionCommandFailed{}) = True

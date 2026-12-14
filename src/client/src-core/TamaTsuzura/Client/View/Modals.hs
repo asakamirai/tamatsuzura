@@ -7,6 +7,7 @@ module TamaTsuzura.Client.View.Modals
     ( viewModals
     ) where
 
+import           Data.List                    (find)
 import qualified Data.Map.Strict              as Map
 import           Data.Maybe
     ( fromMaybe
@@ -18,6 +19,7 @@ import           Data.Text                    (Text)
 import qualified Data.Text                    as Txt
 import           Miso
     ( Attribute
+    , Checked(..)
     , View
     , text
     , textProp
@@ -38,6 +40,8 @@ import           TamaTsuzura.Client.App
     , ConflictMergeState(..)
     , DiffBeforeSaveState(..)
     , EditorDraft(..)
+    , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
     , FilterState(..)
     , MacroUiState(..)
     , MergeCompareBaseline(..)
@@ -117,6 +121,10 @@ import           TamaTsuzura.Client.I18n
     , formatBackupEntryIssue
     , formatDocumentFormat
     , formatExportSiteWarning
+    , localizeCommandDescription
+    , localizeCommandLabel
+    , localizeParamLabel
+    , localizeParamOptionLabel
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
@@ -204,6 +212,7 @@ import           TamaTsuzura.Common.Merge
     , MergeRegion(..)
     , resolveConflictBlock
     )
+import           TamaTsuzura.Common.Preferences (maxExtensionParamValueLength)
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
     , expandTemplateVariables
@@ -211,6 +220,14 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text      (ToText(..))
 import           TamaTsuzura.Common.Validation (maxTemplatesPerUser)
+import           TamaTsuzura.ExtensionApi
+    ( ExtensionCommandInfo(..)
+    , ExtensionMetadata(..)
+    , ExtensionParamKind(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
+    , parseBoolParam
+    )
 
 -- | 現在開いている各種確認・設定・診断・エクスポート・マージモーダル領域を描画する。
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -347,6 +364,9 @@ viewModals msgs state =
             , if state.draftCenterOpen && isJust (currentUserProfile state)
                 then viewDraftCenterModal msgs state
                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
+            , case state.extParamPrompt of
+                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+                Just pr -> viewExtensionParamPromptModal msgs state pr
             , case state.pendingNavigation of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just NavLogout ->
@@ -3168,3 +3188,112 @@ viewTemplateModal msgs state =
                     ]
                 ]
             ]
+
+viewExtensionParamPromptModal ::
+       UiMessages
+    -> ClientState
+    -> ExtensionParamPromptState
+    -> View () () ClientState ClientAction
+viewExtensionParamPromptModal msgs state pr =
+    case lookupCmd of
+        Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        Just cmd ->
+            let eUi :: EditorToolsMessages
+                eUi = msgs.editorToolsUi
+
+                cmdLbl :: Text
+                cmdLbl = localizeCommandLabel msgs pr.promptExtId cmd
+
+                cmdDesc :: Text
+                cmdDesc = localizeCommandDescription msgs pr.promptExtId cmd
+            in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "labelledby" "tt-ext-param-modal-title" ]
+                    [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CancelExtensionParamPrompt ] []
+                    , H.div_ [ HP.class_ "tt-modal-card tt-ext-param-modal" ]
+                        [ H.h2_ [ HP.id_ "tt-ext-param-modal-title", HP.class_ "tt-modal-title" ]
+                            [ text (ms (eUi.extParamPromptTitlePrefix <> cmdLbl)) ]
+                        , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms cmdDesc) ]
+                        , H.form_ [ HE.onSubmit ConfirmExtensionParamPrompt ]
+                            [ H.div_ [ HP.class_ "tt-ext-param-modal-fields" ]
+                                (map (renderField cmd) cmd.paramSpecs)
+                            , H.div_ [ HP.class_ "tt-modal-actions" ]
+                                [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-ghost tt-ext-param-cancel-btn"
+                                    , textProp "data-modal-close" "true"
+                                    , HE.onClick CancelExtensionParamPrompt
+                                    ]
+                                    [ text (ms msgs.actionCancel) ]
+                                , H.button_
+                                    [ HP.type_ "submit"
+                                    , HP.class_ "tt-btn tt-btn-primary tt-ext-param-submit-btn"
+                                    ]
+                                    [ text (ms eUi.extParamPromptRunLabel) ]
+                                ]
+                            ]
+                        ]
+                    ]
+  where
+    lookupCmd :: Maybe ExtensionCommandInfo
+    lookupCmd = do
+        entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.extensionCatalog
+        find (\ c -> c.commandId == pr.promptCmdId) entry.commands
+
+    renderField :: ExtensionCommandInfo -> ExtensionParamSpec -> View () () ClientState ClientAction
+    renderField cmd spec =
+        let curVal :: Text
+            curVal = Map.findWithDefault spec.defaultValue spec.paramKey pr.promptValues
+
+            lbl :: Text
+            lbl = localizeParamLabel msgs pr.promptExtId cmd.commandId spec
+        in  case spec.paramKind of
+                ParamKindBool ->
+                    H.label_ [ HP.class_ "tt-ext-param-bool" ]
+                        [ H.input_
+                            [ HP.type_ "checkbox"
+                            , HP.checked_ (parseBoolParam False curVal)
+                            , HE.onChecked (\ (Checked c) -> UpdateExtensionParamPromptValue spec.paramKey (if c then "true" else "false"))
+                            ]
+                        , H.span_ [] [ text (ms lbl) ]
+                        ]
+                ParamKindInt mMin mMax ->
+                    H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
+                        [ H.span_ [] [ text (ms lbl) ]
+                        , H.input_
+                            ( [ HP.type_ "number"
+                              , HP.class_ "tt-input tt-ext-param-num"
+                              , HP.value_ (ms curVal)
+                              , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                              ]
+                                <> maybe [] (\ n -> [HP.min_ (ms (Txt.pack (show n)))]) mMin
+                                <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
+                            )
+                        ]
+                ParamKindText mPh ->
+                    H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
+                        [ H.span_ [] [ text (ms lbl) ]
+                        , H.input_
+                            ( [ HP.type_ "text"
+                              , HP.class_ "tt-input"
+                              , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
+                              , HP.value_ (ms curVal)
+                              , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                              ]
+                                <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) mPh
+                            )
+                        ]
+                ParamKindSelect ->
+                    H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
+                        [ H.span_ [] [ text (ms lbl) ]
+                        , H.select_
+                            [ HP.class_ "tt-select"
+                            , HP.value_ (ms curVal)
+                            , HE.onChange (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                            ]
+                            [ H.option_
+                                [ HP.value_ (ms opt.value)
+                                , HP.selected_ (opt.value == curVal)
+                                ]
+                                [ text (ms (localizeParamOptionLabel msgs pr.promptExtId cmd.commandId spec.paramKey opt)) ]
+                            | opt <- spec.options
+                            ]
+                        ]

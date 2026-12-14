@@ -1,6 +1,6 @@
 // CodeMirror 6 language, folding, invisibles, stats, search query, auto-close brackets, and keymap extensions.
 
-import { Annotation, EditorSelection, Prec } from "@codemirror/state";
+import { Annotation, EditorSelection, Prec, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
 import { defaultKeymap, historyKeymap, indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
 import {
@@ -40,6 +40,7 @@ import {
   createCursorMovedThrottle,
   createSearchMatchCache,
   findMatchIndexBinarySearch,
+  normalizeLintDiagnosticsForDoc,
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
 import { countCodePointsFromIter } from "../macro-engine.js";
@@ -378,6 +379,65 @@ const rubyBoutenPlainTextPlugin = createRubyBoutenPlugin(false);
 function buildRubyBoutenHighlightExt(format) {
   return format === "markdown" ? rubyBoutenMarkdownPlugin : rubyBoutenPlainTextPlugin;
 }
+
+// =============================================================================
+// Extension Diagnostic Squiggle Decorations (M69 Phase 2)
+// =============================================================================
+
+const setLintDiagnosticsEffect = StateEffect.define();
+
+function buildLintDiagnosticDecorationSet(doc, rawDiagnostics) {
+  const normalized = normalizeLintDiagnosticsForDoc(rawDiagnostics, doc ? doc.length : 0);
+  if (normalized.length === 0) {
+    return Decoration.none;
+  }
+  const ranges = [];
+  for (const item of normalized) {
+    const from = clampUtf16Offset(doc, item.from);
+    let to = clampUtf16Offset(doc, item.to);
+    if (to <= from) {
+      if (from < doc.length) {
+        const code = doc.sliceString(from, from + 1).charCodeAt(0);
+        const step = code >= 0xd800 && code <= 0xdbff && from + 2 <= doc.length ? 2 : 1;
+        to = Math.min(doc.length, from + step);
+      } else {
+        continue;
+      }
+    }
+    const cls =
+      item.severity === "error"
+        ? "tt-cm-lint-error"
+        : item.severity === "warning"
+          ? "tt-cm-lint-warning"
+          : "tt-cm-lint-info";
+    const attrs = {};
+    if (item.message) {
+      attrs.title = item.message;
+    }
+    if (item.ruleId) {
+      attrs["data-lint-rule"] = item.ruleId;
+    }
+    const dec = Decoration.mark({ class: cls, attributes: attrs });
+    ranges.push(dec.range(from, to));
+  }
+  return Decoration.set(ranges, true);
+}
+
+const lintDiagnosticsField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = tr.docChanged ? decos.map(tr.changes) : decos;
+    for (const eff of tr.effects) {
+      if (eff.is(setLintDiagnosticsEffect)) {
+        next = buildLintDiagnosticDecorationSet(tr.state.doc, eff.value);
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
 
 function applyOrderedListRenumberAfterEdit(view, anchorLineNumber) {
   const doc = view.state.doc;
@@ -1162,6 +1222,8 @@ export {
   isImeComposing,
   isMacPlatform,
   isNativeInputTarget,
+  lintDiagnosticsField,
   macroReplayAnnotation,
+  setLintDiagnosticsEffect,
   suppressNativeHistoryKeymap,
 };

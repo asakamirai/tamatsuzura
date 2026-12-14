@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -885,7 +886,7 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxBatchDocumentIds, maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
-import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionCommandInfo(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommandInfo(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionCommand, defaultExtensionResult, defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
 
@@ -1330,9 +1331,9 @@ spec = do
             state.mobilePane `shouldBe` PaneList
             state.editorViewMode `shouldBe` ModeEdit
             state.draft `shouldBe` emptyEditorDraft
-            length state.extensionCatalog `shouldBe` 7
+            length state.extensionCatalog `shouldBe` 8
             Set.size state.enabledExtensions `shouldBe` 3
-            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 7
+            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 8
 
         it "applies a bundled extension command, bumps sync version, and rejects unknown ids" $ do
             doc <- mkSampleDocument "doc-ext" "拡張テスト"
@@ -3101,6 +3102,7 @@ spec = do
                         , writingGoals      = Map.empty
                         , savedSearches     = []
                         , pinnedQuickCommands = Nothing
+                        , saveHookCommands    = []
                         , savedRecentDocIds = []
                         , cachedTemplates   = []
                         , syncedDisplay     = Nothing
@@ -4943,7 +4945,7 @@ spec = do
             let htmlPanel :: Text
                 htmlPanel = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sEnabled (viewClient jaMessages sEnabled)))
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsPanelHeading
-            htmlPanel `shouldSatisfy` Txt.isInfixOf "4 / 7件"
+            htmlPanel `shouldSatisfy` Txt.isInfixOf "4 / 8件"
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsMarkdownOnly
             htmlPanel `shouldSatisfy` Txt.isInfixOf "行をソート"
 
@@ -13540,14 +13542,14 @@ spec = do
                     }
             (baseEnv, reqRef, _) <- mkMockClientEnv (\ _ -> pure (Left "must not call server"))
             let env :: ClientEnv
-                env = baseEnv
-                    { diagnostics = SystemDiagnosticsClient
+                env = withEnvDiagnostics
+                    SystemDiagnosticsClient
                         { readClientBuildInfo      = pure sampleBuild
                         , readServiceWorkerStatus  = pure sampleSw
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateUpToDate, status = sampleSw }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-abc123def456"] }
                         }
-                    }
+                    baseEnv
                 unauthSt :: ClientState
                 unauthSt = (initialClientState bundledExtensions)
                     { authState           = AuthUnauthenticated emptyAuthFormState
@@ -13619,14 +13621,14 @@ spec = do
                     then pure (Right (mkHttpResponse 200 (encodeStrict srvInfo)))
                     else pure (Left ("unexpected request: " <> req.url))
             let env :: ClientEnv
-                env = baseEnv
-                    { diagnostics = SystemDiagnosticsClient
+                env = withEnvDiagnostics
+                    SystemDiagnosticsClient
                         { readClientBuildInfo      = pure cliBuild
                         , readServiceWorkerStatus  = pure swBefore
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swAfter }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-oldcache1234"] }
                         }
-                    }
+                    baseEnv
             authSt <- mkAuthenticatedState
             (sOpen, effOpen) <- runUpdateStep env OpenVersionInfoModal authSt
             sOpen.versionInfo.serverState `shouldBe` ServerVersionLoading
@@ -13700,14 +13702,14 @@ spec = do
                     then pure (Right (mkHttpResponse 500 (encodeStrict (ApiError ErrInternalServer "internal failure" Nothing))))
                     else pure (Left "unexpected")
             let env :: ClientEnv
-                env = baseEnv
-                    { diagnostics = SystemDiagnosticsClient
+                env = withEnvDiagnostics
+                    SystemDiagnosticsClient
                         { readClientBuildInfo      = pure emptyClientBuildInfo
                         , readServiceWorkerStatus  = pure swInit
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swNewer }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildFailed "cache error", unregisteredCount = 0, deletedCaches = [] }
                         }
-                    }
+                    baseEnv
 
             -- Opening version modal suppresses editor auto-focus and blocks conflicting modals
             (sOpen, effOpen) <- runUpdateStep env OpenVersionInfoModal docSt
@@ -15467,26 +15469,25 @@ spec = do
                         , defaultEnabled = True
                         }
                     , commands =
-                        [ ExtensionCommand
-                            { commandId    = cid
-                            , label        = CommandName "mock"
-                            , description  = "mock"
-                            , markdownOnly = False
-                            , paramSpecs   = []
-                            , runCommand   = \ ctx -> Right (fn ctx.body)
-                            }
+                        [ defaultExtensionCommand
+                            cid
+                            (CommandName "mock")
+                            "mock"
+                            False
+                            []
+                            (\ ctx -> Right (fn ctx.body))
                         ]
                     , transformBuffer = id
                     }
                 extChangeBody :: Extension
-                extChangeBody = mkMockExt (ExtensionId "mock-ext") (CommandId "select-emoji") (\ _ ->
-                    ExtensionResult (DocumentBody "a😀𠀋b") Nothing (Just (TextSelection 1 5)))
+                extChangeBody = mkMockExt (ExtensionId "mock-ext") (CommandId "select-emoji") $
+                    const ((defaultExtensionResult (DocumentBody "a😀𠀋b")) { nextSelection = Just (TextSelection 1 5) })
                 extSameBodyCollapse :: Extension
                 extSameBodyCollapse = mkMockExt (ExtensionId "mock-ext") (CommandId "collapse") (\ b ->
-                    ExtensionResult b Nothing (Just (TextSelection 1 1)))
+                    (defaultExtensionResult b) { nextSelection = Just (TextSelection 1 1) })
                 extKeepSelOnNewBody :: Extension
                 extKeepSelOnNewBody = mkMockExt (ExtensionId "mock-ext") (CommandId "replace-keep-sel") (\ _ ->
-                    ExtensionResult (DocumentBody "😀𠀋xyz") Nothing Nothing)
+                    defaultExtensionResult (DocumentBody "😀𠀋xyz"))
                 stInitExt :: ClientState
                 stInitExt = stLocal { draft = withDraftBody (DocumentBody "a😀𠀋b") stLocal.draft }
             case applyExtensionCommand [extChangeBody] (ExtensionId "mock-ext") (CommandId "select-emoji") stLocal of
@@ -19448,6 +19449,7 @@ spec = do
                     , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
                     , savedSearches     = []
                     , pinnedQuickCommands = Nothing
+                    , saveHookCommands    = []
                     , savedRecentDocIds = []
                     , cachedTemplates   = []
                     , syncedDisplay     = Just remoteSynced
@@ -19500,6 +19502,7 @@ spec = do
                     , Prefs.writingGoals      = Map.singleton doc1.id 4000
                     , Prefs.savedSearches     = []
                     , Prefs.quickBarCommands  = Nothing
+                    , Prefs.saveHookCommands  = []
                     }
                 remoteRespV2 :: Prefs.UserPreferencesResponse
                 remoteRespV2 = Prefs.UserPreferencesResponse
@@ -19596,6 +19599,7 @@ spec = do
                     , Prefs.writingGoals      = Map.empty
                     , Prefs.savedSearches     = []
                     , Prefs.quickBarCommands  = Nothing
+                    , Prefs.saveHookCommands  = []
                     }
                 stOfflineBase :: ClientState
                 stOfflineBase = authBase
@@ -19625,6 +19629,7 @@ spec = do
                         , Prefs.writingGoals      = basePayloadV1.writingGoals
                         , Prefs.savedSearches     = basePayloadV1.savedSearches
                         , Prefs.quickBarCommands  = basePayloadV1.quickBarCommands
+                        , Prefs.saveHookCommands  = basePayloadV1.saveHookCommands
                         }
                     }
             (stMerged, _) <- runActionQueue env
@@ -19934,6 +19939,7 @@ spec = do
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
                         , Prefs.quickBarCommands  = Nothing
+                        , Prefs.saveHookCommands  = []
                         }
                     }
             serverPrefsRespRef <- newIORef defaultServerPrefsV5
@@ -20091,6 +20097,7 @@ spec = do
                     , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
                     , savedSearches     = []
                     , pinnedQuickCommands = Nothing
+                    , saveHookCommands    = []
                     , savedRecentDocIds = []
                     , cachedTemplates   = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
@@ -20144,6 +20151,7 @@ spec = do
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
                         , Prefs.quickBarCommands  = Nothing
+                        , Prefs.saveHookCommands  = []
                         }
                     }
             (stPreSrvMerged, _) <- runActionQueue env
@@ -27497,6 +27505,250 @@ spec = do
                     decCorrupt.pinnedQuickCommands `shouldBe` Nothing
                 other -> expectationFailure ("Expected fault-isolated decode, got: " <> show other)
 
+    describe "M69 Phase 2: ExtensionApi v2 (Metadata Sync, Format on Save, Interactive Params, Diagnostics & Quick Fix)" $ do
+        it "syncs YAML Frontmatter bidirectionally with draft metadata via RunExtensionCommand" $ do
+            doc <- mkSampleDocument "doc-m69-p2-fm" "元のタイトル"
+            authBase <- mkAuthenticatedState
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let extStr :: ExtensionId
+                extStr = ExtensionId "markdown-structure-tools"
+                stBase :: ClientState
+                stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { enabledExtensions = Set.insert extStr authBase.enabledExtensions
+                    , draft = EditorDraft
+                        { titleInput  = "新タイトル"
+                        , body        = DocumentBody "本文です。\n"
+                        , format      = doc.format
+                        , folderInput = "novels/ch1"
+                        , tagsInput   = "小説, 推敲"
+                        }
+                    }
+            -- 1. Metadata -> Frontmatter
+            (stWithFm, _) <- runActionQueue env
+                [ RunExtensionCommand extStr (CommandId "sync-meta-to-frontmatter") ]
+                stBase
+            toText stWithFm.draft.body `shouldSatisfy` Txt.isInfixOf "title: \"新タイトル\""
+            toText stWithFm.draft.body `shouldSatisfy` Txt.isInfixOf "folder: \"novels/ch1\""
+            toText stWithFm.draft.body `shouldSatisfy` Txt.isInfixOf "  - \"小説\""
+
+            -- 2. Frontmatter -> Metadata (updates title/folder/tags in draft and marks draftMetaDirty)
+            let editedFmBody :: DocumentBody
+                editedFmBody = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: \"改題後タイトル\""
+                    , "folder: \"archive/2026\""
+                    , "tags: [\"完稿\", \"公開\"]"
+                    , "---"
+                    , ""
+                    , "本文です。"
+                    ]
+                stEditedFm :: ClientState
+                stEditedFm = stWithFm { draft = withDraftBody editedFmBody stWithFm.draft }
+            (stSyncedMeta, _) <- runActionQueue env
+                [ RunExtensionCommand extStr (CommandId "sync-frontmatter-to-meta") ]
+                stEditedFm
+            stSyncedMeta.draft.titleInput `shouldBe` "改題後タイトル"
+            stSyncedMeta.draft.folderInput `shouldBe` "archive/2026"
+            stSyncedMeta.draft.tagsInput `shouldBe` "完稿, 公開"
+            stSyncedMeta.draftMetaDirty `shouldBe` True
+
+        it "executes opt-in Format on Save hooks right before saving, persists saveHookCommands, and handles interactive param prompt modal" $ do
+            doc <- mkSampleDocument "doc-m69-p2-save" "保存フックテスト"
+            authBase <- mkAuthenticatedState
+            ownerUid <- mkSampleUserId "user-alice"
+            savedBodiesRef <- newIORef ([] :: [Text])
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, url) | "/api/documents/" `Txt.isPrefixOf` url ->
+                        case req.body >>= Aeson.decodeStrict' of
+                            Just (updReq :: UpdateDocumentRequest) -> do
+                                modifyIORef' savedBodiesRef (<> [toText updReq.body])
+                                let savedDoc :: Document
+                                    savedDoc = Document
+                                        { id        = doc.id
+                                        , title     = doc.title
+                                        , body      = updReq.body
+                                        , format    = doc.format
+                                        , folder    = doc.folder
+                                        , tags      = doc.tags
+                                        , isPinned  = doc.isPinned
+                                        , revision  = nextRevisionNumber doc.revision
+                                        , createdAt = doc.createdAt
+                                        , updatedAt = sampleLaterUtcTime
+                                        , deletedAt = doc.deletedAt
+                                        }
+                                pure $ Right $ mkHttpResponse 200 $ encodeStrict savedDoc
+                            Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let extTrim :: ExtensionId
+                extTrim = ExtensionId "trim-trailing-spaces"
+                cmdTrim :: CommandId
+                cmdTrim = CommandId "trim"
+                extTf :: ExtensionId
+                extTf = ExtensionId "text-transform"
+                cmdPrefix :: CommandId
+                cmdPrefix = CommandId "prefix-suffix-lines"
+                stOpen :: ClientState
+                stOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { prefsLocalLoaded  = True
+                    , prefsServerLoaded = True
+                    , enabledExtensions = Set.insert extTf authBase.enabledExtensions
+                    , draft             = withDraftBody (DocumentBody "line1   \nline2\t\n") (draftFromDocument doc)
+                    , draftBodyDirty    = True
+                    }
+            -- Opt in Format on Save hook for trim-trailing-spaces/trim
+            (stHookOn, _) <- runActionQueue env [ToggleSaveHookCommand extTrim cmdTrim] stOpen
+            stHookOn.saveHookCommands `shouldBe` [(extTrim, cmdTrim)]
+
+            -- SaveCurrentDocument runs save hook BEFORE sending PUT /api/documents/{id}
+            (stAfterSave, _) <- runActionQueue env [SaveCurrentDocument] stHookOn
+            toText stAfterSave.draft.body `shouldBe` "line1\nline2\n"
+            savedBodies <- readIORef savedBodiesRef
+            savedBodies `shouldBe` ["line1\nline2\n"]
+
+            -- IndexedDB + Server Payload round-trip & fault-isolated decode for saveHookCommands
+            let samplePrefs :: UserExtensionPrefs
+                samplePrefs = UserExtensionPrefs
+                    { enabledIds          = defaultUserExtensionPrefs.enabledIds
+                    , commandParams       = defaultUserExtensionPrefs.commandParams
+                    , customShortcuts     = defaultUserExtensionPrefs.customShortcuts
+                    , keyboardMacros      = defaultUserExtensionPrefs.keyboardMacros
+                    , writingGoals        = defaultUserExtensionPrefs.writingGoals
+                    , savedSearches       = defaultUserExtensionPrefs.savedSearches
+                    , pinnedQuickCommands = defaultUserExtensionPrefs.pinnedQuickCommands
+                    , saveHookCommands    = [(extTrim, cmdTrim)]
+                    , savedRecentDocIds   = defaultUserExtensionPrefs.savedRecentDocIds
+                    , cachedTemplates     = defaultUserExtensionPrefs.cachedTemplates
+                    , syncedDisplay       = defaultUserExtensionPrefs.syncedDisplay
+                    , prefsVersion        = defaultUserExtensionPrefs.prefsVersion
+                    , prefsDirty          = defaultUserExtensionPrefs.prefsDirty
+                    , lastSyncedPayload   = defaultUserExtensionPrefs.lastSyncedPayload
+                    }
+                encIdb :: Text
+                encIdb = encodeUserExtensionPrefsJson ownerUid samplePrefs
+            case decodeUserExtensionPrefsJson ("{\"ok\":true,\"prefs\":" <> encIdb <> "}") of
+                Right (Just dec) -> dec.saveHookCommands `shouldBe` [(extTrim, cmdTrim)]
+                other            -> expectationFailure ("Expected decoded saveHookCommands, got: " <> show other)
+            case decodeUserExtensionPrefsJson "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"ruby-tools\"],\"saveHookCommands\":999}}" of
+                Right (Just decBad) -> decBad.saveHookCommands `shouldBe` []
+                other               -> expectationFailure ("Expected fault-isolated saveHookCommands decode, got: " <> show other)
+
+            -- Interactive promptOnRun command opens modal, renders typed inputs, and executes on confirm
+            (stPromptOpen, _) <- runActionQueue env [RunExtensionCommand extTf cmdPrefix] stAfterSave
+            isJust stPromptOpen.extParamPrompt `shouldBe` True
+            let htmlPrompt :: Text
+                htmlPrompt = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPromptOpen (viewClient jaMessages stPromptOpen)))
+            htmlPrompt `shouldSatisfy` Txt.isInfixOf "tt-modal-scrim"
+            htmlPrompt `shouldSatisfy` Txt.isInfixOf "tt-modal-card tt-ext-param-modal"
+            htmlPrompt `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+            (stPromptDone, _) <- runActionQueue env
+                [ UpdateExtensionParamPromptValue "prefix" "> "
+                , UpdateExtensionParamPromptValue "suffix" "!"
+                , ConfirmExtensionParamPrompt
+                ]
+                stPromptOpen
+            stPromptDone.extParamPrompt `shouldBe` Nothing
+            toText stPromptDone.draft.body `shouldBe` "> line1!\n> line2!\n"
+
+            -- Sanitization of free-text (>1024 / NUL) and Int bounds in extensionParams prevents HTTP 400 sync errors
+            let extLint :: ExtensionId
+                extLint = ExtensionId "japanese-prose-lint"
+                cmdLint :: CommandId
+                cmdLint = CommandId "lint-japanese-prose"
+            (stSanitizedParams, _) <- runActionQueue env
+                [ UpdateExtensionParam extLint cmdLint "max_sentence_chars" "99999"
+                , UpdateExtensionParam extLint cmdLint "custom_ng_words" ("foo\0bar" <> Txt.replicate 1100 "x")
+                ]
+                stPromptDone
+            let lintParamMap :: Map.Map Text Text
+                lintParamMap = Map.findWithDefault Map.empty (extLint, cmdLint) stSanitizedParams.extensionParams
+            Map.lookup "max_sentence_chars" lintParamMap `shouldBe` Just "500"
+            fmap Txt.length (Map.lookup "custom_ng_words" lintParamMap) `shouldBe` Just 1024
+            fmap (Txt.any (== '\0')) (Map.lookup "custom_ng_words" lintParamMap) `shouldBe` Just False
+
+        it "runs japanese-prose-lint diagnostics, renders lint panel, dispatches squiggles & jump, and applies single/all Quick Fixes" $ do
+            doc <- mkSampleDocument "doc-m69-p2-lint" "校正テスト"
+            authBase <- mkAuthenticatedState
+            (env, _, editorCmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let extLint :: ExtensionId
+                extLint = ExtensionId "japanese-prose-lint"
+                cmdLint :: CommandId
+                cmdLint = CommandId "lint-japanese-prose"
+                stLintBase :: ClientState
+                stLintBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { enabledExtensions = Set.insert extLint authBase.enabledExtensions
+                    , draft             = withDraftBody (DocumentBody "見れるし食べれない。できるし、できるし、出来る。\n") (draftFromDocument doc)
+                    }
+            -- Run lint command -> populates diagnostics, opens lint panel, dispatches CmdSetDiagnostics
+            (stLinted, _) <- runActionQueue env [RunExtensionCommand extLint cmdLint] stLintBase
+            stLinted.lintPanelOpen `shouldBe` True
+            length stLinted.lintDiagnostics `shouldBe` 3
+            cmdsAfterLint <- readIORef editorCmdsRef
+            any (\case CmdSetDiagnostics ds -> length ds == 3; _ -> False) cmdsAfterLint `shouldBe` True
+
+            -- View renders lint panel & statusbar counter & Quick Fix buttons
+            let htmlLint :: Text
+                htmlLint = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stLinted (viewClient jaMessages stLinted)))
+            htmlLint `shouldSatisfy` Txt.isInfixOf "tt-lint-panel"
+            htmlLint `shouldSatisfy` Txt.isInfixOf "tt-lint-quickfix-btn"
+            htmlLint `shouldSatisfy` Txt.isInfixOf "tt-lint-fix-all-btn"
+            htmlLint `shouldSatisfy` Txt.isInfixOf "tt-lint-status-btn"
+
+            -- JumpToDiagnostic switches out of ModePreview into ModeEdit and dispatches CmdSelectUtf16Range
+            writeIORef editorCmdsRef []
+            (stJumped, _) <- runActionQueue env [JumpToDiagnostic 0] (stLinted { editorViewMode = ModePreview })
+            stJumped.editorViewMode `shouldBe` ModeEdit
+            stJumped.editorStats.selectionStart `shouldBe` 0
+            stJumped.editorStats.selectionEnd `shouldBe` 3
+            cmdsJump <- readIORef editorCmdsRef
+            any (\case CmdSelectUtf16Range 0 3 _ -> True; _ -> False) cmdsJump `shouldBe` True
+
+            -- Body edit invalidates stale lintDiagnostics and prevents Quick Fix offset corruption
+            writeIORef editorCmdsRef []
+            let editedBody :: Text
+                editedBody = "あああ見れるし食べれない。できるし、できるし、出来る。\n"
+            (stAfterEdit, _) <- runActionQueue env
+                [ EditorEventReceived (EvtBodyChanged editedBody (computeTextStats editedBody) (Just (toText doc.id)) (Just stLinted.editorSyncVersion))
+                , ApplyDiagnosticQuickFix 0
+                ]
+                stLinted
+            stAfterEdit.lintDiagnostics `shouldBe` []
+            toText stAfterEdit.draft.body `shouldBe` editedBody
+            cmdsEditClear <- readIORef editorCmdsRef
+            any (\case CmdSetDiagnostics [] -> True; _ -> False) cmdsEditClear `shouldBe` True
+
+            -- ToggleLintPanel closes extensionsPanelOpen when opening
+            (stLintPanelToggled, _) <- runActionQueue env [ToggleLintPanel] (stLinted { lintPanelOpen = False, extensionsPanelOpen = True })
+            stLintPanelToggled.lintPanelOpen `shouldBe` True
+            stLintPanelToggled.extensionsPanelOpen `shouldBe` False
+
+            -- Single Quick Fix replaces first ranuki and automatically re-runs lint (remaining 2 diagnostics!)
+            (stFixedOne, _) <- runActionQueue env [ApplyDiagnosticQuickFix 0] stJumped
+            toText stFixedOne.draft.body `shouldBe` "見られるし食べれない。できるし、できるし、出来る。\n"
+            length stFixedOne.lintDiagnostics `shouldBe` 2
+
+            -- Apply All Quick Fixes fixes remaining 2 items and re-runs lint -> 0 diagnostics!
+            (stFixedAll, _) <- runActionQueue env [ApplyAllDiagnosticQuickFixes] stFixedOne
+            toText stFixedAll.draft.body `shouldBe` "見られるし食べられない。できるし、できるし、できる。\n"
+            stFixedAll.lintDiagnostics `shouldBe` []
+
+            -- ClearLintDiagnostics closes panel and sends CmdSetDiagnostics []
+            writeIORef editorCmdsRef []
+            (stCleared, _) <- runActionQueue env [ClearLintDiagnostics] stLinted
+            stCleared.lintDiagnostics `shouldBe` []
+            stCleared.lintPanelOpen `shouldBe` False
+            cmdsClear <- readIORef editorCmdsRef
+            any (\case CmdSetDiagnostics [] -> True; _ -> False) cmdsClear `shouldBe` True
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -27679,6 +27931,24 @@ mkTestSearchPanel q cnt act err = SearchPanelState
     , activeMatch   = act
     , matchCapped   = False
     , regexError    = err
+    }
+
+withEnvDiagnostics :: SystemDiagnosticsClient -> ClientEnv -> ClientEnv
+withEnvDiagnostics nextDiag env = ClientEnv
+    { apiClient          = env.apiClient
+    , extensions         = env.extensions
+    , messages           = env.messages
+    , sendEditorCmd      = env.sendEditorCmd
+    , consumePendingBody = env.consumePendingBody
+    , delayMs            = env.delayMs
+    , noticeTimer        = env.noticeTimer
+    , diagnostics        = nextDiag
+    , draftStorage       = env.draftStorage
+    , offlineStore       = env.offlineStore
+    , fileTransfer       = env.fileTransfer
+    , getCurrentUtcTime  = env.getCurrentUtcTime
+    , router             = env.router
+    , setDocumentTitle   = env.setDocumentTitle
     }
 
 mkMockClientEnv ::

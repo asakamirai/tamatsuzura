@@ -2750,6 +2750,14 @@ components:
             type: string
             minLength: 3
             maxLength: 129
+        save_hook_commands:
+          type: array
+          maxItems: 16
+          description: Ordered opt-in Format-on-Save extension commands (`<extId>/<cmdId>`) executed right before saving (omitted when empty; max 16 unique entries)
+          items:
+            type: string
+            minLength: 3
+            maxLength: 129
 
     SavedSearch:
       type: object

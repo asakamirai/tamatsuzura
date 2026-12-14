@@ -45,6 +45,17 @@ module TamaTsuzura.Client.Update.Editor
     , handleTogglePinQuickBarCommand
     , handleMovePinQuickBarCommand
     , handleResetQuickBarCommands
+    , handleToggleSaveHookCommand
+    , handleOpenExtensionParamPrompt
+    , handleUpdateExtensionParamPromptValue
+    , handleConfirmExtensionParamPrompt
+    , handleCancelExtensionParamPrompt
+    , handleToggleLintPanel
+    , handleClearLintDiagnostics
+    , handleJumpToDiagnostic
+    , handleApplyDiagnosticQuickFix
+    , handleApplyAllDiagnosticQuickFixes
+    , handleRerunLastLintCommand
     , handleUserExtensionPrefsLoaded
     , handleRunExtensionCommand
     , handleCopyPreviewCode
@@ -175,6 +186,7 @@ import           TamaTsuzura.Client.OfflineSync
     , normalizeScrollTop
     , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
+    , sanitizeSaveHookCommands
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
@@ -239,17 +251,24 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Preferences
     ( UserPreferencesPayload(..)
+    , maxExtensionParamValueLength
     , maxQuickBarCommandsCount
+    , maxSaveHookCommandsCount
     , mergeUserPreferencesPayload
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (maxListLimit)
 import           TamaTsuzura.ExtensionApi
     ( CommandId
+    , DiagnosticRange(..)
     , ExtensionCommandInfo(..)
+    , ExtensionDiagnostic(..)
     , ExtensionId
     , ExtensionMetadata(..)
+    , ExtensionParamKind(..)
+    , ExtensionParamSpec(..)
     , TextSelection(..)
+    , parseIntParam
     )
 
 import           TamaTsuzura.Client.Action
@@ -262,7 +281,10 @@ import           TamaTsuzura.Client.Action
     , shouldCloseOverflowMenus
     )
 import           TamaTsuzura.Client.Logic
-    ( applyExtensionCommand
+    ( ExtensionApplyResult(..)
+    , applyAllDiagnosticQuickFixesToBody
+    , applyDiagnosticQuickFixToBody
+    , applyExtensionCommandFull
     , runExtensionCommandForMacroReplay
     , formatMacroReplayFinishNotice
     , applyEditorEvent
@@ -282,6 +304,7 @@ import           TamaTsuzura.Client.State
     , PrefsSyncStatus(..)
     , defaultPreviewRenderLimit
     , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
     , MacroUiState(..)
@@ -292,6 +315,7 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( safeIndexList
     , effectiveQuickBarCommands
+    , knownSaveHookCommandKeys
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
     , resetQuickSwitcherSearchState
@@ -728,9 +752,14 @@ handleEditorEventReceived dispatch env evt = case evt of
                         Nothing          -> cleared
                         Just (pers, msg) -> setStatusNotice pers msg cleared
     _ -> do
+        hadDiags <- not . null . (.lintDiagnostics) <$> get
         modify (applyEditorEvent evt)
         case evt of
-            EvtBodyChanged{} -> syncLocalDraftForCurrentState env
+            EvtBodyChanged{} -> do
+                nowEmpty <- null . (.lintDiagnostics) <$> get
+                when (hadDiags && nowEmpty) $
+                    io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                syncLocalDraftForCurrentState env
             EvtOpenSearch{}  -> do
                 dispatchCurrentSearch env
                 io_ (env.sendEditorCmd CmdFocusSearchInput)
@@ -752,8 +781,12 @@ handlePendingBodySynced ::
 handlePendingBodySynced dispatch env nextAction mPending = do
     case mPending of
         Just pending -> do
+            hadDiags <- not . null . (.lintDiagnostics) <$> get
             modify (applyEditorEvent (EvtBodyChanged pending.body pending.stats pending.docId pending.syncVersion))
             modify (\ s -> s { hasPendingEditorBody = False })
+            nowEmpty <- null . (.lintDiagnostics) <$> get
+            when (hadDiags && nowEmpty) $
+                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
             syncLocalDraftForCurrentState env
         Nothing ->
             modify (\ s -> s { hasPendingEditorBody = False })
@@ -901,15 +934,17 @@ handleUpdateExtensionParam ::
     -> Effect () () ClientState ClientAction
 handleUpdateExtensionParam env extId cmdId paramKey paramVal = do
     stBefore <- get
-    let knownCmd :: Bool
-        knownCmd = any (\ entry -> entry.metadata.extensionId == extId && any (\ c -> c.commandId == cmdId) entry.commands) stBefore.extensionCatalog
-    when knownCmd $ do
-        let key :: (ExtensionId, CommandId)
+    for_ (lookupCatalogCommandInfo extId cmdId stBefore) $ \ cmdInfo -> do
+        let mSpec :: Maybe ExtensionParamSpec
+            mSpec = find (\ sp -> sp.paramKey == paramKey) cmdInfo.paramSpecs
+            cleanVal :: Text
+            cleanVal = sanitizeExtensionParamValue mSpec True paramVal
+            key :: (ExtensionId, CommandId)
             key = (extId, cmdId)
             prevMap :: Map Text Text
             prevMap = Map.findWithDefault Map.empty key stBefore.extensionParams
             nextMap :: Map Text Text
-            nextMap = Map.insert paramKey paramVal prevMap
+            nextMap = Map.insert paramKey cleanVal prevMap
             nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
             nextParams = Map.insert key nextMap stBefore.extensionParams
         modify (\ s -> s { extensionParams = nextParams, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
@@ -1512,6 +1547,274 @@ handleResetQuickBarCommands env = do
             }
         persistCurrentUserPrefs env
 
+-- | 'ToggleSaveHookCommand' アクションを処理する: 保存前自動整形 (Format on Save) フック対象コマンドの有効・無効を切り替える (M69 Phase 2)。
+handleToggleSaveHookCommand :: ClientEnv -> ExtensionId -> CommandId -> Effect () () ClientState ClientAction
+handleToggleSaveHookCommand env extId cmdId = do
+    stBefore <- get
+    let eligibleKeys :: Set (ExtensionId, CommandId)
+        eligibleKeys = knownSaveHookCommandKeys stBefore
+
+        targetKey :: (ExtensionId, CommandId)
+        targetKey = (extId, cmdId)
+    when (Set.member targetKey eligibleKeys) $ do
+        if targetKey `elem` stBefore.saveHookCommands
+            then do
+                let nextHooks :: [(ExtensionId, CommandId)]
+                    nextHooks = filter (/= targetKey) stBefore.saveHookCommands
+                modify $ \ s -> s
+                    { saveHookCommands     = nextHooks
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    , lastError            = Nothing
+                    }
+                persistCurrentUserPrefs env
+            else if length stBefore.saveHookCommands >= maxSaveHookCommandsCount
+                then modify (\ s -> s { lastError = Just env.messages.editorToolsUi.extSaveHookMaxLimitErr })
+                else do
+                    let nextHooks :: [(ExtensionId, CommandId)]
+                        nextHooks = stBefore.saveHookCommands <> [targetKey]
+                    modify $ \ s -> s
+                        { saveHookCommands     = nextHooks
+                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        , lastError            = Nothing
+                        }
+                    persistCurrentUserPrefs env
+
+lookupCatalogCommandInfo :: ExtensionId -> CommandId -> ClientState -> Maybe ExtensionCommandInfo
+lookupCatalogCommandInfo extId cmdId st =
+    case find (\ e -> e.metadata.extensionId == extId) st.extensionCatalog of
+        Nothing    -> Nothing
+        Just entry -> find (\ c -> c.commandId == cmdId) entry.commands
+
+buildInitialPromptValues :: ExtensionId -> CommandId -> ExtensionCommandInfo -> ClientState -> Map Text Text
+buildInitialPromptValues extId cmdId cmdInfo st =
+    let stored :: Map Text Text
+        stored = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+    in  Map.fromList
+            [ (spec.paramKey, Map.findWithDefault spec.defaultValue spec.paramKey stored)
+            | spec <- cmdInfo.paramSpecs
+            ]
+
+-- | 'OpenExtensionParamPrompt' アクションを処理する: パラメータ付きコマンドの対話入力モーダルを開く (M69 Phase 2)。
+handleOpenExtensionParamPrompt :: ClientEnv -> ExtensionId -> CommandId -> Effect () () ClientState ClientAction
+handleOpenExtensionParamPrompt env extId cmdId = do
+    st <- get
+    case st.selectedDocument of
+        Just doc
+            | not (isTrashed doc)
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc ->
+                if not (Set.member extId st.enabledExtensions)
+                    then modify $ \ s -> s
+                        { lastError    = Just env.messages.errExtensionNotEnabled
+                        , statusNotice = Nothing
+                        }
+                    else case lookupCatalogCommandInfo extId cmdId st of
+                        Just cmdInfo | not (null cmdInfo.paramSpecs) ->
+                            if cmdInfo.markdownOnly && st.draft.format /= FormatMarkdown
+                                then modify $ \ s -> s
+                                    { lastError    = Just env.messages.errExtensionUnsupportedFmt
+                                    , statusNotice = Nothing
+                                    }
+                                else modify $ \ s -> s
+                                    { commandPaletteOpen  = False
+                                    , commandPaletteQuery = ""
+                                    , extParamPrompt      = Just ExtensionParamPromptState
+                                        { promptExtId  = extId
+                                        , promptCmdId  = cmdId
+                                        , promptValues = buildInitialPromptValues extId cmdId cmdInfo s
+                                        }
+                                    , lastError           = Nothing
+                                    }
+                        _ -> executeExtensionCommandNow env extId cmdId Nothing
+        _ -> pure ()
+
+-- | 拡張コマンドパラメータ入力値をサーバ同期上限 ('maxExtensionParamValueLength') および型仕様へ安全に正規化する (M69 Phase 2)。
+sanitizeExtensionParamValue :: Maybe ExtensionParamSpec -> Bool -> Text -> Text
+sanitizeExtensionParamValue mSpec clampInt rawVal =
+    let stripped :: Text
+        stripped = Txt.take maxExtensionParamValueLength (Txt.filter (/= '\0') rawVal)
+    in  case (clampInt, mSpec) of
+            (True, Just spec) -> case spec.paramKind of
+                ParamKindInt mMin mMax ->
+                    let defInt :: Int
+                        defInt = parseIntParam mMin mMax 0 spec.defaultValue
+                    in  Txt.pack (show (parseIntParam mMin mMax defInt stripped))
+                _ -> stripped
+            _ -> stripped
+
+-- | 'UpdateExtensionParamPromptValue' アクションを処理する: 対話パラメータモーダル内の入力値を更新する (M69 Phase 2)。
+handleUpdateExtensionParamPromptValue :: Text -> Text -> Effect () () ClientState ClientAction
+handleUpdateExtensionParamPromptValue pKey pVal =
+    modify $ \ s -> case s.extParamPrompt of
+        Nothing -> s
+        Just pr ->
+            let cleanVal :: Text
+                cleanVal = sanitizeExtensionParamValue Nothing False pVal
+            in  s
+                    { extParamPrompt = Just pr { promptValues = Map.insert pKey cleanVal pr.promptValues }
+                    }
+
+-- | 'ConfirmExtensionParamPrompt' アクションを処理する: 対話パラメータを保存してコマンドを実行する (M69 Phase 2)。
+handleConfirmExtensionParamPrompt :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmExtensionParamPrompt env = do
+    st <- get
+    case st.extParamPrompt of
+        Nothing -> pure ()
+        Just pr -> do
+            let specsByKey :: Map Text ExtensionParamSpec
+                specsByKey = case lookupCatalogCommandInfo pr.promptExtId pr.promptCmdId st of
+                    Nothing      -> Map.empty
+                    Just cmdInfo -> Map.fromList [ (sp.paramKey, sp) | sp <- cmdInfo.paramSpecs ]
+                cleanValues :: Map Text Text
+                cleanValues = Map.mapWithKey (\ k v -> sanitizeExtensionParamValue (Map.lookup k specsByKey) True v) pr.promptValues
+                nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
+                nextParams = Map.insert (pr.promptExtId, pr.promptCmdId) cleanValues st.extensionParams
+            modify $ \ s -> s
+                { extParamPrompt       = Nothing
+                , extensionParams      = nextParams
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                }
+            persistCurrentUserPrefs env
+            executeExtensionCommandNow env pr.promptExtId pr.promptCmdId (Just cleanValues)
+
+-- | 'CancelExtensionParamPrompt' アクションを処理する: 対話パラメータモーダルを閉じる (M69 Phase 2)。
+handleCancelExtensionParamPrompt :: Effect () () ClientState ClientAction
+handleCancelExtensionParamPrompt =
+    modify (\ s -> s { extParamPrompt = Nothing })
+
+-- | 'ToggleLintPanel' アクションを処理する: 校正・診断結果パネルの開閉を切り替える (M69 Phase 2)。
+handleToggleLintPanel :: Effect () () ClientState ClientAction
+handleToggleLintPanel =
+    modify $ \ s ->
+        let nextOpen :: Bool
+            nextOpen = not s.lintPanelOpen
+        in  s
+                { lintPanelOpen       = nextOpen
+                , extensionsPanelOpen = not nextOpen && s.extensionsPanelOpen
+                , revisionHistory     = if nextOpen then resetRevisionHistory s.revisionHistory else s.revisionHistory
+                }
+
+-- | 'ClearLintDiagnostics' アクションを処理する: 校正・診断結果とエディタ波線をクリアする (M69 Phase 2)。
+handleClearLintDiagnostics :: ClientEnv -> Effect () () ClientState ClientAction
+handleClearLintDiagnostics env = do
+    modify $ \ s -> s
+        { lintDiagnostics = []
+        , lintPanelOpen   = False
+        }
+    io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+
+-- | 'JumpToDiagnostic' アクションを処理する: 指定インデックスの診断箇所へエディタ選択範囲を移動する (M69 Phase 2)。
+handleJumpToDiagnostic :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleJumpToDiagnostic env idx = do
+    st <- get
+    case safeIndexList idx st.lintDiagnostics of
+        Nothing -> pure ()
+        Just diag -> do
+            let nextMode :: EditorViewMode
+                nextMode = case st.editorViewMode of
+                    ModePreview -> ModeEdit
+                    other       -> other
+                shouldFocus :: Bool
+                shouldFocus =
+                    nextMode /= ModePreview
+                        && not st.isNarrowViewport
+                        && not st.hasCoarsePointer
+                        && maybe False (not . isTrashed) st.selectedDocument
+            modify $ \ s -> s
+                { mobilePane          = PaneEditor
+                , editorViewMode      = nextMode
+                , extensionsPanelOpen = False
+                , revisionHistory     = resetRevisionHistory s.revisionHistory
+                , editorStats         = s.editorStats
+                    { cursorLine     = diag.range.line
+                    , cursorCol      = diag.range.column
+                    , selectionStart = diag.range.startUtf16
+                    , selectionEnd   = diag.range.endUtf16
+                    }
+                }
+            io_ (env.sendEditorCmd (CmdSelectUtf16Range diag.range.startUtf16 diag.range.endUtf16 shouldFocus))
+
+-- | 'ApplyDiagnosticQuickFix' アクションを処理する: 指定診断の Quick Fix を適用し、直近校正コマンドで診断一覧を自動更新する (M69 Phase 2)。
+handleApplyDiagnosticQuickFix :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleApplyDiagnosticQuickFix env idx = do
+    st <- get
+    case st.selectedDocument of
+        Just doc
+            | not (isTrashed doc)
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc ->
+                case applyDiagnosticQuickFixToBody idx st.lintDiagnostics st.draft.body of
+                    Nothing -> pure ()
+                    Just (nextBody, nextSel) -> do
+                        let nextBodyText :: Text
+                            nextBodyText = toText nextBody
+                        modify $ \ s -> setAutoDismissNotice env.messages.editorToolsUi.lintNoticeFixApplied $ syncBodyDirtyFlag s
+                            { draft             = setDraftBody nextBody s.draft
+                            , editorSyncVersion = s.editorSyncVersion + 1
+                            , editorStats       = computeTextStats nextBodyText
+                            , lastError         = Nothing
+                            }
+                        syncLocalDraftForCurrentState env
+                        syncEditorWithSelection env False (Just (nextSel.anchor, nextSel.headPos))
+                        refreshDiagnosticsAfterQuickFix env
+        _ -> pure ()
+
+-- | 'ApplyAllDiagnosticQuickFixes' アクションを処理する: 重複しない Quick Fix を一括適用し、診断一覧を自動更新する (M69 Phase 2)。
+handleApplyAllDiagnosticQuickFixes :: ClientEnv -> Effect () () ClientState ClientAction
+handleApplyAllDiagnosticQuickFixes env = do
+    st <- get
+    case st.selectedDocument of
+        Just doc
+            | not (isTrashed doc)
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc ->
+                case applyAllDiagnosticQuickFixesToBody st.lintDiagnostics st.draft.body of
+                    Nothing -> pure ()
+                    Just (nextBody, appliedCount) -> do
+                        let nextBodyText :: Text
+                            nextBodyText = toText nextBody
+                            ui :: EditorToolsMessages
+                            ui = env.messages.editorToolsUi
+                            noticeMsg :: Text
+                            noticeMsg = ui.lintNoticeFixAllPrefix <> Txt.pack (show appliedCount) <> ui.lintNoticeFixAllSuffix
+                        modify $ \ s -> setAutoDismissNotice noticeMsg $ syncBodyDirtyFlag s
+                            { draft             = setDraftBody nextBody s.draft
+                            , editorSyncVersion = s.editorSyncVersion + 1
+                            , editorStats       = computeTextStats nextBodyText
+                            , lastError         = Nothing
+                            }
+                        syncLocalDraftForCurrentState env
+                        syncEditorFromCurrentState env False
+                        refreshDiagnosticsAfterQuickFix env
+        _ -> pure ()
+
+-- | 'RerunLastLintCommand' アクションを処理する: 直近に実行した校正コマンドを再実行する (M69 Phase 2)。
+handleRerunLastLintCommand :: ClientEnv -> Effect () () ClientState ClientAction
+handleRerunLastLintCommand env = do
+    st <- get
+    for_ st.lastLintCommand $ \ (extId, cmdId) ->
+        executeExtensionCommandNow env extId cmdId Nothing
+
+refreshDiagnosticsAfterQuickFix :: ClientEnv -> Effect () () ClientState ClientAction
+refreshDiagnosticsAfterQuickFix env = do
+    stNow <- get
+    case stNow.lastLintCommand of
+        Just (extId, cmdId)
+            | Set.member extId stNow.enabledExtensions ->
+                case applyExtensionCommandFull env.extensions extId cmdId Nothing stNow of
+                    Right res -> do
+                        modify (\ s -> s { lintDiagnostics = res.diagnostics, lintPanelOpen = True })
+                        io_ (env.sendEditorCmd (CmdSetDiagnostics res.diagnostics))
+                    Left _ -> do
+                        modify (\ s -> s { lintDiagnostics = [] })
+                        io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+        _ -> do
+            modify (\ s -> s { lintDiagnostics = [] })
+            io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+
 -- | 'UserExtensionPrefsLoaded' アクションを処理する: IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
 handleUserExtensionPrefsLoaded ::
        ClientEnv
@@ -1651,6 +1954,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                         in  s
                                 { enabledExtensions              = Set.intersection loadedPrefs.enabledIds allCatalogIds
                                 , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
+                                , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) loadedPrefs.saveHookCommands
                                 , extensionParams                = sanitizedParams
                                 , customShortcuts                = sanitizedShortcuts
                                 , macroStore                     = sanitizeMacroStore loadedPrefs.keyboardMacros
@@ -1702,7 +2006,8 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                         reconcileServerUserPreferences env uid srvResp
                     Nothing -> pure ()
 
--- | 'RunExtensionCommand' アクションを処理する: 有効化済み拡張の指定コマンドを現在文書へ実行する
+-- | 'RunExtensionCommand' アクションを処理する: 有効化済み拡張の指定コマンドを現在文書へ実行する。
+-- 'promptOnRun == True' かつパラメータ定義を持つコマンドは対話パラメータ入力モーダルを開く。
 handleRunExtensionCommand :: ClientEnv -> ExtensionId -> CommandId -> Effect () () ClientState ClientAction
 handleRunExtensionCommand env extId cmdId = do
     st <- get
@@ -1717,7 +2022,33 @@ handleRunExtensionCommand env extId cmdId = do
                         { lastError    = Just env.messages.errExtensionNotEnabled
                         , statusNotice = Nothing
                         }
-                    else case applyExtensionCommand env.extensions extId cmdId st of
+                    else case lookupCatalogCommandInfo extId cmdId st of
+                        Just cmdInfo | cmdInfo.promptOnRun && not (null cmdInfo.paramSpecs) ->
+                            handleOpenExtensionParamPrompt env extId cmdId
+                        _ ->
+                            executeExtensionCommandNow env extId cmdId Nothing
+        _ -> pure ()
+
+executeExtensionCommandNow ::
+       ClientEnv
+    -> ExtensionId
+    -> CommandId
+    -> Maybe (Map Text Text)
+    -> Effect () () ClientState ClientAction
+executeExtensionCommandNow env extId cmdId mOverrideParams = do
+    st <- get
+    case st.selectedDocument of
+        Just doc
+            | not (isTrashed doc)
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc ->
+                if not (Set.member extId st.enabledExtensions)
+                    then modify $ \ s -> s
+                        { lastError    = Just env.messages.errExtensionNotEnabled
+                        , statusNotice = Nothing
+                        }
+                    else case applyExtensionCommandFull env.extensions extId cmdId mOverrideParams st of
                         Left err ->
                             modify $ \ s -> s
                                 { commandPaletteOpen  = False
@@ -1725,24 +2056,44 @@ handleRunExtensionCommand env extId cmdId = do
                                 , lastError           = Just (formatExtensionError env.messages err)
                                 , statusNotice        = Nothing
                                 }
-                        Right (nextState, mSummary, mNextSel) -> do
+                        Right res -> do
                             let cmdParams :: Map Text Text
-                                cmdParams = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+                                cmdParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams) mOverrideParams
 
                                 noticeMsg :: Text
-                                noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams mSummary
+                                noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams res.summary
 
                                 bodyChanged :: Bool
-                                bodyChanged = nextState.draft.body /= st.draft.body
-                            modify $ const $ setAutoDismissNotice noticeMsg nextState
+                                bodyChanged = res.nextState.draft.body /= st.draft.body
+
+                                isDiagResult :: Bool
+                                isDiagResult = res.producesDiagnostics || not (null res.diagnostics)
+
+                                shouldClearStaleDiags :: Bool
+                                shouldClearStaleDiags = not isDiagResult && bodyChanged && not (null st.lintDiagnostics)
+                            modify $ const $ setAutoDismissNotice noticeMsg res.nextState
                                 { commandPaletteOpen  = False
                                 , commandPaletteQuery = ""
+                                , extensionsPanelOpen = not isDiagResult && res.nextState.extensionsPanelOpen
+                                , lintDiagnostics     =
+                                    if isDiagResult
+                                        then res.diagnostics
+                                        else if shouldClearStaleDiags then [] else st.lintDiagnostics
+                                , lintPanelOpen       = isDiagResult || st.lintPanelOpen
+                                , lastLintCommand     =
+                                    if isDiagResult
+                                        then Just (extId, cmdId)
+                                        else st.lastLintCommand
                                 , lastError           = Nothing
                                 }
-                            when bodyChanged (syncLocalDraftForCurrentState env)
-                            when (bodyChanged || isJust mNextSel) $
-                                syncEditorWithSelection env False (fmap (\ sel -> (sel.anchor, sel.headPos)) mNextSel)
-                            when (st.macroUiState.macroRecording && isNothing st.macroUiState.macroActiveReplayId) $
+                            when (bodyChanged || res.metaChanged) (syncLocalDraftForCurrentState env)
+                            when (bodyChanged || isJust res.nextSelection) $
+                                syncEditorWithSelection env False (fmap (\ sel -> (sel.anchor, sel.headPos)) res.nextSelection)
+                            when isDiagResult $
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics res.diagnostics))
+                            when shouldClearStaleDiags $
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                            when (st.macroUiState.macroRecording && isNothing st.macroUiState.macroActiveReplayId && not isDiagResult) $
                                 io_ (env.sendEditorCmd (CmdMacroAppendStep (MacroExtensionCmd extId cmdId)))
         _ -> pure ()
 
@@ -1779,13 +2130,17 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                 case toggleTaskListAtLine sourceLine (toText st.draft.body) of
                     Nothing -> pure ()
                     Just nextBody -> do
+                        let hadDiags :: Bool
+                            hadDiags = not (null st.lintDiagnostics)
                         modify $ \ s -> clearAutoDismissNotice $ syncBodyDirtyFlag s
                             { draft              = setDraftBody (DocumentBody nextBody) s.draft
                             , editorSyncVersion  = s.editorSyncVersion + 1
                             , editorStats        = computeTextStats nextBody
                             , previewDebounceSeq = s.previewDebounceSeq + 1
+                            , lintDiagnostics    = []
                             , lastError          = Nothing
                             }
+                        when hadDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
                         syncLocalDraftForCurrentState env
                         syncEditorFromCurrentState env False
         _ -> pure ()

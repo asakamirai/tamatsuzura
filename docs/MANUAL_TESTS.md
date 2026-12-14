@@ -2716,6 +2716,32 @@
 
 ---
 
+### MT-93: ExtensionApi v2（Frontmatter 双方向同期・保存前自動整形フック・型付き対話パラメータ・日本語校正 Lint パネル／波線／Quick Fix）（M69 Phase 2）
+
+**確認したいこと**: （1）`markdown-structure-tools` の **メタデータ → Frontmatter へ書き出し** / **Frontmatter → メタデータへ反映** でタイトル・フォルダ・タグが YAML Frontmatter と双方向同期（独自キー保持）すること、（2）**空白・改行の整形**・**Markdown 整形** 等の対応コマンドで **保存時に自動実行** をオプトインすると、保存実行直前に自動整形が走った上で保存され、設定がリロード・M54 設定同期（`save_hook_commands`）で保持されること、（3）数値・真偽値・文字列の型付きパラメータ UI が拡張パネルに表示され、`text-transform` の **各行へ接頭辞・接尾辞を付与** や任意コマンドの **指定して実行** から対話パラメータモーダルで実行できること、ならびに（4）新規同梱拡張 **日本語文章校正（Lint）** (`japanese-prose-lint`) を実行すると、校正結果パネルと CodeMirror 波線デコレートが表示され、位置ジャンプ・個別 Quick Fix・すべて自動修正・クリアが一貫して動作すること。
+
+**手順**:
+1. **Frontmatter 双方向同期（メタデータ参照／更新）**:
+   - **拡張機能** パネルで **Markdown 構造ツール** を有効化し、タイトル・フォルダ・タグを設定した Markdown 文書で **メタデータ → Frontmatter へ書き出し** を実行する。
+   - 確認項目: 先頭へ `--- ... ---` の YAML Frontmatter が挿入され、手動で `author: テスト` を追記してから再度実行しても `author` キーが保持されること。
+   - Frontmatter 内の `title` / `folder` / `tags` を書き換えて **Frontmatter → メタデータへ反映** を実行し、タイトル入力欄および **整理** パネルのフォルダ・タグ入力欄が更新され未保存状態になることを確認する。
+2. **保存前自動整形（Format on Save）フック**:
+   - **拡張機能** パネルで **空白・改行の整形** → **行末空白の除去** の **保存時に自動実行** チェックボックスを ON にする（`保存時自動` バッジが付くこと）。
+   - 行末に半角スペースを含む本文を編集して **保存**（`Ctrl+S` / `Cmd+S`）を押す。
+   - 確認項目: 保存直前に行末空白が自動除去され、CodeMirror 上の表示と保存済み本文の双方に反映されること（Undo 履歴も維持されること）。リロード後も **保存時に自動実行** の ON 状態が保持されること。
+3. **型付きパラメータと対話パラメータモーダル**:
+   - **テキスト変換** を有効化し、**各行へ接頭辞・接尾辞を付与** を実行すると対話モーダル（`.tt-ext-param-modal`）が開くことを確認する。行頭の接頭辞へ `> ` を入力して **実行** し、全行へ反映されること。
+   - また **日本語文章校正（Lint）** の数値入力（`長文警告の文字数しきい値`）・真偽値チェックボックス・文字列入力（`カスタム注意語`）および **指定して実行** ボタンからモーダル経由で実行できることを確認する。
+4. **日本語文章校正（Lint）・波線デコレート・ジャンプ・Quick Fix**:
+   - **日本語文章校正（Lint）** を有効化し、括弧対応漏れ（`「未閉鎖`）・ら抜き言葉（`見れる`・`食べれない`、仮定形 `見れば` は対象外）・文末連続（`走った。飛んだ。笑った。`）・長文（121 文字超）・表記揺れ（`できる` と `出来る` 混在）を含む文書で **日本語文章を校正チェック** を実行する。
+   - 確認項目: 校正結果パネル（`.tt-lint-panel`）とステータスバー件数ボタン（`校正: N件`）が表示され、CodeMirror 上の対象箇所に深刻度別の波線／点線とホバーツールチップが表示されること。
+   - 各項目の `L行:列` ボタンで該当範囲が選択・スクロールされ、個別 Quick Fix ボタンおよび **すべて自動修正** ボタンで本文が修正されて診断一覧・波線が自動再チェック更新されること（Undo 1 回で戻せること）。**クリア** で波線とパネルが消去されること。
+   - 360×640 モバイル幅・ダークモードで校正結果パネルおよび対話パラメータモーダルに横溢れがないことを確認する。
+
+**再実施が必要になる変更**: `src/extension-api/src/TamaTsuzura/ExtensionApi.hs`、`src/extensions/src/TamaTsuzura/Extensions/{JapaneseProseLint,MarkdownStructureTools,TextTransform}.hs`、`src/common/src/TamaTsuzura/Common/Preferences.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{EditorBridge,OfflineSync,State,State/Helpers,Action,I18n,Logic,App,Update/Core,Update/Editor,Update/PrefsSync,View/Editor,View/Modals}.hs`、`src/client/web/{editor-extensions.js,editor-entry.js,editor/extensions.js,editor/commands.js,styles/revisions.css,styles/writing-modes.css}` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

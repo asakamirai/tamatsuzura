@@ -379,6 +379,12 @@ export const commandDispatchMethods = {
       case "syncDocLinkCandidates":
         this.docLinkCandidates = Array.isArray(cmd.candidates) ? cmd.candidates : [];
         break;
+      case "setDiagnostics":
+        this.applyLintDiagnostics(Array.isArray(cmd.diagnostics) ? cmd.diagnostics : []);
+        break;
+      case "selectUtf16Range":
+        this.selectUtf16Range(cmd.startUtf16, cmd.endUtf16, Boolean(cmd.focus));
+        break;
       case "setShortcutRecording":
         this.isRecordingShortcut = Boolean(cmd.recording);
         break;

@@ -31,16 +31,17 @@ import           TamaTsuzura.ExtensionApi
     , CommandName(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
     , TextSelection(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkSelectParam
     , selectionRange
     )
 
@@ -56,36 +57,31 @@ rubyToolsExtension = Extension
         , defaultEnabled = True
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "normalize-ruby"
-            , label        = CommandName "ルビ・傍点記法を統一"
-            , description  = "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "ruby_style"
-                    , label        = "ルビ記法"
-                    , defaultValue = "aozora_auto"
-                    , options      =
-                        [ ExtensionParamOption "aozora_auto"      "青空標準（漢字省略）"
-                        , ExtensionParamOption "aozora_explicit"  "青空明示（常に｜）"
-                        , ExtensionParamOption "half_pipe_aozora" "半角パイプ（|親《ルビ》）"
-                        , ExtensionParamOption "markdown_brace"   "Markdown拡張（{親|ルビ}）"
-                        ]
-                    }
-                , ExtensionParamSpec
-                    { paramKey     = "bouten_mode"
-                    , label        = "傍点の変換"
-                    , defaultValue = "keep_kakuyomu"
-                    , options      =
-                        [ ExtensionParamOption "keep_kakuyomu" "カクヨム形式を維持（《《》》）"
-                        , ExtensionParamOption "ruby_dots"     "1文字ずつルビ化（・）"
-                        , ExtensionParamOption "aozora_note"   "青空文庫注記へ変換"
-                        , ExtensionParamOption "strip"         "傍点を除去"
-                        ]
-                    }
+        [ defaultExtensionCommand
+            (CommandId "normalize-ruby")
+            (CommandName "ルビ・傍点記法を統一")
+            "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
+            False
+            [ mkSelectParam
+                "ruby_style"
+                "ルビ記法"
+                "aozora_auto"
+                [ ExtensionParamOption "aozora_auto"      "青空標準（漢字省略）"
+                , ExtensionParamOption "aozora_explicit"  "青空明示（常に｜）"
+                , ExtensionParamOption "half_pipe_aozora" "半角パイプ（|親《ルビ》）"
+                , ExtensionParamOption "markdown_brace"   "Markdown拡張（{親|ルビ}）"
                 ]
-            , runCommand   = \ ctx ->
+            , mkSelectParam
+                "bouten_mode"
+                "傍点の変換"
+                "keep_kakuyomu"
+                [ ExtensionParamOption "keep_kakuyomu" "カクヨム形式を維持（《《》》）"
+                , ExtensionParamOption "ruby_dots"     "1文字ずつルビ化（・）"
+                , ExtensionParamOption "aozora_note"   "青空文庫注記へ変換"
+                , ExtensionParamOption "strip"         "傍点を除去"
+                ]
+            ]
+            (\ ctx ->
                 let style :: RubyStyle
                     style = parseRubyStyleParam (Map.lookup "ruby_style" ctx.params)
 
@@ -100,39 +96,32 @@ rubyToolsExtension = Extension
                         }
 
                     (nextBody', nextSel) = normalizeRubyBody opts ctx.selection ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody'
-                        , summary       = Just "ルビ・傍点記法を統一しました。"
+                in  Right (defaultExtensionResult nextBody')
+                        { summary       = Just "ルビ・傍点記法を統一しました。"
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "strip-ruby"
-            , label        = CommandName "ルビを一括除去"
-            , description  = "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "strip_bouten"
-                    , label        = "傍点も除去"
-                    , defaultValue = "false"
-                    , options      =
-                        [ ExtensionParamOption "false" "傍点は維持する"
-                        , ExtensionParamOption "true"  "傍点も除去する"
-                        ]
-                    }
+                        })
+        , defaultExtensionCommand
+            (CommandId "strip-ruby")
+            (CommandName "ルビを一括除去")
+            "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
+            False
+            [ mkSelectParam
+                "strip_bouten"
+                "傍点も除去"
+                "false"
+                [ ExtensionParamOption "false" "傍点は維持する"
+                , ExtensionParamOption "true"  "傍点も除去する"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let stripBouten :: Bool
                     stripBouten = Map.lookup "strip_bouten" ctx.params == Just "true"
 
                     (nextBody', nextSel) = stripRubyBody stripBouten ctx.selection ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody'
-                        , summary       = Just (if stripBouten then "ルビと傍点を除去しました。" else "ルビを除去しました。")
+                in  Right (defaultExtensionResult nextBody')
+                        { summary       = Just (if stripBouten then "ルビと傍点を除去しました。" else "ルビを除去しました。")
                         , nextSelection = nextSel
-                        }
-            }
+                        })
         ]
     , transformBuffer = fst . normalizeRubyBody defaultRubyConvertOptions Nothing
     }

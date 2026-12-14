@@ -38,9 +38,11 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkSelectParam
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState(..)
@@ -66,51 +68,42 @@ markdownFormatterExtension = Extension
         , defaultEnabled = True
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "format-markdown"
-            , label        = CommandName "Markdown 書式整形"
-            , description  = "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "list_marker"
-                    , label        = "箇条書き記号"
-                    , defaultValue = "-"
-                    , options      =
-                        [ ExtensionParamOption "-" "- (ハイフン)"
-                        , ExtensionParamOption "*" "* (アスタリスク)"
-                        ]
-                    }
+        [ (defaultExtensionCommand
+            (CommandId "format-markdown")
+            (CommandName "Markdown 書式整形")
+            "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
+            True
+            [ mkSelectParam
+                "list_marker"
+                "箇条書き記号"
+                "-"
+                [ ExtensionParamOption "-" "- (ハイフン)"
+                , ExtensionParamOption "*" "* (アスタリスク)"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let marker :: Text
                     marker = case Map.lookup "list_marker" ctx.params of
                         Just "*" -> "*"
                         _        -> "-"
-                in  Right ExtensionResult
-                        { nextBody      = formatMarkdownBodyWithMarker marker ctx.body
-                        , summary       = Just "Markdown の書式を整形しました。"
-                        , nextSelection = Nothing
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "insert-toc"
-            , label        = CommandName "目次 (TOC) を生成・更新"
-            , description  = "文書内の見出しからリンク付き目次ブロックを先頭へ挿入または更新します。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "max_depth"
-                    , label        = "対象見出しレベル"
-                    , defaultValue = "3"
-                    , options      =
-                        [ ExtensionParamOption "2" "#〜## (H2 まで)"
-                        , ExtensionParamOption "3" "#〜### (H3 まで)"
-                        , ExtensionParamOption "4" "#〜#### (H4 まで)"
-                        ]
-                    }
+                in  Right (defaultExtensionResult (formatMarkdownBodyWithMarker marker ctx.body))
+                        { summary = Just "Markdown の書式を整形しました。" }))
+            { supportsSaveHook = True }
+        , defaultExtensionCommand
+            (CommandId "insert-toc")
+            (CommandName "目次 (TOC) を生成・更新")
+            "文書内の見出しからリンク付き目次ブロックを先頭へ挿入または更新します。"
+            True
+            [ mkSelectParam
+                "max_depth"
+                "対象見出しレベル"
+                "3"
+                [ ExtensionParamOption "2" "#〜## (H2 まで)"
+                , ExtensionParamOption "3" "#〜### (H3 まで)"
+                , ExtensionParamOption "4" "#〜#### (H4 まで)"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let maxDepth :: Int
                     maxDepth = case Map.lookup "max_depth" ctx.params of
                         Just "2" -> 2
@@ -118,12 +111,8 @@ markdownFormatterExtension = Extension
                         _        -> 3
                 in  case insertOrUpdateTocWithDepth maxDepth ctx.body of
                         Left errMsg -> Left (ExtensionCommandFailed errMsg)
-                        Right next  -> Right ExtensionResult
-                            { nextBody      = next
-                            , summary       = Just "目次 (TOC) を生成・更新しました。"
-                            , nextSelection = Nothing
-                            }
-            }
+                        Right next  -> Right (defaultExtensionResult next)
+                            { summary = Just "目次 (TOC) を生成・更新しました。" })
         ]
     , transformBuffer = formatMarkdownBody
     }

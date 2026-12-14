@@ -12,22 +12,41 @@ import           TamaTsuzura.Common.Text     (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
+    , DiagnosticQuickFix(..)
+    , DiagnosticRange(..)
+    , DiagnosticSeverity(..)
     , Extension(..)
     , ExtensionCategory(..)
     , ExtensionCommand(..)
     , ExtensionCommandInfo(..)
     , ExtensionContext(..)
+    , ExtensionDiagnostic(..)
+    , ExtensionDocumentMeta(..)
     , ExtensionError(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
+    , ExtensionMetadataPatch(..)
     , ExtensionName(..)
+    , ExtensionParamKind(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
     , ExtensionRegistryError(..)
     , ExtensionResult(..)
     , TextSelection(..)
+    , defaultExtensionCommand
     , defaultExtensionContext
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , emptyExtensionMetadataPatch
     , findExtensionCommand
+    , hasMetadataPatchChanges
+    , mkBoolParam
+    , mkIntParam
+    , mkSelectParam
     , mkSimpleExtension
+    , mkTextParam
+    , parseBoolParam
+    , parseIntParam
     , runExtensionCommand
     , selectionRange
     , toExtensionCommandInfo
@@ -60,11 +79,7 @@ spec = do
             ext.transformBuffer (DocumentBody "hello") `shouldBe` DocumentBody "hello"
             selectionRange (TextSelection 5 2) `shouldBe` (2, 5)
             runExtensionCommand ext (CommandId "run") ctx
-                `shouldBe` Right ExtensionResult
-                    { nextBody      = DocumentBody "hello"
-                    , summary       = Nothing
-                    , nextSelection = Nothing
-                    }
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "hello"))
 
         it "enforces markdownOnly format guard and reports missing command IDs" $ do
             let meta :: ExtensionMetadata
@@ -89,35 +104,125 @@ spec = do
                 failingExt = Extension
                     { metadata = mkMeta "fail-ext"
                     , commands =
-                        [ ExtensionCommand
-                            { commandId    = CommandId "boom"
-                            , label        = CommandName "Boom"
-                            , description  = "Always fails"
-                            , markdownOnly = False
-                            , paramSpecs   = []
-                            , runCommand   = \ _ -> Left (ExtensionCommandFailed "failed reason")
-                            }
+                        [ defaultExtensionCommand
+                            (CommandId "boom")
+                            (CommandName "Boom")
+                            "Always fails"
+                            False
+                            []
+                            (\ _ -> Left (ExtensionCommandFailed "failed reason"))
                         ]
                     , transformBuffer = id
                     }
             runExtensionCommand ext (CommandId "fmt") plainCtx
                 `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
             runExtensionCommand ext (CommandId "fmt") mdCtx
-                `shouldBe` Right (ExtensionResult (DocumentBody "# ok") Nothing Nothing)
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "# ok"))
             runExtensionCommand ext (CommandId "missing") plainCtx
                 `shouldBe` Left (ExtensionCommandNotFound (ExtensionId "md-only") (CommandId "missing"))
             runExtensionCommand failingExt (CommandId "boom") plainCtx
                 `shouldBe` Left (ExtensionCommandFailed "failed reason")
             fmap toExtensionCommandInfo (findExtensionCommand ext (CommandId "fmt"))
                 `shouldBe` Just ExtensionCommandInfo
-                    { commandId    = CommandId "fmt"
-                    , label        = CommandName "MD Only"
-                    , description  = "Markdown-only test"
-                    , markdownOnly = True
-                    , paramSpecs   = []
+                    { commandId           = CommandId "fmt"
+                    , label               = CommandName "MD Only"
+                    , description         = "Markdown-only test"
+                    , markdownOnly        = True
+                    , paramSpecs          = []
+                    , supportsSaveHook    = False
+                    , promptOnRun         = False
+                    , producesDiagnostics = False
                     }
             fmap toExtensionCommandInfo (findExtensionCommand ext (CommandId "missing"))
                 `shouldBe` Nothing
+
+        it "supports v2 typed params, metadata patches, diagnostics, and command capability flags" $ do
+            let selSpec :: ExtensionParamSpec
+                selSpec = mkSelectParam "mode" "Mode" "a" [ExtensionParamOption "a" "A"]
+
+                txtSpec :: ExtensionParamSpec
+                txtSpec = mkTextParam "prefix" "Prefix" "" (Just "> ")
+
+                intSpec :: ExtensionParamSpec
+                intSpec = mkIntParam "limit" "Limit" 120 (Just 40) (Just 500)
+
+                boolSpec :: ExtensionParamSpec
+                boolSpec = mkBoolParam "strict" "Strict" True
+
+                diag :: ExtensionDiagnostic
+                diag = ExtensionDiagnostic
+                    { ruleId   = "ranuki-kotoba"
+                    , severity = DiagWarning
+                    , range    = DiagnosticRange 0 3 1 1
+                    , message  = "ら抜き言葉の可能性があります"
+                    , quickFix = Just DiagnosticQuickFix
+                        { fixTitle    = "「見られる」へ修正"
+                        , replacement = "見られる"
+                        }
+                    }
+
+                patch :: ExtensionMetadataPatch
+                patch = emptyExtensionMetadataPatch
+                    { patchTitle = Just "同期後タイトル"
+                    }
+
+                v2Cmd :: ExtensionCommand
+                v2Cmd = ExtensionCommand
+                    { commandId           = CommandId "lint-and-sync"
+                    , label               = CommandName "Lint & Sync"
+                    , description         = "v2 test command"
+                    , markdownOnly        = False
+                    , paramSpecs          = [selSpec, txtSpec, intSpec, boolSpec]
+                    , supportsSaveHook    = True
+                    , promptOnRun         = True
+                    , producesDiagnostics = True
+                    , runCommand          = \ ctx -> Right (defaultExtensionResult ctx.body)
+                        { metaPatch   = Just patch
+                        , diagnostics = [diag]
+                        }
+                    }
+
+                v2Ext :: Extension
+                v2Ext = Extension
+                    { metadata        = (mkMeta "v2-ext") { category = CategoryLint }
+                    , commands        = [v2Cmd]
+                    , transformBuffer = id
+                    }
+
+                ctxWithMeta :: ExtensionContext
+                ctxWithMeta = (defaultExtensionContext (DocumentBody "見れる") FormatPlainText)
+                    { docMeta = Just ExtensionDocumentMeta
+                        { title  = "元タイトル"
+                        , folder = Just "novel/ch1"
+                        , tags   = ["draft"]
+                        }
+                    }
+            toText CategoryLint `shouldBe` "lint"
+            toText DiagInfo `shouldBe` "info"
+            toText DiagWarning `shouldBe` "warning"
+            toText DiagError `shouldBe` "error"
+            selSpec.paramKind `shouldBe` ParamKindSelect
+            txtSpec.paramKind `shouldBe` ParamKindText (Just "> ")
+            intSpec.paramKind `shouldBe` ParamKindInt (Just 40) (Just 500)
+            boolSpec.paramKind `shouldBe` ParamKindBool
+            parseBoolParam False "true" `shouldBe` True
+            parseBoolParam True "false" `shouldBe` False
+            parseBoolParam True "unknown" `shouldBe` True
+            parseIntParam (Just 40) (Just 500) 120 "999" `shouldBe` 500
+            parseIntParam (Just 40) (Just 500) 120 "10" `shouldBe` 40
+            parseIntParam (Just 40) (Just 500) 120 "abc" `shouldBe` 120
+            hasMetadataPatchChanges emptyExtensionMetadataPatch `shouldBe` False
+            hasMetadataPatchChanges patch `shouldBe` True
+            let info :: ExtensionCommandInfo
+                info = toExtensionCommandInfo v2Cmd
+            info.supportsSaveHook `shouldBe` True
+            info.promptOnRun `shouldBe` True
+            info.producesDiagnostics `shouldBe` True
+            runExtensionCommand v2Ext (CommandId "lint-and-sync") ctxWithMeta
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "見れる"))
+                    { metaPatch   = Just patch
+                    , diagnostics = [diag]
+                    }
 
     describe "validateExtensionRegistry" $ do
         it "accepts empty list and distinct extensions with non-empty distinct commands" $ do
@@ -141,14 +246,13 @@ spec = do
                     }
 
                 dupCmd :: ExtensionCommand
-                dupCmd = ExtensionCommand
-                    { commandId    = CommandId "dup"
-                    , label        = CommandName "Dup"
-                    , description  = "dup"
-                    , markdownOnly = False
-                    , paramSpecs   = []
-                    , runCommand   = \ ctx -> Right (ExtensionResult ctx.body Nothing Nothing)
-                    }
+                dupCmd = defaultExtensionCommand
+                    (CommandId "dup")
+                    (CommandName "Dup")
+                    "dup"
+                    False
+                    []
+                    (\ ctx -> Right (defaultExtensionResult ctx.body))
 
                 extDupCmd :: Extension
                 extDupCmd = Extension

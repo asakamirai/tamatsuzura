@@ -692,3 +692,53 @@ export function createCursorMovedThrottle(options = {}) {
     hasPending: () => pendingTrailing || timerId !== null,
   };
 }
+
+export const MAX_LINT_DIAGNOSTIC_MARKS = 200;
+
+/**
+ * Pure sanitizer/normalizer for CodeMirror 6 lint diagnostic mark ranges (M69 Phase 2).
+ * Clamps UTF-16 offsets to [0, docLength], ensures non-empty mark ranges when possible,
+ * validates severity ("error" | "warning" | "info"), and sorts ascending by (from, to).
+ */
+export function normalizeLintDiagnosticsForDoc(rawDiagnostics, docLength) {
+  if (!Array.isArray(rawDiagnostics) || rawDiagnostics.length === 0) {
+    return [];
+  }
+  const len = Number.isFinite(docLength) && docLength > 0 ? Math.floor(docLength) : 0;
+  if (len <= 0) {
+    return [];
+  }
+  const out = [];
+  for (let i = 0; i < rawDiagnostics.length && out.length < MAX_LINT_DIAGNOSTIC_MARKS; i += 1) {
+    const item = rawDiagnostics[i];
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const rawFrom = Number(item.startUtf16);
+    const rawTo = Number(item.endUtf16);
+    if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) {
+      continue;
+    }
+    let from = Math.max(0, Math.min(len, Math.floor(rawFrom)));
+    let to = Math.max(from, Math.min(len, Math.floor(rawTo)));
+    if (to === from) {
+      if (from < len) {
+        to = from + 1;
+      } else if (from > 0) {
+        from = len - 1;
+        to = len;
+      } else {
+        continue;
+      }
+    }
+    const sev =
+      item.severity === "error" || item.severity === "warning" || item.severity === "info"
+        ? item.severity
+        : "info";
+    const message = typeof item.message === "string" ? item.message : "";
+    const ruleId = typeof item.ruleId === "string" ? item.ruleId : "";
+    out.push({ from, to, severity: sev, message, ruleId });
+  }
+  out.sort((a, b) => (a.from !== b.from ? a.from - b.from : a.to - b.to));
+  return out;
+}

@@ -78,6 +78,7 @@ import           TamaTsuzura.Client.OfflineSync
     , normalizeScrollTop
     , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
+    , sanitizeSaveHookCommands
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
@@ -134,6 +135,7 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( isCurrentDocumentDirty
+    , knownSaveHookCommandKeys
     )
 import           TamaTsuzura.Client.Update.Core
     ( syncDisplaySettingsToDomAndEditor
@@ -266,6 +268,7 @@ currentUserExtensionPrefs stNow =
             , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
             , savedSearches     = sanitizeSavedSearches stNow.savedSearches
             , pinnedQuickCommands = stNow.pinnedQuickCommands
+            , saveHookCommands    = stNow.saveHookCommands
             , savedRecentDocIds = sanitizeRecentDocIds stNow.recentDocIds
             , cachedTemplates   = stNow.templates
             , syncedDisplay     = syncedDisp
@@ -292,6 +295,7 @@ defaultSessionBaselinePayload stNow =
             , writingGoals      = Map.empty
             , savedSearches     = []
             , pinnedQuickCommands = Nothing
+            , saveHookCommands    = []
             , savedRecentDocIds = []
             , cachedTemplates   = []
             , syncedDisplay     = baseDisplay
@@ -310,6 +314,7 @@ hasLocalPrefCustomizations stNow =
         || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingGoals))
         || not (null stNow.savedSearches)
         || isJust stNow.pinnedQuickCommands
+        || not (null stNow.saveHookCommands)
         || (stNow.displaySettings.syncDisplaySettings
                 && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
 
@@ -377,6 +382,7 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
     in  s
             { enabledExtensions              = Set.intersection converted.enabledIds allCatalogIds
             , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys converted.pinnedQuickCommands
+            , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) converted.saveHookCommands
             , extensionParams                = sanitizedParams
             , customShortcuts                = sanitizedShortcuts
             , macroStore                     = sanitizeMacroStore converted.keyboardMacros
@@ -476,6 +482,7 @@ reconcileServerUserPreferences env uid srvResp = do
                                     , writingGoals      = base0.writingGoals
                                     , savedSearches     = base0.savedSearches
                                     , quickBarCommands  = base0.quickBarCommands
+                                    , saveHookCommands  = base0.saveHookCommands
                                     }
 
                     mergedPayload :: UserPreferencesPayload

@@ -75,6 +75,7 @@ module TamaTsuzura.Client.App
     , resolveMergeMetadata
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
@@ -169,7 +170,12 @@ module TamaTsuzura.Client.App
     , applyAuthSessionChecked
     , applyAuthSubmitted
     , applySessionExpired
+    , ExtensionApplyResult(..)
     , applyExtensionCommand
+    , applyExtensionCommandFull
+    , runSaveHooksBeforeSave
+    , applyDiagnosticQuickFixToBody
+    , applyAllDiagnosticQuickFixesToBody
     , runExtensionCommandForMacroReplay
     , formatMacroReplayFinishNotice
     , applyHealthResult
@@ -283,7 +289,12 @@ import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
     , applyAuthSubmitted
     , applySessionExpired
+    , ExtensionApplyResult(..)
     , applyExtensionCommand
+    , applyExtensionCommandFull
+    , runSaveHooksBeforeSave
+    , applyDiagnosticQuickFixToBody
+    , applyAllDiagnosticQuickFixesToBody
     , runExtensionCommandForMacroReplay
     , formatMacroReplayFinishNotice
     , applyHealthResult
@@ -380,6 +391,7 @@ import           TamaTsuzura.Client.State
     , resolveMergeMetadata
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
     , ShortcutEditorOp(..)
@@ -1066,6 +1078,28 @@ updateClientCore env action = case action of
         UpdateEditor.handleMovePinQuickBarCommand env a1 a2 a3
     ResetQuickBarCommands ->
         UpdateEditor.handleResetQuickBarCommands env
+    ToggleSaveHookCommand a1 a2 ->
+        UpdateEditor.handleToggleSaveHookCommand env a1 a2
+    OpenExtensionParamPrompt a1 a2 ->
+        UpdateEditor.handleOpenExtensionParamPrompt env a1 a2
+    UpdateExtensionParamPromptValue a1 a2 ->
+        UpdateEditor.handleUpdateExtensionParamPromptValue a1 a2
+    ConfirmExtensionParamPrompt ->
+        UpdateEditor.handleConfirmExtensionParamPrompt env
+    CancelExtensionParamPrompt ->
+        UpdateEditor.handleCancelExtensionParamPrompt
+    ToggleLintPanel ->
+        UpdateEditor.handleToggleLintPanel
+    ClearLintDiagnostics ->
+        UpdateEditor.handleClearLintDiagnostics env
+    JumpToDiagnostic a1 ->
+        UpdateEditor.handleJumpToDiagnostic env a1
+    ApplyDiagnosticQuickFix a1 ->
+        UpdateEditor.handleApplyDiagnosticQuickFix env a1
+    ApplyAllDiagnosticQuickFixes ->
+        UpdateEditor.handleApplyAllDiagnosticQuickFixes env
+    RerunLastLintCommand ->
+        UpdateEditor.handleRerunLastLintCommand env
     ToggleCommandPalette ->
         UpdateEditor.handleToggleCommandPalette env
     OpenQuickSwitcher ->
@@ -1703,6 +1737,9 @@ isIdleAutoSaveResetAction UpdateDraftTags{}                      = True
 isIdleAutoSaveResetAction ToggleDraftTagSuggestion{}             = True
 isIdleAutoSaveResetAction TogglePreviewTaskCheckbox{}            = True
 isIdleAutoSaveResetAction RunExtensionCommand{}                  = True
+isIdleAutoSaveResetAction ConfirmExtensionParamPrompt            = True
+isIdleAutoSaveResetAction ApplyDiagnosticQuickFix{}              = True
+isIdleAutoSaveResetAction ApplyAllDiagnosticQuickFixes           = True
 isIdleAutoSaveResetAction ApplyStaleDraft                        = True
 isIdleAutoSaveResetAction _                                      = False
 

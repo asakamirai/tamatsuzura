@@ -60,6 +60,7 @@ module TamaTsuzura.Client.State.Helpers
     , effectiveDiffDisplayMode
     , isExtQuickBarExpanded
     , effectiveQuickBarCommands
+    , knownSaveHookCommandKeys
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
@@ -725,7 +726,12 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pinnedQuickCommands          = Nothing
+    , saveHookCommands             = []
     , extensionParams              = Map.empty
+    , lintDiagnostics              = []
+    , lintPanelOpen                = False
+    , lastLintCommand              = Nothing
+    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
@@ -1295,6 +1301,15 @@ effectiveQuickBarCommands state = case state.pinnedQuickCommands of
                     (cmd : _) -> Just (entry, cmd)
                     []        -> Nothing
             [] -> Nothing
+
+-- | カタログ内の保存前自動整形 (Format on Save) 対応コマンド @(ExtensionId, CommandId)@ 集合を返す (M69 Phase 2)。
+knownSaveHookCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
+knownSaveHookCommandKeys state = Set.fromList
+    [ (entry.metadata.extensionId, cmd.commandId)
+    | entry <- state.extensionCatalog
+    , cmd <- entry.commands
+    , cmd.supportsSaveHook
+    ]
 
 -- | 文書一覧サイドバーの詳細フィルタ（タグ・並び順・フォルダ階層ツリー）を展開表示すべきかを判定する。
 -- PC ブラウザ広幅・モバイル狭幅・標準／コンパクトを問わず既定で折りたたみとし、
@@ -2027,6 +2042,7 @@ hasBlockingModalOpen st =
         || st.templateModal.tplModalOpen
         || st.draftCenterOpen
         || isJust st.revisionHistory.confirmRestoreRev
+        || isJust st.extParamPrompt
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
 -- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
@@ -2178,7 +2194,12 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pinnedQuickCommands          = Nothing
+    , saveHookCommands             = []
     , extensionParams              = Map.empty
+    , lintDiagnostics              = []
+    , lintPanelOpen                = False
+    , lastLintCommand              = Nothing
+    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
@@ -2380,7 +2401,12 @@ resetWorkspaceForAuthenticated session mNotice state =
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pinnedQuickCommands          = Nothing
+    , saveHookCommands             = []
     , extensionParams              = Map.empty
+    , lintDiagnostics              = []
+    , lintPanelOpen                = False
+    , lastLintCommand              = Nothing
+    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
@@ -2676,6 +2702,10 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , staleDraftPrompt         = Nothing
     , revisionHistory          = resetRevisionHistory s.revisionHistory
     , extensionsPanelOpen      = False
+    , lintDiagnostics          = []
+    , lintPanelOpen            = False
+    , lastLintCommand          = Nothing
+    , extParamPrompt           = Nothing
     , commandPaletteOpen       = False
     , commandPaletteQuery      = ""
     , exportModalOpen          = False

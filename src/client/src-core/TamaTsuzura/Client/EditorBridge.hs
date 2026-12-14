@@ -83,7 +83,12 @@ import           TamaTsuzura.Common.DocLink  (ParsedWikiLink(..), parseWikiLinkA
 import           TamaTsuzura.Common.Document (DocumentFormat(..))
 import           TamaTsuzura.Common.Ruby     (isRubyKanjiChar, stripRubyText)
 import           TamaTsuzura.Common.Text     (ToText(..))
-import           TamaTsuzura.ExtensionApi     (CommandId(..), ExtensionId(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId(..)
+    , DiagnosticRange(..)
+    , ExtensionDiagnostic(..)
+    , ExtensionId(..)
+    )
 #ifdef WASM
 import           GHC.Wasm.Prim               (JSVal)
 import           Miso.DSL                    (asyncCallback1, fromJSVal, toJSVal)
@@ -1415,6 +1420,10 @@ data EditorCommand
       -- ^ プレビュー内検索で強調表示中のアクティブ一致要素 (@[data-preview-match-active="true"]@) へスクロールする
     | CmdSyncDocLinkCandidates ![DocLinkCandidate]
       -- ^ CodeMirror の @[[文書タイトル]]@ オートコンプリート候補文書一覧を同期する (M67 Phase 3)
+    | CmdSetDiagnostics ![ExtensionDiagnostic]
+      -- ^ CodeMirror の校正・診断波線デコレート一覧を同期する (M69 Phase 2)
+    | CmdSelectUtf16Range !Int !Int !Bool
+      -- ^ 指定 UTF-16 オフセット範囲 @[startUtf16, endUtf16)@ を選択してスクロールする (開始, 終了, フォーカスするか)
     deriving (Eq)
 
 instance ToJSON EditorCommand where
@@ -1618,6 +1627,25 @@ instance ToJSON EditorCommand where
             , "title"  Aeson..= c.title
             , "folder" Aeson..= c.folder
             ]
+    toJSON (CmdSetDiagnostics diags) = Aeson.object
+        [ "type"        Aeson..= ("setDiagnostics" :: Text)
+        , "diagnostics" Aeson..= map encodeDiagnostic diags
+        ]
+      where
+        encodeDiagnostic :: ExtensionDiagnostic -> Aeson.Value
+        encodeDiagnostic d = Aeson.object
+            [ "ruleId"     Aeson..= d.ruleId
+            , "severity"   Aeson..= toText d.severity
+            , "startUtf16" Aeson..= d.range.startUtf16
+            , "endUtf16"   Aeson..= d.range.endUtf16
+            , "message"    Aeson..= d.message
+            ]
+    toJSON (CmdSelectUtf16Range startU16 endU16 shouldFocus) = Aeson.object
+        [ "type"       Aeson..= ("selectUtf16Range" :: Text)
+        , "startUtf16" Aeson..= startU16
+        , "endUtf16"   Aeson..= endU16
+        , "focus"      Aeson..= shouldFocus
+        ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。

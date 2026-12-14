@@ -141,6 +141,25 @@
   border-radius: 2px;
 }
 
+.tt-cm-lint-error {
+  text-decoration: underline wavy var(--tt-err-text);
+  text-underline-offset: 2px;
+  background-color: color-mix(in srgb, var(--tt-err-bg) 55%, transparent);
+  border-radius: 2px;
+}
+
+.tt-cm-lint-warning {
+  text-decoration: underline wavy var(--tt-warn-text);
+  text-underline-offset: 2px;
+  background-color: color-mix(in srgb, var(--tt-warn-bg) 55%, transparent);
+  border-radius: 2px;
+}
+
+.tt-cm-lint-info {
+  text-decoration: underline dotted var(--tt-primary-text);
+  text-underline-offset: 2px;
+}
+
 /* ============================================================================
  * M47 Phase 2: Live Outline Panel (Desktop Side Rail & Mobile Top Strip)
  * ============================================================================ */

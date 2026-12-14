@@ -11,11 +11,13 @@ module TamaTsuzura.Extensions.TextTransform
     , dedupeDocumentLines
     , normalizeFullwidthAlnum
     , normalizeFullwidthAlnumWithProtection
+    , addLinePrefixSuffix
     ) where
 
 import qualified Data.Char                       as Char
 import           Data.List                       (sort, sortBy)
 import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe)
 import           Data.Ord                        (Down(..), comparing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
@@ -34,10 +36,15 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
     , TextSelection(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkBoolParam
+    , mkSelectParam
+    , mkTextParam
+    , parseBoolParam
     , selectionRange
     )
 import           TamaTsuzura.Extensions.Internal
@@ -57,71 +64,61 @@ textTransformExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "text-transform"
         , name           = ExtensionName "テキスト変換"
-        , description    = "行のソート・重複行の除去・全角英数の半角統一を行います（選択範囲がある場合は選択範囲のみ対象）。"
+        , description    = "行のソート・重複行の除去・全角英数の半角統一・接頭辞/接尾辞付与を行います（選択範囲対応）。"
         , version        = defaultExtensionVersion
         , category       = CategoryTextTransform
         , defaultEnabled = False
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "sort-lines"
-            , label        = CommandName "行をソート"
-            , description  = "本文または選択範囲の行を辞書順（昇順／降順）に並び替えます。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "order"
-                    , label        = "並び順"
-                    , defaultValue = "asc"
-                    , options      =
-                        [ ExtensionParamOption "asc" "昇順 (A → Z)"
-                        , ExtensionParamOption "desc" "降順 (Z → A)"
-                        ]
-                    }
+        [ defaultExtensionCommand
+            (CommandId "sort-lines")
+            (CommandName "行をソート")
+            "本文または選択範囲の行を辞書順（昇順／降順）に並び替えます。"
+            False
+            [ mkSelectParam
+                "order"
+                "並び順"
+                "asc"
+                [ ExtensionParamOption "asc" "昇順 (A → Z)"
+                , ExtensionParamOption "desc" "降順 (Z → A)"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let isDesc :: Bool
                     isDesc = Map.lookup "order" ctx.params == Just "desc"
                     sortFn :: DocumentBody -> DocumentBody
                     sortFn = if isDesc then mapLinesPreservingEnd (sortBy (comparing Down)) else sortDocumentLines
                     (next, nextSel) = transformSelectedRange ctx.selection sortFn ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = next
-                        , summary       = Just (if isDesc then "行を降順ソートしました。" else "行を昇順ソートしました。")
+                in  Right (defaultExtensionResult next)
+                        { summary       = Just (if isDesc then "行を降順ソートしました。" else "行を昇順ソートしました。")
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "dedupe-lines"
-            , label        = CommandName "重複行を除去"
-            , description  = "初出順を保ったまま重複する行を除去します（選択範囲がある場合は選択範囲のみ）。"
-            , markdownOnly = False
-            , paramSpecs   = []
-            , runCommand   = \ ctx ->
+                        })
+        , defaultExtensionCommand
+            (CommandId "dedupe-lines")
+            (CommandName "重複行を除去")
+            "初出順を保ったまま重複する行を除去します（選択範囲がある場合は選択範囲のみ）。"
+            False
+            []
+            (\ ctx ->
                 let (next, nextSel) = transformSelectedRange ctx.selection dedupeDocumentLines ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = next
-                        , summary       = Just "重複する行を除去しました。"
+                in  Right (defaultExtensionResult next)
+                        { summary       = Just "重複する行を除去しました。"
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "normalize-fullwidth-alnum"
-            , label        = CommandName "全角英数を半角へ統一"
-            , description  = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応・既定でコード／URL／行頭字下げを保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "protect_context"
-                    , label        = "保護対象"
-                    , defaultValue = "code_url_indent"
-                    , options      =
-                        [ ExtensionParamOption "code_url_indent" "コード・URL・行頭字下げを保護"
-                        , ExtensionParamOption "none" "すべて変換（保護なし）"
-                        ]
-                    }
+                        })
+        , defaultExtensionCommand
+            (CommandId "normalize-fullwidth-alnum")
+            (CommandName "全角英数を半角へ統一")
+            "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応・既定でコード／URL／行頭字下げを保護）。"
+            False
+            [ mkSelectParam
+                "protect_context"
+                "保護対象"
+                "code_url_indent"
+                [ ExtensionParamOption "code_url_indent" "コード・URL・行頭字下げを保護"
+                , ExtensionParamOption "none" "すべて変換（保護なし）"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let protectContext :: Bool
                     protectContext = Map.lookup "protect_context" ctx.params /= Just "none"
 
@@ -134,12 +131,42 @@ textTransformExtension = Extension
                             "全角英数字を半角へ統一しました（" <> Txt.pack (show convertedCount) <> " 文字変換）。"
                         | otherwise =
                             "全角英数字を半角へ統一しました（変換対象なし）。"
-                in  Right ExtensionResult
-                        { nextBody      = next
-                        , summary       = Just summaryText
+                in  Right (defaultExtensionResult next)
+                        { summary       = Just summaryText
                         , nextSelection = nextSel
-                        }
-            }
+                        })
+        , (defaultExtensionCommand
+            (CommandId "prefix-suffix-lines")
+            (CommandName "各行へ接頭辞・接尾辞を付与")
+            "本文または選択範囲の各行の行頭・行末へ指定文字列を一括付与します（実行時に対話入力）。"
+            False
+            [ mkTextParam "prefix" "行頭の接頭辞" "" (Just "例: > ")
+            , mkTextParam "suffix" "行末の接尾辞" "" (Just "例: 、")
+            , mkBoolParam "skip_blank" "空行をスキップ" True
+            ]
+            (\ ctx ->
+                let prefixTxt :: Text
+                    prefixTxt = fromMaybe "" (Map.lookup "prefix" ctx.params)
+
+                    suffixTxt :: Text
+                    suffixTxt = fromMaybe "" (Map.lookup "suffix" ctx.params)
+
+                    skipBlank :: Bool
+                    skipBlank = parseBoolParam True (fromMaybe "true" (Map.lookup "skip_blank" ctx.params))
+                in  if Txt.null prefixTxt && Txt.null suffixTxt
+                        then Right (defaultExtensionResult ctx.body)
+                            { summary = Just "接頭辞・接尾辞が未指定のため変更はありませんでした。" }
+                        else
+                            let (next, nextSel) =
+                                    transformSelectedRange
+                                        ctx.selection
+                                        (addLinePrefixSuffix prefixTxt suffixTxt skipBlank)
+                                        ctx.body
+                            in  Right (defaultExtensionResult next)
+                                    { summary       = Just "各行へ接頭辞・接尾辞を付与しました。"
+                                    , nextSelection = nextSel
+                                    }))
+            { promptOnRun = True }
         ]
     , transformBuffer = normalizeFullwidthAlnum
     }
@@ -404,3 +431,13 @@ convertFullwidthChar ch
         (c >= '\xFF10' && c <= '\xFF19')       -- ０-９
             || (c >= '\xFF21' && c <= '\xFF3A') -- Ａ-Ｚ
             || (c >= '\xFF41' && c <= '\xFF5A') -- ａ-ｚ
+
+-- | 各行の行頭・行末へ指定文字列を付与する (CRLF は LF へ正規化し、末尾改行の有無を保持)。
+-- @skipBlank == True@ のときは空白のみの行を変更せず維持する。
+addLinePrefixSuffix :: Text -> Text -> Bool -> DocumentBody -> DocumentBody
+addLinePrefixSuffix prefixTxt suffixTxt skipBlank = mapLinesPreservingEnd (map applyLine)
+  where
+    applyLine :: Text -> Text
+    applyLine ln
+        | skipBlank && Txt.null (Txt.strip ln) = ln
+        | otherwise                            = prefixTxt <> ln <> suffixTxt

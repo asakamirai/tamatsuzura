@@ -4,22 +4,26 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 -- | Markdown 文書の構造操作（見出しレベル一括昇降・インラインリンクの参照リンク変換・
--- Markdown 記法除去によるプレーンテキスト化）を提供する同梱拡張。
+-- Markdown 記法除去・YAML Frontmatter 双方向同期）を提供する同梱拡張。
 module TamaTsuzura.Extensions.MarkdownStructureTools
     ( markdownStructureToolsExtension
     , shiftMarkdownHeadingsBody
     , shiftMarkdownHeadingsCounted
     , convertInlineLinksToRefsBody
     , stripMarkdownBody
+    , syncFrontmatterToMetadataBody
+    , syncMetadataToFrontmatterBody
     ) where
 
 import qualified Data.Char                       as Char
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
+import           Numeric                         (readHex, showHex)
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
 import           TamaTsuzura.Common.Ruby         (stripRubyText)
 import           TamaTsuzura.Common.Text         (ToText(..))
@@ -28,15 +32,23 @@ import           TamaTsuzura.ExtensionApi
     , CommandName(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
+    , ExtensionDocumentMeta(..)
+    , ExtensionError(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
+    , ExtensionMetadataPatch(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , emptyExtensionMetadataPatch
+    , hasMetadataPatchChanges
+    , mkBoolParam
+    , mkSelectParam
+    , parseBoolParam
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
@@ -48,41 +60,39 @@ import           TamaTsuzura.Extensions.Internal
     , joinLinesPreservingEnd
     , mapOutsideFencesFrom
     , matchExactBacktickSpan
+    , normalizeLineEndings
     , parseOpeningFence
     , splitLeadingFrontmatter
     , splitLinesPreservingEnd
     , transformSelectionWithContext
     )
 
--- | Markdown の見出し昇降・参照リンク変換・記法除去を提供する同梱拡張 (オプトイン既定無効)。
+-- | Markdown の見出し昇降・参照リンク変換・記法除去・Frontmatter 双方向同期を提供する同梱拡張 (オプトイン既定無効)。
 markdownStructureToolsExtension :: Extension
 markdownStructureToolsExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "markdown-structure-tools"
         , name           = ExtensionName "Markdown 構造ツール"
-        , description    = "見出しレベルの一括昇降、インラインリンクの参照リンク一括変換、Markdown 記法の除去を行います。"
+        , description    = "見出しレベルの一括昇降、参照リンク一括変換、Markdown 記法除去、YAML Frontmatter ⇔ 文書メタデータ双方向同期を行います。"
         , version        = defaultExtensionVersion
         , category       = CategoryMarkdown
         , defaultEnabled = False
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "shift-headings"
-            , label        = CommandName "見出しレベルを一括昇降"
-            , description  = "本文または選択範囲内の見出しレベルを一括で 1 段下げる・上げる（H1〜H6 の範囲で安全クランプ）。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "direction"
-                    , label        = "昇降方向"
-                    , defaultValue = "demote"
-                    , options      =
-                        [ ExtensionParamOption "demote" "1 段下げる（# → ##）"
-                        , ExtensionParamOption "promote" "1 段上げる（## → #）"
-                        ]
-                    }
+        [ defaultExtensionCommand
+            (CommandId "shift-headings")
+            (CommandName "見出しレベルを一括昇降")
+            "本文または選択範囲内の見出しレベルを一括で 1 段下げる・上げる（H1〜H6 の範囲で安全クランプ）。"
+            True
+            [ mkSelectParam
+                "direction"
+                "昇降方向"
+                "demote"
+                [ ExtensionParamOption "demote" "1 段下げる（# → ##）"
+                , ExtensionParamOption "promote" "1 段上げる（## → #）"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let delta :: Int
                     delta = if Map.lookup "direction" ctx.params == Just "promote" then -1 else 1
 
@@ -99,29 +109,24 @@ markdownStructureToolsExtension = Extension
                             "見出しレベルを変更しました（" <> Txt.pack (show changed) <> " 件）。"
                         | otherwise =
                             "変更対象の見出しはありませんでした。"
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just summaryTxt
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just summaryTxt
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "inline-to-ref-links"
-            , label        = CommandName "参照リンクへ一括変換"
-            , description  = "インラインリンク [text](url) を [text][1] と末尾定義へ変換します（重複 URL は同一番号を共有・コード保護）。"
-            , markdownOnly = True
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "include_images"
-                    , label        = "画像リンク"
-                    , defaultValue = "false"
-                    , options      =
-                        [ ExtensionParamOption "false" "通常リンクのみ変換"
-                        , ExtensionParamOption "true" "画像 ![alt](url) も変換"
-                        ]
-                    }
+                        })
+        , defaultExtensionCommand
+            (CommandId "inline-to-ref-links")
+            (CommandName "参照リンクへ一括変換")
+            "インラインリンク [text](url) を [text][1] と末尾定義へ変換します（重複 URL は同一番号を共有・コード保護）。"
+            True
+            [ mkSelectParam
+                "include_images"
+                "画像リンク"
+                "false"
+                [ ExtensionParamOption "false" "通常リンクのみ変換"
+                , ExtensionParamOption "true" "画像 ![alt](url) も変換"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let includeImages :: Bool
                     includeImages = Map.lookup "include_images" ctx.params == Just "true"
 
@@ -138,29 +143,22 @@ markdownStructureToolsExtension = Extension
                                 <> " 件の定義）。"
                         | otherwise =
                             "変換対象のインラインリンクはありませんでした。"
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just summaryTxt
-                        , nextSelection = Nothing
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "strip-markdown"
-            , label        = CommandName "Markdown 記法を除去"
-            , description  = "見出し・装飾・リンク・リスト記号等の Markdown 記法を除去してプレーンテキスト化します（選択範囲対応）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "keep_ruby"
-                    , label        = "ルビ・傍点"
-                    , defaultValue = "true"
-                    , options      =
-                        [ ExtensionParamOption "true" "ルビ・傍点記法を保持"
-                        , ExtensionParamOption "false" "ルビ・傍点も除去"
-                        ]
-                    }
+                in  Right (defaultExtensionResult nextBody)
+                        { summary = Just summaryTxt })
+        , defaultExtensionCommand
+            (CommandId "strip-markdown")
+            (CommandName "Markdown 記法を除去")
+            "見出し・装飾・リンク・リスト記号等の Markdown 記法を除去してプレーンテキスト化します（選択範囲対応）。"
+            False
+            [ mkSelectParam
+                "keep_ruby"
+                "ルビ・傍点"
+                "true"
+                [ ExtensionParamOption "true" "ルビ・傍点記法を保持"
+                , ExtensionParamOption "false" "ルビ・傍点も除去"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let keepRuby :: Bool
                     keepRuby = Map.lookup "keep_ruby" ctx.params /= Just "false"
 
@@ -170,12 +168,50 @@ markdownStructureToolsExtension = Extension
                             True
                             (\ initFence startsAtBol allowFm b -> (stripMarkdownWithCtx initFence startsAtBol allowFm keepRuby b, ()))
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just "Markdown 記法を除去しました。"
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just "Markdown 記法を除去しました。"
                         , nextSelection = nextSel
-                        }
-            }
+                        })
+        , defaultExtensionCommand
+            (CommandId "sync-frontmatter-to-meta")
+            (CommandName "Frontmatter → メタデータへ反映")
+            "先頭 YAML Frontmatter の title / folder / tags を文書メタデータ（タイトル・フォルダ・タグ）へ反映します。"
+            True
+            [ mkBoolParam "remove_frontmatter" "反映後に Frontmatter を本文から除去" False
+            ]
+            (\ ctx ->
+                let removeFm :: Bool
+                    removeFm = parseBoolParam False (fromMaybe "false" (Map.lookup "remove_frontmatter" ctx.params))
+                in  case syncFrontmatterToMetadataBody removeFm ctx.body of
+                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
+                        Right (nextBody, mPatch, syncedFields) ->
+                            let summaryTxt :: Text
+                                summaryTxt
+                                    | null syncedFields =
+                                        "Frontmatter に同期対象キー (title / folder / tags) が見つかりませんでした。"
+                                    | otherwise =
+                                        "Frontmatter からメタデータへ反映しました（" <> Txt.intercalate "・" syncedFields <> "）。"
+                            in  Right (defaultExtensionResult nextBody)
+                                    { summary   = Just summaryTxt
+                                    , metaPatch = mPatch
+                                    })
+        , defaultExtensionCommand
+            (CommandId "sync-meta-to-frontmatter")
+            (CommandName "メタデータ → Frontmatter へ書き出し")
+            "現在の文書メタデータ（タイトル・フォルダ・タグ）を先頭 YAML Frontmatter へ挿入または更新します（独自キーは保持）。"
+            True
+            [ mkBoolParam "include_empty_fields" "未設定の folder / tags も出力する" False
+            ]
+            (\ ctx -> case ctx.docMeta of
+                Nothing ->
+                    Left (ExtensionCommandFailed "文書メタデータが取得できないため Frontmatter を書き出せません。")
+                Just meta ->
+                    let includeEmpty :: Bool
+                        includeEmpty = parseBoolParam False (fromMaybe "false" (Map.lookup "include_empty_fields" ctx.params))
+                        nextBody :: DocumentBody
+                        nextBody = syncMetadataToFrontmatterBody includeEmpty meta ctx.body
+                    in  Right (defaultExtensionResult nextBody)
+                            { summary = Just "文書メタデータを先頭 YAML Frontmatter へ反映しました。" })
         ]
     , transformBuffer = shiftMarkdownHeadingsBody 1
     }
@@ -811,3 +847,393 @@ stripInlineMarkdown fullLine =
         if not (Txt.null lbl) && not (Txt.null refId)
             then Just (lbl, refId, afterRef)
             else Nothing
+
+-- =============================================================================
+-- YAML Frontmatter ⇔ 文書メタデータ双方向同期 (M69 Phase 2)
+-- =============================================================================
+
+-- | 先頭の YAML Frontmatter (@--- ... ---@) から @title@ / @folder@ / @tags@ を抽出し、
+-- 'ExtensionMetadataPatch' と更新後本文（@removeFrontmatter == True@ 時は Frontmatter を除去）を返す。
+syncFrontmatterToMetadataBody ::
+       Bool
+    -> DocumentBody
+    -> Either Text (DocumentBody, Maybe ExtensionMetadataPatch, [Text])
+syncFrontmatterToMetadataBody removeFrontmatter body =
+    let normalized :: Text
+        normalized = normalizeLineEndings (toText body)
+
+        withoutBom :: Text
+        withoutBom = fromMaybe normalized (Txt.stripPrefix "\xFEFF" normalized)
+    in  case splitFrontmatterRaw withoutBom of
+            Nothing ->
+                Left "先頭に有効な YAML Frontmatter（--- で囲まれたヘッダ）が見つかりません。"
+            Just (fmLines, restBody) ->
+                case parseFrontmatterPatch fmLines of
+                    Nothing ->
+                        Left "先頭のブロックは有効な YAML Frontmatter ではありません。"
+                    Just patch ->
+                        let fields :: [Text]
+                            fields =
+                                [ "タイトル" | isJust patch.patchTitle ]
+                                    <> [ "フォルダ" | isJust patch.patchFolder ]
+                                    <> [ "タグ" | isJust patch.patchTags ]
+                            hasAny :: Bool
+                            hasAny = hasMetadataPatchChanges patch
+                            nextBody :: DocumentBody
+                            nextBody
+                                | removeFrontmatter && hasAny = DocumentBody restBody
+                                | otherwise                   = body
+                            mPatch :: Maybe ExtensionMetadataPatch
+                            mPatch = if hasAny then Just patch else Nothing
+                        in  Right (nextBody, mPatch, fields)
+
+-- | 現在の文書メタデータ（タイトル・フォルダ・タグ）を先頭 YAML Frontmatter へ書き出す。
+-- 既存 Frontmatter がある場合は @title@ / @folder@ / @tags@ のみを更新し、その他の独自 YAML キーやコメントを保持する。
+syncMetadataToFrontmatterBody ::
+       Bool
+    -> ExtensionDocumentMeta
+    -> DocumentBody
+    -> DocumentBody
+syncMetadataToFrontmatterBody includeEmpty meta body =
+    let normalized :: Text
+        normalized = normalizeLineEndings (toText body)
+
+        (bomPrefix, contentNoBom) = case Txt.stripPrefix "\xFEFF" normalized of
+            Just rest -> ("\xFEFF", rest)
+            Nothing   -> ("", normalized)
+
+        cleanFolder :: Maybe Text
+        cleanFolder = case meta.folder of
+            Just f
+                | not (Txt.null (Txt.strip f)) -> Just (Txt.strip f)
+            _ -> Nothing
+
+        cleanTags :: [Text]
+        cleanTags = filter (not . Txt.null) (map Txt.strip meta.tags)
+
+        titleEntry :: [Text]
+        titleEntry = ["title: " <> renderYamlDoubleQuoted meta.title]
+
+        folderEntry :: Bool -> [Text]
+        folderEntry forceEmit = case cleanFolder of
+            Just fp -> ["folder: " <> renderYamlDoubleQuoted fp]
+            Nothing
+                | forceEmit -> ["folder: null"]
+                | otherwise -> []
+
+        tagsEntry :: Bool -> [Text]
+        tagsEntry forceEmit = case cleanTags of
+            []
+                | forceEmit -> ["tags: []"]
+                | otherwise -> []
+            ts -> "tags:" : map (\ t -> "  - " <> renderYamlDoubleQuoted t) ts
+    in  case splitFrontmatterRaw contentNoBom >>= (\ (fmLines, restBody) -> fmap (const (fmLines, restBody)) (parseFrontmatterPatch fmLines)) of
+            Just (existingFmLines, restBody) ->
+                let updatedFm :: [Text]
+                    updatedFm = updateExistingFrontmatter
+                        existingFmLines
+                        titleEntry
+                        (folderEntry True)
+                        (tagsEntry True)
+                        (folderEntry includeEmpty)
+                        (tagsEntry includeEmpty)
+                    header :: Text
+                    header = Txt.intercalate "\n" ("---" : updatedFm <> ["---"]) <> "\n"
+                in  DocumentBody $ bomPrefix <>
+                        if Txt.null restBody
+                            then header
+                            else header <> "\n" <> restBody
+            Nothing ->
+                let newFmLines :: [Text]
+                    newFmLines = titleEntry <> folderEntry includeEmpty <> tagsEntry includeEmpty
+                    header :: Text
+                    header = Txt.intercalate "\n" ("---" : newFmLines <> ["---"]) <> "\n"
+                in  DocumentBody $ bomPrefix <>
+                        if Txt.null contentNoBom
+                            then header
+                            else header <> "\n" <> contentNoBom
+  where
+    updateExistingFrontmatter ::
+           [Text]
+        -> [Text]
+        -> [Text]
+        -> [Text]
+        -> [Text]
+        -> [Text]
+        -> [Text]
+    updateExistingFrontmatter fmLines tLines fLinesExisting tagsLinesExisting fLinesNew tagsLinesNew =
+        let (rewritten, seenT, seenF, seenTags) = go False False False [] fmLines
+            appended :: [Text]
+            appended =
+                (if seenT then [] else tLines)
+                    <> (if seenF then [] else fLinesNew)
+                    <> (if seenTags then [] else tagsLinesNew)
+        in  rewritten <> appended
+      where
+        go :: Bool -> Bool -> Bool -> [[Text]] -> [Text] -> ([Text], Bool, Bool, Bool)
+        go sT sF sTags acc [] = (concat (reverse acc), sT, sF, sTags)
+        go sT sF sTags acc (ln : rest)
+            | isYamlBlankOrComment ln = go sT sF sTags ([ln] : acc) rest
+            | otherwise = case splitYamlKeyValueLine ln of
+                Just (kName, _) ->
+                    let (contLines, afterCont) = spanYamlBlockContinuation rest
+                    in  case Txt.toLower kName of
+                            "title" ->
+                                if sT
+                                    then go True sF sTags acc afterCont
+                                    else go True sF sTags (tLines : acc) afterCont
+                            "folder" ->
+                                if sF
+                                    then go sT True sTags acc afterCont
+                                    else go sT True sTags (fLinesExisting : acc) afterCont
+                            "tags" ->
+                                if sTags
+                                    then go sT sF True acc afterCont
+                                    else go sT sF True (tagsLinesExisting : acc) afterCont
+                            _ ->
+                                go sT sF sTags ((ln : contLines) : acc) afterCont
+                Nothing ->
+                    go sT sF sTags ([ln] : acc) rest
+
+splitFrontmatterRaw :: Text -> Maybe ([Text], Text)
+splitFrontmatterRaw txt = case Txt.stripPrefix "---\n" txt of
+    Nothing        -> Nothing
+    Just afterOpen -> findClose [] afterOpen
+  where
+    findClose :: [Text] -> Text -> Maybe ([Text], Text)
+    findClose accRev remaining
+        | Txt.null remaining = Nothing
+        | otherwise =
+            let (rawLine, afterLine) = Txt.breakOn "\n" remaining
+                restAfterNl :: Text
+                restAfterNl = fromMaybe "" (Txt.stripPrefix "\n" afterLine)
+            in  if rawLine == "---"
+                    then Just (reverse accRev, stripSingleLeadingNewline restAfterNl)
+                    else if Txt.null afterLine
+                        then Nothing
+                        else findClose (rawLine : accRev) restAfterNl
+
+    stripSingleLeadingNewline :: Text -> Text
+    stripSingleLeadingNewline s = fromMaybe s (Txt.stripPrefix "\n" s)
+
+parseFrontmatterPatch :: [Text] -> Maybe ExtensionMetadataPatch
+parseFrontmatterPatch = go emptyExtensionMetadataPatch 0
+  where
+    go :: ExtensionMetadataPatch -> Int -> [Text] -> Maybe ExtensionMetadataPatch
+    go acc keyCount []
+        | keyCount > 0 = Just acc
+        | otherwise    = Nothing
+    go acc keyCount (ln : rest)
+        | isYamlBlankOrComment ln = go acc keyCount rest
+        | isYamlIndentedLine ln   = Nothing
+        | otherwise = do
+            (keyName, rawVal) <- splitYamlKeyValueLine ln
+            let normKey :: Text
+                normKey = Txt.toLower keyName
+                trimmedVal :: Text
+                trimmedVal = Txt.strip rawVal
+            case normKey of
+                "title" ->
+                    let (_, afterCont) = spanYamlBlockContinuation rest
+                        nextTitle :: Maybe Text
+                        nextTitle = case parseYamlScalar trimmedVal of
+                            Just (Just s) -> Just s
+                            _             -> acc.patchTitle
+                    in  go (acc { patchTitle = nextTitle }) (keyCount + 1) afterCont
+                "folder" ->
+                    let (_, afterCont) = spanYamlBlockContinuation rest
+                        nextFolder :: Maybe (Maybe Text)
+                        nextFolder = case parseYamlScalar trimmedVal of
+                            Just Nothing -> Just Nothing
+                            Just (Just s)
+                                | Txt.null (Txt.strip s) -> Just Nothing
+                                | otherwise              -> Just (Just (Txt.strip s))
+                            Nothing -> acc.patchFolder
+                    in  go (acc { patchFolder = nextFolder }) (keyCount + 1) afterCont
+                "tags"
+                    | Txt.null trimmedVal ->
+                        let (blockItems, afterBlock) = collectYamlBlockSequence rest
+                        in  go (acc { patchTags = Just blockItems }) (keyCount + 1) afterBlock
+                    | otherwise ->
+                        let (_, afterCont) = spanYamlBlockContinuation rest
+                        in  case parseYamlInlineTags trimmedVal of
+                                Nothing -> go acc (keyCount + 1) afterCont
+                                Just ts -> go (acc { patchTags = Just ts }) (keyCount + 1) afterCont
+                _ ->
+                    let (_, afterCont) = spanYamlBlockContinuation rest
+                    in  go acc (keyCount + 1) afterCont
+
+isYamlBlankOrComment :: Text -> Bool
+isYamlBlankOrComment ln =
+    let s :: Text
+        s = Txt.strip ln
+    in  Txt.null s || Txt.isPrefixOf "#" s
+
+isYamlIndentedLine :: Text -> Bool
+isYamlIndentedLine ln = case Txt.uncons ln of
+    Just (' ', _)  -> True
+    Just ('\t', _) -> True
+    _              -> False
+
+splitYamlKeyValueLine :: Text -> Maybe (Text, Text)
+splitYamlKeyValueLine ln =
+    let (kPart, restPart) = Txt.breakOn ":" ln
+        trimmedKey :: Text
+        trimmedKey = Txt.strip kPart
+    in  case Txt.stripPrefix ":" restPart of
+            Nothing -> Nothing
+            Just afterColon
+                | Txt.null trimmedKey -> Nothing
+                | not (Txt.all isKeyChar trimmedKey) -> Nothing
+                | not (Txt.null afterColon) && not (isAfterColonSpace afterColon) -> Nothing
+                | otherwise -> Just (trimmedKey, afterColon)
+  where
+    isKeyChar :: Char -> Bool
+    isKeyChar ch = (Char.isAscii ch && Char.isAlphaNum ch) || ch == '_' || ch == '-' || ch == '.'
+
+    isAfterColonSpace :: Text -> Bool
+    isAfterColonSpace t = case Txt.uncons t of
+        Just (' ', _)  -> True
+        Just ('\t', _) -> True
+        _              -> False
+
+spanYamlBlockContinuation :: [Text] -> ([Text], [Text])
+spanYamlBlockContinuation = span (\ l -> isYamlIndentedLine l || isYamlBlankOrComment l)
+
+collectYamlBlockSequence :: [Text] -> ([Text], [Text])
+collectYamlBlockSequence = go []
+  where
+    go :: [Text] -> [Text] -> ([Text], [Text])
+    go acc [] = (reverse acc, [])
+    go acc (l : lsRest)
+        | isYamlBlankOrComment l = go acc lsRest
+        | otherwise =
+            let stripped :: Text
+                stripped = Txt.dropWhile (\ c -> c == ' ' || c == '\t') l
+            in  case Txt.stripPrefix "- " stripped of
+                    Just itemRaw ->
+                        case parseYamlScalar (Txt.strip itemRaw) of
+                            Just (Just itemTxt) -> go (itemTxt : acc) lsRest
+                            _                   -> go acc lsRest
+                    Nothing
+                        | stripped == "-"       -> go acc lsRest
+                        | isYamlIndentedLine l  -> go acc lsRest
+                        | otherwise             -> (reverse acc, l : lsRest)
+
+parseYamlInlineTags :: Text -> Maybe [Text]
+parseYamlInlineTags raw =
+    let clean :: Text
+        clean = stripYamlTrailingComment raw
+    in  if Txt.null clean || clean == "[]" || Txt.toLower clean `elem` ["null", "~"]
+            then Just []
+            else if Txt.isPrefixOf "[" clean && Txt.isSuffixOf "]" clean
+                then
+                    let inner :: Text
+                        inner = Txt.strip (Txt.drop 1 (Txt.dropEnd 1 clean))
+                    in  if Txt.null inner
+                            then Just []
+                            else Just (parseYamlFlowItems inner)
+                else case parseYamlScalar clean of
+                    Just (Just singleTag)
+                        | Txt.null (Txt.strip singleTag) -> Just []
+                        | otherwise                      -> Just [Txt.strip singleTag]
+                    Just Nothing -> Just []
+                    Nothing      -> Nothing
+  where
+    parseYamlFlowItems :: Text -> [Text]
+    parseYamlFlowItems = mapMaybeItem . splitFlowComma
+      where
+        mapMaybeItem :: [Text] -> [Text]
+        mapMaybeItem [] = []
+        mapMaybeItem (rawItem : restItems) =
+            case parseYamlScalar (Txt.strip rawItem) of
+                Just (Just t) | not (Txt.null (Txt.strip t)) -> Txt.strip t : mapMaybeItem restItems
+                _                                            -> mapMaybeItem restItems
+
+        splitFlowComma :: Text -> [Text]
+        splitFlowComma input = goSplit False False False [] [] (Txt.unpack input)
+          where
+            goSplit :: Bool -> Bool -> Bool -> [Char] -> [Text] -> [Char] -> [Text]
+            goSplit _ _ _ cur acc [] = reverse (Txt.pack (reverse cur) : acc)
+            goSplit inDbl inSgl esc cur acc (c : cs)
+                | inDbl && esc          = goSplit True False False (c : cur) acc cs
+                | inDbl && c == '\\'    = goSplit True False True (c : cur) acc cs
+                | inDbl && c == '"'     = goSplit False False False (c : cur) acc cs
+                | inSgl && c == '\''    = case cs of
+                    ('\'' : cs2) -> goSplit False True False ('\'' : '\'' : cur) acc cs2
+                    _            -> goSplit False False False (c : cur) acc cs
+                | not inDbl && not inSgl && c == '"'  = goSplit True False False (c : cur) acc cs
+                | not inDbl && not inSgl && c == '\'' = goSplit False True False (c : cur) acc cs
+                | not inDbl && not inSgl && c == ','  = goSplit False False False [] (Txt.pack (reverse cur) : acc) cs
+                | otherwise                            = goSplit inDbl inSgl False (c : cur) acc cs
+
+stripYamlTrailingComment :: Text -> Text
+stripYamlTrailingComment input =
+    Txt.strip (go False False False True [] (Txt.unpack input))
+  where
+    go :: Bool -> Bool -> Bool -> Bool -> [Char] -> [Char] -> Text
+    go _ _ _ _ acc [] = Txt.pack (reverse acc)
+    go inDbl inSgl esc prevSpace acc (c : cs)
+        | inDbl && esc       = go True False False False (c : acc) cs
+        | inDbl && c == '\\' = go True False True False (c : acc) cs
+        | inDbl && c == '"'  = go False False False False (c : acc) cs
+        | inSgl && c == '\'' = case cs of
+            ('\'' : cs2) -> go False True False False ('\'' : '\'' : acc) cs2
+            _            -> go False False False False (c : acc) cs
+        | not inDbl && not inSgl && c == '"'  = go True False False False (c : acc) cs
+        | not inDbl && not inSgl && c == '\'' = go False True False False (c : acc) cs
+        | not inDbl && not inSgl && prevSpace && c == '#' = Txt.pack (reverse acc)
+        | otherwise = go inDbl inSgl False (c == ' ' || c == '\t') (c : acc) cs
+
+parseYamlScalar :: Text -> Maybe (Maybe Text)
+parseYamlScalar rawInput =
+    let clean :: Text
+        clean = stripYamlTrailingComment rawInput
+    in  if Txt.null clean || Txt.toLower clean `elem` ["null", "~"]
+            then Just Nothing
+            else case Txt.uncons clean of
+                Just ('"', rest) ->
+                    case Txt.unsnoc rest of
+                        Just (inner, '"') -> Just (Just (unescapeYamlDouble inner))
+                        _                 -> Nothing
+                Just ('\'', rest) ->
+                    case Txt.unsnoc rest of
+                        Just (inner, '\'') -> Just (Just (Txt.replace "''" "'" inner))
+                        _                  -> Nothing
+                _ -> Just (Just clean)
+  where
+    unescapeYamlDouble :: Text -> Text
+    unescapeYamlDouble t = Txt.pack (goUn (Txt.unpack t))
+      where
+        goUn :: [Char] -> [Char]
+        goUn [] = []
+        goUn ('\\' : 'n' : xs)  = '\n' : goUn xs
+        goUn ('\\' : 'r' : xs)  = '\r' : goUn xs
+        goUn ('\\' : 't' : xs)  = '\t' : goUn xs
+        goUn ('\\' : '"' : xs)  = '"'  : goUn xs
+        goUn ('\\' : '\\' : xs) = '\\' : goUn xs
+        goUn ('\\' : 'u' : a : b : c : d : xs) =
+            case readHex [a, b, c, d] of
+                [(code, "")] -> Char.chr code : goUn xs
+                _            -> '\\' : 'u' : a : b : c : d : goUn xs
+        goUn ('\\' : x : xs) = x : goUn xs
+        goUn (x : xs)        = x : goUn xs
+
+renderYamlDoubleQuoted :: Text -> Text
+renderYamlDoubleQuoted raw =
+    "\"" <> Txt.concatMap escapeChar raw <> "\""
+  where
+    escapeChar :: Char -> Text
+    escapeChar '\\' = "\\\\"
+    escapeChar '"'  = "\\\""
+    escapeChar '\n' = "\\n"
+    escapeChar '\r' = "\\r"
+    escapeChar '\t' = "\\t"
+    escapeChar ch
+        | Char.ord ch < 0x20 || ch == '\x7f' =
+            let hexStr :: Text
+                hexStr = Txt.toUpper (Txt.pack (showHex (Char.ord ch) ""))
+                padLen :: Int
+                padLen = max 0 (4 - Txt.length hexStr)
+            in  "\\u" <> Txt.replicate padLen "0" <> hexStr
+        | otherwise = Txt.singleton ch

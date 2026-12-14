@@ -215,6 +215,7 @@ import           TamaTsuzura.Client.Action
     )
 import           TamaTsuzura.Client.Logic
     ( applySessionExpired
+    , runSaveHooksBeforeSave
     )
 import           TamaTsuzura.Client.State
     ( NoticePersistence(..)
@@ -1109,20 +1110,36 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                 && isNothing st.savingDocument
                 && isNothing st.restoringRevisionDoc
                 && mergeAllowsSave
-                && st.syncingDocId /= Just doc.id ->
-                case validateEditorDraft st.draft of
+                && st.syncingDocId /= Just doc.id -> do
+                let (stHooked0, changedHooks) =
+                        if null st.saveHookCommands
+                            then (st, 0)
+                            else runSaveHooksBeforeSave env.extensions st
+                    hadStaleDiags :: Bool
+                    hadStaleDiags = changedHooks > 0 && not (null stHooked0.lintDiagnostics)
+                    stAfterHooks :: ClientState
+                    stAfterHooks =
+                        if hadStaleDiags
+                            then stHooked0 { lintDiagnostics = [] }
+                            else stHooked0
+                when (changedHooks > 0) $ do
+                    modify (const stAfterHooks)
+                    syncLocalDraftForCurrentState env
+                    syncEditorFromCurrentState env False
+                    when hadStaleDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                case validateEditorDraft stAfterHooks.draft of
                     Left vErr -> do
-                        abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
+                        abortPendingNavHandle env (fmap snd stAfterHooks.pendingNavAfterSave)
                         modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
                     Right updateReq ->
-                        case currentAuthSession st of
-                            Just session | st.networkStatus == NetworkOnline -> do
+                        case currentAuthSession stAfterHooks of
+                            Just session | stAfterHooks.networkStatus == NetworkOnline -> do
                                 let isLocalNew :: Bool
                                     isLocalNew =
                                         isLocalDocumentId doc.id
-                                            || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
+                                            || maybe False (.isLocalCreate) (Map.lookup doc.id stAfterHooks.pendingSaves)
                                 modify $ \ s -> s
-                                    { savingDocument      = Just (doc.id, st.draft)
+                                    { savingDocument      = Just (doc.id, stAfterHooks.draft)
                                     , savingBaseDocument  = Just doc
                                     , savingRevisionNote  = mNote
                                     , savingSnapshotLabel = mLabel
@@ -1139,18 +1156,18 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                                                 , folder        = updateReq.folder
                                                 , tags          = updateReq.tags
                                                 , isPinned      = doc.isPinned
-                                                , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
-                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
+                                                , revisionNote  = mNote <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.revisionNote))
+                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.snapshotLabel))
                                                 }
-                                        in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
+                                        in  withAuthedApi env (\ api -> DocumentSaved stAfterHooks.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
                                     else
                                         let expectedRev :: RevisionNumber
-                                            expectedRev = case Map.lookup doc.id st.pendingSaves of
+                                            expectedRev = case Map.lookup doc.id stAfterHooks.pendingSaves of
                                                 Just prev -> prev.baseRevision
                                                 Nothing   -> doc.revision
 
                                             expectedUpdatedAt :: Maybe UTCTime
-                                            expectedUpdatedAt = case Map.lookup doc.id st.pendingSaves of
+                                            expectedUpdatedAt = case Map.lookup doc.id stAfterHooks.pendingSaves of
                                                 Just prev -> prev.baseUpdatedAt <|> Just doc.updatedAt
                                                 Nothing   -> Just doc.updatedAt
 
@@ -1161,14 +1178,14 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                                                 , format        = updateReq.format
                                                 , folder        = updateReq.folder
                                                 , tags          = updateReq.tags
-                                                , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
+                                                , isPinned      = Map.lookup doc.id stAfterHooks.pendingSaves >>= (.isPinned)
                                                 , baseRevision  = Just expectedRev
                                                 , baseUpdatedAt = expectedUpdatedAt
-                                                , revisionNote  = mNote <|> (Map.lookup doc.id st.pendingSaves >>= (.revisionNote))
-                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id st.pendingSaves >>= (.snapshotLabel))
+                                                , revisionNote  = mNote <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.revisionNote))
+                                                , snapshotLabel = mLabel <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.snapshotLabel))
                                                 }
-                                        in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
-                            _ -> queueOfflineDraftSaveWithRevisionMeta env doc.id (Just doc) st.draft mNote mLabel
+                                        in  withAuthedApi env (\ api -> DocumentSaved stAfterHooks.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
+                            _ -> queueOfflineDraftSaveWithRevisionMeta env doc.id (Just doc) stAfterHooks.draft mNote mLabel
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
             modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
@@ -1256,6 +1273,10 @@ applyConflictToEditor env baseDoc conflict = do
                 , canRedo                 = False
                 , revisionHistory         = resetRevisionHistory s.revisionHistory
                 , extensionsPanelOpen     = False
+                , lintDiagnostics         = []
+                , lintPanelOpen           = False
+                , lastLintCommand         = Nothing
+                , extParamPrompt          = Nothing
                 , commandPaletteOpen      = False
                 , commandPaletteQuery     = ""
                 , exportModalOpen         = False

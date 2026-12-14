@@ -247,6 +247,7 @@ import           TamaTsuzura.Common.Preferences
     , maxEnabledExtensionsCount
     , maxMacroSlotsCount
     , maxQuickBarCommandsCount
+    , maxSaveHookCommandsCount
     , maxSavedSearchesCount
     , maxUserPreferencesBytes
     , maxWritingGoalsCount
@@ -3269,6 +3270,7 @@ spec = do
                     , writingGoals      = Map.singleton doc1 4000
                     , savedSearches     = [sampleSaved]
                     , quickBarCommands  = Just ["markdown-formatter/insert-toc", "ruby-tools/normalize-ruby"]
+                    , saveHookCommands  = ["trim-trailing-spaces/trim", "markdown-formatter/format-markdown"]
                     }
                 resp :: UserPreferencesResponse
                 resp = UserPreferencesResponse
@@ -3436,6 +3438,7 @@ spec = do
                     , writingGoals      = Map.singleton doc1 1000
                     , savedSearches     = []
                     , quickBarCommands  = Nothing
+                    , saveHookCommands  = []
                     }
                 serverP :: UserPreferencesPayload
                 serverP = baseP
@@ -3567,6 +3570,9 @@ spec = do
                     , Just <$> sublistOf ["a/1", "b/2", "c/3"]
                     ]
 
+                genSaveHooks :: Gen [Text]
+                genSaveHooks = sublistOf ["trim-trailing-spaces/trim", "markdown-formatter/format-markdown", "markdown-table-tools/align-tables"]
+
                 genPayload :: Gen UserPreferencesPayload
                 genPayload = UserPreferencesPayload . Just
                     <$> genDisp
@@ -3577,6 +3583,7 @@ spec = do
                     <*> genGoals
                     <*> genSavedSearches
                     <*> genQuickBar
+                    <*> genSaveHooks
             in  forAll ((,,) <$> genPayload <*> genPayload <*> genPayload) $ \ (b, s, l) ->
                     let mSame = mergeUserPreferencesPayload (Just b) b b
                         mSrv  = mergeUserPreferencesPayload (Just b) s b
@@ -3589,6 +3596,7 @@ spec = do
                             && Map.size mBoth.writingGoals <= maxWritingGoalsCount
                             && length mBoth.savedSearches <= maxSavedSearchesCount
                             && maybe True (\ xs -> length xs <= maxQuickBarCommandsCount) mBoth.quickBarCommands
+                            && length mBoth.saveHookCommands <= maxSaveHookCommandsCount
                             && maybe True (\ (bd, sd, ld) -> mergeSyncedDisplaySettings (Just bd) sd bd == sd && mergeSyncedDisplaySettings (Just bd) bd ld == ld)
                                 ((,,) <$> b.display <*> s.display <*> l.display)
 
@@ -3857,6 +3865,21 @@ spec = do
             -- Local explicit reset to Nothing beats unchanged server, and untouched local adopts server pins
             (mergeUserPreferencesPayload (Just baseQ) baseQ emptyUserPreferencesPayload).quickBarCommands `shouldBe` Nothing
             (mergeUserPreferencesPayload (Just emptyUserPreferencesPayload) srvQ emptyUserPreferencesPayload).quickBarCommands `shouldBe` Just ["a/1", "s/2"]
+
+        it "validates, omits when empty, and 3-way merges save_hook_commands (M69 Phase 2)" $ do
+            Txt.isInfixOf "save_hook_commands" (encodeUserPreferencesCanonicalText emptyUserPreferencesPayload) `shouldBe` False
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { saveHookCommands = ["trim-trailing-spaces/trim", "markdown-formatter/format-markdown", "trim-trailing-spaces/trim"] }) of
+                Left err -> fail ("Expected valid save_hook_commands, got: " <> show err)
+                Right (norm, jsonTxt, _) -> do
+                    norm.saveHookCommands `shouldBe` ["trim-trailing-spaces/trim", "markdown-formatter/format-markdown"]
+                    Txt.isInfixOf "\"save_hook_commands\":" jsonTxt `shouldBe` True
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { saveHookCommands = ["invalid-no-slash"] }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { saveHookCommands = [Txt.pack ("ext/cmd-" <> show i) | i <- [1 .. maxSaveHookCommandsCount + 1]] }) `shouldSatisfy` isLeft
+            let baseH = emptyUserPreferencesPayload { saveHookCommands = ["trim-trailing-spaces/trim"] }
+                srvH  = emptyUserPreferencesPayload { saveHookCommands = ["trim-trailing-spaces/trim", "markdown-table-tools/align-tables"] }
+                locH  = emptyUserPreferencesPayload { saveHookCommands = ["markdown-formatter/format-markdown", "trim-trailing-spaces/trim"] }
+                mergedH = mergeUserPreferencesPayload (Just baseH) srvH locH
+            mergedH.saveHookCommands `shouldBe` ["markdown-formatter/format-markdown", "trim-trailing-spaces/trim", "markdown-table-tools/align-tables"]
 
     describe "M66 Phase 3: Document templates & variable expansion" $ do
         it "validates template fields, JSON DTOs, and maps TemplateBodyTooLarge to ErrPayloadTooLarge" $ do

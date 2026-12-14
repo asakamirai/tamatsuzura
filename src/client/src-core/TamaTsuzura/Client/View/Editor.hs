@@ -125,14 +125,21 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , parseDocumentFormat
     )
+import           TamaTsuzura.Common.Preferences  (maxExtensionParamValueLength)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
+    , DiagnosticQuickFix(..)
+    , DiagnosticRange(..)
+    , DiagnosticSeverity(..)
     , ExtensionCommandInfo(..)
+    , ExtensionDiagnostic(..)
     , ExtensionId
     , ExtensionMetadata(..)
+    , ExtensionParamKind(..)
     , ExtensionParamOption(..)
     , ExtensionParamSpec(..)
+    , parseBoolParam
     )
 
 -- | エディタペイン（ツールバー・メタデータ・検索・履歴・拡張・CodeMirror/プレビュー・ステータスバー）を描画する。
@@ -214,6 +221,7 @@ viewActiveEditor msgs state doc
                 , searchPanelSlot
                 , historyPanelSlot
                 , extensionsPanelSlot
+                , lintPanelSlot
                 , viewEditorWorkspace msgs state
                 , viewEditorStatusBar msgs state readOnly
                 ]
@@ -233,6 +241,7 @@ viewActiveEditor msgs state doc
             , historyPanelSlot
             , extensionsPanelSlot
             , mdHelperBarSlot
+            , lintPanelSlot
             , viewEditorWorkspace msgs state
             , viewEditorStatusBar msgs state readOnly
             , viewWritingStatsPopover msgs state
@@ -302,6 +311,14 @@ viewActiveEditor msgs state doc
     mdHelperBarSlot
         | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform state.customShortcuts
         | otherwise    = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    lintPanelSlot :: View () () ClientState ClientAction
+    lintPanelSlot
+        | state.lintPanelOpen
+            && not state.revisionHistory.isHistoryOpen
+            && not state.extensionsPanelOpen =
+                viewLintDiagnosticsPanel msgs state readOnly
+        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewDraftRecoveryBanner ::
        UiMessages
@@ -1417,28 +1434,71 @@ viewExtensionsPanel msgs state readOnly =
             renderParamControl spec =
                 let currentVal :: Text
                     currentVal = Map.findWithDefault spec.defaultValue spec.paramKey cmdParamMap
-                in  H.label_ [ HP.class_ "tt-ext-param-field" ]
-                        [ H.span_ [] [ text (ms (localizeParamLabel msgs extId cmd.commandId spec)) ]
-                        , if null spec.options
-                            then H.input_
-                                [ HP.type_ "text"
-                                , HP.class_ "tt-input tt-input-compact"
-                                , HP.value_ (ms currentVal)
-                                , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
-                                ]
-                            else H.select_
-                                [ HP.class_ "tt-select tt-select-compact"
-                                , HP.value_ (ms currentVal)
-                                , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
-                                ]
-                                [ H.option_
-                                    [ HP.value_ (ms opt.value)
-                                    , HP.selected_ (opt.value == currentVal)
+
+                    paramLabel :: Text
+                    paramLabel = localizeParamLabel msgs extId cmd.commandId spec
+                in  case spec.paramKind of
+                        ParamKindBool ->
+                            let isChecked :: Bool
+                                isChecked = parseBoolParam False currentVal
+                            in  H.label_ [ HP.class_ "tt-ext-param-field tt-ext-param-bool" ]
+                                    [ H.input_
+                                        [ HP.type_ "checkbox"
+                                        , HP.checked_ isChecked
+                                        , HE.onChecked (\ (Checked c) -> UpdateExtensionParam extId cmd.commandId spec.paramKey (if c then "true" else "false"))
+                                        ]
+                                    , H.span_ [] [ text (ms paramLabel) ]
                                     ]
-                                    [ text (ms (localizeParamOptionLabel msgs extId cmd.commandId spec.paramKey opt)) ]
-                                | opt <- spec.options
+                        ParamKindInt mMin mMax ->
+                            H.label_ [ HP.class_ "tt-ext-param-field" ]
+                                [ H.span_ [] [ text (ms paramLabel) ]
+                                , H.input_
+                                    ( [ HP.type_ "number"
+                                      , HP.class_ "tt-input tt-input-compact tt-ext-param-num"
+                                      , HP.value_ (ms currentVal)
+                                      , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                      ]
+                                        <> maybe [] (\ n -> [HP.min_ (ms (Txt.pack (show n)))]) mMin
+                                        <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
+                                    )
                                 ]
-                        ]
+                        ParamKindText mPh ->
+                            H.label_ [ HP.class_ "tt-ext-param-field" ]
+                                [ H.span_ [] [ text (ms paramLabel) ]
+                                , H.input_
+                                    ( [ HP.type_ "text"
+                                      , HP.class_ "tt-input tt-input-compact"
+                                      , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
+                                      , HP.value_ (ms currentVal)
+                                      , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                      ]
+                                        <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) mPh
+                                    )
+                                ]
+                        ParamKindSelect ->
+                            H.label_ [ HP.class_ "tt-ext-param-field" ]
+                                [ H.span_ [] [ text (ms paramLabel) ]
+                                , if null spec.options
+                                    then H.input_
+                                        [ HP.type_ "text"
+                                        , HP.class_ "tt-input tt-input-compact"
+                                        , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
+                                        , HP.value_ (ms currentVal)
+                                        , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                        ]
+                                    else H.select_
+                                        [ HP.class_ "tt-select tt-select-compact"
+                                        , HP.value_ (ms currentVal)
+                                        , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                        ]
+                                        [ H.option_
+                                            [ HP.value_ (ms opt.value)
+                                            , HP.selected_ (opt.value == currentVal)
+                                            ]
+                                            [ text (ms (localizeParamOptionLabel msgs extId cmd.commandId spec.paramKey opt)) ]
+                                        | opt <- spec.options
+                                        ]
+                                ]
 
             cmdLabel :: Text
             cmdLabel = localizeCommandLabel msgs extId cmd
@@ -1448,6 +1508,9 @@ viewExtensionsPanel msgs state readOnly =
 
             isPinnedInBar :: Bool
             isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
+
+            isSaveHookActive :: Bool
+            isSaveHookActive = (extId, cmd.commandId) `elem` state.saveHookCommands
 
             pinBtnClass :: Text
             pinBtnClass =
@@ -1461,29 +1524,173 @@ viewExtensionsPanel msgs state readOnly =
                             : [ H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms msgs.extensionsMarkdownOnly) ]
                               | cmd.markdownOnly
                               ]
+                                <> [ H.span_ [ HP.class_ "tt-tag-chip tt-ext-save-hook-badge" ] [ text (ms eUi.extSaveHookActiveBadge) ]
+                                   | isSaveHookActive
+                                   ]
                             )
                       , H.span_ [ HP.class_ "tt-ext-cmd-desc" ] [ text (ms cmdDesc) ]
                       ]
+                        <> [ H.label_ [ HP.class_ "tt-ext-save-hook-toggle" ]
+                                [ H.input_
+                                    [ HP.type_ "checkbox"
+                                    , HP.class_ "tt-ext-save-hook-checkbox"
+                                    , HP.checked_ isSaveHookActive
+                                    , HE.onChecked (\ (Checked _) -> ToggleSaveHookCommand extId cmd.commandId)
+                                    ]
+                                , H.span_ [] [ text (ms eUi.extSaveHookToggleLabel) ]
+                                ]
+                           | cmd.supportsSaveHook
+                           ]
                         <> [ H.div_ [ HP.class_ "tt-ext-params" ] (map renderParamControl cmd.paramSpecs)
                            | not (null cmd.paramSpecs)
                            ]
                     )
                 , H.div_ [ HP.class_ "tt-ext-cmd-actions" ]
-                    [ H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms pinBtnClass)
-                        , HP.aria_ "pressed" (if isPinnedInBar then "true" else "false")
-                        , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
-                        ]
-                        [ text (ms (if isPinnedInBar then eUi.extQuickBarPinnedLabel else eUi.extQuickBarPinLabel)) ]
-                    , H.button_
+                    ( [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ (ms pinBtnClass)
+                            , HP.aria_ "pressed" (if isPinnedInBar then "true" else "false")
+                            , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
+                            ]
+                            [ text (ms (if isPinnedInBar then eUi.extQuickBarPinnedLabel else eUi.extQuickBarPinLabel)) ]
+                      ]
+                        <> [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-ext-prompt-run-btn"
+                                  , HE.onClick (OpenExtensionParamPrompt extId cmd.commandId)
+                                  ] <> disabledAttr isDisabled
+                                )
+                                [ text (ms eUi.extParamPromptOpenLabel) ]
+                           | not (null cmd.paramSpecs) && not cmd.promptOnRun
+                           ]
+                        <> [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                                  , HE.onClick (RunExtensionCommand extId cmd.commandId)
+                                  ] <> disabledAttr isDisabled
+                                )
+                                [ text (ms cmdLabel) ]
+                           ]
+                    )
+                ]
+
+viewLintDiagnosticsPanel ::
+       UiMessages
+    -> ClientState
+    -> Bool
+    -> View () () ClientState ClientAction
+viewLintDiagnosticsPanel msgs state readOnly =
+    H.section_ [ HP.class_ "tt-lint-panel", HP.aria_ "label" (ms eUi.lintPanelTitle) ]
+        [ H.div_ [ HP.class_ "tt-lint-head" ]
+            [ H.div_ [ HP.class_ "tt-lint-title-group" ]
+                ( [ H.h3_ [ HP.class_ "tt-lint-title" ] [ text (ms eUi.lintPanelTitle) ]
+                  , H.span_ [ HP.class_ "tt-count" ] [ text (ms (Txt.pack (show (length state.lintDiagnostics)) <> msgs.documentsCountUnit)) ]
+                  ]
+                    <> [ H.span_ [ HP.class_ "tt-lint-badge tt-lint-badge-error" ]
+                            [ text (ms (eUi.lintBadgeError <> " " <> Txt.pack (show errCount))) ]
+                       | errCount > 0
+                       ]
+                    <> [ H.span_ [ HP.class_ "tt-lint-badge tt-lint-badge-warning" ]
+                            [ text (ms (eUi.lintBadgeWarning <> " " <> Txt.pack (show warnCount))) ]
+                       | warnCount > 0
+                       ]
+                    <> [ H.span_ [ HP.class_ "tt-lint-badge tt-lint-badge-info" ]
+                            [ text (ms (eUi.lintBadgeInfo <> " " <> Txt.pack (show infoCount))) ]
+                       | infoCount > 0
+                       ]
+                )
+            , H.div_ [ HP.class_ "tt-lint-head-actions" ]
+                ( [ H.button_
                         ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                          , HE.onClick (RunExtensionCommand extId cmd.commandId)
-                          ] <> disabledAttr isDisabled
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-lint-rerun-btn"
+                          , HE.onClick RerunLastLintCommand
+                          ] <> disabledAttr (readOnly || isBusy)
                         )
-                        [ text (ms cmdLabel) ]
+                        [ text (ms eUi.lintPanelRerunLabel) ]
+                  | isJust state.lastLintCommand
+                  ]
+                    <> [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-lint-fix-all-btn"
+                              , HE.onClick ApplyAllDiagnosticQuickFixes
+                              ] <> disabledAttr (readOnly || isBusy)
+                            )
+                            [ text (ms (eUi.lintPanelFixAllLabel <> " (" <> Txt.pack (show fixableCount) <> ")")) ]
+                       | not readOnly && fixableCount > 0
+                       ]
+                    <> [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-lint-clear-btn"
+                            , HE.onClick ClearLintDiagnostics
+                            ]
+                            [ text (ms eUi.lintPanelClearLabel) ]
+                       , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-lint-close-btn"
+                            , HE.onClick ToggleLintPanel
+                            ]
+                            [ text (ms eUi.lintPanelCloseLabel) ]
+                       ]
+                )
+            ]
+        , if null state.lintDiagnostics
+            then H.p_ [ HP.class_ "tt-lint-empty" ] [ text (ms eUi.lintPanelEmpty) ]
+            else H.ul_ [ HP.class_ "tt-lint-list" ]
+                (zipWith viewDiagnosticRow [0 :: Int ..] state.lintDiagnostics)
+        ]
+  where
+    eUi :: EditorToolsMessages
+    eUi = msgs.editorToolsUi
+
+    isBusy :: Bool
+    isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
+
+    errCount :: Int
+    errCount = length (filter (\ d -> d.severity == DiagError) state.lintDiagnostics)
+
+    warnCount :: Int
+    warnCount = length (filter (\ d -> d.severity == DiagWarning) state.lintDiagnostics)
+
+    infoCount :: Int
+    infoCount = length (filter (\ d -> d.severity == DiagInfo) state.lintDiagnostics)
+
+    fixableCount :: Int
+    fixableCount = length (filter (\ d -> isJust d.quickFix) state.lintDiagnostics)
+
+    severityInfo :: DiagnosticSeverity -> (Text, Text)
+    severityInfo DiagError   = ("tt-lint-badge tt-lint-badge-error", eUi.lintBadgeError)
+    severityInfo DiagWarning = ("tt-lint-badge tt-lint-badge-warning", eUi.lintBadgeWarning)
+    severityInfo DiagInfo    = ("tt-lint-badge tt-lint-badge-info", eUi.lintBadgeInfo)
+
+    viewDiagnosticRow :: Int -> ExtensionDiagnostic -> View () () ClientState ClientAction
+    viewDiagnosticRow idx diag =
+        let (badgeCls, badgeLbl) = severityInfo diag.severity
+            locTxt :: Text
+            locTxt = "L" <> Txt.pack (show diag.range.line) <> ":" <> Txt.pack (show diag.range.column)
+        in  H.li_ [ HP.class_ "tt-lint-item" ]
+                [ H.div_ [ HP.class_ "tt-lint-item-main" ]
+                    [ H.span_ [ HP.class_ (ms badgeCls) ] [ text (ms badgeLbl) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-lint-loc tt-lint-jump-btn"
+                        , HP.aria_ "label" (ms (eUi.lintJumpAriaPrefix <> locTxt))
+                        , HE.onClick (JumpToDiagnostic idx)
+                        ]
+                        [ text (ms locTxt) ]
+                    , H.span_ [ HP.class_ "tt-lint-msg" ] [ text (ms diag.message) ]
                     ]
+                , case diag.quickFix of
+                    Just qf | not readOnly ->
+                        H.div_ [ HP.class_ "tt-lint-item-actions" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-lint-quickfix-btn"
+                                  , HE.onClick (ApplyDiagnosticQuickFix idx)
+                                  ] <> disabledAttr isBusy
+                                )
+                                [ text (ms qf.fixTitle) ]
+                            ]
+                    _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                 ]
 
 viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> CustomShortcutMap -> View () () ClientState ClientAction
@@ -1862,6 +2069,15 @@ viewEditorStatusBar msgs state readOnly =
                 <> [ H.span_ [ HP.class_ "tt-status-metric tt-status-multicursor" ]
                         [ text (ms (showInt stats.selectionCount <> statsUi.statsMultiCursorUnit)) ]
                    | stats.selectionCount > 1
+                   ]
+                <> [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (if state.lintPanelOpen then "tt-btn tt-btn-secondary tt-btn-xs tt-lint-status-btn tt-btn-active" else "tt-btn tt-btn-ghost tt-btn-xs tt-lint-status-btn")
+                        , HP.aria_ "expanded" (if state.lintPanelOpen then "true" else "false")
+                        , HE.onClick ToggleLintPanel
+                        ]
+                        [ text (ms (msgs.editorToolsUi.lintStatusBarPrefix <> showInt (length state.lintDiagnostics) <> msgs.documentsCountUnit)) ]
+                   | not (null state.lintDiagnostics)
                    ]
                 <> draftSyncIndicator
             )

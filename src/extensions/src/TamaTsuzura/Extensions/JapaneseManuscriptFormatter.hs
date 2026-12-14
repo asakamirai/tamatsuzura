@@ -33,9 +33,11 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionName(..)
     , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
     , ExtensionResult(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
     , defaultExtensionVersion
+    , mkSelectParam
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
@@ -71,23 +73,20 @@ japaneseManuscriptFormatterExtension = Extension
         , defaultEnabled = False
         }
     , commands =
-        [ ExtensionCommand
-            { commandId    = CommandId "add-paragraph-indent"
-            , label        = CommandName "行頭一字下げを付与"
-            , description  = "地の文の段落先頭に全角スペース（　）を付与します（会話文や見出し・コードブロックは保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "skip_dialogue"
-                    , label        = "会話文・括弧行"
-                    , defaultValue = "true"
-                    , options      =
-                        [ ExtensionParamOption "true" "一字下げしない（標準原稿）"
-                        , ExtensionParamOption "false" "会話文も一字下げする"
-                        ]
-                    }
+        [ defaultExtensionCommand
+            (CommandId "add-paragraph-indent")
+            (CommandName "行頭一字下げを付与")
+            "地の文の段落先頭に全角スペース（　）を付与します（会話文や見出し・コードブロックは保護）。"
+            False
+            [ mkSelectParam
+                "skip_dialogue"
+                "会話文・括弧行"
+                "true"
+                [ ExtensionParamOption "true" "一字下げしない（標準原稿）"
+                , ExtensionParamOption "false" "会話文も一字下げする"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let isMd :: Bool
                     isMd = ctx.format == FormatMarkdown
 
@@ -100,29 +99,24 @@ japaneseManuscriptFormatterExtension = Extension
                             isMd
                             (addParagraphIndentWithCtx isMd skipDialogue)
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just (formatLineChangeSummary "行頭一字下げを付与しました" changed)
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just (formatLineChangeSummary "行頭一字下げを付与しました" changed)
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "remove-paragraph-indent"
-            , label        = CommandName "行頭一字下げを解除"
-            , description  = "各段落先頭の全角スペース（　）を解除します（コードブロック・Frontmatter は保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "mode"
-                    , label        = "解除範囲"
-                    , defaultValue = "single"
-                    , options      =
-                        [ ExtensionParamOption "single" "先頭 1 文字のみ解除"
-                        , ExtensionParamOption "all" "先頭の連続全角空白をすべて解除"
-                        ]
-                    }
+                        })
+        , defaultExtensionCommand
+            (CommandId "remove-paragraph-indent")
+            (CommandName "行頭一字下げを解除")
+            "各段落先頭の全角スペース（　）を解除します（コードブロック・Frontmatter は保護）。"
+            False
+            [ mkSelectParam
+                "mode"
+                "解除範囲"
+                "single"
+                [ ExtensionParamOption "single" "先頭 1 文字のみ解除"
+                , ExtensionParamOption "all" "先頭の連続全角空白をすべて解除"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let isMd :: Bool
                     isMd = ctx.format == FormatMarkdown
 
@@ -135,38 +129,31 @@ japaneseManuscriptFormatterExtension = Extension
                             isMd
                             (removeParagraphIndentWithCtx isMd removeAll)
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just (formatLineChangeSummary "行頭一字下げを解除しました" changed)
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just (formatLineChangeSummary "行頭一字下げを解除しました" changed)
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "normalize-novel-symbols"
-            , label        = CommandName "三点リーダー・ダッシュ・！？後アキ整形"
-            , description  = "三点リーダー（……）とダッシュ（――）の偶数化、および「！」「？」直後の全角アキ挿入を行います。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "convert_ascii_ellipsis"
-                    , label        = "... / ・・・ 変換"
-                    , defaultValue = "true"
-                    , options      =
-                        [ ExtensionParamOption "true" "…… へ変換して偶数化"
-                        , ExtensionParamOption "false" "… のみ偶数化"
-                        ]
-                    }
-                , ExtensionParamSpec
-                    { paramKey     = "dash_char"
-                    , label        = "ダッシュ文字"
-                    , defaultValue = "horizontal_bar"
-                    , options      =
-                        [ ExtensionParamOption "horizontal_bar" "―（ホリゾンタルバー）"
-                        , ExtensionParamOption "em_dash" "—（エムダッシュ）"
-                        ]
-                    }
+                        })
+        , (defaultExtensionCommand
+            (CommandId "normalize-novel-symbols")
+            (CommandName "三点リーダー・ダッシュ・！？後アキ整形")
+            "三点リーダー（……）とダッシュ（――）の偶数化、および「！」「？」直後の全角アキ挿入を行います。"
+            False
+            [ mkSelectParam
+                "convert_ascii_ellipsis"
+                "... / ・・・ 変換"
+                "true"
+                [ ExtensionParamOption "true" "…… へ変換して偶数化"
+                , ExtensionParamOption "false" "… のみ偶数化"
                 ]
-            , runCommand   = \ ctx ->
+            , mkSelectParam
+                "dash_char"
+                "ダッシュ文字"
+                "horizontal_bar"
+                [ ExtensionParamOption "horizontal_bar" "―（ホリゾンタルバー）"
+                , ExtensionParamOption "em_dash" "—（エムダッシュ）"
+                ]
+            ]
+            (\ ctx ->
                 let isMd :: Bool
                     isMd = ctx.format == FormatMarkdown
 
@@ -182,30 +169,26 @@ japaneseManuscriptFormatterExtension = Extension
                             isMd
                             (normalizeNovelSymbolsWithCtx isMd convAscii dashUnit)
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just (formatPlaceChangeSummary "三点リーダー・ダッシュ・！？後アキを整形しました" changed)
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just (formatPlaceChangeSummary "三点リーダー・ダッシュ・！？後アキを整形しました" changed)
                         , nextSelection = nextSel
-                        }
-            }
-        , ExtensionCommand
-            { commandId    = CommandId "unify-punctuation"
-            , label        = CommandName "句読点を統一"
-            , description  = "本文内の全角句読点（、。 / ，． / ，。）を指定スタイルへ統一します（コード・URL は保護）。"
-            , markdownOnly = False
-            , paramSpecs   =
-                [ ExtensionParamSpec
-                    { paramKey     = "style"
-                    , label        = "句読点スタイル"
-                    , defaultValue = "touten_kuten"
-                    , options      =
-                        [ ExtensionParamOption "touten_kuten" "「、」「。」（標準和文）"
-                        , ExtensionParamOption "comma_period" "「，」「．」（論文・技術文書）"
-                        , ExtensionParamOption "comma_kuten" "「，」「。」（横書き折衷）"
-                        ]
-                    }
+                        }))
+            { supportsSaveHook = True }
+        , (defaultExtensionCommand
+            (CommandId "unify-punctuation")
+            (CommandName "句読点を統一")
+            "本文内の全角句読点（、。 / ，． / ，。）を指定スタイルへ統一します（コード・URL は保護）。"
+            False
+            [ mkSelectParam
+                "style"
+                "句読点スタイル"
+                "touten_kuten"
+                [ ExtensionParamOption "touten_kuten" "「、」「。」（標準和文）"
+                , ExtensionParamOption "comma_period" "「，」「．」（論文・技術文書）"
+                , ExtensionParamOption "comma_kuten" "「，」「。」（横書き折衷）"
                 ]
-            , runCommand   = \ ctx ->
+            ]
+            (\ ctx ->
                 let isMd :: Bool
                     isMd = ctx.format == FormatMarkdown
 
@@ -221,12 +204,11 @@ japaneseManuscriptFormatterExtension = Extension
                             isMd
                             (unifyPunctuationWithCtx isMd style)
                             ctx.body
-                in  Right ExtensionResult
-                        { nextBody      = nextBody
-                        , summary       = Just (formatCharChangeSummary "句読点を統一しました" changed)
+                in  Right (defaultExtensionResult nextBody)
+                        { summary       = Just (formatCharChangeSummary "句読点を統一しました" changed)
                         , nextSelection = nextSel
-                        }
-            }
+                        }))
+            { supportsSaveHook = True }
         ]
     , transformBuffer = fst . normalizeNovelSymbolsBody True True "―"
     }
