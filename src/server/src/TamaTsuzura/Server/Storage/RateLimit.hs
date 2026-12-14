@@ -466,7 +466,7 @@ unlockIpRateLimits = unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits
 
 -- | 指定 IP アドレス (単一 IP または IPv6 CIDR 表記) に紐づくすべてのレート制限レコードを削除する。
 -- IPv6 プレフィックスバケット (例: @2001:db8:abcd:1234::/64@) とレガシー個別アドレスキーの双方を対象とし、
--- @login-ip:@ / @register-ip:@ / @argon2-ip:@ / @login:<user>:@ / @pwchange:<user>:@ / @delacct:<user>:@ を厳密一致で掃除する。
+-- @login-ip:@ / @register-ip:@ / @argon2-ip:@ / @share-unlock-ip:@ / @login:<user>:@ / @pwchange:<user>:@ / @delacct:<user>:@ / @share-unlock:<tokHash>:@ を厳密一致で掃除する。
 unlockIpRateLimitsWithPrefix :: Ipv6RateLimitPrefixBits -> StorageHandle -> Text -> IO (Either StorageError Int)
 unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
     let targets :: [Text]
@@ -487,10 +487,14 @@ unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
 
             argon2IpKey :: Text
             argon2IpKey = "argon2-ip:" <> target
+
+            shareUnlockIpKey :: Text
+            shareUnlockIpKey = "share-unlock-ip:" <> target
         SQLite.execute
             conn
             "DELETE FROM auth_rate_limits\
             \ WHERE rate_key = ?\
+            \    OR rate_key = ?\
             \    OR rate_key = ?\
             \    OR rate_key = ?\
             \    OR (substr(rate_key, 1, 6) = 'login:'\
@@ -501,8 +505,14 @@ unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
             \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)\
             \    OR (substr(rate_key, 1, 8) = 'delacct:'\
             \        AND instr(substr(rate_key, 9), ':') > 0\
-            \        AND substr(substr(rate_key, 9), instr(substr(rate_key, 9), ':') + 1) = ?)"
-            (loginIpKey, registerIpKey, argon2IpKey, target, target, target)
+            \        AND substr(substr(rate_key, 9), instr(substr(rate_key, 9), ':') + 1) = ?)\
+            \    OR (substr(rate_key, 1, 13) = 'share-unlock:'\
+            \        AND instr(substr(rate_key, 14), ':') > 0\
+            \        AND substr(substr(rate_key, 14), instr(substr(rate_key, 14), ':') + 1) = ?)"
+            ( (loginIpKey, registerIpKey, argon2IpKey, shareUnlockIpKey)
+            SQLite.:.
+              (target, target, target, target)
+            )
         SQLite.changes conn
 
 -- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。

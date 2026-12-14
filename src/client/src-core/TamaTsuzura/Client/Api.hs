@@ -66,6 +66,11 @@ module TamaTsuzura.Client.Api
     , buildRestoreDocumentRequest
     , buildPermanentDeleteDocumentRequest
     , buildGetDocumentBacklinksRequest
+    , buildGetDocumentShareRequest
+    , buildUpsertDocumentShareRequest
+    , buildDeleteDocumentShareRequest
+    , buildGetPublicSharedDocumentRequest
+    , buildUnlockPublicSharedDocumentRequest
     , buildBatchMutateDocumentsRequest
     , buildListTagsRequest
     , buildListTagsRequestWithStatus
@@ -122,6 +127,11 @@ module TamaTsuzura.Client.Api
     , restoreDocument
     , permanentDeleteDocument
     , getDocumentBacklinks
+    , getDocumentShare
+    , upsertDocumentShare
+    , deleteDocumentShare
+    , fetchPublicSharedDocument
+    , unlockPublicSharedDocument
     , batchMutateDocuments
     , listTags
     , listTagsWithStatus
@@ -231,6 +241,14 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary
     , UpdateRevisionMetadataRequest
     )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareStatusResponse
+    , PublicSharedDocumentResponse
+    , ShareToken
+    , UnlockSharedDocumentRequest
+    , UpsertDocumentShareRequest
+    , mkShareToken
+    )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
     , TemplateId
@@ -302,22 +320,26 @@ deriveAppBaseFromPathname rawPathname =
                 | not (Txt.any isDisallowedAppBaseChar pathOnly) ->
                     let normalizedPath :: Text
                         normalizedPath = "/" <> Txt.dropWhile (== '/') pathOnly
-                    in  case stripDocumentRouteSuffix normalizedPath of
+                    in  case stripAppDeepLinkSuffix normalizedPath of
                             Just strippedBase -> AppBasePath strippedBase
                             Nothing ->
                                 let (dirWithSlash, _) = Txt.breakOnEnd "/" normalizedPath
                                 in  AppBasePath (Txt.dropWhileEnd (== '/') dirWithSlash)
             _ -> defaultAppBasePath
   where
-    stripDocumentRouteSuffix :: Text -> Maybe Text
-    stripDocumentRouteSuffix normalizedPath =
+    stripAppDeepLinkSuffix :: Text -> Maybe Text
+    stripAppDeepLinkSuffix normalizedPath =
         let withoutTrailingSlash :: Text
             withoutTrailingSlash = fromMaybe normalizedPath (Txt.stripSuffix "/" normalizedPath)
 
             (beforeLastSlash, lastSegment) = Txt.breakOnEnd "/" withoutTrailingSlash
-        in  if isRight (mkDocumentId lastSegment)
-                then Txt.dropWhileEnd (== '/') <$> Txt.stripSuffix "/documents/" beforeLastSlash
-                else Nothing
+        in  case Txt.stripSuffix "/documents/" beforeLastSlash of
+                Just prefix | isRight (mkDocumentId lastSegment) ->
+                    Just (Txt.dropWhileEnd (== '/') prefix)
+                _ -> case Txt.stripSuffix "/shared/" beforeLastSlash of
+                    Just prefix | isRight (mkShareToken lastSegment) ->
+                        Just (Txt.dropWhileEnd (== '/') prefix)
+                    _ -> Nothing
 
 isDisallowedAppBaseChar :: Char -> Bool
 isDisallowedAppBaseChar ch = Char.isControl ch || Char.isSpace ch || ch == '\\'
@@ -1011,6 +1033,51 @@ buildGetDocumentBacklinksRequest base docId = HttpRequest
     , body    = Nothing
     }
 
+-- | @GET /api/documents/{id}/share@ (公開共有ステータス取得) のリクエストを構築する (M71 Phase 3)。
+buildGetDocumentShareRequest :: ApiBaseUrl -> DocumentId -> HttpRequest
+buildGetDocumentShareRequest base docId = HttpRequest
+    { method  = MethodGet
+    , url     = documentEndpointUrl base docId "/share"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @POST /api/documents/{id}/share@ (公開共有リンク作成・更新・トークン再発行) のリクエストを構築する (M71 Phase 3)。
+buildUpsertDocumentShareRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> UpsertDocumentShareRequest -> HttpRequest
+buildUpsertDocumentShareRequest base csrf docId req = HttpRequest
+    { method  = MethodPost
+    , url     = documentEndpointUrl base docId "/share"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
+-- | @DELETE /api/documents/{id}/share@ (公開共有停止) のリクエストを構築する (M71 Phase 3)。
+buildDeleteDocumentShareRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
+buildDeleteDocumentShareRequest base csrf docId = HttpRequest
+    { method  = MethodDelete
+    , url     = documentEndpointUrl base docId "/share"
+    , headers = withCsrfHeader csrf acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @GET /api/public/shared/{token}@ (未認証読み取り専用公開文書取得) のリクエストを構築する (M71 Phase 3)。
+buildGetPublicSharedDocumentRequest :: ApiBaseUrl -> ShareToken -> HttpRequest
+buildGetPublicSharedDocumentRequest base token = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base ("/api/public/shared/" <> toText token)
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @POST /api/public/shared/{token}/unlock@ (パスコード保護付き公開文書の閲覧解除) のリクエストを構築する (M71 Phase 3)。
+buildUnlockPublicSharedDocumentRequest :: ApiBaseUrl -> ShareToken -> UnlockSharedDocumentRequest -> HttpRequest
+buildUnlockPublicSharedDocumentRequest base token req = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base ("/api/public/shared/" <> toText token <> "/unlock")
+    , headers = jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
 -- | @GET /api/templates@ (文書テンプレート一覧取得) のリクエストを構築する (M66 Phase 3)。
 buildListTemplatesRequest :: ApiBaseUrl -> HttpRequest
 buildListTemplatesRequest base = HttpRequest
@@ -1632,6 +1699,56 @@ restoreDocumentRevision ::
     -> IO (Either ApiClientError Document)
 restoreDocumentRevision client csrf docId revNo req =
     executeRequest client (buildRestoreRevisionRequest client.baseUrl csrf docId revNo req) (parseJsonResponse 200)
+
+-- | 文書の公開共有ステータスを取得 (@GET /api/documents/{id}/share@) する (M71 Phase 3)。
+getDocumentShare ::
+       ApiClient
+    -> DocumentId
+    -> IO (Either ApiClientError DocumentShareStatusResponse)
+getDocumentShare client docId =
+    executeRequest client (buildGetDocumentShareRequest client.baseUrl docId) (parseJsonResponse 200)
+
+-- | 文書の公開共有リンクを作成・更新・再発行 (@POST /api/documents/{id}/share@) する (M71 Phase 3)。
+upsertDocumentShare ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentId
+    -> UpsertDocumentShareRequest
+    -> IO (Either ApiClientError DocumentShareStatusResponse)
+upsertDocumentShare client csrf docId req =
+    executeRequest client (buildUpsertDocumentShareRequest client.baseUrl csrf docId req) (parseJsonResponse 200)
+
+-- | 文書の公開共有を停止 (@DELETE /api/documents/{id}/share@) する (M71 Phase 3)。
+deleteDocumentShare ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentId
+    -> IO (Either ApiClientError ())
+deleteDocumentShare client csrf docId =
+    executeRequest client (buildDeleteDocumentShareRequest client.baseUrl csrf docId) parseNoContentResponse
+
+-- | 未認証で読み取り専用公開文書を取得 (@GET /api/public/shared/{token}@) する (M71 Phase 3)。
+fetchPublicSharedDocument ::
+       ApiClient
+    -> ShareToken
+    -> IO (Either ApiClientError PublicSharedDocumentResponse)
+fetchPublicSharedDocument client token =
+    executeRequest
+        client { expectedUserId = Nothing }
+        (buildGetPublicSharedDocumentRequest client.baseUrl token)
+        (parseJsonResponse 200)
+
+-- | パスコード保護付き公開文書を解除 (@POST /api/public/shared/{token}/unlock@) する (M71 Phase 3)。
+unlockPublicSharedDocument ::
+       ApiClient
+    -> ShareToken
+    -> UnlockSharedDocumentRequest
+    -> IO (Either ApiClientError PublicSharedDocumentResponse)
+unlockPublicSharedDocument client token req =
+    executeRequest
+        client { expectedUserId = Nothing }
+        (buildUnlockPublicSharedDocumentRequest client.baseUrl token req)
+        (parseJsonResponse 200)
 
 executeRequest ::
        ApiClient

@@ -154,6 +154,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
+    , DocumentId
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 
@@ -184,6 +185,7 @@ import           TamaTsuzura.Client.State
     , MobilePane(..)
     , PendingNavigation(..)
     , PrefsSyncStatus(..)
+    , PublicShareViewState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -198,7 +200,9 @@ import           TamaTsuzura.Client.State.Helpers
     , clearSelectedDocumentState
     )
 import           TamaTsuzura.Client.Update.Core
-    ( syncBrowserUrl
+    ( enterInvalidPublicShareRoute
+    , enterPublicShareRoute
+    , syncBrowserUrl
     , currentAppRoute
     , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
@@ -270,6 +274,10 @@ handleInitialRouteLoaded env rawPath = do
                 , lastError                    = Just env.messages.errInvalidDocumentUrl
                 }
             syncBrowserUrl env HistoryReplace RouteHome
+        InvalidSharedRoute{} ->
+            enterInvalidPublicShareRoute
+        ParsedRoute (RouteShared tok) ->
+            enterPublicShareRoute env tok
         ParsedRoute (RouteDocument docId) -> do
             modify (\ s -> s { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False })
             stNow <- get
@@ -296,7 +304,8 @@ handleBrowserPopState env rawPath = do
     case parseAppRoute env.router.appBasePath rawPath of
         InvalidDocumentRoute{} -> do
             modify $ \ s -> s
-                { pendingDeepLinkDocId = Nothing
+                { publicShareView      = Nothing
+                , pendingDeepLinkDocId = Nothing
                 , pendingRouteError    =
                     if s.authState == AuthChecking
                         then Just env.messages.errInvalidDocumentUrl
@@ -304,12 +313,61 @@ handleBrowserPopState env rawPath = do
                 , lastError            = Just env.messages.errInvalidDocumentUrl
                 }
             reconcileFailedDeepLinkRoute env
+        InvalidSharedRoute{} ->
+            if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
+                then do
+                    syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                    modify $ \ s -> s
+                        { pendingNavigation  = Just (NavPopStateInvalidShared rawPath)
+                        , shortcutsModalOpen = False
+                        , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+                        , backupZip          = closeBackupZipIfIdle s.backupZip
+                        }
+                else do
+                    when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
+                        flushSelectedCursorPosition env
+                        resetEditorForDocumentLeave env
+                    enterInvalidPublicShareRoute
+        ParsedRoute (RouteShared tok) ->
+            if (st.publicShareView >>= (.pubShareToken)) == Just tok
+                then pure ()
+                else if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
+                    then do
+                        syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                        modify $ \ s -> s
+                            { pendingNavigation  = Just (NavPopStateRoute (RouteShared tok))
+                            , shortcutsModalOpen = False
+                            , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+                            , backupZip          = closeBackupZipIfIdle s.backupZip
+                            }
+                    else do
+                        when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
+                            flushSelectedCursorPosition env
+                            resetEditorForDocumentLeave env
+                        enterPublicShareRoute env tok
+        ParsedRoute targetRoute | isJust st.publicShareView -> do
+            let mTargetDoc :: Maybe DocumentId
+                mTargetDoc = case targetRoute of
+                    RouteDocument docId -> Just docId
+                    _                   -> Nothing
+            modify $ \ s -> s
+                { publicShareView              = Nothing
+                , displaySettingsOpen          = False
+                , pendingDeepLinkDocId         = mTargetDoc
+                , suppressInitialDraftAutoOpen = False
+                , lastError                    = Nothing
+                }
+            case st.authState of
+                AuthAuthenticated{} -> loadAuthenticatedWorkspace env
+                AuthOfflineCached{} -> loadOfflineWorkspace env
+                AuthChecking        -> triggerSessionBootstrap env
+                AuthUnauthenticated{} -> pure ()
         ParsedRoute targetRoute -> case currentUserProfile st of
             Nothing ->
                 case targetRoute of
                     RouteDocument docId ->
                         modify (\ s -> s { pendingDeepLinkDocId = Just docId })
-                    RouteHome ->
+                    _ ->
                         modify (\ s -> s { pendingDeepLinkDocId = Nothing })
             Just _ -> do
                 let sameRoute :: Bool
@@ -479,7 +537,7 @@ handleOfflineAuthProfileLoaded ::
     -> Effect () () ClientState ClientAction
 handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
     stBefore <- get
-    when (seqNo == stBefore.authSessionSeq && stBefore.authState == AuthChecking) $
+    when (seqNo == stBefore.authSessionSeq && stBefore.authState == AuthChecking && isNothing stBefore.publicShareView) $
         case eCachedProfile of
             Right (Just cached)
                 | isCachedAuthProfileExpired now cached -> do
@@ -1701,9 +1759,9 @@ handleBootCachedAuthScrubChecked env seqNo mPrevUid = do
             when (prevUid /= session.user.id && not st.prefsUserDisplayLoadedOrEdited) $ do
                 modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
                 syncDisplaySettingsToDomAndEditor env
-            loadAuthenticatedWorkspace env
+            when (isNothing st.publicShareView) (loadAuthenticatedWorkspace env)
         (AuthAuthenticated{}, Nothing) ->
-            loadAuthenticatedWorkspace env
+            when (isNothing st.publicShareView) (loadAuthenticatedWorkspace env)
         _ -> pure ()
 
 updateAuthFormField :: (AuthFormState -> AuthFormState) -> Effect () () ClientState ClientAction

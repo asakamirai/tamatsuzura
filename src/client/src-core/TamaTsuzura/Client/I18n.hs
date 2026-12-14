@@ -23,6 +23,7 @@ module TamaTsuzura.Client.I18n
     , PrefsSyncUiMessages(..)
     , TemplateUiMessages(..)
     , AccountStorageUiMessages(..)
+    , ShareUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1301,6 +1302,8 @@ data UiMessages = UiMessages
       -- ^ 文書テンプレート管理・変数展開新規作成 UI 用分割文言 (M66 Phase 3)
     , accountStorageUi               :: !AccountStorageUiMessages
       -- ^ ストレージ使用量・クォータ・ローカルキャッシュ・ゴミ箱自動削除 UI 用分割文言 (M71 Phase 1)
+    , shareUi                        :: !ShareUiMessages
+      -- ^ 読み取り専用公開リンク共有モーダル・公開閲覧ビュー用分割文言 (M71 Phase 3)
     } deriving (Eq)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -3317,6 +3320,150 @@ data AccountStorageUiMessages = AccountStorageUiMessages
       -- ^ セッション ID 書式不正バリデーションエラー文言
     } deriving (Eq)
 
+-- | 読み取り専用公開リンク共有モーダルおよび未認証公開閲覧ビュー用の独立文言レコード (M71 Phase 3)。
+data ShareUiMessages = ShareUiMessages
+    { actionOpenShareModal        :: !Text
+      -- ^ ツールバーメニュー・コマンドパレットの公開共有管理ラベル
+    , cmdOpenShareModalDesc       :: !Text
+      -- ^ コマンドパレット説明文
+    , modalTitle                  :: !Text
+      -- ^ 共有管理モーダル見出し
+    , modalLead                   :: !Text
+      -- ^ 共有管理モーダル冒頭の案内文
+    , loadingStatus               :: !Text
+      -- ^ 共有状態読み込み中メッセージ
+    , statusInactive              :: !Text
+      -- ^ 未共有ステータスバッジ
+    , statusActive                :: !Text
+      -- ^ 公開中ステータスバッジ
+    , statusExpired               :: !Text
+      -- ^ 期限切れステータスバッジ
+    , statusPasscodeBadge         :: !Text
+      -- ^ パスコード保護有効バッジ
+    , statusNoPasscodeBadge       :: !Text
+      -- ^ パスコードなしバッジ
+    , urlLabel                    :: !Text
+      -- ^ 公開共有 URL 欄ラベル
+    , actionCopyUrl               :: !Text
+      -- ^ 共有 URL コピーボタン
+    , actionCopiedUrl             :: !Text
+      -- ^ 共有 URL コピー完了ラベル
+    , actionOpenInNewTab          :: !Text
+      -- ^ 新しいタブで公開ページを開くリンクラベル
+    , expiryLabel                 :: !Text
+      -- ^ 有効期限選択肢グループラベル
+    , expiryGroupAria             :: !Text
+      -- ^ 有効期限選択肢グループ aria-label
+    , expiryKeep                  :: !Text
+      -- ^ 既存有効期限を維持する選択肢
+    , expiryNever                 :: !Text
+      -- ^ 無期限選択肢
+    , expiry24h                   :: !Text
+      -- ^ 24 時間選択肢
+    , expiry7d                    :: !Text
+      -- ^ 7 日間選択肢
+    , expiry30d                   :: !Text
+      -- ^ 30 日間選択肢
+    , currentExpiresLabel         :: !Text
+      -- ^ 現在の有効期限表示プレフィックス
+    , currentExpiresNever         :: !Text
+      -- ^ 現在の有効期限が無期限である表示
+    , passcodeLabel               :: !Text
+      -- ^ パスコード入力欄ラベル
+    , passcodePlaceholderNew      :: !Text
+      -- ^ パスコード未設定時のプレースホルダ
+    , passcodePlaceholderReplace  :: !Text
+      -- ^ パスコード設定済み時のプレースホルダ
+    , passcodeHint                :: !Text
+      -- ^ パスコード要件・セキュリティ案内
+    , clearPasscodeLabel          :: !Text
+      -- ^ 既存パスコード保護を解除するチェックボックスラベル
+    , actionCreateShare           :: !Text
+      -- ^ 共有リンクを発行するボタン
+    , actionUpdateShare           :: !Text
+      -- ^ 共有設定を保存するボタン
+    , actionSavingShare           :: !Text
+      -- ^ 共有設定保存中ラベル
+    , actionRotateLink            :: !Text
+      -- ^ トークン再発行（旧リンク無効化）開始ボタン
+    , actionRotateLinkConfirm     :: !Text
+      -- ^ トークン再発行二段階確認ボタン
+    , rotateConfirmPrompt         :: !Text
+      -- ^ トークン再発行確認プロンプト
+    , actionStopSharing           :: !Text
+      -- ^ 公開停止開始ボタン
+    , actionStopSharingConfirm    :: !Text
+      -- ^ 公開停止二段階確認ボタン
+    , stopConfirmPrompt           :: !Text
+      -- ^ 公開停止確認プロンプト
+    , noticeShareCreated          :: !Text
+      -- ^ 公開共有リンク作成完了トースト
+    , noticeShareUpdated          :: !Text
+      -- ^ 公開共有設定更新完了トースト
+    , noticeShareRotated          :: !Text
+      -- ^ 公開共有リンク再発行完了トースト
+    , noticeShareStopped          :: !Text
+      -- ^ 公開共有停止完了トースト
+    , noticeShareUrlCopied        :: !Text
+      -- ^ 公開共有 URL コピー完了トースト
+    , errShareRequiresOnline      :: !Text
+      -- ^ オフライン・未同期ローカル文書時の共有不可エラー
+    , errShareTrashedDocument     :: !Text
+      -- ^ ゴミ箱内文書への共有不可エラー
+    , errShareCopyFailed          :: !Text
+      -- ^ クリップボードコピー失敗メッセージ
+    , publicReadOnlyBadge         :: !Text
+      -- ^ 公開閲覧ページの読み取り専用バッジ
+    , publicActionOpenApp         :: !Text
+      -- ^ 公開閲覧ヘッダからアプリ本体へ戻るボタン
+    , publicActionToggleWriting   :: !Text
+      -- ^ 公開閲覧ヘッダの横書き／縦書き切替ボタン (横書き表示中)
+    , publicActionToggleWritingH  :: !Text
+      -- ^ 公開閲覧ヘッダの横書き／縦書き切替ボタン (縦書き表示中)
+    , publicActionToggleWritingAria :: !Text
+      -- ^ 公開閲覧ヘッダの書字方向切替 aria-label
+    , publicLoadingMessage        :: !Text
+      -- ^ 公開文書読み込み中メッセージ
+    , publicNotFoundTitle         :: !Text
+      -- ^ 公開文書未存在・期限切れ見出し
+    , publicNotFoundMessage       :: !Text
+      -- ^ 公開文書未存在・期限切れ説明文
+    , publicLoadErrorTitle        :: !Text
+      -- ^ 公開文書取得エラー見出し
+    , publicActionRetry           :: !Text
+      -- ^ 公開文書再読込ボタン
+    , publicPasscodeTitle         :: !Text
+      -- ^ パスコード入力画面見出し
+    , publicPasscodeLead          :: !Text
+      -- ^ パスコード入力画面説明文
+    , publicPasscodeLabel         :: !Text
+      -- ^ パスコード入力欄ラベル
+    , publicPasscodePlaceholder   :: !Text
+      -- ^ パスコード入力欄プレースホルダ
+    , publicActionUnlock          :: !Text
+      -- ^ パスコード解除送信ボタン
+    , publicUnlocking             :: !Text
+      -- ^ パスコード確認中ラベル
+    , publicInvalidPasscode       :: !Text
+      -- ^ パスコード不一致エラー
+    , publicUpdatedLabel          :: !Text
+      -- ^ 公開文書の最終更新日時プレフィックス
+    , publicExpiresLabel          :: !Text
+      -- ^ 公開文書の有効期限プレフィックス
+    , valShareTokenInvalid        :: !Text
+      -- ^ 共有トークン形式不正エラー
+    , valSharePasscodeEmpty       :: !Text
+      -- ^ パスコード空欄エラー
+    , valSharePasscodeTooShort    :: !Text
+      -- ^ パスコード最小文字数不足エラー
+    , valSharePasscodeTooLong     :: !Text
+      -- ^ パスコードバイト長上限超過エラー
+    , valSharePasscodeNullChar    :: !Text
+      -- ^ パスコード NUL 文字禁止エラー
+    , valShareExpiryInPast        :: !Text
+      -- ^ 過去日時の有効期限エラー
+    } deriving (Eq)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show UiMessages
@@ -3332,6 +3479,7 @@ deriving instance Show DiffUiMessages
 deriving instance Show PrefsSyncUiMessages
 deriving instance Show TemplateUiMessages
 deriving instance Show AccountStorageUiMessages
+deriving instance Show ShareUiMessages
 #endif
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -4912,6 +5060,78 @@ jaMessages = UiMessages
         , noticeAccountDeleted          = "アカウントとすべてのデータを完全に削除しました。"
         , valSessionIdInvalid           = "セッション ID の形式が不正です"
         }
+    , shareUi = ShareUiMessages
+        { actionOpenShareModal          = "公開共有リンク"
+        , cmdOpenShareModalDesc         = "現在の文書の読み取り専用公開リンク・有効期限・パスコードを管理する"
+        , modalTitle                    = "公開共有リンク管理"
+        , modalLead                     = "ランダムな高エントロピー URL で、この文書をアカウント不要の読み取り専用ページとして共有できます。フォルダ・タグ・リビジョン履歴・他文書は一切公開されません。"
+        , loadingStatus                 = "共有状態を読み込み中..."
+        , statusInactive                = "非公開"
+        , statusActive                  = "公開中（読み取り専用）"
+        , statusExpired                 = "有効期限切れ（現在アクセス不可）"
+        , statusPasscodeBadge           = "パスコード保護あり"
+        , statusNoPasscodeBadge         = "パスコードなし"
+        , urlLabel                      = "公開閲覧 URL"
+        , actionCopyUrl                 = "URL をコピー"
+        , actionCopiedUrl               = "コピー済み"
+        , actionOpenInNewTab            = "新しいタブで開く"
+        , expiryLabel                   = "有効期限"
+        , expiryGroupAria               = "公開共有リンクの有効期限"
+        , expiryKeep                    = "現在の期限を維持"
+        , expiryNever                   = "無期限"
+        , expiry24h                     = "24時間"
+        , expiry7d                      = "7日間"
+        , expiry30d                     = "30日間"
+        , currentExpiresLabel           = "現在の有効期限: "
+        , currentExpiresNever           = "無期限"
+        , passcodeLabel                 = "パスコード（任意・4文字以上）"
+        , passcodePlaceholderNew        = "未入力のままにするとパスコードなしで共有"
+        , passcodePlaceholderReplace    = "変更する場合のみ新しいパスコードを入力"
+        , passcodeHint                  = "パスコードは Argon2id でハッシュ化されサーバに保存されます（総当たり対策レート制限付き）。"
+        , clearPasscodeLabel            = "設定中のパスコード保護を解除する"
+        , actionCreateShare             = "公開リンクを作成"
+        , actionUpdateShare             = "共有設定を保存"
+        , actionSavingShare             = "保存中..."
+        , actionRotateLink              = "リンクを再発行"
+        , actionRotateLinkConfirm       = "再発行を確定（旧リンク失効）"
+        , rotateConfirmPrompt           = "新しいランダム URL を発行すると、現在の公開リンクは即座に無効になります。続行しますか？"
+        , actionStopSharing             = "公開を停止"
+        , actionStopSharingConfirm      = "公開停止を確定"
+        , stopConfirmPrompt             = "公開を停止すると、この共有リンクからは閲覧できなくなります。続行しますか？"
+        , noticeShareCreated            = "読み取り専用の公開共有リンクを作成しました。"
+        , noticeShareUpdated            = "公開共有リンクの設定を更新しました。"
+        , noticeShareRotated            = "公開共有リンクを再発行し、旧リンクを無効化しました。"
+        , noticeShareStopped            = "文書の公開共有を停止しました。"
+        , noticeShareUrlCopied          = "公開共有 URL をクリップボードにコピーしました。"
+        , errShareRequiresOnline        = "公開共有リンクの管理はオンラインかつ保存済みの文書でのみ利用できます。"
+        , errShareTrashedDocument       = "ゴミ箱内の文書は公開共有できません。先に復元してください。"
+        , errShareCopyFailed            = "クリップボードへのコピーに失敗しました。URL 欄から手動でコピーしてください。"
+        , publicReadOnlyBadge           = "読み取り専用共有"
+        , publicActionOpenApp           = "TamaTsuzura を開く"
+        , publicActionToggleWriting     = "縦書き"
+        , publicActionToggleWritingH    = "横書き"
+        , publicActionToggleWritingAria = "公開閲覧の横書き・縦書きを切り替え"
+        , publicLoadingMessage          = "共有文書を読み込み中..."
+        , publicNotFoundTitle           = "共有文書が見つかりません"
+        , publicNotFoundMessage         = "この公開リンクは無効、停止済み、または有効期限が切れています。"
+        , publicLoadErrorTitle          = "共有文書を読み込めませんでした"
+        , publicActionRetry             = "再試行"
+        , publicPasscodeTitle           = "パスコード保護された共有文書"
+        , publicPasscodeLead            = "この文書を閲覧するには共有元のパスコードを入力してください。"
+        , publicPasscodeLabel           = "パスコード"
+        , publicPasscodePlaceholder     = "パスコードを入力"
+        , publicActionUnlock            = "文書を表示"
+        , publicUnlocking               = "確認中..."
+        , publicInvalidPasscode         = "パスコードが正しくありません。"
+        , publicUpdatedLabel            = "最終更新: "
+        , publicExpiresLabel            = "公開期限: "
+        , valShareTokenInvalid          = "公開共有トークンの形式が不正です"
+        , valSharePasscodeEmpty         = "パスコードを入力してください"
+        , valSharePasscodeTooShort      = "パスコード文字数不足"
+        , valSharePasscodeTooLong       = "パスコード長上限超過"
+        , valSharePasscodeNullChar      = "パスコードに NUL 文字は使用できません"
+        , valShareExpiryInPast          = "有効期限は現在より後の日時を指定してください"
+        }
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
@@ -5301,6 +5521,24 @@ formatValidationError msgs err = case err of
         msgs.accountStorageUi.valSessionIdInvalid
     InvalidSessionIdChar{} ->
         msgs.accountStorageUi.valSessionIdInvalid
+    EmptyShareToken ->
+        msgs.shareUi.valShareTokenInvalid
+    ShareTokenTooShort{} ->
+        msgs.shareUi.valShareTokenInvalid
+    ShareTokenTooLong{} ->
+        msgs.shareUi.valShareTokenInvalid
+    InvalidShareTokenChar{} ->
+        msgs.shareUi.valShareTokenInvalid
+    EmptySharePasscode ->
+        withDetail msgs.shareUi.valSharePasscodeEmpty
+    SharePasscodeTooShort actual minLen ->
+        withMinLimit msgs.shareUi.valSharePasscodeTooShort actual minLen
+    SharePasscodeTooLong actual maxBytes ->
+        withLimit msgs.shareUi.valSharePasscodeTooLong actual maxBytes
+    SharePasscodeContainsNullChar ->
+        withDetail msgs.shareUi.valSharePasscodeNullChar
+    ShareExpiryInPast ->
+        withDetail msgs.shareUi.valShareExpiryInPast
     EmptyRevisionNote ->
         withDetail msgs.diffUi.valRevisionNoteEmpty
     RevisionNoteTooLong actual limit ->

@@ -42,6 +42,14 @@ RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [L]
 
+# Route read-only public shared document paths (/shared/<token> with optional trailing slash)
+# to index.html for GET/HEAD requests only, matching Common.Share.mkShareToken (32-128 URL-safe chars)
+# and tagging the internal rewrite so mod_headers adds X-Robots-Tag: noindex, nofollow.
+RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule "^shared/[A-Za-z0-9_-]{32,128}/?$" "@PUBLIC_URL_PATH@/index.html" [E=TT_SHARED_ROUTE:1,L]
+
 # Serve pre-compressed Brotli (.br) / Gzip (.gz) sidecars for static assets
 # (excluding index.html and sw.js, which setup.sh expands in place) using mod_rewrite
 # without MultiViews or Options. Guarded by mod_headers.c so hosts without mod_headers
@@ -129,4 +137,7 @@ RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [
   <Files "sw.js">
     Header set Service-Worker-Allowed "@SW_ALLOWED_SCOPE@"
   </Files>
+
+  Header always set X-Robots-Tag "noindex, nofollow" env=TT_SHARED_ROUTE
+  Header always set X-Robots-Tag "noindex, nofollow" env=REDIRECT_TT_SHARED_ROUTE
 </IfModule>

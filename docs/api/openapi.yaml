@@ -22,6 +22,8 @@ tags:
     description: Organization metadata listing (tags and folders scoped to authenticated owner)
   - name: templates
     description: Reusable document templates CRUD (scoped to authenticated owner)
+  - name: sharing
+    description: Read-only public document sharing management (owner-scoped) and unauthenticated public viewing endpoints
 
 paths:
   /api/health:
@@ -1119,6 +1121,181 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
 
+  /api/documents/{id}/share:
+    parameters:
+      - $ref: '#/components/parameters/DocumentIdPath'
+
+    get:
+      tags:
+        - sharing
+      summary: Get read-only public sharing status for a document
+      description: |
+        Returns the current read-only public sharing configuration for a document owned by the authenticated user.
+        Accessing another user's document returns `404 Not Found`.
+        When a share record exists but its `expires_at` has passed, returns `shared: false` together with
+        `share` (`is_expired: true`) so the owner can inspect, renew, rotate, or stop the expired share.
+      operationId: getDocumentShare
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Document share status
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentShareStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    post:
+      tags:
+        - sharing
+      summary: Create or update a read-only public share link for an active document
+      description: |
+        Creates a new 256-bit high-entropy read-only public share token for an active (non-trashed) document,
+        or updates expiration, optional passcode protection, and/or rotates the token (`rotate_token: true`)
+        on an existing share.
+        Passcodes are hashed with Argon2id outside the SQLite write transaction and are never returned.
+        Returns `409 Conflict` (`field: "deleted_at"`) if the document is in the trash, or `404 Not Found`
+        if the document does not exist or belongs to another user.
+      operationId: upsertDocumentShare
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertDocumentShareRequest'
+      responses:
+        '200':
+          description: Share link created or updated
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentShareStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+    delete:
+      tags:
+        - sharing
+      summary: Stop public sharing for a document
+      description: |
+        Immediately revokes the public share link for a document owned by the authenticated user.
+        Idempotent: returns `204 No Content` even if the document was not currently shared.
+        Returns `404 Not Found` if the document does not exist or belongs to another user.
+      operationId: deleteDocumentShare
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '204':
+          description: Public sharing stopped
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/public/shared/{token}:
+    parameters:
+      - $ref: '#/components/parameters/ShareTokenPath'
+
+    get:
+      tags:
+        - sharing
+      summary: Retrieve a publicly shared read-only document (unauthenticated)
+      description: |
+        Unauthenticated read-only endpoint for viewing a shared document by its high-entropy token.
+        Always returns `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, strict CSP, and
+        `X-Robots-Tag: noindex, nofollow`. Never exposes document IDs, owner identity, folders, tags,
+        revision history, or other documents.
+        Returns `404 Not Found` when the token does not exist, has expired, or the document is in the trash.
+        When passcode protection is enabled, returns `200 OK` with `passcode_required: true` and `document: null`.
+      operationId: getPublicSharedDocument
+      responses:
+        '200':
+          description: Shared document payload or passcode prompt metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSharedDocumentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/public/shared/{token}/unlock:
+    parameters:
+      - $ref: '#/components/parameters/ShareTokenPath'
+
+    post:
+      tags:
+        - sharing
+      summary: Unlock a passcode-protected publicly shared document (unauthenticated)
+      description: |
+        Verifies the passcode for a passcode-protected read-only shared document and returns its content.
+        Protected by atomic SQLite pre-Argon2id rate limiting (per token+IP, per token, per IP, and global IP Argon2id burst).
+        Returns `401 Unauthorized` (`field: "passcode"`) on incorrect passcode, `404 Not Found` if the share does not exist,
+        has expired, has no passcode set, or the document is trashed, and `429 Too Many Requests` when rate-limited.
+        Always returns `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`.
+      operationId: unlockPublicSharedDocument
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlockSharedDocumentRequest'
+      responses:
+        '200':
+          description: Passcode verified; shared document returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSharedDocumentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
   /api/documents/{id}/backlinks:
     parameters:
       - $ref: '#/components/parameters/DocumentIdPath'
@@ -1833,6 +2010,13 @@ components:
       description: Public opaque session identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
       schema:
         $ref: '#/components/schemas/SessionId'
+    ShareTokenPath:
+      name: token
+      in: path
+      required: true
+      description: High-entropy read-only public share token (32..128 URL-safe ASCII characters)
+      schema:
+        $ref: '#/components/schemas/ShareToken'
     RevisionNumberPath:
       name: revision
       in: path
@@ -1879,7 +2063,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     PayloadTooLarge:
-      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 64 KiB body / 256 KiB raw and max 100 templates per user for templates, 256 KiB canonical / 512 KiB raw for user preferences, 64 KiB raw for cursor batches and document batch actions, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
+      description: Request payload exceeds maximum allowed size (16 KiB for auth, share settings/unlock, and restore/delete endpoints, 64 KiB body / 256 KiB raw and max 100 templates per user for templates, 256 KiB canonical / 512 KiB raw for user preferences, 64 KiB raw for cursor batches and document batch actions, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
       content:
         application/json:
           schema:
@@ -3394,6 +3578,148 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DocumentTemplate'
+
+    ShareToken:
+      type: string
+      minLength: 32
+      maxLength: 128
+      pattern: '^[A-Za-z0-9_-]{32,128}$'
+      description: High-entropy URL-safe read-only public share token (256-bit Base64URL)
+      example: 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
+
+    SharePasscode:
+      type: string
+      format: password
+      minLength: 1
+      maxLength: 128
+      description: |
+        Optional share link passcode (max 128 UTF-8 bytes, no NUL characters; minimum 4 characters when creating/updating a share).
+        Hashed with Argon2id on the server and never returned in responses.
+
+    DocumentShareInfo:
+      type: object
+      required:
+        - token
+        - expires_at
+        - has_passcode
+        - is_expired
+        - created_at
+        - updated_at
+      properties:
+        token:
+          $ref: '#/components/schemas/ShareToken'
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: UTC expiration timestamp, or `null` when the share link does not expire
+          example: '2026-12-21T06:00:00Z'
+        has_passcode:
+          type: boolean
+          description: Whether a passcode is required to unlock the public share link
+        is_expired:
+          type: boolean
+          description: Whether `expires_at` has passed as of the server clock
+        created_at:
+          type: string
+          format: date-time
+          example: '2026-12-14T06:00:00Z'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2026-12-14T06:05:00Z'
+
+    DocumentShareStatusResponse:
+      type: object
+      required:
+        - shared
+        - share
+      properties:
+        shared:
+          type: boolean
+          description: '`true` when an active, non-expired public share link exists'
+        share:
+          allOf:
+            - $ref: '#/components/schemas/DocumentShareInfo'
+          nullable: true
+          description: Share configuration metadata (`null` when the document is not shared)
+
+    UpsertDocumentShareRequest:
+      type: object
+      properties:
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Optional future UTC expiration timestamp (`null` or omitted for no expiration)
+        passcode:
+          allOf:
+            - $ref: '#/components/schemas/SharePasscode'
+          minLength: 4
+          nullable: true
+          description: Optional new/replacement passcode (minimum 4 characters, max 128 UTF-8 bytes); omit or pass `null` to preserve existing passcode unless `clear_passcode` is `true`
+        clear_passcode:
+          type: boolean
+          default: false
+          description: When `true` and `passcode` is omitted/`null`, removes any existing passcode requirement
+        rotate_token:
+          type: boolean
+          default: false
+          description: When `true`, generates a fresh 256-bit token and immediately invalidates the previous public link
+
+    PublicSharedDocument:
+      type: object
+      required:
+        - title
+        - body
+        - format
+        - updated_at
+        - expires_at
+      properties:
+        title:
+          $ref: '#/components/schemas/DocumentTitle'
+        body:
+          $ref: '#/components/schemas/DocumentBody'
+        format:
+          $ref: '#/components/schemas/DocumentFormat'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2026-12-14T06:00:00Z'
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+
+    PublicSharedDocumentResponse:
+      type: object
+      required:
+        - passcode_required
+        - expires_at
+        - document
+      properties:
+        passcode_required:
+          type: boolean
+          description: '`true` when the viewer must submit a passcode via `POST /api/public/shared/{token}/unlock` before viewing content'
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Share link expiration timestamp (UTC), or `null` if unlimited
+        document:
+          allOf:
+            - $ref: '#/components/schemas/PublicSharedDocument'
+          nullable: true
+          description: Read-only document content (`null` while `passcode_required` is `true`)
+
+    UnlockSharedDocumentRequest:
+      type: object
+      required:
+        - passcode
+      properties:
+        passcode:
+          $ref: '#/components/schemas/SharePasscode'
 
     ApiErrorCode:
       type: string

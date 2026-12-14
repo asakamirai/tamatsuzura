@@ -42,11 +42,12 @@ import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.IORef                       (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import           Data.Maybe                       (fromMaybe)
+import           Data.Maybe                       (fromMaybe, isJust)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import qualified Data.Text.IO                     as TxtIO
+import           Data.Time.Clock                  (getCurrentTime)
 import           Data.Word                        (Word8)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
@@ -126,6 +127,15 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary
     , UpdateRevisionMetadataRequest
     )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareStatusResponse
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    , ShareToken
+    , UnlockSharedDocumentRequest(..)
+    , UpsertDocumentShareRequest(..)
+    , validateUpsertDocumentShareRequest
+    )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
     , TemplateId
@@ -142,8 +152,10 @@ import           TamaTsuzura.Server.Api
     , DocumentByIdApi
     , DocumentRevisionByNumberApi
     , DocumentRevisionsApi
+    , DocumentShareApi
     , DocumentsApi
     , FoldersApi
+    , PublicApi
     , TagsApi
     , TemplateByIdApi
     , TemplatesApi
@@ -165,6 +177,7 @@ import           TamaTsuzura.Server.Api
     , parseRevisionListQuery
     , parseRevisionNumberParam
     , parseSessionIdParam
+    , parseShareTokenParam
     , parseTemplateIdParam
     , tamaTsuzuraApiProxy
     )
@@ -179,12 +192,17 @@ import           TamaTsuzura.Server.Auth.Cookie
     )
 import           TamaTsuzura.Server.Auth.Crypto
     ( SessionTokenHash
+    , generateShareToken
     , hashPassword
     , hashPasswordWithSalt
     , hashSessionToken
+    , hashSharePasscode
+    , hashSharePasscodeWithSalt
+    , hashShareTokenForRateLimit
     , mkSessionToken
     , passwordHashToText
     , verifyPassword
+    , verifySharePasscode
     )
 import           TamaTsuzura.Server.Auth.Middleware
     ( apiSecurityHeadersMiddlewareWith
@@ -243,6 +261,14 @@ import           TamaTsuzura.Server.Storage.Auth
     , rotateLoginSessionWithMeta
     , updateUserDisplayName
     )
+import           TamaTsuzura.Server.Storage.Share
+    ( PublicShareLookup(..)
+    , SharePasscodeUpdate(..)
+    , deleteDocumentShare
+    , getDocumentShareStatus
+    , lookupPublicShareByToken
+    , upsertDocumentShareAt
+    )
 
 -- | 生の HTTP リクエストボディに対するハード上限 (16 MiB)。
 -- 文書本文の上限 (5 MiB UTF-8) に JSON エスケープやメタデータの余裕を持たせつつ、
@@ -289,6 +315,12 @@ loginUserFailureThreshold = 20
 
 pwChangeUserFailureThreshold :: Int
 pwChangeUserFailureThreshold = 10
+
+shareUnlockTokenFailureThreshold :: Int
+shareUnlockTokenFailureThreshold = 15
+
+argon2ShareBurstMaxRequests :: Int
+argon2ShareBurstMaxRequests = 15
 
 -- | JSON リクエストボディの最大ネスト深度上限 (16 階層)。
 -- Aeson の AST 構築前に過大な配列／オブジェクト入れ子によるメモリ増幅 DoS を遮断する。
@@ -384,6 +416,7 @@ mkApplicationWithAuthPeerAndVersion mCgiRemoteAddr versionInfo authCfg storageCf
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
         . apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
+        . publicRobotsHeaderMiddleware
         . catchUncaughtExceptionsMiddleware
         . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes maxJsonNestingDepth
         . normalizeErrorResponseMiddleware
@@ -720,15 +753,29 @@ jsonErrorResponse status apiErr =
         [(Http.hContentType, jsonContentType)]
         (Aeson.encode apiErr)
 
+-- | 未認証公開 API (@/api/public/*@) のすべてのレスポンスへ @X-Robots-Tag: noindex, nofollow@ を付与する。
+publicRobotsHeaderMiddleware :: Wai.Middleware
+publicRobotsHeaderMiddleware app req respond =
+    app req $ \ res ->
+        case Wai.pathInfo req of
+            "api" : "public" : _ ->
+                let hasRobots :: Bool
+                    hasRobots = any (\ (name, _) -> name == "X-Robots-Tag") (Wai.responseHeaders res)
+                in  if hasRobots
+                        then respond res
+                        else respond (Wai.mapResponseHeaders (("X-Robots-Tag", "noindex, nofollow") :) res)
+            _ -> respond res
+
 serverHandlers :: SystemVersionInfo -> AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server TamaTsuzuraApi
 serverHandlers versionInfo authCfg storageRunner authUserIdRef =
     handleHealth authCfg storageRunner
         :<|> handleSystemVersion versionInfo
         :<|> authHandlers authCfg storageRunner authUserIdRef
-        :<|> documentsHandlers storageRunner
+        :<|> documentsHandlers authCfg storageRunner
         :<|> tagsHandlers storageRunner
         :<|> foldersHandlers storageRunner
         :<|> templatesHandlers storageRunner
+        :<|> publicHandlers authCfg storageRunner
 
 authHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server AuthApi
 authHandlers authCfg storageRunner authUserIdRef =
@@ -754,12 +801,12 @@ authPreferencesHandlers storageRunner =
         :<|> handleListUserCursorPositions storageRunner
         :<|> handleUpsertUserCursorPositions storageRunner
 
-documentsHandlers :: StorageRunner -> Server DocumentsApi
-documentsHandlers storageRunner =
+documentsHandlers :: AuthConfig -> StorageRunner -> Server DocumentsApi
+documentsHandlers authCfg storageRunner =
     handleListDocuments storageRunner
         :<|> handleCreateDocument storageRunner
         :<|> handleBatchMutateDocuments storageRunner
-        :<|> documentByIdHandlers storageRunner
+        :<|> documentByIdHandlers authCfg storageRunner
 
 tagsHandlers :: StorageRunner -> Server TagsApi
 tagsHandlers storageRunner =
@@ -785,8 +832,8 @@ templateByIdHandlers storageRunner rawId =
     handleUpdateTemplate storageRunner rawId
         :<|> handleDeleteTemplate storageRunner rawId
 
-documentByIdHandlers :: StorageRunner -> Text -> Server DocumentByIdApi
-documentByIdHandlers storageRunner rawId =
+documentByIdHandlers :: AuthConfig -> StorageRunner -> Text -> Server DocumentByIdApi
+documentByIdHandlers authCfg storageRunner rawId =
     handleGetDocument storageRunner rawId
         :<|> handleUpdateDocument storageRunner rawId
         :<|> handleSetDocumentPinned storageRunner rawId
@@ -794,7 +841,19 @@ documentByIdHandlers storageRunner rawId =
         :<|> handleRestoreDocument storageRunner rawId
         :<|> handlePermanentDeleteDocument storageRunner rawId
         :<|> handleListDocumentBacklinks storageRunner rawId
+        :<|> documentShareHandlers authCfg storageRunner rawId
         :<|> documentRevisionsHandlers storageRunner rawId
+
+documentShareHandlers :: AuthConfig -> StorageRunner -> Text -> Server DocumentShareApi
+documentShareHandlers authCfg storageRunner rawId =
+    handleGetDocumentShare storageRunner rawId
+        :<|> handleUpsertDocumentShare authCfg storageRunner rawId
+        :<|> handleDeleteDocumentShare storageRunner rawId
+
+publicHandlers :: AuthConfig -> StorageRunner -> Server PublicApi
+publicHandlers authCfg storageRunner rawToken =
+    handleGetPublicSharedDocument storageRunner rawToken
+        :<|> handleUnlockPublicSharedDocument authCfg storageRunner rawToken
 
 documentRevisionsHandlers :: StorageRunner -> Text -> Server DocumentRevisionsApi
 documentRevisionsHandlers storageRunner rawId =
@@ -1488,6 +1547,197 @@ handleListDocumentBacklinks storageRunner rawId authCtx = do
     docId <- parseIdOrThrow rawId
     runStorage storageRunner (\ handle -> Storage.listDocumentBacklinks handle ownerId docId)
 
+handleGetDocumentShare ::
+       StorageRunner
+    -> Text
+    -> SessionAuthContext
+    -> Handler DocumentShareStatusResponse
+handleGetDocumentShare storageRunner rawId sessionCtx = do
+    let ownerId :: UserId
+        ownerId = sessionCtx.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    runStorage storageRunner (\ handle -> getDocumentShareStatus handle ownerId docId)
+
+handleUpsertDocumentShare ::
+       AuthConfig
+    -> StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> Maybe Text
+    -> UpsertDocumentShareRequest
+    -> Handler DocumentShareStatusResponse
+handleUpsertDocumentShare authCfg storageRunner rawId csrfSession mClientIp rawReq = do
+    let ownerId :: UserId
+        ownerId = csrfSession.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    now <- liftIO getCurrentTime
+    req <-
+        either
+            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
+            pure
+            (validateUpsertDocumentShareRequest now rawReq)
+    passcodeUpdate <- case req.passcode of
+        Just pc -> do
+            let ipBucket :: Text
+                ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
+
+                unameText :: Text
+                unameText = toText csrfSession.authenticated.user.username
+
+                burstSpecs :: [BurstLimitSpec]
+                burstSpecs =
+                    [ BurstLimitSpec
+                        { rateKey       = "argon2-user:" <> unameText
+                        , maxRequests   = argon2UserBurstMaxRequests
+                        , windowSeconds = argon2BurstWindowSeconds
+                        }
+                    , BurstLimitSpec
+                        { rateKey       = "argon2-ip:" <> ipBucket
+                        , maxRequests   = argon2IpBurstMaxRequests
+                        , windowSeconds = argon2BurstWindowSeconds
+                        }
+                    ]
+            eReserve <- runStorage storageRunner (\ h -> reserveAuthLimits h [] burstSpecs Nothing)
+            case eReserve of
+                Left retryAfterSec ->
+                    Servant.throwError (rateLimitedServerError retryAfterSec)
+                Right _ -> pure ()
+            eHashed <- liftIO (hashSharePasscode authCfg.passwordHashParams pc)
+            case eHashed of
+                Right ph -> pure (SetPasscode ph)
+                Left cryptoErr -> do
+                    logStderrText ("Share passcode hashing failed: " <> toText cryptoErr)
+                    Servant.throwError (apiErrorToServerError internalServerError)
+        Nothing ->
+            pure (if req.clearPasscode then ClearPasscode else KeepPasscode)
+    eFreshToken <- liftIO generateShareToken
+    freshToken <- case eFreshToken of
+        Right tok -> pure tok
+        Left cryptoErr -> do
+            logStderrText ("Share token generation failed: " <> toText cryptoErr)
+            Servant.throwError (apiErrorToServerError internalServerError)
+    runStorage storageRunner $ \ handle ->
+        upsertDocumentShareAt
+            handle
+            ownerId
+            docId
+            freshToken
+            req.expiresAt
+            passcodeUpdate
+            req.rotateToken
+            now
+
+handleDeleteDocumentShare ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> Handler NoContent
+handleDeleteDocumentShare storageRunner rawId csrfSession = do
+    let ownerId :: UserId
+        ownerId = csrfSession.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    () <- runStorage storageRunner (\ handle -> deleteDocumentShare handle ownerId docId)
+    pure NoContent
+
+handleGetPublicSharedDocument ::
+       StorageRunner
+    -> Text
+    -> Handler PublicSharedDocumentResponse
+handleGetPublicSharedDocument storageRunner rawToken = do
+    token <- parseShareTokenOrThrow rawToken
+    mLookup <- runStorage storageRunner (`lookupPublicShareByToken` token)
+    case mLookup of
+        Nothing ->
+            Servant.throwError (apiErrorToServerError (storageErrorToApiError SharedDocumentNotFound))
+        Just lookupRec ->
+            if isJust lookupRec.passcodeHash
+                then pure PublicSharedDocumentResponse
+                    { passcodeRequired = True
+                    , expiresAt        = lookupRec.document.expiresAt
+                    , document         = Nothing
+                    }
+                else pure PublicSharedDocumentResponse
+                    { passcodeRequired = False
+                    , expiresAt        = lookupRec.document.expiresAt
+                    , document         = Just lookupRec.document
+                    }
+
+handleUnlockPublicSharedDocument ::
+       AuthConfig
+    -> StorageRunner
+    -> Text
+    -> Maybe Text
+    -> UnlockSharedDocumentRequest
+    -> Handler PublicSharedDocumentResponse
+handleUnlockPublicSharedDocument authCfg storageRunner rawToken mClientIp req = do
+    token <- parseShareTokenOrThrow rawToken
+    let ipBucket :: Text
+        ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
+
+        tokHash :: Text
+        tokHash = hashShareTokenForRateLimit token
+
+        tokIpKey :: Text
+        tokIpKey = "share-unlock:" <> tokHash <> ":" <> ipBucket
+
+        ipOnlyKey :: Text
+        ipOnlyKey = "share-unlock-ip:" <> ipBucket
+
+        tokOnlyKey :: Text
+        tokOnlyKey = "share-unlock-token:" <> tokHash
+
+        burstSpecs :: [BurstLimitSpec]
+        burstSpecs =
+            [ BurstLimitSpec
+                { rateKey       = "argon2-share:" <> tokHash
+                , maxRequests   = argon2ShareBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            , BurstLimitSpec
+                { rateKey       = "argon2-ip:" <> ipBucket
+                , maxRequests   = argon2IpBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            ]
+
+    -- Argon2id 計算前にレート制限と固定窓バースト制限を原子的に予約・検査する
+    eReserve <- runStorage storageRunner $ \ h ->
+        reserveAuthLimits
+            h
+            [(tokIpKey, 5), (ipOnlyKey, 20), (tokOnlyKey, shareUnlockTokenFailureThreshold)]
+            burstSpecs
+            (Just ipOnlyKey)
+    mIpReceipt <- case eReserve of
+        Left retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Right receipt -> pure receipt
+
+    mLookup <- runStorage storageRunner (`lookupPublicShareByToken` token)
+    case mLookup of
+        Just lookupRec | Just storedHash <- lookupRec.passcodeHash ->
+            if verifySharePasscode req.passcode storedHash
+                then do
+                    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [tokIpKey, tokOnlyKey] mIpReceipt)
+                    pure PublicSharedDocumentResponse
+                        { passcodeRequired = False
+                        , expiresAt        = lookupRec.document.expiresAt
+                        , document         = Just lookupRec.document
+                        }
+                else
+                    Servant.throwError $ apiErrorToServerError ApiError
+                        { code    = ErrUnauthorized
+                        , message = "Invalid passcode"
+                        , field   = Just "passcode"
+                        }
+        _ -> do
+            -- 未存在・期限切れ・パスコード不要トークンに対しても同一コストの Argon2id 計算を正格評価し
+            -- タイミング差によるトークン存在推定を抑制する
+            let dummyHashResult = hashSharePasscodeWithSalt authCfg.passwordHashParams dummyTimingSalt req.passcode
+            _ <- liftIO $ evaluate $ case dummyHashResult of
+                Right h  -> Txt.length (passwordHashToText h)
+                Left err -> Txt.length (toText err)
+            Servant.throwError (apiErrorToServerError (storageErrorToApiError SharedDocumentNotFound))
+
 handleListDocumentRevisions ::
        StorageRunner
     -> Text
@@ -1727,6 +1977,10 @@ parseTemplateIdOrThrow rawId =
 parseRevisionOrThrow :: Text -> Handler RevisionNumber
 parseRevisionOrThrow rawRev =
     either (Servant.throwError . apiErrorToServerError) pure (parseRevisionNumberParam rawRev)
+
+parseShareTokenOrThrow :: Text -> Handler ShareToken
+parseShareTokenOrThrow rawToken =
+    either (Servant.throwError . apiErrorToServerError) pure (parseShareTokenParam rawToken)
 
 runStorage ::
        StorageRunner

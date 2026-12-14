@@ -239,6 +239,8 @@ data AppCommandId
       -- ^ ショートカット一覧を表示
     | AppCmdOpenAccountSettings
       -- ^ アカウント設定を開く
+    | AppCmdOpenDocumentShare
+      -- ^ 現在の文書の公開共有リンク管理を開く (M71 Phase 3)
     | AppCmdOpenVersionInfo
       -- ^ バージョン情報を表示
     deriving (Eq, Ord, Enum, Bounded)

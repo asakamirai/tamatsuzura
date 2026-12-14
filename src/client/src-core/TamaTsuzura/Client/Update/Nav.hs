@@ -74,6 +74,7 @@ import           TamaTsuzura.Client.QuickPalette
     )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
+    , BrowserRouter(..)
     , HistoryMode(..)
     )
 import           TamaTsuzura.Common.Api
@@ -136,8 +137,10 @@ import           TamaTsuzura.Client.State.Helpers
     , isStickyRouteError
     )
 import           TamaTsuzura.Client.Update.Core
-    ( syncBrowserUrl
+    ( enterPublicShareRoute
+    , syncBrowserUrl
     , currentAppRoute
+    , enterInvalidPublicShareRoute
     , createLocalOfflineDocumentWithFolder
     , loadUserTemplatesFromServer
     , executeCreateFromTemplate
@@ -690,6 +693,16 @@ executeNavigation env nav = case nav of
                 syncBrowserUrl env HistoryReplace RouteHome
             RouteDocument docId ->
                 openDocumentWithMode env (Just HistoryReplace) True docId
+            RouteShared tok -> do
+                flushSelectedCursorPosition env
+                resetEditorForDocumentLeave env
+                enterPublicShareRoute env tok
+                syncBrowserUrl env HistoryReplace (RouteShared tok)
+    NavPopStateInvalidShared rawPath -> do
+        flushSelectedCursorPosition env
+        resetEditorForDocumentLeave env
+        enterInvalidPublicShareRoute
+        io_ (env.router.updateBrowserPath HistoryReplace rawPath)
   where
     executeCreateDocument :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
     executeCreateDocument clientEnv mTargetFolder = do

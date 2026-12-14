@@ -1415,3 +1415,76 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
     }
   });
 });
+
+describe("M71 Phase 3: Service Worker /shared/<token> route handling & /api/public/* exclusion", () => {
+  it("treats /shared/<token> as an app-shell navigate path while never intercepting or caching /api/public/*", async () => {
+    const validToken = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd";
+    const appShellHtml = "<!doctype html><html><body>shell</body></html>";
+
+    const rootSw = loadSwSandbox({
+      scope: "https://example.com/",
+      fetchImpl: async (req) => {
+        const url = typeof req === "string" ? req : req.url;
+        if (url.includes("/shared/")) {
+          return makeFakeResponse({
+            status: 200,
+            headers: { "content-type": "text/html", "x-robots-tag": "noindex, nofollow" },
+            body: appShellHtml,
+          });
+        }
+        return makeFakeResponse({
+          status: 200,
+          headers: { "content-type": "text/html" },
+          body: appShellHtml,
+        });
+      },
+    });
+
+    // Valid /shared/<token> navigate request is intercepted as an app-shell path
+    const sharedNav = await rootSw.dispatchFetch(`https://example.com/shared/${validToken}`, {
+      mode: "navigate",
+    });
+    assert.equal(sharedNav.intercepted, true);
+    assert.equal(sharedNav.response.status, 200);
+
+    // Subdirectory deployment: /editor/shared/<token> is also handled as an app-shell navigate path
+    const subSw = loadSwSandbox({
+      scope: "https://example.com/editor/",
+      fetchImpl: async () =>
+        makeFakeResponse({
+          status: 200,
+          headers: { "content-type": "text/html" },
+          body: appShellHtml,
+        }),
+    });
+    const subSharedNav = await subSw.dispatchFetch(
+      `https://example.com/editor/shared/${validToken}`,
+      { mode: "navigate" }
+    );
+    assert.equal(subSharedNav.intercepted, true);
+    assert.equal(subSharedNav.response.status, 200);
+
+    // Short invalid token under /shared/ is NOT treated as an app-shell navigate path
+    const invalidSharedNav = await rootSw.dispatchFetch("https://example.com/shared/too-short", {
+      mode: "navigate",
+    });
+    assert.equal(invalidSharedNav.intercepted, false);
+
+    // /api/public/shared/<token> and /unlock are NEVER intercepted or cached by SW
+    const pubApiGet = await rootSw.dispatchFetch(
+      `https://example.com/api/public/shared/${validToken}`,
+      { mode: "cors" }
+    );
+    assert.equal(pubApiGet.intercepted, false);
+
+    const pubApiUnlock = await rootSw.dispatchFetch(
+      `https://example.com/api/public/shared/${validToken}/unlock`,
+      { method: "POST", mode: "cors" }
+    );
+    assert.equal(pubApiUnlock.intercepted, false);
+    assert.equal(
+      rootSw.putLog.some((entry) => entry.key.includes("/api/public/")),
+      false
+    );
+  });
+});

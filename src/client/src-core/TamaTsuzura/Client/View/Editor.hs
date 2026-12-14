@@ -36,6 +36,7 @@ import           TamaTsuzura.Client.App
     , MacroUiState(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , ShareAction(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
     , buildFolderSuggestionItems
@@ -67,6 +68,7 @@ import           TamaTsuzura.Client.I18n
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
+    , ShareUiMessages(..)
     , UiMessages(..)
     , WritingStatsMessages(..)
     , formatExtensionCategory
@@ -679,6 +681,13 @@ viewEditorToolbar msgs state doc
                                     , HE.onClick PrintCurrentDocument
                                     ]
                                     [ text (ms msgs.editorToolsUi.actionPrintDocument) ]
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-share-btn"
+                                      , HE.onClick (ShareAct ShareActOpenModal)
+                                      ] <> disabledAttr (readOnly || isBusy || isOfflineAuth || isLocalDocumentId doc.id)
+                                    )
+                                    [ text (ms msgs.shareUi.actionOpenShareModal) ]
                                ]
                             <> ( if not readOnly
                                     then

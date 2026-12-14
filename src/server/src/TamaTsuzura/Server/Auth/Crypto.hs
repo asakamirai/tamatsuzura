@@ -23,7 +23,10 @@ module TamaTsuzura.Server.Auth.Crypto
     , hashPassword
     , hashPasswordWithSalt
     , verifyPassword
-      -- * セッション・CSRF トークンおよびハッシュ
+    , hashSharePasscode
+    , hashSharePasscodeWithSalt
+    , verifySharePasscode
+      -- * セッション・CSRF・公開共有トークンおよびハッシュ
     , sessionTokenEntropyBytes
     , SessionToken
     , generateSessionToken
@@ -34,6 +37,8 @@ module TamaTsuzura.Server.Auth.Crypto
     , hashSessionToken
     , generateCsrfToken
     , verifyCsrfToken
+    , generateShareToken
+    , hashShareTokenForRateLimit
     , constantTimeTextEq
     ) where
 
@@ -58,6 +63,12 @@ import           TamaTsuzura.Common.Auth
     , Password
     , mkCsrfToken
     , unsafePasswordText
+    )
+import           TamaTsuzura.Common.Share
+    ( SharePasscode
+    , ShareToken
+    , mkShareToken
+    , unsafeSharePasscodeText
     )
 import           TamaTsuzura.Common.Text (ToText(..))
 import           Text.Read               (readMaybe)
@@ -250,24 +261,55 @@ hashPasswordWithSalt ::
     -> ByteString
     -> Password
     -> Either AuthCryptoError PasswordHash
-hashPasswordWithSalt params saltBytes pw
-    | BS.length saltBytes < minSaltLength =
-        Left (InvalidSaltLength (BS.length saltBytes) minSaltLength)
-    | BS.length saltBytes > maxSaltLength =
-        Left (InvalidSaltLength (BS.length saltBytes) maxSaltLength)
-    | otherwise = do
-        digestBytes <- computeArgon2id params saltBytes (TxtEnc.encodeUtf8 (unsafePasswordText pw))
-        Right (PasswordHash (formatPhc params saltBytes digestBytes))
+hashPasswordWithSalt params saltBytes pw =
+    hashSecretTextWithSalt params saltBytes (unsafePasswordText pw)
 
 -- | 入力パスワードが保存済み 'PasswordHash' と一致するかを定数時間比較で検証する。
 -- ハッシュ文字列内に記録されたパラメータ (m, t, p, salt, hash 長) を用いて再計算するため、
 -- 将来既定パラメータを引き上げても既存ユーザーのログイン互換性を維持できる。
 verifyPassword :: Password -> PasswordHash -> Bool
-verifyPassword pw (PasswordHash rawPhc) =
+verifyPassword pw = verifySecretText (unsafePasswordText pw)
+
+-- | 暗号論的安全な乱数ソルトを生成して公開共有リンク用パスコードを Argon2id ハッシュ化する。
+hashSharePasscode :: PasswordHashParams -> SharePasscode -> IO (Either AuthCryptoError PasswordHash)
+hashSharePasscode params pc = do
+    saltBytes <- Random.getRandomBytes params.saltLength
+    pure (hashSharePasscodeWithSalt params saltBytes pc)
+
+-- | 明示的に指定したソルトを用いて公開共有パスコードを純粋に Argon2id ハッシュ化する。
+-- 決定的な単体テストおよび未存在トークン時のタイミング均一化ダミー計算に使用する。
+hashSharePasscodeWithSalt ::
+       PasswordHashParams
+    -> ByteString
+    -> SharePasscode
+    -> Either AuthCryptoError PasswordHash
+hashSharePasscodeWithSalt params saltBytes pc =
+    hashSecretTextWithSalt params saltBytes (unsafeSharePasscodeText pc)
+
+-- | 入力パスコードが保存済み 'PasswordHash' と一致するかを定数時間比較で検証する。
+verifySharePasscode :: SharePasscode -> PasswordHash -> Bool
+verifySharePasscode pc = verifySecretText (unsafeSharePasscodeText pc)
+
+hashSecretTextWithSalt ::
+       PasswordHashParams
+    -> ByteString
+    -> Text
+    -> Either AuthCryptoError PasswordHash
+hashSecretTextWithSalt params saltBytes secretText
+    | BS.length saltBytes < minSaltLength =
+        Left (InvalidSaltLength (BS.length saltBytes) minSaltLength)
+    | BS.length saltBytes > maxSaltLength =
+        Left (InvalidSaltLength (BS.length saltBytes) maxSaltLength)
+    | otherwise = do
+        digestBytes <- computeArgon2id params saltBytes (TxtEnc.encodeUtf8 secretText)
+        Right (PasswordHash (formatPhc params saltBytes digestBytes))
+
+verifySecretText :: Text -> PasswordHash -> Bool
+verifySecretText secretText (PasswordHash rawPhc) =
     case parsePhcDetails rawPhc of
         Left _       -> False
         Right parsed ->
-            case computeArgon2id parsed.params parsed.salt (TxtEnc.encodeUtf8 (unsafePasswordText pw)) of
+            case computeArgon2id parsed.params parsed.salt (TxtEnc.encodeUtf8 secretText) of
                 Left _         -> False
                 Right computed ->
                     BS.length computed == BS.length parsed.digest
@@ -361,6 +403,28 @@ generateCsrfToken = do
 -- | 2 つの 'CsrfToken' をバイト列レベルの定数時間比較で照合する。
 verifyCsrfToken :: CsrfToken -> CsrfToken -> Bool
 verifyCsrfToken expected provided = constantTimeTextEq (toText expected) (toText provided)
+
+-- | 暗号論的安全な 256 bit 乱数から読み取り専用公開共有用の 'ShareToken'
+-- (URL セーフ Base64URL パディング無し 43 文字) を生成する。
+generateShareToken :: IO (Either AuthCryptoError ShareToken)
+generateShareToken = do
+    rawBytes <- Random.getRandomBytes sessionTokenEntropyBytes
+    let tokenText :: Text
+        tokenText = encodeBase64UrlUnpadded rawBytes
+    pure $ case mkShareToken tokenText of
+        Right token -> Right token
+        Left err    -> Left (TokenGenerationFailed (toText err))
+
+-- | 公開共有トークンをレート制限キー用の非可逆 32 文字 (128 bit) 小文字 16 進 SHA-256 プレフィックスへ変換する。
+-- @auth_rate_limits@ テーブルへ生の公開共有トークン自体を複製保存しないための保護措置。
+hashShareTokenForRateLimit :: ShareToken -> Text
+hashShareTokenForRateLimit token =
+    let digest :: Digest SHA256
+        digest = Hash.hashWith SHA256 (TxtEnc.encodeUtf8 (toText token))
+
+        hexBytes :: ByteString
+        hexBytes = BAEnc.convertToBase Base16 digest
+    in  Txt.take 32 (TxtEnc.decodeLatin1 hexBytes)
 
 -- | 2 つの 'Text' の UTF-8 表現を定数時間で比較する。
 -- CSRF トークン照合などの秘密値比較でタイミングサイドチャネルを抑制するために使用する。

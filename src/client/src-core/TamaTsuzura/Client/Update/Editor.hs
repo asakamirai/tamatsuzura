@@ -324,6 +324,7 @@ import           TamaTsuzura.Client.State
     , MacroUiState(..)
     , TemplateAction(..)
     , TemplateModalState(..)
+    , ShareAction(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -573,7 +574,7 @@ handleEditorEventReceived dispatch env evt = case evt of
         st <- get
         let opening :: Bool
             opening = not st.shortcutsModalOpen
-        when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $ do
+        when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
             modify $ \ s -> s
                 { shortcutsModalOpen  = opening
                 , commandPaletteOpen  = not opening && s.commandPaletteOpen
@@ -1028,7 +1029,7 @@ handleOpenQuickSwitcher env =
 handleOpenGoToLinePalette :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenGoToLinePalette env = do
     st <- get
-    when (isJust (currentUserProfile st) && isJust st.selectedDocument && not (hasBlockingModalOpen st)) $ do
+    when (isJust (currentUserProfile st) && isNothing st.publicShareView && isJust st.selectedDocument && not (hasBlockingModalOpen st)) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = True
             , paletteMode         = PaletteModeQuickSwitcher
@@ -1417,6 +1418,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction ToggleShortcutsModal
                     AppCmdOpenAccountSettings ->
                         dispatch.runAction ToggleAccountSettings
+                    AppCmdOpenDocumentShare ->
+                        dispatch.runAction (ShareAct ShareActOpenModal)
                     AppCmdOpenVersionInfo ->
                         dispatch.runAction OpenVersionInfoModal
 
@@ -2890,7 +2893,7 @@ openOrTogglePalette env targetMode = do
         closing = st.commandPaletteOpen && st.paletteMode == targetMode
         opening :: Bool
         opening = not closing
-    when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $ do
+    when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = opening
             , paletteMode         = if opening then targetMode else s.paletteMode

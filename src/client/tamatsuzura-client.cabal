@@ -57,6 +57,7 @@ library client-core
     TamaTsuzura.Client.Update.OfflineSync
     TamaTsuzura.Client.Update.PrefsSync
     TamaTsuzura.Client.Update.Revisions
+    TamaTsuzura.Client.Update.Share
     TamaTsuzura.Client.Update.Templates
     TamaTsuzura.Client.View.Chrome
     TamaTsuzura.Client.View.Common
@@ -65,6 +66,7 @@ library client-core
     TamaTsuzura.Client.View.List
     TamaTsuzura.Client.View.Modals
     TamaTsuzura.Client.View.Modals.Tools
+    TamaTsuzura.Client.View.PublicShare
   build-depends:
       aeson                     >= 2.1  && < 2.3
     , base                      >= 4.18 && < 5

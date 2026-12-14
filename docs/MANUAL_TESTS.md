@@ -2890,6 +2890,30 @@
 
 ---
 
+### MT-100: 読み取り専用公開リンク共有・任意パスコード・有効期限・トークン再発行・公開閲覧ビュー（M71 Phase 3）
+
+**確認したいこと**: （1）オンライン通常文書のエディタオーバーフローメニューまたはコマンドパレットから **公開共有リンク** モーダルを開き、有効期限プリセット（無期限／24時間／7日間／30日間）および任意パスコード（4 文字以上）を設定して高エントロピー URL（`<base>/shared/<token>`）を発行・コピー・更新でき、ゴミ箱内文書・オフライン／未同期 `local-*` 文書では共有が抑止されること、（2）未認証ブラウザ／シークレットウィンドウから `<base>/shared/<token>` を直接開くと、ログイン済みワークスペースやサイドバー・他文書・フォルダ／タグ／所有者名／内部文書 ID を一切露出しない独立の読み取り専用公開閲覧ページが起動し、パスコード設定時はパスコード入力画面（誤入力で 401 インラインエラー＋連続失敗で 429 レート制限、正解で本文表示）を経て Markdown（ルビ・傍点・目次・脚注等）／PlainText の横書き・縦書き切替・配色テーマ／文字サイズ／言語切替付きで閲覧できること、（3）HTTP レスポンス（`/shared/<token>` および `/api/public/shared/<token>`）へ `X-Robots-Tag: noindex, nofollow`・`Cache-Control: no-store`（API）・厳格 CSP・`Referrer-Policy: no-referrer` が付与され、Service Worker が `/api/public/*` をキャッシュしないこと、ならびに（4）二段階確認付き **リンク再発行** で旧トークンが即座に 404 無効化され、**公開を停止** または文書のゴミ箱移動で共有リンクが即座に無効化されること。
+
+**手順**:
+1. **オーナー側での共有リンク発行・コピー・更新（ゴミ箱・オフライン保護含む）**:
+   - フォルダ・タグおよびルビ記法（例: `｜漢字《かんじ》`）を含む通常文書を開き、ツールバー **その他 (`…`)** → **公開共有リンク**（またはコマンドパレット「公開共有リンクを管理」）を開く。
+   - 確認項目: 初期状態が「未共有」と表示され、有効期限（例: **7日間**）とパスコード（例: `share-2026`、4 文字未満はインラインエラーで送信抑止）を入力して **公開リンクを作成** を押すと、`公開中`・`パスコード保護あり` バッジと `<base>/shared/<token>` の共有 URL 欄・**URLをコピー**・**新しいタブで開く** が表示されること。
+   - ゴミ箱内文書またはオフライン状態では公開共有モーダルを開けず案内エラーが表示されることを確認する。
+2. **未認証ブラウザでの公開閲覧・パスコード解除・横書き／縦書き・表示設定**:
+   - シークレットウィンドウ（未認証）で発行した `<base>/shared/<token>` を開く。
+   - 確認項目: ワークスペースやログイン画面ではなく独立のパスコード入力カードのみが表示され、誤ったパスコードではインラインエラー（401）＋入力クリア＋表示トグル自動非表示となり、正しいパスコードで読み取り専用記事が表示されること（`<textarea>`・編集 UI・サイドバー・フォルダ名・タグ名・所有者名・文書 ID が一切表示されないこと、ブラウザタブタイトルが `<文書タイトル> - TamaTsuzura` になること）。
+   - ヘッダの **縦書き** / **横書き** 切替および **表示** 設定（テーマ 4 種・文字サイズ・言語 JA/EN）を操作し、PC 広幅・モバイル狭幅（360×640）・`forced-colors: active` で横溢れなく読めることを確認する。
+   - ブラウザ DevTools の Network / Application タブで、`/shared/<token>` および `/api/public/shared/<token>` に `X-Robots-Tag: noindex, nofollow` が付与され、Service Worker キャッシュに `/api/public/*` が保存されていないことを確認する。
+3. **リンク再発行・公開停止・ゴミ箱移動連動・サブディレクトリ Apache CGI 整合**:
+   - オーナー側モーダルで **リンクを再発行** → 確認ボタンを押して新 URL を発行する。
+   - 確認項目: 旧 URL を未認証ブラウザで開くと「公開文書が見つかりません（404）」表示となり、新 URL はパスコード保護を引き継いで開けること。
+   - **公開を停止** → 確認ボタンを押すと新 URL も 404 になること。さらに再度リンクを発行した状態で文書をゴミ箱へ移動すると即座に公開リンクが 404 無効化されることを確認する。
+   - Apache CGI サブディレクトリ配置環境では `./setup.sh` 後の `.htaccess` 経由で `<PUBLIC_URL_PATH>/shared/<token>` が `200 text/html`＋`X-Robots-Tag: noindex, nofollow` で配信されることを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{Share,Validation}.hs`、`src/server/src/TamaTsuzura/Server/{Api,App,Static,Auth/Crypto,Storage,Storage/Share,Storage/Schema,Storage/RateLimit,Storage/Types}.hs`、`deploy_assets/templates/htaccess.in`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{Ffi,Api,Routing,QuickPalette,I18n,I18n/En,State,State/Helpers,Action,App,Update/{Core,Auth,Nav,Editor,Share},View,View/{Editor,Modals,PublicShare}}.hs`、`src/client/web/{sw.js,styles/modals.css}`、`e2e/tests/47-m71-account-storage-trash-share.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

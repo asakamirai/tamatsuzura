@@ -256,7 +256,68 @@ viewDisplaySettingsBar ::
     -> ClientState
     -> View () () ClientState ClientAction
 viewDisplaySettingsBar msgs state =
-    H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
+    if isJust state.publicShareView
+        then H.div_ [ HP.class_ "tt-display-settings-bar tt-public-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
+            [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
+                    [ themeBtn ThemeSystem       msgs.displayThemeSystem
+                    , themeBtn ThemeLight        msgs.displayThemeLight
+                    , themeBtn ThemeDark         msgs.displayThemeDark
+                    , themeBtn ThemeSepia        toolsUi.displayThemeSepia
+                    , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ sizeBtn FontSmall  msgs.displayFontSmall
+                    , sizeBtn FontMedium msgs.displayFontMedium
+                    , sizeBtn FontLarge  msgs.displayFontLarge
+                    , sizeBtn FontXLarge toolsUi.displayFontXLarge
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group tt-display-locale-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLocaleLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLocaleLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
+                    , localeBtn LocaleJa   toolsUi.displayLocaleJa
+                    , localeBtn LocaleEn   toolsUi.displayLocaleEn
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
+                    , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
+                    , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineHeightLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineHeightLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
+                    , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
+                    , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayContentWidthLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayContentWidthLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
+                    , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
+                    ]
+                ]
+            , H.div_ [ HP.class_ "tt-display-setting-group tt-display-vertical-indent-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayVerticalIndentLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayVerticalIndentHint) ]
+                    [ text (ms toolsUi.displayVerticalIndentLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
+                    , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
+                    ]
+                ]
+            ]
+        else H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
         ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
                 [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
                 , H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]

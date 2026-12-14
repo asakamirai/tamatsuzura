@@ -13,6 +13,7 @@ module TamaTsuzura.Server.Static
     , resolveStaticAssetPath
     , resolveStaticAssetPathFromCanon
     , isDocumentRouteSegments
+    , isSharedRouteSegments
     , isContentHashedOsPath
     , isPrecompressibleOsPath
     , PrecompressedEncoding(..)
@@ -45,6 +46,7 @@ import qualified Network.Wai                     as Wai
 import qualified System.Directory.OsPath         as Dir
 import qualified System.OsPath                   as OS
 import           TamaTsuzura.Common.Document     (mkDocumentId)
+import           TamaTsuzura.Common.Share        (mkShareToken)
 
 -- | 静的アセット配信時に選択される事前圧縮エンコーディング種別。
 data PrecompressedEncoding
@@ -330,16 +332,21 @@ staticFilesMiddlewareWithRoot loadStaticRoot apiApp req respond
                                 Just (sz, _) -> [(Http.hContentLength, BS8.pack (show sz))]
                                 Nothing      -> []
 
+                            robotsHeaders :: Http.ResponseHeaders
+                            robotsHeaders
+                                | isSharedRouteSegments (Wai.pathInfo req) = [("X-Robots-Tag", "noindex, nofollow")]
+                                | otherwise                                = []
+
                             baseHeaders :: Http.ResponseHeaders
                             baseHeaders =
                                 [ (Http.hContentType, mime)
                                 , (Http.hCacheControl, cacheControl)
                                 , ("X-Content-Type-Options", "nosniff")
-                                ] <> encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
+                                ] <> encodingHeaders <> varyHeaders <> swScopeHeaders <> robotsHeaders <> etagHeaders
 
                             notModifiedHeaders :: Http.ResponseHeaders
                             notModifiedHeaders =
-                                (Http.hCacheControl, cacheControl) : encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
+                                (Http.hCacheControl, cacheControl) : encodingHeaders <> varyHeaders <> swScopeHeaders <> robotsHeaders <> etagHeaders
 
                             isNotModified :: Bool
                             isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
@@ -436,9 +443,17 @@ isDocumentRouteSegments ["documents", rawId]     = isRight (mkDocumentId rawId)
 isDocumentRouteSegments ["documents", rawId, ""] = isRight (mkDocumentId rawId)
 isDocumentRouteSegments _                        = False
 
+-- | リクエストのパスセグメント列が読み取り専用公開共有ルート (@/shared/<token>@ または末尾スラッシュ付き) に
+-- 一致するかを判定する。トークン検証には 'Common.Share.mkShareToken'（32〜128 文字の URL セーフ ASCII）を用い、
+-- Apache @.htaccess@ のフォールバック受理境界と一致させる。
+isSharedRouteSegments :: [Text] -> Bool
+isSharedRouteSegments ["shared", rawTok]     = isRight (mkShareToken rawTok)
+isSharedRouteSegments ["shared", rawTok, ""] = isRight (mkShareToken rawTok)
+isSharedRouteSegments _                      = False
+
 -- | リクエストのパスセグメント列を安全に検証し、配信ルート配下の正規化済みファイルパスへ解決する。
--- ルートパス (@[]@) および実在ファイルのない文書ディープリンクルート (@/documents/<docId>@) は
--- @index.html@ へマップする。不正セグメント・ディレクトリ外脱出・非存在ファイルは 'Nothing' を返す。
+-- ルートパス (@[]@) および実在ファイルのない文書ディープリンクルート (@/documents/<docId>@) ならびに
+-- 公開共有ルート (@/shared/<token>@) は @index.html@ へマップする。不正セグメント・ディレクトリ外脱出・非存在ファイルは 'Nothing' を返す。
 resolveStaticAssetPath :: OS.OsPath -> [Text] -> IO (Maybe OS.OsPath)
 resolveStaticAssetPath rootDir rawSegments = do
     eRootCanon <- try (Dir.canonicalizePath rootDir) :: IO (Either IOException OS.OsPath)
@@ -456,7 +471,7 @@ resolveStaticAssetPathFromCanon rootCanon rawSegments = do
     case mDirect of
         Just found -> pure (Just found)
         Nothing
-            | isDocumentRouteSegments rawSegments ->
+            | isDocumentRouteSegments rawSegments || isSharedRouteSegments rawSegments ->
                 resolveCleanSegments ["index.html"]
             | otherwise ->
                 pure Nothing

@@ -64,6 +64,8 @@ module TamaTsuzura.Client.Update.Core
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
     , requestDocumentBacklinks
+    , enterPublicShareRoute
+    , enterInvalidPublicShareRoute
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -87,6 +89,7 @@ import           TamaTsuzura.Client.Api
     , createDocument
     , createDocumentWithIdempotencyKey
     , fetchHealth
+    , fetchPublicSharedDocument
     , getCurrentUser
     , getDocument
     , getDocumentBacklinks
@@ -141,6 +144,7 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , TabSyncEvent(..)
     , buildSyncCreateRequest
@@ -178,6 +182,7 @@ import           TamaTsuzura.Common.Auth
     , UserProfile(..)
     )
 import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..))
+import           TamaTsuzura.Common.Share        (ShareToken)
 import           TamaTsuzura.Common.Revision     (RevisionDetail(..), RevisionNote, SnapshotLabel)
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -246,6 +251,11 @@ import           TamaTsuzura.Client.State
     , MultiImportState(..)
     , TemplateModalState(..)
     , BacklinksState(..)
+    , PublicShareViewState(..)
+    , ShareAction(..)
+    , initialPublicShareViewState
+    , notFoundPublicShareViewState
+    , resetDocumentShareModalState
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -274,6 +284,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setAutoDismissNotice
     , syncPreviewSearchStatus
     , isStickyRouteError
+    , clearSelectedDocumentState
     , computeOfflineBacklinksForState
     )
 
@@ -289,9 +300,11 @@ isShowingDocumentUrl st =
 
 -- | 現在のクライアント状態から対応する 'AppRoute' を導出する。
 currentAppRoute :: ClientState -> AppRoute
-currentAppRoute st = case st.selectedDocument of
-    Just doc | st.mobilePane == PaneEditor || not st.isNarrowViewport -> RouteDocument doc.id
-    _                                                                 -> RouteHome
+currentAppRoute st = case st.publicShareView >>= (.pubShareToken) of
+    Just tok -> RouteShared tok
+    Nothing -> case st.selectedDocument of
+        Just doc | st.mobilePane == PaneEditor || not st.isNarrowViewport -> RouteDocument doc.id
+        _                                                                 -> RouteHome
 
 -- | 認証済みユーザープロフィールとオフライン許容期限を IndexedDB へローカルキャッシュする。
 cacheAuthProfileLocally :: ClientEnv -> UserProfile -> Maybe UTCTime -> Effect () () ClientState ClientAction
@@ -855,7 +868,8 @@ handleSessionExpired env = do
     abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
-    syncBrowserUrl env HistoryReplace RouteHome
+    when (isNothing st.publicShareView) $
+        syncBrowserUrl env HistoryReplace RouteHome
     case (currentUserId st, st.selectedDocument) of
         (Just uid, Just doc) -> do
             io_ $ do
@@ -931,7 +945,9 @@ handleAuthUserMismatch env = do
         env.sendEditorCmd (CmdSetShortcutRecording False)
     syncDisplaySettingsToDomAndEditor env
     syncEditorShortcuts env
-    syncBrowserUrl env HistoryReplace RouteHome
+    stAfter <- get
+    when (isNothing stAfter.publicShareView) $
+        syncBrowserUrl env HistoryReplace RouteHome
 
 authedApiClient :: ClientEnv -> ClientState -> ApiClient
 authedApiClient env st = withExpectedUserId (currentUserId st) env.apiClient
@@ -1015,7 +1031,9 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
         env.sendEditorCmd (CmdSetShortcutRecording False)
     syncDisplaySettingsToDomAndEditor env
     syncEditorShortcuts env
-    syncBrowserUrl env HistoryReplace RouteHome
+    stAfter <- get
+    when (isNothing stAfter.publicShareView) $
+        syncBrowserUrl env HistoryReplace RouteHome
 
 -- | サーバへログアウト API を送信し（オフライン時は即時ローカル終了）、セッションを破棄する。
 executeLogout :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1878,3 +1896,70 @@ requestDocumentBacklinks env doc = do
                         , backlinksSeq       = nextBlSeq
                         }
                     }
+
+-- | 有効な @/shared/<token>@ ルートへ遷移し、未認証公開閲覧 API を取得開始する (M71 Phase 3)。
+enterPublicShareRoute :: ClientEnv -> ShareToken -> Effect () () ClientState ClientAction
+enterPublicShareRoute env token = do
+    st <- get
+    let nextSeq :: Int
+        nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
+
+        initDir :: PreviewWritingDirection
+        initDir = maybe st.displaySettings.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
+    modify $ \ s -> (clearSelectedDocumentState s)
+        { publicShareView              = Just (initialPublicShareViewState nextSeq initDir token)
+        , openingDocumentId            = Nothing
+        , autoOpeningDraftId           = Nothing
+        , openingHistoryMode           = Nothing
+        , openingFromDeepLink          = False
+        , pendingSearchJump            = Nothing
+        , pendingDeepLinkDocId         = Nothing
+        , pendingRouteError            = Nothing
+        , suppressInitialDraftAutoOpen = True
+        , lastError                    = Nothing
+        , headerMenuOpen               = False
+        , listBottomMenuOpen           = False
+        , toolbarMenuOpen              = False
+        , openDocRowMenuId             = Nothing
+        , displaySettingsOpen          = False
+        , shortcutsModalOpen           = False
+        , commandPaletteOpen           = False
+        , exportModalOpen              = False
+        , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
+        , backupZip                    = closeBackupZipIfIdle s.backupZip
+        , shareModal                   = resetDocumentShareModalState s.shareModal
+        }
+    io (ShareAct . ShareActPublicLoaded nextSeq token <$> fetchPublicSharedDocument env.apiClient token)
+
+-- | 不正な @/shared/...@ ルートへ遷移し、未存在／無効リンク画面を表示する (M71 Phase 3)。
+enterInvalidPublicShareRoute :: Effect () () ClientState ClientAction
+enterInvalidPublicShareRoute = do
+    st <- get
+    let nextSeq :: Int
+        nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
+
+        initDir :: PreviewWritingDirection
+        initDir = maybe st.displaySettings.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
+    modify $ \ s -> (clearSelectedDocumentState s)
+        { publicShareView              = Just (notFoundPublicShareViewState nextSeq initDir)
+        , openingDocumentId            = Nothing
+        , autoOpeningDraftId           = Nothing
+        , openingHistoryMode           = Nothing
+        , openingFromDeepLink          = False
+        , pendingSearchJump            = Nothing
+        , pendingDeepLinkDocId         = Nothing
+        , pendingRouteError            = Nothing
+        , suppressInitialDraftAutoOpen = True
+        , lastError                    = Nothing
+        , headerMenuOpen               = False
+        , listBottomMenuOpen           = False
+        , toolbarMenuOpen              = False
+        , openDocRowMenuId             = Nothing
+        , displaySettingsOpen          = False
+        , shortcutsModalOpen           = False
+        , commandPaletteOpen           = False
+        , exportModalOpen              = False
+        , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
+        , backupZip                    = closeBackupZipIfIdle s.backupZip
+        , shareModal                   = resetDocumentShareModalState s.shareModal
+        }

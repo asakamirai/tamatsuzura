@@ -119,6 +119,14 @@ module TamaTsuzura.Client.App
     , BacklinksState(..)
     , emptyBacklinksState
     , resetBacklinksState
+    , ShareExpiryPreset(..)
+    , DocumentShareModalState(..)
+    , emptyDocumentShareModalState
+    , resetDocumentShareModalState
+    , PublicShareViewState(..)
+    , initialPublicShareViewState
+    , notFoundPublicShareViewState
+    , ShareAction(..)
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -429,6 +437,14 @@ import           TamaTsuzura.Client.State
     , BacklinksState(..)
     , emptyBacklinksState
     , resetBacklinksState
+    , ShareExpiryPreset(..)
+    , DocumentShareModalState(..)
+    , emptyDocumentShareModalState
+    , resetDocumentShareModalState
+    , PublicShareViewState(..)
+    , initialPublicShareViewState
+    , notFoundPublicShareViewState
+    , ShareAction(..)
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -524,6 +540,7 @@ import qualified TamaTsuzura.Client.Update.Editor       as UpdateEditor
 import qualified TamaTsuzura.Client.Update.OfflineSync  as UpdateOffline
 import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
+import qualified TamaTsuzura.Client.Update.Share        as UpdateShare
 import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -557,6 +574,12 @@ updateClient rawEnv action = do
                     st0.editorViewMode /= ModePreview && stAfterDocCheck.editorViewMode == ModePreview
                 sameAuthSession :: Bool
                 sameAuthSession = st0.authSessionSeq == stAfterDocCheck.authSessionSeq
+            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument
+                    || maybe False isTrashed stAfterDocCheck.selectedDocument) $ do
+                modify $ \ s ->
+                    if s.shareModal.shareModalOpen
+                        then s { shareModal = resetDocumentShareModalState s.shareModal }
+                        else s
             when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $ do
                 modify $ \ s ->
                     let nextGoalTxt :: Text
@@ -1809,6 +1832,8 @@ updateClientCore env action = case action of
         UpdateBackup.handleBulkExportDocRevisionsLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     BulkExportDocRevisionDetailLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 ->
         UpdateBackup.handleBulkExportDocRevisionDetailLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+    ShareAct a1 ->
+        UpdateShare.handleShareAction env a1
   where
     dispatch :: UpdateEditor.UpdateDispatch
     dispatch = UpdateEditor.UpdateDispatch

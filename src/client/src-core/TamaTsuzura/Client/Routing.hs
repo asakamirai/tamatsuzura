@@ -11,6 +11,7 @@ module TamaTsuzura.Client.Routing
     , HistoryMode(..)
     , parseAppRoute
     , formatAppRoute
+    , buildShareAbsoluteUrl
       -- * ブラウザ History API 抽象と購読
     , BrowserRouter(..)
     , noopBrowserRouter
@@ -25,6 +26,7 @@ import           Miso                        (Sub)
 import           TamaTsuzura.Client.Api      (AppBasePath)
 import qualified TamaTsuzura.Client.Ffi      as Ffi
 import           TamaTsuzura.Common.Document (DocumentId, mkDocumentId)
+import           TamaTsuzura.Common.Share    (ShareToken, mkShareToken)
 import           TamaTsuzura.Common.Text     (ToText(..))
 #ifdef WASM
 import           GHC.Wasm.Prim               (JSVal)
@@ -37,6 +39,8 @@ data AppRoute
       -- ^ アプリルート (文書未選択 / 一覧画面: @<base>/@)
     | RouteDocument !DocumentId
       -- ^ 個別文書ディープリンク (@<base>/documents/<docId>@)
+    | RouteShared !ShareToken
+      -- ^ 未認証読み取り専用公開共有ルート (@<base>/shared/<token>@)
     deriving (Eq)
 
 -- | ブラウザのパス文字列 (@window.location.pathname@) を解釈した結果。
@@ -45,6 +49,8 @@ data RouteParseResult
       -- ^ 正常なアプリ内ルート
     | InvalidDocumentRoute !Text
       -- ^ @<base>/documents/...@ 配下だが文書 ID が不正または余剰パスセグメントを含む
+    | InvalidSharedRoute !Text
+      -- ^ @<base>/shared/...@ 配下だが共有トークンが不正または余剰パスセグメントを含む
     deriving (Eq)
 
 -- | ブラウザの History API 更新モード。
@@ -66,6 +72,19 @@ formatAppRoute appBase route =
     in  case route of
             RouteHome           -> baseText <> "/"
             RouteDocument docId -> baseText <> "/documents/" <> toText docId
+            RouteShared tok     -> baseText <> "/shared/" <> toText tok
+
+-- | オリジン URL・アプリベースパス・'ShareToken' から共有リンク用の完全 URL (オリジン未取得時は同一オリジン相対パス) を組み立てる。
+buildShareAbsoluteUrl :: Text -> AppBasePath -> ShareToken -> Text
+buildShareAbsoluteUrl rawOrigin appBase token =
+    let relPath :: Text
+        relPath = formatAppRoute appBase (RouteShared token)
+
+        trimmedOrigin :: Text
+        trimmedOrigin = Txt.dropWhileEnd (== '/') (Txt.strip rawOrigin)
+    in  if Txt.null trimmedOrigin
+            then relPath
+            else trimmedOrigin <> relPath
 
 -- | ブラウザの @window.location.pathname@ を 'AppBasePath' 基準で解析し、
 -- 文書ディープリンク・ホームルート・不正文書ルートのいずれかへ分類する。
@@ -108,6 +127,16 @@ parseAppRoute appBase rawPathname =
                     else case mkDocumentId withoutTrailing of
                         Right docId -> ParsedRoute (RouteDocument docId)
                         Left _      -> InvalidDocumentRoute withoutTrailing
+        | rel == "/shared" || rel == "/shared/" =
+            InvalidSharedRoute ""
+        | Just afterShared <- Txt.stripPrefix "/shared/" rel =
+            let withoutTrailing :: Text
+                withoutTrailing = fromMaybe afterShared (Txt.stripSuffix "/" afterShared)
+            in  if Txt.null withoutTrailing || Txt.any (== '/') withoutTrailing
+                    then InvalidSharedRoute afterShared
+                    else case mkShareToken withoutTrailing of
+                        Right tok -> ParsedRoute (RouteShared tok)
+                        Left _    -> InvalidSharedRoute withoutTrailing
         | otherwise =
             ParsedRoute RouteHome
 

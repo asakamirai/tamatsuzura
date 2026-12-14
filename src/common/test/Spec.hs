@@ -285,6 +285,19 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     , toRevisionSummary
     )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    , UnlockSharedDocumentRequest(..)
+    , UpsertDocumentShareRequest(..)
+    , mkSharePasscode
+    , mkShareToken
+    , unsafeSharePasscodeText
+    , validateNewSharePasscode
+    , validateUpsertDocumentShareRequest
+    )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
     , TemplateListResponse(..)
@@ -343,6 +356,8 @@ import           TamaTsuzura.Common.Validation
     , maxPasswordBytes
     , maxRevisionIdLength
     , maxRevisionNoteLength
+    , maxSharePasscodeBytes
+    , maxShareTokenLength
     , maxSnapshotLabelLength
     , maxSearchQueryLength
     , maxTagLength
@@ -354,6 +369,8 @@ import           TamaTsuzura.Common.Validation
     , minListLimit
     , minPasswordLength
     , minRevisionNumber
+    , minSharePasscodeLength
+    , minShareTokenLength
     , minTrashRetentionDays
     , minUsernameLength
     , validationErrorField
@@ -4257,3 +4274,114 @@ spec = do
             Aeson.decode (Aeson.encode delReq) `shouldBe` Just delReq
             Txt.pack (show delReq) `shouldSatisfy` (not . Txt.isInfixOf "super-secret-delete-pw")
             Txt.pack (show delReq) `shouldSatisfy` Txt.isInfixOf "<redacted>"
+
+    describe "M71 Phase 3 ShareToken, SharePasscode, and public sharing DTOs" $ do
+        it "validates ShareToken boundaries and maps validationErrorField to token" $ do
+            mkShareToken "" `shouldBe` Left EmptyShareToken
+            mkShareToken (Txt.replicate (minShareTokenLength - 1) "a")
+                `shouldBe` Left (ShareTokenTooShort (minShareTokenLength - 1) minShareTokenLength)
+            mkShareToken (Txt.replicate (maxShareTokenLength + 1) "a")
+                `shouldBe` Left (ShareTokenTooLong (maxShareTokenLength + 1) maxShareTokenLength)
+            let badTok :: Text
+                badTok = Txt.replicate 32 "a" <> "/bad"
+            mkShareToken badTok `shouldBe` Left (InvalidShareTokenChar badTok)
+            validationErrorField EmptyShareToken `shouldBe` "token"
+            validationErrorField (ShareTokenTooShort 10 32) `shouldBe` "token"
+            validationErrorField (ShareTokenTooLong 129 128) `shouldBe` "token"
+            validationErrorField (InvalidShareTokenChar badTok) `shouldBe` "token"
+            tok <- either (fail . show) pure (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
+            toText tok `shouldBe` "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd"
+            Aeson.decode (Aeson.encode tok) `shouldBe` Just tok
+
+        it "validates SharePasscode boundaries, redacts Show, and enforces validateUpsertDocumentShareRequest" $ do
+            mkSharePasscode "" `shouldBe` Left EmptySharePasscode
+            mkSharePasscode "ab\0cd" `shouldBe` Left SharePasscodeContainsNullChar
+            let overLongPc :: Text
+                overLongPc = Txt.replicate (maxSharePasscodeBytes + 1) "p"
+            mkSharePasscode overLongPc `shouldBe` Left (SharePasscodeTooLong (maxSharePasscodeBytes + 1) maxSharePasscodeBytes)
+            shortPc <- either (fail . show) pure (mkSharePasscode "abc")
+            validateNewSharePasscode shortPc `shouldBe` Left (SharePasscodeTooShort 3 minSharePasscodeLength)
+            okPc <- either (fail . show) pure (mkSharePasscode "pass-2026")
+            validateNewSharePasscode okPc `shouldBe` Right okPc
+            unsafeSharePasscodeText okPc `shouldBe` "pass-2026"
+            show okPc `shouldBe` "<redacted>"
+            validationErrorField EmptySharePasscode `shouldBe` "passcode"
+            validationErrorField (SharePasscodeTooShort 3 4) `shouldBe` "passcode"
+            validationErrorField (SharePasscodeTooLong 129 128) `shouldBe` "passcode"
+            validationErrorField SharePasscodeContainsNullChar `shouldBe` "passcode"
+            validationErrorField ShareExpiryInPast `shouldBe` "expires_at"
+
+            let now :: UTCTime
+                now = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 1000)
+                past :: UTCTime
+                past = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 999)
+                future :: UTCTime
+                future = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 5000)
+                reqPast :: UpsertDocumentShareRequest
+                reqPast = UpsertDocumentShareRequest
+                    { expiresAt     = Just past
+                    , passcode      = Nothing
+                    , clearPasscode = False
+                    , rotateToken   = False
+                    }
+                reqShortPc :: UpsertDocumentShareRequest
+                reqShortPc = UpsertDocumentShareRequest
+                    { expiresAt     = Just future
+                    , passcode      = Just shortPc
+                    , clearPasscode = False
+                    , rotateToken   = False
+                    }
+                reqValid :: UpsertDocumentShareRequest
+                reqValid = UpsertDocumentShareRequest
+                    { expiresAt     = Just future
+                    , passcode      = Just okPc
+                    , clearPasscode = False
+                    , rotateToken   = True
+                    }
+            validateUpsertDocumentShareRequest now reqPast `shouldBe` Left ShareExpiryInPast
+            validateUpsertDocumentShareRequest now reqShortPc `shouldBe` Left (SharePasscodeTooShort 3 minSharePasscodeLength)
+            validateUpsertDocumentShareRequest now reqValid `shouldBe` Right reqValid
+            Aeson.decode (Aeson.encode reqValid) `shouldBe` Just reqValid
+            Txt.pack (show reqValid) `shouldSatisfy` (not . Txt.isInfixOf "pass-2026")
+
+        it "round-trips DocumentShareStatusResponse, PublicSharedDocumentResponse, and UnlockSharedDocumentRequest" $ do
+            tok <- either (fail . show) pure (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
+            pc  <- either (fail . show) pure (mkSharePasscode "secret-pass")
+            ttl <- either (fail . show) pure (mkDocumentTitle "公開文書")
+            bd  <- either (fail . show) pure (mkDocumentBody "本文です")
+            let t0 :: UTCTime
+                t0 = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 100)
+                t1 :: UTCTime
+                t1 = UTCTime (fromGregorian 2026 12 15) (secondsToDiffTime 100)
+                info :: DocumentShareInfo
+                info = DocumentShareInfo
+                    { token       = tok
+                    , expiresAt   = Just t1
+                    , hasPasscode = True
+                    , isExpired   = False
+                    , createdAt   = t0
+                    , updatedAt   = t0
+                    }
+                statusResp :: DocumentShareStatusResponse
+                statusResp = DocumentShareStatusResponse { shared = True, share = Just info }
+                pubDoc :: PublicSharedDocument
+                pubDoc = PublicSharedDocument
+                    { title     = ttl
+                    , body      = bd
+                    , format    = FormatMarkdown
+                    , updatedAt = t0
+                    , expiresAt = Just t1
+                    }
+                pubResp :: PublicSharedDocumentResponse
+                pubResp = PublicSharedDocumentResponse
+                    { passcodeRequired = False
+                    , expiresAt        = Just t1
+                    , document         = Just pubDoc
+                    }
+                unlockReq :: UnlockSharedDocumentRequest
+                unlockReq = UnlockSharedDocumentRequest { passcode = pc }
+            Aeson.decode (Aeson.encode statusResp) `shouldBe` Just statusResp
+            Aeson.decode (Aeson.encode pubResp) `shouldBe` Just pubResp
+            Aeson.decode (Aeson.encode unlockReq) `shouldBe` Just unlockReq
+            Txt.pack (show unlockReq) `shouldSatisfy` (not . Txt.isInfixOf "secret-pass")
+            Txt.pack (show unlockReq) `shouldSatisfy` Txt.isInfixOf "<redacted>"

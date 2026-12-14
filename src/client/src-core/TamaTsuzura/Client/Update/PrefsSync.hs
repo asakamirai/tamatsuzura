@@ -873,7 +873,8 @@ handleTriggerSyncPreferencesNow env = do
     st <- get
     case st.authState of
         AuthAuthenticated{}
-            | st.networkStatus == NetworkOnline
+            | isNothing st.publicShareView
+                && st.networkStatus == NetworkOnline
                 && not st.isLoggingOut
                 && not st.prefsPushInFlight
                 && st.prefsSyncStatus /= PrefsSyncSyncing -> do

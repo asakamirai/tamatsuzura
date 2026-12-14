@@ -1601,6 +1601,7 @@ handleConfirmDiscardNavigation env = do
                     Just NavSaveMergedAsNew        -> True
                     Just NavLogout                 -> True
                     Just NavPopStateRoute{}        -> True
+                    Just NavPopStateInvalidShared{} -> True
                     _                              -> False
             modify $ \ s ->
                 let base :: ClientState

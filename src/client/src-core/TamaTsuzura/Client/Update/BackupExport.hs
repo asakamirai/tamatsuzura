@@ -2114,7 +2114,7 @@ handleFileDropped :: ClientEnv -> FileDropEvent -> Effect () () ClientState Clie
 handleFileDropped env dropEvt = do
     st <- get
     let isAuthed :: Bool
-        isAuthed = isJust (currentUserProfile st)
+        isAuthed = isJust (currentUserProfile st) && isNothing st.publicShareView
 
         canAcceptBackupDrop :: Bool
         canAcceptBackupDrop =

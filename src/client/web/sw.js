@@ -13,6 +13,7 @@ const CACHE_NAME = CACHE_SUFFIX
 
 const APP_SHELL_ASSETS = __TAMATSUZURA_APP_SHELL_ASSETS__;
 const DOCUMENT_ROUTE_PATTERN = /^documents\/[A-Za-z0-9_-]{1,64}\/?$/;
+const SHARED_ROUTE_PATTERN = /^shared\/[A-Za-z0-9_-]{32,128}\/?$/;
 const HASHED_BASENAME_PATTERN = /^[^/.][^/]*\.[0-9a-f]{12}\.(?:js|mjs|css|wasm)$/;
 
 function isContentHashedAsset(assetUrlOrPath) {
@@ -65,7 +66,7 @@ function isAppShellNavigatePath(pathname, scopeBase) {
     return false;
   }
   const rel = pathname.slice(scopeBase.length);
-  return rel === "" || rel === "index.html" || DOCUMENT_ROUTE_PATTERN.test(rel);
+  return rel === "" || rel === "index.html" || DOCUMENT_ROUTE_PATTERN.test(rel) || SHARED_ROUTE_PATTERN.test(rel);
 }
 
 function isApiPathname(pathname, scopeBase) {
@@ -235,9 +236,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation requests: handle app root (/ or /index.html) and valid per-document deep-link
-  // routes (/documents/<docId>) with version-consistent Cache-First so an active older SW never
-  // mixes newly fetched HTML with its versioned Wasm/JS cache or pollutes CACHE_NAME.
+  // Navigation requests: handle app root (/ or /index.html), valid per-document deep-link
+  // routes (/documents/<docId>), and valid public shared routes (/shared/<token>) with
+  // version-consistent Cache-First so an active older SW never mixes newly fetched HTML
+  // with its versioned Wasm/JS cache or pollutes CACHE_NAME.
   // Non-app navigation paths fall through to the network so 404 boundaries stay consistent with
   // Apache .htaccess and Warp Static.hs.
   if (request.mode === "navigate") {

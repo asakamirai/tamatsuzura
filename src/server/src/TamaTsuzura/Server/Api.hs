@@ -21,8 +21,10 @@ module TamaTsuzura.Server.Api
     , AuthPreferencesApi
     , DocumentsApi
     , DocumentByIdApi
+    , DocumentShareApi
     , DocumentRevisionsApi
     , DocumentRevisionByNumberApi
+    , PublicApi
     , TagsApi
     , FoldersApi
     , TemplatesApi
@@ -44,6 +46,7 @@ module TamaTsuzura.Server.Api
     , parseDocumentIdParam
     , parseTemplateIdParam
     , parseSessionIdParam
+    , parseShareTokenParam
     , parseRevisionNumberParam
       -- * エラーレスポンス変換・フォーマッタ
     , jsonContentType
@@ -174,6 +177,14 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary
     , UpdateRevisionMetadataRequest
     )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareStatusResponse
+    , PublicSharedDocumentResponse
+    , ShareToken
+    , UnlockSharedDocumentRequest
+    , UpsertDocumentShareRequest
+    , mkShareToken
+    )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
     , TemplateId
@@ -268,6 +279,8 @@ type TamaTsuzuraApi
                   :> FoldersApi
            :<|> "templates"
                   :> TemplatesApi
+           :<|> "public"
+                  :> PublicApi
            )
 
 -- | 認証・セッション管理 (@/api/auth/...@) の Servant 型定義。
@@ -404,8 +417,32 @@ type DocumentByIdApi
       :<|> "backlinks"
         :> SessionAuth
         :> Get '[JSON] BacklinksResponse
+      :<|> "share"
+        :> DocumentShareApi
       :<|> "revisions"
         :> DocumentRevisionsApi
+
+-- | 単一文書の公開共有設定リソース (@/api/documents/{id}/share@) の Servant 型定義 (M71 Phase 3)。
+type DocumentShareApi
+    =      SessionAuth
+        :> Get '[JSON] DocumentShareStatusResponse
+      :<|> SessionCsrfAuth
+        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> ReqBody '[JSON] UpsertDocumentShareRequest
+        :> Post '[JSON] DocumentShareStatusResponse
+      :<|> SessionCsrfAuth
+        :> Verb 'DELETE 204 '[JSON] NoContent
+
+-- | 未認証公開共有閲覧リソース (@/api/public/shared/{token}...@) の Servant 型定義 (M71 Phase 3)。
+type PublicApi
+    = "shared"
+        :> Capture "token" Text
+        :> (    Get '[JSON] PublicSharedDocumentResponse
+           :<|> "unlock"
+                  :> Header "X-TamaTsuzura-Client-IP" Text
+                  :> ReqBody '[JSON] UnlockSharedDocumentRequest
+                  :> Post '[JSON] PublicSharedDocumentResponse
+           )
 
 -- | 単一文書のリビジョン履歴リソース (@/api/documents/{id}/revisions...@) の Servant 型定義。
 type DocumentRevisionsApi
@@ -744,6 +781,10 @@ parseTemplateIdParam raw = first validationErrorToApiError (mkTemplateId raw)
 -- | URL パスセグメントの公開用セッション ID を検証して 'SessionId' へ変換する。
 parseSessionIdParam :: Text -> Either ApiError SessionId
 parseSessionIdParam raw = first validationErrorToApiError (mkSessionId raw)
+
+-- | URL パスセグメントの公開共有トークンを検証して 'ShareToken' へ変換する。
+parseShareTokenParam :: Text -> Either ApiError ShareToken
+parseShareTokenParam raw = first validationErrorToApiError (mkShareToken raw)
 
 -- | URL パスセグメントのリビジョン番号 (1 以上の整数) を検証して 'RevisionNumber' へ変換する。
 parseRevisionNumberParam :: Text -> Either ApiError RevisionNumber

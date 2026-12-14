@@ -86,8 +86,12 @@
   - パスワードは安全なハッシュ関数（Argon2 / scrypt 等）で保存する。
 - **将来の登録制限**: セルフホスト運用でのクローズド化（新規登録無効化フラグ・招待制・CLI ユーザー作成）を後付けしやすいよう、登録許可判定を設定層に分離する（[backlog.md](./backlog.md)）。
 - **パスワード入力フォームの表示／非表示切替（M44）**:
-  - 認証画面（ログイン・新規登録 2 欄）およびアカウント設定モーダル（パスワード変更 3 欄）の全 5 パスワード入力欄に対し、NIST SP 800-63B 等の認証ガイドラインに沿った個別の「表示 / 隠す」トグルボタン（`type="button"`・`aria-pressed`・欄別 `aria-label`・`<label for>` 明示紐付け）を提供する。
+  - 認証画面（ログイン・新規登録 2 欄）・アカウント設定モーダル（パスワード変更 3 欄＋退会確認 1 欄）・公開共有モーダル／公開パスコード解除フォームの各パスワード／パスコード入力欄に対し、NIST SP 800-63B 等の認証ガイドラインに沿った個別の「表示 / 隠す」トグルボタン（`type="button"`・`aria-pressed`・欄別 `aria-label`・`<label for>` 明示紐付け）を提供する。
   - 初期状態は必ず非表示（`type="password"`）とし、モード切替・登録無効フォールバック・送信開始／応答・モーダル閉鎖・セッション失効・ログアウト時に自動で非表示へリセットする。表示中（`type="text"`）の入力保護として `spellcheck`/`autocorrect` 無効化（Miso `diffProps` の DOM プロパティ代入対策で `boolProp False`）・`autocapitalize="none"`・`autocomplete` 維持、Edge ネイティブ `::-ms-reveal` 抑止、および 3 段階コンパクト表示／標準 44px 維持を統一する。
+- **ストレージ使用量可視化・ゴミ箱自動期限削除・セッション管理・セルフサービス退会・読み取り専用公開共有（M71・SQLite スキーマ v15〜v17）**:
+  - **ストレージ可視化とゴミ箱自動削除（Phase 1・v15）**: M64 の O(1) 使用量カウンタを `GET /api/auth/storage-usage` で公開し、アカウント設定モーダルに稼働中／ゴミ箱文書数・容量進捗バー（80% 警告・95% 危険）・文書別リビジョン上限および IndexedDB ローカルキャッシュ集計（未保存ドラフト・未同期キュー・競合を保護しつつ文書キャッシュのみ二段階確認で手動クリア可能）を表示する。あわせて `users.trash_retention_days` と `PUT /api/auth/trash-retention`（無効／7／30／90 日等）によりゴミ箱タブへ残り日数バッジを表示し、CGI 互換の遅延パージおよび `tamatsuzura-admin purge-trash --user-retention` を提供する。
+  - **アクティブセッション管理・オフライン閲覧・セルフサービス退会（Phase 2・v16）**: `sessions` テーブルに公開用 `session_id`・User-Agent 要約・作成／最終アクセス元 IP を保持し、`GET /api/auth/sessions`・`DELETE /api/auth/sessions/{sessionId}`・`POST /api/auth/sessions/revoke-others` で現在の端末を維持したまま他端末を個別／一括失効できる。オフライン時（`AuthOfflineCached` 含む）もアカウント設定モーダルを閲覧専用で開けるようにし、パスワード再認証・レート制限・CSRF・二段階確認を備えたセルフサービス退会（`DELETE /api/auth/account`）で SQLite 全所有データと IndexedDB を完全消去する。
+  - **読み取り専用公開リンク共有（Phase 3・v17）**: `document_shares` テーブルと 256-bit 高エントロピートークンにより `GET/POST/DELETE /api/documents/{id}/share`・`GET /api/public/shared/{token}`・`POST /api/public/shared/{token}/unlock` および独立の公開閲覧ルート `/shared/<token>` を提供する。公開 API は文書タイトル・本文・形式・更新日時・有効期限のみを返して内部文書 ID・所有者・フォルダ・タグ・履歴を一切露出せず、`X-Robots-Tag: noindex, nofollow`・`Cache-Control: no-store`・`Referrer-Policy: no-referrer`・厳格 CSP・Service Worker `/api/public/*` 非キャッシュを強制する。任意パスコードは Argon2id ハッシュ化＋トークン×IP／IP／トークン単位の原子レート制限で保護され、リンク再発行・公開停止・文書のゴミ箱移動で即座に無効化される。公開閲覧ビューは横書き／縦書き切替・表示設定（テーマ／文字サイズ／言語）を備え、編集・ワークスペース UI を一切含まない。
 
 ---
 

@@ -44,6 +44,7 @@ import           TamaTsuzura.Server.Static
     , isContentHashedOsPath
     , isDocumentRouteSegments
     , isPrecompressibleOsPath
+    , isSharedRouteSegments
     , negotiateAcceptEncoding
     , prepareStaticRoot
     , resolveStaticAssetPath
@@ -606,6 +607,41 @@ staticSpec = describe "Warp development static asset serving" $ do
             resAfter <- runWaiRequest delayedApp Http.methodGet "/"
             WaiTest.simpleStatus resAfter `shouldBe` Http.status200
             WaiTest.simpleBody resAfter `shouldBe` "<html><body>LazyReady</body></html>"
+
+    it "M71 Phase 3: serves index.html with X-Robots-Tag noindex, nofollow for /shared/<validToken> and 404 for malformed /shared paths" $
+        withTempStaticDir $ \ rootDir dbPath -> do
+            writeStaticFile rootDir "index.html" "<html><body>PublicShareShell</body></html>"
+            let validTok :: Text
+                validTok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+            isSharedRouteSegments ["shared", validTok] `shouldBe` True
+            isSharedRouteSegments ["shared", validTok, ""] `shouldBe` True
+            isSharedRouteSegments ["shared", "too-short"] `shouldBe` False
+            isSharedRouteSegments ["shared", validTok, "extra"] `shouldBe` False
+            isSharedRouteSegments ["shared", "bad!char" <> validTok] `shouldBe` False
+
+            let app :: Wai.Application
+                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+
+            resShare <- runWaiRequest app Http.methodGet "/shared/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+            WaiTest.simpleStatus resShare `shouldBe` Http.status200
+            WaiTest.simpleBody resShare `shouldBe` "<html><body>PublicShareShell</body></html>"
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resShare) `shouldBe` Just "noindex, nofollow"
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resShare) `shouldBe` Just "no-cache"
+
+            resShareSlash <- runWaiRequest app Http.methodGet "/shared/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde/"
+            WaiTest.simpleStatus resShareSlash `shouldBe` Http.status200
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resShareSlash) `shouldBe` Just "noindex, nofollow"
+
+            -- Root HTML does not receive X-Robots-Tag
+            resRoot <- runWaiRequest app Http.methodGet "/"
+            WaiTest.simpleStatus resRoot `shouldBe` Http.status200
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resRoot) `shouldBe` Nothing
+
+            -- Short or malformed share paths return 404
+            resShort <- runWaiRequest app Http.methodGet "/shared/short-token"
+            WaiTest.simpleStatus resShort `shouldBe` Http.status404
+            resExtra <- runWaiRequest app Http.methodGet "/shared/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde/sub"
+            WaiTest.simpleStatus resExtra `shouldBe` Http.status404
 
 withTempStaticDir :: (OsPath -> OsPath -> IO a) -> IO a
 withTempStaticDir action = bracket acquire release (uncurry action)

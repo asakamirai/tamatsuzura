@@ -19,6 +19,7 @@ module TamaTsuzura.Client.Ffi
     , readConfiguredAppBasePath
     , readDerivedAppBasePath
     , readLocationPathname
+    , readLocationOrigin
     , pushBrowserPath
     , replaceBrowserPath
     , setDocumentTitle
@@ -240,6 +241,10 @@ foreign import javascript unsafe
     jsReadLocationPathname :: IO JSVal
 
 foreign import javascript unsafe
+    "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string' && window.location.origin !== 'null') { return window.location.origin; } return ''; })()"
+    jsReadLocationOrigin :: IO JSVal
+
+foreign import javascript unsafe
     "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.pushState(null, '', $1); } } catch (_err) {} })()"
     jsPushBrowserPath :: JSVal -> IO ()
 
@@ -380,6 +385,20 @@ readLocationPathname = do
         Just txt -> txt
 #else
 readLocationPathname = pure ""
+#endif
+
+-- | ブラウザの現在オリジン (@window.location.origin@、例: @\"https://example.com\"@) を読み取る。
+-- 公開共有リンクの完全 URL 表示・コピーに使用し、ネイティブビルド時は空文字を返す。
+readLocationOrigin :: IO Text
+#ifdef WASM
+readLocationOrigin = do
+    rawVal  <- jsReadLocationOrigin
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing  -> ""
+        Just txt -> Txt.dropWhileEnd (== '/') txt
+#else
+readLocationOrigin = pure ""
 #endif
 
 -- | ブラウザの URL を @history.pushState@ で更新する。

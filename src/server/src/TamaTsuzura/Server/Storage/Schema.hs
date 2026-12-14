@@ -132,9 +132,10 @@ data StorageHandle = StorageHandle
 -- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加し、
 -- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加し、
 -- v15 でユーザー別ゴミ箱自動期限削除保持日数 (@users.trash_retention_days@) を追加し、
--- v16 でアクティブセッション管理用の公開 @sessions.session_id@・@user_agent_summary@・@created_ip@・@last_seen_ip@ 列および一意インデックスを追加した。
+-- v16 でアクティブセッション管理用の公開 @sessions.session_id@・@user_agent_summary@・@created_ip@・@last_seen_ip@ 列および一意インデックスを追加し、
+-- v17 で読み取り専用公開共有リンクテーブル @document_shares@ およびトークン・所有者インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 16
+currentSchemaVersion = 17
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -204,7 +205,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@15@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@16@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -214,7 +215,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 15) ->
+            | version == 0 || (version >= 4 && version <= 16) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -236,6 +237,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -249,6 +251,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -261,6 +264,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
@@ -272,6 +276,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
@@ -282,6 +287,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
@@ -291,6 +297,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
@@ -299,6 +306,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 11 -> do
                                 migrateV11ToV12 conn
@@ -306,24 +314,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 12 -> do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 13 -> do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 14 -> do
                                 migrateV14ToV15 conn
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == 15 -> do
                                 migrateV15ToV16 conn
+                                migrateV16ToV17 conn
+                                pure (Right ())
+                            | rechecked == 16 -> do
+                                migrateV16ToV17 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -867,6 +883,9 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createDocumentLinksOwnerTargetIdIndexSql
     SQLite.execute_ conn createDocumentLinksOwnerTargetTitleIndexSql
     SQLite.execute_ conn createDocumentLinksSourceIndexSql
+    SQLite.execute_ conn createDocumentSharesTableSql
+    SQLite.execute_ conn createDocumentSharesTokenIndexSql
+    SQLite.execute_ conn createDocumentSharesOwnerIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -1060,6 +1079,39 @@ migrateV15ToV16 conn = do
 
     SQLite.execute_ conn createSessionsSessionIdIndexSql
     SQLite.execute_ conn "PRAGMA user_version = 16"
+
+-- | v16 スキーマから v17 スキーマへ読み取り専用公開共有リンクテーブル (@document_shares@) および
+-- トークン一意インデックス・所有者インデックスを追加する (M71 Phase 3)。
+migrateV16ToV17 :: SQLite.Connection -> IO ()
+migrateV16ToV17 conn = do
+    SQLite.execute_ conn createDocumentSharesTableSql
+    SQLite.execute_ conn createDocumentSharesTokenIndexSql
+    SQLite.execute_ conn createDocumentSharesOwnerIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 17"
+
+createDocumentSharesTableSql :: SQLite.Query
+createDocumentSharesTableSql =
+    "CREATE TABLE IF NOT EXISTS document_shares (\
+    \ document_id TEXT PRIMARY KEY NOT NULL,\
+    \ owner_id TEXT NOT NULL,\
+    \ token TEXT NOT NULL UNIQUE,\
+    \ expires_at TEXT,\
+    \ passcode_hash TEXT,\
+    \ created_at TEXT NOT NULL,\
+    \ updated_at TEXT NOT NULL,\
+    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
+    \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE\
+    \)"
+
+createDocumentSharesTokenIndexSql :: SQLite.Query
+createDocumentSharesTokenIndexSql =
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_document_shares_token\
+    \ ON document_shares (token)"
+
+createDocumentSharesOwnerIndexSql :: SQLite.Query
+createDocumentSharesOwnerIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_shares_owner\
+    \ ON document_shares (owner_id)"
 
 createDocumentLinksTableSql :: SQLite.Query
 createDocumentLinksTableSql =

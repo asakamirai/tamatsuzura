@@ -37,6 +37,7 @@ library
     TamaTsuzura.Server.Storage.RateLimit
     TamaTsuzura.Server.Storage.Revision
     TamaTsuzura.Server.Storage.Schema
+    TamaTsuzura.Server.Storage.Share
     TamaTsuzura.Server.Storage.Templates
     TamaTsuzura.Server.Storage.Types
   build-depends:

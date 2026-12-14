@@ -18,7 +18,7 @@ import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import qualified Data.Text.Encoding                as TxtEnc
-import           Data.Time.Clock                   (addUTCTime, getCurrentTime)
+import           Data.Time.Clock                   (UTCTime, addUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
 import qualified Database.SQLite.Simple            as SQLite
@@ -52,6 +52,12 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentFormat(..), DocumentSummary(..))
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    )
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
@@ -1964,6 +1970,205 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             assertStatusCode 200 resDuringLock
             lockedBody <- decodeBody resDuringLock :: IO ActiveSessionListResponse
             length lockedBody.sessions `shouldBe` 1
+
+    it "manages read-only public share links, passcode protection, expiry, rotation, trash revocation, and rate limits" $
+        withFastTestApp defaultFastAuthConfig $ \ app _dbPath -> do
+            alice <- registerUser app "m71_share_alice" "alice-secret-123"
+            bob   <- registerUser app "m71_share_bob"   "bob-secret-123"
+
+            -- Create a document owned by Alice with private tags & folder
+            let createPayload :: LazyBS.ByteString
+                createPayload = Aeson.encode $ Aeson.object
+                    [ "title"  Aeson..= ("公開テスト文書" :: Text)
+                    , "body"   Aeson..= ("# 見出し\n\n本文のテストです。" :: Text)
+                    , "format" Aeson..= ("markdown" :: Text)
+                    , "folder" Aeson..= ("/private/secret-folder" :: Text)
+                    , "tags"   Aeson..= (["internal-only", "confidential"] :: [Text])
+                    ]
+            resDoc <- sendRequest app Http.methodPost "/api/documents"
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just createPayload)
+            assertStatusCode 201 resDoc
+            doc <- decodeBody resDoc :: IO Document
+            let docIdBytes :: ByteString
+                docIdBytes = TxtEnc.encodeUtf8 (toText doc.id)
+                sharePath :: ByteString
+                sharePath = "/api/documents/" <> docIdBytes <> "/share"
+
+            -- Initial share status is unshared for owner; 404 for another user; 401 without auth
+            resAnonStatus <- sendRequest app Http.methodGet sharePath [] Nothing
+            assertStatusCode 401 resAnonStatus
+
+            resBobStatus <- sendRequest app Http.methodGet sharePath [(Http.hCookie, bob.cookieHeader)] Nothing
+            assertStatusCode 404 resBobStatus
+
+            resInitStatus <- sendRequest app Http.methodGet sharePath [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resInitStatus
+            initStatus <- decodeBody resInitStatus :: IO DocumentShareStatusResponse
+            initStatus `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+
+            -- CSRF is required on POST /share
+            resNoCsrf <- sendRequest app Http.methodPost sharePath
+                [(Http.hCookie, alice.cookieHeader)]
+                (Just (Aeson.encode (Aeson.object [])))
+            assertStatusCode 403 resNoCsrf
+
+            -- Past expires_at is rejected with 400
+            now <- getCurrentTime
+            let pastIso :: Text
+                pastIso = "2020-01-01T00:00:00Z"
+                futureIso :: UTCTime
+                futureIso = addUTCTime 3600 now
+            resPast <- sendRequest app Http.methodPost sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just (Aeson.encode (Aeson.object ["expires_at" Aeson..= pastIso])))
+            assertStatusCode 400 resPast
+
+            -- Create active share without passcode
+            resCreate <- sendRequest app Http.methodPost sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just (Aeson.encode (Aeson.object ["expires_at" Aeson..= futureIso])))
+            assertStatusCode 200 resCreate
+            createdStatus <- decodeBody resCreate :: IO DocumentShareStatusResponse
+            createdStatus.shared `shouldBe` True
+            shareInfo1 <- maybe (fail "Expected active DocumentShareInfo") pure createdStatus.share
+            shareInfo1.hasPasscode `shouldBe` False
+            shareInfo1.isExpired `shouldBe` False
+
+            -- Public GET returns document body without authentication and sets X-Robots-Tag: noindex, nofollow
+            let pubPath1 :: ByteString
+                pubPath1 = "/api/public/shared/" <> TxtEnc.encodeUtf8 (toText shareInfo1.token)
+            resPub1 <- sendRequest app Http.methodGet pubPath1 [] Nothing
+            assertStatusCode 200 resPub1
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resPub1) `shouldBe` Just "noindex, nofollow"
+            pubResp1 <- decodeBody resPub1 :: IO PublicSharedDocumentResponse
+            pubResp1.passcodeRequired `shouldBe` False
+            case pubResp1.document of
+                Nothing -> fail "Expected public document payload"
+                Just pubDoc -> do
+                    toText pubDoc.title `shouldBe` "公開テスト文書"
+                    toText pubDoc.body `shouldBe` "# 見出し\n\n本文のテストです。"
+                    pubDoc.format `shouldBe` FormatMarkdown
+            -- Verify private metadata (folder, tags, owner username, document id) is NOT leaked in JSON
+            let rawPubJson :: Text
+                rawPubJson = TxtEnc.decodeUtf8 (LazyBS.toStrict (WaiTest.simpleBody resPub1))
+            rawPubJson `shouldSatisfy` (not . Txt.isInfixOf "secret-folder")
+            rawPubJson `shouldSatisfy` (not . Txt.isInfixOf "internal-only")
+            rawPubJson `shouldSatisfy` (not . Txt.isInfixOf "m71_share_alice")
+            rawPubJson `shouldSatisfy` (not . Txt.isInfixOf (toText doc.id))
+
+            -- Update share: set passcode + rotate token
+            resRotate <- sendRequest app Http.methodPost sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just (Aeson.encode (Aeson.object
+                    [ "passcode" Aeson..= ("pass-2026" :: Text)
+                    , "rotate_token" Aeson..= True
+                    ])))
+            assertStatusCode 200 resRotate
+            rotatedStatus <- decodeBody resRotate :: IO DocumentShareStatusResponse
+            shareInfo2 <- maybe (fail "Expected rotated DocumentShareInfo") pure rotatedStatus.share
+            shareInfo2.token `shouldSatisfy` (/= shareInfo1.token)
+            shareInfo2.hasPasscode `shouldBe` True
+
+            -- Old token returns 404 with X-Robots-Tag
+            resOld <- sendRequest app Http.methodGet pubPath1 [] Nothing
+            assertStatusCode 404 resOld
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resOld) `shouldBe` Just "noindex, nofollow"
+
+            -- New token GET returns passcode_required: true and document: null
+            let pubPath2 :: ByteString
+                pubPath2 = "/api/public/shared/" <> TxtEnc.encodeUtf8 (toText shareInfo2.token)
+                unlockPath2 :: ByteString
+                unlockPath2 = pubPath2 <> "/unlock"
+            resLocked <- sendRequest app Http.methodGet pubPath2 [] Nothing
+            assertStatusCode 200 resLocked
+            lockedResp <- decodeBody resLocked :: IO PublicSharedDocumentResponse
+            lockedResp.passcodeRequired `shouldBe` True
+            lockedResp.document `shouldBe` Nothing
+
+            -- Wrong passcode returns 401 with passcode field error
+            resWrongPc <- sendRequest app Http.methodPost unlockPath2 []
+                (Just (Aeson.encode (Aeson.object ["passcode" Aeson..= ("wrong-pass" :: Text)])))
+            assertStatusCode 401 resWrongPc
+            wrongErr <- decodeBody resWrongPc :: IO ApiError
+            wrongErr.code `shouldBe` ErrUnauthorized
+            wrongErr.field `shouldBe` Just "passcode"
+
+            -- Correct passcode unlocks and returns document content
+            resUnlockOk <- sendRequest app Http.methodPost unlockPath2 []
+                (Just (Aeson.encode (Aeson.object ["passcode" Aeson..= ("pass-2026" :: Text)])))
+            assertStatusCode 200 resUnlockOk
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resUnlockOk) `shouldBe` Just "noindex, nofollow"
+            unlockedResp <- decodeBody resUnlockOk :: IO PublicSharedDocumentResponse
+            unlockedResp.passcodeRequired `shouldBe` False
+            fmap (toText . (.title)) unlockedResp.document `shouldBe` Just "公開テスト文書"
+
+            -- Repeated wrong passcodes trigger 429 rate limit
+            mapM_
+                (\ _ -> do
+                    r <- sendRequest app Http.methodPost unlockPath2 []
+                        (Just (Aeson.encode (Aeson.object ["passcode" Aeson..= ("bad-attempt" :: Text)])))
+                    assertStatusCode 401 r
+                )
+                ([1 .. 5] :: [Int])
+            resLockedOut <- sendRequest app Http.methodPost unlockPath2 []
+                (Just (Aeson.encode (Aeson.object ["passcode" Aeson..= ("pass-2026" :: Text)])))
+            assertStatusCode 429 resLockedOut
+            lookup "Retry-After" (WaiTest.simpleHeaders resLockedOut) `shouldSatisfy` (/= Nothing)
+
+            -- DELETE /share stops sharing; subsequent public GET returns 404
+            resDelShare <- sendRequest app Http.methodDelete sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                Nothing
+            assertStatusCode 204 resDelShare
+            resAfterDel <- sendRequest app Http.methodGet pubPath2 [] Nothing
+            assertStatusCode 404 resAfterDel
+
+            -- Recreate share, soft delete document -> public link immediately 404 and POST /share returns 409
+            resCreateAgain <- sendRequest app Http.methodPost sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just (Aeson.encode (Aeson.object [])))
+            assertStatusCode 200 resCreateAgain
+            againStatus <- decodeBody resCreateAgain :: IO DocumentShareStatusResponse
+            shareInfo3 <- maybe (fail "Expected recreated share") pure againStatus.share
+            let pubPath3 :: ByteString
+                pubPath3 = "/api/public/shared/" <> TxtEnc.encodeUtf8 (toText shareInfo3.token)
+
+            resTrash <- sendRequest app Http.methodDelete ("/api/documents/" <> docIdBytes)
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                Nothing
+            assertStatusCode 200 resTrash
+            resAfterTrash <- sendRequest app Http.methodGet pubPath3 [] Nothing
+            assertStatusCode 404 resAfterTrash
+
+            resShareTrashed <- sendRequest app Http.methodPost sharePath
+                [ (Http.hCookie, alice.cookieHeader)
+                , ("X-CSRF-Token", alice.csrfToken)
+                ]
+                (Just (Aeson.encode (Aeson.object [])))
+            assertStatusCode 409 resShareTrashed
+
+            -- Invalid share token format returns 400 (BadRequest per OpenAPI) and nonexistent valid token returns 404, both with X-Robots-Tag
+            resBadTok <- sendRequest app Http.methodGet "/api/public/shared/too-short" [] Nothing
+            assertStatusCode 400 resBadTok
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resBadTok) `shouldBe` Just "noindex, nofollow"
+            resMissingTok <- sendRequest app Http.methodGet "/api/public/shared/ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" [] Nothing
+            assertStatusCode 404 resMissingTok
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resMissingTok) `shouldBe` Just "noindex, nofollow"
 
 defaultFastAuthConfig :: AuthConfig
 defaultFastAuthConfig = defaultAuthConfig

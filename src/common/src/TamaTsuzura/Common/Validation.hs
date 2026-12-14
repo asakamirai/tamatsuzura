@@ -37,6 +37,10 @@ module TamaTsuzura.Common.Validation
     , maxDiffContextLines
     , minTrashRetentionDays
     , maxTrashRetentionDays
+    , minShareTokenLength
+    , maxShareTokenLength
+    , minSharePasscodeLength
+    , maxSharePasscodeBytes
       -- * バリデーションエラー型
     , ValidationError(..)
     , validationErrorField
@@ -190,6 +194,22 @@ minTrashRetentionDays = 1
 maxTrashRetentionDays :: Int
 maxTrashRetentionDays = 3650
 
+-- | 公開共有トークンの最小文字数 (256 bit エントロピーの Base64URL 等を保証)。
+minShareTokenLength :: Int
+minShareTokenLength = 32
+
+-- | 公開共有トークンの最大文字数。
+maxShareTokenLength :: Int
+maxShareTokenLength = 128
+
+-- | 公開共有リンクに任意設定するパスコードの最小文字数。
+minSharePasscodeLength :: Int
+minSharePasscodeLength = 4
+
+-- | 公開共有リンクパスコードの最大 UTF-8 バイト長 (Argon2id 計算による DoS 防止上限)。
+maxSharePasscodeBytes :: Int
+maxSharePasscodeBytes = 128
+
 -- | 共通ドメイン型および API 入力パラメータの検証失敗理由。
 -- 例外ではなく戻り値 ('Either') として扱うため、呼び出し側が機械的にエラー分類できる ADT として定義する。
 data ValidationError
@@ -325,6 +345,24 @@ data ValidationError
       -- ^ テンプレートの本文雛形が上限バイト数を超えている (実際値, 上限)
     | TrashRetentionDaysOutOfRange !Int !Int !Int
       -- ^ ゴミ箱の自動期限削除保持日数が許容範囲外である (実際値, 下限, 上限)
+    | EmptyShareToken
+      -- ^ 公開共有トークンが空文字列である
+    | ShareTokenTooShort !Int !Int
+      -- ^ 公開共有トークンが下限文字数未満である (実際値, 下限)
+    | ShareTokenTooLong !Int !Int
+      -- ^ 公開共有トークンが上限文字数を超えている (実際値, 上限)
+    | InvalidShareTokenChar !Text
+      -- ^ 公開共有トークンに URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
+    | EmptySharePasscode
+      -- ^ 公開共有パスコードが空文字列である
+    | SharePasscodeTooShort !Int !Int
+      -- ^ 公開共有パスコードが下限文字数未満である (実際値, 下限)
+    | SharePasscodeTooLong !Int !Int
+      -- ^ 公開共有パスコードの UTF-8 バイト長が上限を超えている (実際値, 上限)
+    | SharePasscodeContainsNullChar
+      -- ^ 公開共有パスコードに NUL 文字が含まれている
+    | ShareExpiryInPast
+      -- ^ 公開共有リンクの有効期限が現在時刻以前である
     deriving (Eq)
 
 instance ToText ValidationError where
@@ -460,6 +498,24 @@ instance ToText ValidationError where
         "Template body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
     toText (TrashRetentionDaysOutOfRange actual low high) =
         "Trash retention days " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
+    toText EmptyShareToken =
+        "Share token must not be empty"
+    toText (ShareTokenTooShort actual minLen) =
+        "Share token length " <> showInt actual <> " is shorter than minimum " <> showInt minLen
+    toText (ShareTokenTooLong actual maxLen) =
+        "Share token length " <> showInt actual <> " exceeds maximum " <> showInt maxLen
+    toText (InvalidShareTokenChar raw) =
+        "Share token contains invalid characters: " <> raw
+    toText EmptySharePasscode =
+        "Share passcode must not be empty"
+    toText (SharePasscodeTooShort actual minLen) =
+        "Share passcode length " <> showInt actual <> " is shorter than minimum " <> showInt minLen
+    toText (SharePasscodeTooLong actual maxBytes) =
+        "Share passcode byte length " <> showInt actual <> " exceeds maximum " <> showInt maxBytes <> " bytes"
+    toText SharePasscodeContainsNullChar =
+        "Share passcode must not contain NUL characters"
+    toText ShareExpiryInPast =
+        "Share expiration timestamp must be in the future"
 
 instance Show ValidationError where
     show = Txt.unpack . toText
@@ -535,6 +591,15 @@ validationErrorField TemplateTitleTooLong{}           = "title_template"
 validationErrorField TemplateTitleContainsControlChar = "title_template"
 validationErrorField TemplateBodyTooLarge{}           = "body_template"
 validationErrorField TrashRetentionDaysOutOfRange{}   = "trash_retention_days"
+validationErrorField EmptyShareToken                  = "token"
+validationErrorField ShareTokenTooShort{}             = "token"
+validationErrorField ShareTokenTooLong{}              = "token"
+validationErrorField InvalidShareTokenChar{}          = "token"
+validationErrorField EmptySharePasscode               = "passcode"
+validationErrorField SharePasscodeTooShort{}          = "passcode"
+validationErrorField SharePasscodeTooLong{}           = "passcode"
+validationErrorField SharePasscodeContainsNullChar    = "passcode"
+validationErrorField ShareExpiryInPast                = "expires_at"
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

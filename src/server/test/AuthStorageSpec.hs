@@ -38,6 +38,13 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     )
 import           TamaTsuzura.Common.Document       (Document(..))
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , mkSharePasscode
+    , mkShareToken
+    )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.Admin
     ( AdminCommand(..)
@@ -50,10 +57,14 @@ import           TamaTsuzura.Server.Admin
     )
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
+    , generateShareToken
     , hashPasswordWithSalt
     , hashSessionToken
+    , hashSharePasscode
+    , hashShareTokenForRateLimit
     , mkSessionToken
     , verifyPassword
+    , verifySharePasscode
     )
 import           TamaTsuzura.Server.Storage
     ( JournalMode(..)
@@ -143,7 +154,15 @@ import           TamaTsuzura.Server.Storage.Auth
     , updateUserPassword
     )
 import           TamaTsuzura.Server.Storage.Schema (currentSchemaVersion)
-import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
+import           TamaTsuzura.Server.Storage.Share
+    ( PublicShareLookup(..)
+    , SharePasscodeUpdate(..)
+    , deleteDocumentShare
+    , getDocumentShareStatusAt
+    , lookupPublicShareByTokenAt
+    , upsertDocumentShareAt
+    )
+import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
 
 authStorageSpec :: Spec
 authStorageSpec = describe "SQLite user and session persistence" $ do
@@ -1341,6 +1360,114 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mDelUnlocked `shouldBe` Nothing
             mOtherStillLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delOtherIpKey tTouch)
             mOtherStillLocked `shouldSatisfy` isJust
+
+    it "migrates v16 to v17 cleanly and manages read-only document shares, expiry, rotation, trash revocation, and unlock-ip cleanup (M71 Phase 3)" $
+        withTempDbPath "m71-p3-share.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            -- 1. Build a v17 DB, downgrade user_version to 16 and drop document_shares to test v16->v17 migration
+            () <- mustRight =<< withStorage cfg (\ _ -> pure (Right ()))
+            rawDbPath <- OS.decodeFS dbPath
+            SQLite.withConnection rawDbPath $ \ conn -> do
+                SQLite.execute_ conn "DROP TABLE IF EXISTS document_shares"
+                SQLite.execute_ conn "PRAGMA user_version = 16"
+
+            pragmas <- mustRight =<< withStorage cfg inspectStoragePragmas
+            pragmas.userVersion `shouldBe` 17
+
+            aliceName <- mustRight (mkUsername "m71_p3_alice")
+            bobName   <- mustRight (mkUsername "m71_p3_bob")
+            pw        <- mustRight (mkPassword "share-storage-pass-1")
+            pwHash    <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            aliceU    <- mustRight =<< withStorage cfg (\ h -> createUser h aliceName Nothing pwHash)
+            bobU      <- mustRight =<< withStorage cfg (\ h -> createUser h bobName Nothing pwHash)
+            doc       <- mustRight =<< withStorage cfg (\ h -> createDocument h aliceU.profile.id defaultCreateDocumentRequest)
+
+            let t0 :: UTCTime
+                t0 = utcAt 2026 12 14 10 0 0 0
+                tFuture :: UTCTime
+                tFuture = addUTCTime 3600 t0
+                tAfterExp :: UTCTime
+                tAfterExp = addUTCTime 7200 t0
+
+            -- Initially not shared; Bob gets DocumentNotFound
+            st0 <- mustRight =<< withStorage cfg (\ h -> getDocumentShareStatusAt h aliceU.profile.id doc.id t0)
+            st0 `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+            eBobGet <- withStorage cfg (\ h -> getDocumentShareStatusAt h bobU.profile.id doc.id t0)
+            eBobGet `shouldBe` Left (DocumentNotFound doc.id)
+
+            -- Create active share without passcode
+            tok1 <- mustRight =<< generateShareToken
+            tok2 <- mustRight =<< generateShareToken
+            st1 <- mustRight =<< withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok1 (Just tFuture) KeepPasscode False t0)
+            st1.shared `shouldBe` True
+            fmap (.token) st1.share `shouldBe` Just tok1
+            fmap (.hasPasscode) st1.share `shouldBe` Just False
+
+            -- Public lookup succeeds before expiry and fails at/after expiry
+            mPub1 <- mustRight =<< withStorage cfg (\ h -> lookupPublicShareByTokenAt h tok1 t0)
+            fmap (.passcodeHash) mPub1 `shouldBe` Just Nothing
+            fmap (toText . (.title) . (.document)) mPub1 `shouldBe` Just (toText doc.title)
+            mPubExp <- mustRight =<< withStorage cfg (\ h -> lookupPublicShareByTokenAt h tok1 tAfterExp)
+            mPubExp `shouldBe` Nothing
+            stExp <- mustRight =<< withStorage cfg (\ h -> getDocumentShareStatusAt h aliceU.profile.id doc.id tAfterExp)
+            stExp.shared `shouldBe` False
+            fmap (.isExpired) stExp.share `shouldBe` Just True
+
+            -- Set passcode + rotate token -> old token stops working, new token requires passcode
+            pc <- mustRight (mkSharePasscode "open-sesame")
+            pcHash <- mustRight =<< hashSharePasscode fastTestPasswordHashParams pc
+            st2 <- mustRight =<< withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok2 Nothing (SetPasscode pcHash) True t0)
+            st2.shared `shouldBe` True
+            fmap (.token) st2.share `shouldBe` Just tok2
+            fmap (.hasPasscode) st2.share `shouldBe` Just True
+            mOld <- mustRight =<< withStorage cfg (\ h -> lookupPublicShareByTokenAt h tok1 t0)
+            mOld `shouldBe` Nothing
+            mNew <- mustRight =<< withStorage cfg (\ h -> lookupPublicShareByTokenAt h tok2 t0)
+            case mNew >>= (.passcodeHash) of
+                Nothing -> fail "Expected stored passcodeHash after SetPasscode"
+                Just storedPh -> verifySharePasscode pc storedPh `shouldBe` True
+
+            -- Clear passcode preserves token and removes passcodeHash
+            st3 <- mustRight =<< withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok1 Nothing ClearPasscode False t0)
+            fmap (.token) st3.share `shouldBe` Just tok2
+            fmap (.hasPasscode) st3.share `shouldBe` Just False
+
+            -- Explicit deleteDocumentShare removes active share cleanly and is idempotent
+            () <- mustRight =<< withStorage cfg (\ h -> deleteDocumentShare h aliceU.profile.id doc.id)
+            stAfterDel <- mustRight =<< withStorage cfg (\ h -> getDocumentShareStatusAt h aliceU.profile.id doc.id t0)
+            stAfterDel `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+            () <- mustRight =<< withStorage cfg (\ h -> deleteDocumentShare h aliceU.profile.id doc.id)
+
+            -- Recreate share, then soft deleting document revokes share immediately and rejects upsert with DocumentInTrash
+            _ <- mustRight =<< withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok2 Nothing KeepPasscode False t0)
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h aliceU.profile.id doc.id t0)
+            mAfterTrash <- mustRight =<< withStorage cfg (\ h -> lookupPublicShareByTokenAt h tok2 t0)
+            mAfterTrash `shouldBe` Nothing
+            eTrashShare <- withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok1 Nothing KeepPasscode False t0)
+            eTrashShare `shouldBe` Left (DocumentInTrash doc.id)
+
+            -- unlockIpRateLimitsWithPrefix cleans up share-unlock-ip:<ip> and share-unlock:<tokHash>:<ip>
+            let tokHash :: Text
+                tokHash = hashShareTokenForRateLimit tok2
+                shareIpKey :: Text
+                shareIpKey = "share-unlock-ip:203.0.113.55"
+                shareTokIpKey :: Text
+                shareTokIpKey = "share-unlock:" <> tokHash <> ":203.0.113.55"
+                otherShareKey :: Text
+                otherShareKey = "share-unlock:" <> tokHash <> ":198.51.100.77"
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h shareIpKey t0)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h shareTokIpKey t0)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h otherShareKey t0)) ([1 .. 5] :: [Int])
+            unlockedCnt <- mustRight =<< withStorage cfg (\ h -> unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits h "203.0.113.55")
+            unlockedCnt `shouldBe` 2
+            (mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h shareIpKey t0)) `shouldReturn` Nothing
+            (mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h shareTokIpKey t0)) `shouldReturn` Nothing
+            mOtherLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h otherShareKey t0)
+            mOtherLocked `shouldSatisfy` isJust
+            -- Dummy unused check for mkShareToken import
+            _ <- mustRight (mkShareToken (toText tok2))
+            pure ()
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

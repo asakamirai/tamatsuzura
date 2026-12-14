@@ -48,6 +48,11 @@ import           TamaTsuzura.Client.Api
     , buildRevokeSessionByIdRequest
     , buildGetDocumentBacklinksRequest
     , buildGetDocumentRequest
+    , buildGetDocumentShareRequest
+    , buildGetPublicSharedDocumentRequest
+    , buildUpsertDocumentShareRequest
+    , buildDeleteDocumentShareRequest
+    , buildUnlockPublicSharedDocumentRequest
     , buildGetRevisionRequest
     , buildGetStorageUsageRequest
     , buildGetSystemVersionRequest
@@ -129,6 +134,10 @@ import           TamaTsuzura.Client.App
     , AuthFormState(..)
     , AuthState(..)
     , BacklinksState(..)
+    , DocumentShareModalState(..)
+    , PublicShareViewState(..)
+    , ShareAction(..)
+    , ShareExpiryPreset(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , MultiImportState(..)
@@ -473,6 +482,7 @@ import           TamaTsuzura.Client.I18n
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
     , ResolvedLocale(..)
+    , ShareUiMessages(..)
     , ShortcutUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
@@ -771,6 +781,7 @@ import           TamaTsuzura.Client.Routing
     , BrowserRouter(..)
     , HistoryMode(..)
     , RouteParseResult(..)
+    , buildShareAbsoluteUrl
     , formatAppRoute
     , noopBrowserRouter
     , parseAppRoute
@@ -908,6 +919,7 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , initialRevisionNumber
     , isTrashed
+    , mkDocumentBody
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
@@ -918,6 +930,16 @@ import           TamaTsuzura.Common.Document
     , nextRevisionNumber
     , tagSetToList
     , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    , UnlockSharedDocumentRequest(..)
+    , UpsertDocumentShareRequest(..)
+    , mkSharePasscode
+    , mkShareToken
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -29075,6 +29097,321 @@ spec = do
                 other                 -> expectationFailure ("Expected AuthUnauthenticated after account delete, got: " <> show other)
             readIORef clearedOfflineRef >>= (`shouldBe` 1)
             statusNoticeMessage stDeleted `shouldBe` Just jaMessages.accountStorageUi.noticeAccountDeleted
+
+    describe "M71 Phase 3 read-only public share link management and public viewer" $ do
+        it "parses/formats /shared/<token> routes, derives subdirectory AppBasePath, and builds share API requests" $ do
+            tok <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
+            docId <- expectRight (mkDocumentId "doc-share-api-1")
+            csrf <- mkSampleCsrfToken
+            pc <- expectRight (mkSharePasscode "pass-2026")
+            let subBase :: AppBasePath
+                subBase = resolveAppBasePath "/editor" "" "/editor/"
+
+            deriveAppBaseFromPathname ("/shared/" <> toText tok) `shouldBe` defaultAppBasePath
+            deriveAppBaseFromPathname ("/editor/shared/" <> toText tok) `shouldBe` subBase
+            parseAppRoute defaultAppBasePath ("/shared/" <> toText tok) `shouldBe` ParsedRoute (RouteShared tok)
+            parseAppRoute subBase ("/editor/shared/" <> toText tok) `shouldBe` ParsedRoute (RouteShared tok)
+            parseAppRoute defaultAppBasePath "/shared/too-short" `shouldBe` InvalidSharedRoute "too-short"
+            formatAppRoute defaultAppBasePath (RouteShared tok) `shouldBe` ("/shared/" <> toText tok)
+            formatAppRoute subBase (RouteShared tok) `shouldBe` ("/editor/shared/" <> toText tok)
+            buildShareAbsoluteUrl "https://example.com/" subBase tok
+                `shouldBe` ("https://example.com/editor/shared/" <> toText tok)
+
+            let rGet :: HttpRequest
+                rGet = buildGetDocumentShareRequest defaultApiBaseUrl docId
+                rUpsert :: HttpRequest
+                rUpsert = buildUpsertDocumentShareRequest defaultApiBaseUrl csrf docId
+                    UpsertDocumentShareRequest
+                        { expiresAt     = Just sampleLaterUtcTime
+                        , passcode      = Just pc
+                        , clearPasscode = False
+                        , rotateToken   = True
+                        }
+                rDel :: HttpRequest
+                rDel = buildDeleteDocumentShareRequest defaultApiBaseUrl csrf docId
+                rPub :: HttpRequest
+                rPub = buildGetPublicSharedDocumentRequest defaultApiBaseUrl tok
+                rUnlock :: HttpRequest
+                rUnlock = buildUnlockPublicSharedDocumentRequest defaultApiBaseUrl tok (UnlockSharedDocumentRequest pc)
+            rGet.method `shouldBe` MethodGet
+            rGet.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            rUpsert.method `shouldBe` MethodPost
+            rUpsert.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            lookup csrfHeaderName rUpsert.headers `shouldBe` Just (toText csrf)
+            rDel.method `shouldBe` MethodDelete
+            rDel.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            lookup csrfHeaderName rDel.headers `shouldBe` Just (toText csrf)
+            rPub.method `shouldBe` MethodGet
+            rPub.url `shouldBe` ("/api/public/shared/" <> toText tok)
+            rUnlock.method `shouldBe` MethodPost
+            rUnlock.url `shouldBe` ("/api/public/shared/" <> toText tok <> "/unlock")
+
+        it "manages document share modal lifecycle (guards, create/passcode/rotate/stop, copy, Show redaction, JA/EN views)" $ do
+            doc <- mkSampleDocument "doc-share-ui-1" "共有リンク文書"
+            tok1 <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-1111")
+            tok2 <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-2222")
+            copiedRef <- newIORef ([] :: [Text])
+            let share1 :: DocumentShareInfo
+                share1 = DocumentShareInfo
+                    { token       = tok1
+                    , expiresAt   = Just (addUTCTime (7 * 86400) sampleLaterUtcTime)
+                    , hasPasscode = True
+                    , isExpired   = False
+                    , createdAt   = sampleLaterUtcTime
+                    , updatedAt   = sampleLaterUtcTime
+                    }
+                share2 :: DocumentShareInfo
+                share2 = share1 { token = tok2 }
+                statusNone :: DocumentShareStatusResponse
+                statusNone = DocumentShareStatusResponse { shared = False, share = Nothing }
+                status1 :: DocumentShareStatusResponse
+                status1 = DocumentShareStatusResponse { shared = True, share = Just share1 }
+                status2 :: DocumentShareStatusResponse
+                status2 = DocumentShareStatusResponse { shared = True, share = Just share2 }
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-share-ui-1/share") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict statusNone)))
+                    (MethodPost, "/api/documents/doc-share-ui-1/share") ->
+                        case Aeson.decodeStrict' =<< req.body :: Maybe UpsertDocumentShareRequest of
+                            Just bodyReq | bodyReq.rotateToken ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict status2)))
+                            _ ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict status1)))
+                    (MethodDelete, "/api/documents/doc-share-ui-1/share") ->
+                        pure (Right (mkHttpResponse 204 BS.empty))
+                    _ ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ txt -> modifyIORef' copiedRef (\ xs -> xs <> [txt]) >> pure (Right ())
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            let stDoc :: ClientState
+                stDoc = applyDocumentCreated jaMessages (Right doc) authBase
+
+            -- Offline and trashed guards prevent opening share modal
+            (stOfflineErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] (stDoc { networkStatus = NetworkOffline })
+            stOfflineErr.shareModal.shareModalOpen `shouldBe` False
+            stOfflineErr.lastError `shouldBe` Just jaMessages.shareUi.errShareRequiresOnline
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
+                stTrashed :: ClientState
+                stTrashed = applyDocumentCreated jaMessages (Right trashedDoc) authBase
+            (stTrashedErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] stTrashed
+            stTrashedErr.shareModal.shareModalOpen `shouldBe` False
+            stTrashedErr.lastError `shouldBe` Just jaMessages.shareUi.errShareTrashedDocument
+
+            -- Open share modal online -> loads unshared status
+            (stOpen, _) <- runActionQueue env [ShareAct ShareActOpenModal] stDoc
+            stOpen.shareModal.shareModalOpen `shouldBe` True
+            stOpen.shareModal.shareLoading `shouldBe` False
+            stOpen.shareModal.shareStatus `shouldBe` Just statusNone
+
+            -- Short passcode rejected inline without HTTP request; Show redacts passcode input and ShareAction
+            writeIORef reqRef []
+            (stShortPc, _) <- runActionQueue env
+                [ ShareAct (ShareActInputPasscode "abc")
+                , ShareAct ShareActSubmit
+                ]
+                stOpen
+            stShortPc.shareModal.shareModalError `shouldSatisfy` isJust
+            readIORef reqRef >>= (`shouldBe` [])
+            Txt.pack (show stShortPc.shareModal) `shouldSatisfy` (not . Txt.isInfixOf "abc")
+            Txt.pack (show (ShareAct (ShareActInputPasscode "secret-share-pw")))
+                `shouldSatisfy` (not . Txt.isInfixOf "secret-share-pw")
+
+            -- Valid passcode + 7d expiry creates share, clears passcode input, renders JA & EN modal views
+            (stCreated, _) <- runActionQueue env
+                [ ShareAct (ShareActSelectExpiry ShareExpiry7d)
+                , ShareAct (ShareActInputPasscode "share-secret-2026")
+                , ShareAct ShareActSubmit
+                ]
+                stShortPc
+            stCreated.shareModal.shareStatus `shouldBe` Just status1
+            stCreated.shareModal.sharePasscodeInput `shouldBe` ""
+            statusNoticeMessage stCreated `shouldBe` Just jaMessages.shareUi.noticeShareCreated
+            let modalJa :: Text
+                modalJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCreated (viewClient jaMessages stCreated)))
+                modalEn :: Text
+                modalEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCreated (viewClient enMessages stCreated)))
+            modalJa `shouldSatisfy` Txt.isInfixOf "tt-share-modal"
+            modalJa `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+            modalJa `shouldSatisfy` Txt.isInfixOf (toText tok1)
+            modalJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.statusActive
+            modalEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.statusActive
+
+            -- Copy URL calls clipboard with formatted route
+            (stCopied, _) <- runActionQueue env [ShareAct ShareActCopyUrl] stCreated
+            stCopied.shareModal.shareCopiedNotice `shouldBe` True
+            readIORef copiedRef >>= (`shouldBe` ["/shared/" <> toText tok1])
+
+            -- Rotate & stop confirmations are mutually exclusive; rotate updates token; stop clears share
+            (stRotPrompt, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActRequestRotate] stCopied
+            stRotPrompt.shareModal.shareConfirmRotate `shouldBe` True
+            stRotPrompt.shareModal.shareConfirmStop `shouldBe` False
+            (stRotated, _) <- runActionQueue env [ShareAct ShareActConfirmRotate] stRotPrompt
+            fmap (.token) (stRotated.shareModal.shareStatus >>= (.share)) `shouldBe` Just tok2
+            statusNoticeMessage stRotated `shouldBe` Just jaMessages.shareUi.noticeShareRotated
+
+            (stStopped, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActConfirmStop] stRotated
+            stStopped.shareModal.shareStatus `shouldBe` Just statusNone
+            statusNoticeMessage stStopped `shouldBe` Just jaMessages.shareUi.noticeShareStopped
+
+        it "boots directly into unauthenticated read-only public viewer on /shared/<token>, unlocks passcode, toggles writing direction, and exits cleanly" $ do
+            tok <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-pub1")
+            pubTitle <- expectRight (mkDocumentTitle "公開小説の冒頭")
+            pubBody <- expectRight (mkDocumentBody "# 第一章\n\nこれは｜漢字《かんじ》の本文です。")
+            let pubDoc :: PublicSharedDocument
+                pubDoc = PublicSharedDocument
+                    { title     = pubTitle
+                    , body      = pubBody
+                    , format    = FormatMarkdown
+                    , updatedAt = sampleLaterUtcTime
+                    , expiresAt = Nothing
+                    }
+                lockedResp :: PublicSharedDocumentResponse
+                lockedResp = PublicSharedDocumentResponse { passcodeRequired = True, expiresAt = Nothing, document = Nothing }
+                unlockedResp :: PublicSharedDocumentResponse
+                unlockedResp = PublicSharedDocumentResponse { passcodeRequired = False, expiresAt = Nothing, document = Just pubDoc }
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, u) | u == "/api/public/shared/" <> toText tok ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict lockedResp)))
+                    (MethodPost, u) | u == "/api/public/shared/" <> toText tok <> "/unlock" ->
+                        case Aeson.decodeStrict' =<< req.body :: Maybe UnlockSharedDocumentRequest of
+                            Just (UnlockSharedDocumentRequest pc) -> do
+                                expectedPc <- expectRight (mkSharePasscode "open-2026")
+                                if pc == expectedPc
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict unlockedResp)))
+                                    else pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "wrong passcode" (Just "passcode")))))
+                            Nothing ->
+                                pure (Right (mkHttpResponse 400 (encodeStrict (ApiError ErrValidation "bad json" Nothing))))
+                    (MethodGet, "/api/health") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauthenticated" Nothing))))
+                    _ ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Boot on /shared/<tok> opens passcode gate without loading private workspace
+            let stInit :: ClientState
+                stInit = initialClientState bundledExtensions
+            (stBoot, _) <- runActionQueue baseEnv [InitialRouteLoaded ("/shared/" <> toText tok)] stInit
+            case stBoot.publicShareView of
+                Nothing -> expectationFailure "Expected publicShareView to be Just after /shared/<token>"
+                Just pv -> do
+                    pv.pubShareToken `shouldBe` Just tok
+                    pv.pubSharePasscodeRequired `shouldBe` True
+                    pv.pubShareDocument `shouldBe` Nothing
+            -- OfflineAuthProfileLoaded must NOT leak into authenticated workspace while viewing public share
+            offlineSess <- mkSampleAuthSession "user-pub-iso" "pubiso" Nothing
+            let cachedProf :: CachedAuthProfile
+                cachedProf = CachedAuthProfile
+                    { user             = offlineSess.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Nothing
+                    }
+            (stAfterOfflineEvt, _) <- runActionQueue baseEnv
+                [OfflineAuthProfileLoaded stBoot.authSessionSeq sampleLaterUtcTime (Right (Just cachedProf))]
+                stBoot
+            stAfterOfflineEvt.publicShareView `shouldSatisfy` isJust
+            let gateJa :: Text
+                gateJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterOfflineEvt (viewClient jaMessages stAfterOfflineEvt)))
+                gateEn :: Text
+                gateEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterOfflineEvt (viewClient enMessages stAfterOfflineEvt)))
+            gateJa `shouldSatisfy` Txt.isInfixOf "tt-public-passcode-card"
+            gateJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.publicPasscodeTitle
+            gateEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicPasscodeTitle
+
+            -- 2. Wrong passcode returns 401 -> inline error, input cleared, Show redacts passcode
+            (stWrongPc, _) <- runActionQueue baseEnv
+                [ ShareAct (ShareActPublicInputPasscode "wrong-pc")
+                , ShareAct ShareActPublicTogglePasscodeVisibility
+                ]
+                stAfterOfflineEvt
+            Txt.pack (show stWrongPc.publicShareView) `shouldSatisfy` (not . Txt.isInfixOf "wrong-pc")
+            (stWrongResp, _) <- runActionQueue baseEnv [ShareAct ShareActPublicSubmitUnlock] stWrongPc
+            fmap (.pubShareUnlockError) stWrongResp.publicShareView `shouldBe` Just (Just jaMessages.shareUi.publicInvalidPasscode)
+            fmap (.pubSharePasscodeInput) stWrongResp.publicShareView `shouldBe` Just ""
+
+            -- 3. Correct passcode unlocks read-only view, updates browser title, toggles vertical writing
+            (stUnlocked, _) <- runActionQueue baseEnv
+                [ ShareAct (ShareActPublicInputPasscode "open-2026")
+                , ShareAct ShareActPublicSubmitUnlock
+                ]
+                stWrongResp
+            fmap (.pubSharePasscodeRequired) stUnlocked.publicShareView `shouldBe` Just False
+            fmap (.pubShareDocument) stUnlocked.publicShareView `shouldBe` Just (Just pubDoc)
+            computeBrowserTitle jaMessages stUnlocked `shouldBe` "公開小説の冒頭 - TamaTsuzura"
+            let docHtml :: Text
+                docHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stUnlocked (viewClient jaMessages stUnlocked)))
+            docHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-article"
+            docHtml `shouldSatisfy` Txt.isInfixOf "公開小説の冒頭"
+            docHtml `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">漢字<rp>（</rp><rt>かんじ</rt><rp>）</rp></ruby>"
+            docHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-pane")
+            docHtml `shouldSatisfy` (not . Txt.isInfixOf "<textarea")
+
+            (stVert, _) <- runActionQueue baseEnv [ShareAct ShareActPublicToggleWritingDirection] stUnlocked
+            fmap (.pubShareWritingDirection) stVert.publicShareView `shouldBe` Just WritingVertical
+            let vertHtml :: Text
+                vertHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stVert (viewClient jaMessages stVert)))
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-article-vertical"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-preview-vertical"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+
+            -- 3b. Public display settings bar shows reader-only settings (no version-info / auth sync buttons) and blocks OpenVersionInfoModal
+            (stPubDisp, _) <- runActionQueue baseEnv [ToggleDisplaySettings, OpenVersionInfoModal] stVert
+            stPubDisp.versionInfo.modalOpen `shouldBe` False
+            let pubDispHtml :: Text
+                pubDispHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPubDisp (viewClient jaMessages stPubDisp)))
+            pubDispHtml `shouldSatisfy` Txt.isInfixOf "tt-public-display-settings-bar"
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-version-trigger-btn")
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-display-sync-group")
+
+            -- 3c. PopState from an authenticated dirty document to /shared/<invalid> prompts confirmation instead of entering immediately,
+            --     and entering /shared/<tok> clears selectedDocument and blocks workspace shortcuts/palette
+            authDoc <- mkSampleDocument "doc-pop-dirty" "未保存文書"
+            authBase <- mkAuthenticatedState
+            (stDirtyAuthed, _) <- runActionQueue baseEnv
+                [UpdateDraftTitle "編集中タイトル"]
+                (applyDocumentCreated jaMessages (Right authDoc) authBase)
+            (stPromptBad, _) <- runActionQueue baseEnv [BrowserPopState "/shared/bad"] stDirtyAuthed
+            stPromptBad.publicShareView `shouldBe` Nothing
+            stPromptBad.pendingNavigation `shouldBe` Just (NavPopStateInvalidShared "/shared/bad")
+            (stEnteredFromClean, _) <- runActionQueue baseEnv [BrowserPopState ("/shared/" <> toText tok), ToggleCommandPalette] (applyDocumentCreated jaMessages (Right authDoc) authBase)
+            stEnteredFromClean.publicShareView `shouldSatisfy` isJust
+            stEnteredFromClean.selectedDocument `shouldBe` Nothing
+            stEnteredFromClean.commandPaletteOpen `shouldBe` False
+
+            -- 4. Invalid /shared/<short> renders not-found view (JA & EN) without API call
+            writeIORef reqRef []
+            (stNotFound, _) <- runActionQueue baseEnv [InitialRouteLoaded "/shared/bad"] stInit
+            fmap (.pubShareNotFound) stNotFound.publicShareView `shouldBe` Just True
+            readIORef reqRef >>= (`shouldBe` [])
+            let nfJa :: Text
+                nfJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNotFound (viewClient jaMessages stNotFound)))
+                nfEn :: Text
+                nfEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNotFound (viewClient enMessages stNotFound)))
+            nfJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.publicNotFoundTitle
+            nfEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicNotFoundTitle
+
+            -- 5. Exit public share view returns to normal app auth flow
+            (stExited, _) <- runActionQueue baseEnv [ShareAct ShareActPublicExit] stVert
+            stExited.publicShareView `shouldBe` Nothing
+            case stExited.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after public share exit, got: " <> show other)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

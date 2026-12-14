@@ -294,6 +294,8 @@ data StorageError
       -- ^ 個別失効対象のアクティブセッションが存在しない、または他ユーザー所有である (HTTP 404 相当)
     | CannotRevokeCurrentSession !SessionId
       -- ^ 現在ログイン中のセッション自身を個別失効しようとした (HTTP 409 相当、ログアウトを利用する)
+    | SharedDocumentNotFound
+      -- ^ 指定された公開共有トークンが存在しない、期限切れ、または対象文書がゴミ箱内である (HTTP 404 相当)
     | StorageValidationError !ValidationError
       -- ^ 永続化境界で検出したドメイン制約違反 (本文サイズ上限超過など)
     | UserQuotaExceeded !Text
@@ -354,6 +356,8 @@ instance ToText StorageError where
         "Session not found: " <> toText sid
     toText (CannotRevokeCurrentSession _) =
         "Cannot revoke the current session; use logout instead"
+    toText SharedDocumentNotFound =
+        "Shared document not found or expired"
     toText (StorageValidationError err) =
         toText err
     toText (UserQuotaExceeded detail) =
@@ -463,6 +467,11 @@ storageErrorToApiError err@CannotRevokeCurrentSession{} = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Just "session_id"
+    }
+storageErrorToApiError err@SharedDocumentNotFound       = ApiError
+    { code    = ErrNotFound
+    , message = toText err
+    , field   = Nothing
     }
 storageErrorToApiError (StorageValidationError err)     =
     validationErrorToApiError err

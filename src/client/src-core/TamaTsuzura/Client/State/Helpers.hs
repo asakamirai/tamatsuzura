@@ -304,6 +304,7 @@ import           TamaTsuzura.Common.Document
     , validateDocumentBody
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
+import           TamaTsuzura.Common.Share        (PublicSharedDocument(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Validation
@@ -370,6 +371,9 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , resetTemplateModalState
     , resetBacklinksState
+    , DocumentShareModalState(..)
+    , PublicShareViewState(..)
+    , resetDocumentShareModalState
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
@@ -641,6 +645,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , confirmEmptyTrash            = False
     , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
+    , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
     , trashNowUtc                  = Nothing
     , pendingListReloadAfterCreate = False
@@ -1243,23 +1248,36 @@ shouldGuardUnload state =
 -- 保存完了等で 'ClientState.selectedDocument' が更新された時点で新しいタイトルを反映する。
 computeBrowserTitle :: UiMessages -> ClientState -> Text
 computeBrowserTitle msgs state =
-    case (currentUserId state, state.selectedDocument) of
-        (Just _, Just doc)
-            | isEditorPaneVisible state ->
-                let rawTitle :: Text
-                    rawTitle = toText doc.title
+    case state.publicShareView of
+        Just pv ->
+            case pv.pubShareDocument of
+                Just pubDoc ->
+                    let rawTitle :: Text
+                        rawTitle = toText pubDoc.title
 
-                    docLabel :: Text
-                    docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+                        docLabel :: Text
+                        docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+                    in  docLabel <> " - " <> msgs.appTitle
+                Nothing ->
+                    msgs.appTitle
+        Nothing ->
+            case (currentUserId state, state.selectedDocument) of
+                (Just _, Just doc)
+                    | isEditorPaneVisible state ->
+                        let rawTitle :: Text
+                            rawTitle = toText doc.title
 
-                    dirtyPrefix :: Text
-                    dirtyPrefix =
-                        if not (isTrashed doc) && isCurrentDocumentDirty state
-                            then "* "
-                            else ""
-                in  dirtyPrefix <> docLabel <> " - " <> msgs.appTitle
-        _ ->
-            msgs.appTitle
+                            docLabel :: Text
+                            docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+
+                            dirtyPrefix :: Text
+                            dirtyPrefix =
+                                if not (isTrashed doc) && isCurrentDocumentDirty state
+                                    then "* "
+                                    else ""
+                        in  dirtyPrefix <> docLabel <> " - " <> msgs.appTitle
+                _ ->
+                    msgs.appTitle
 
 -- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
 -- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。
@@ -2083,6 +2101,7 @@ hasBlockingModalOpen st =
         || st.confirmEmptyTrash
         || st.bulkOrganize.confirmBulkPermanentDelete
         || st.templateModal.tplModalOpen
+        || st.shareModal.shareModalOpen
         || st.draftCenterOpen
         || isJust st.revisionHistory.confirmRestoreRev
         || isJust st.extParamPrompt
@@ -2142,6 +2161,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , confirmEmptyTrash            = False
     , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
+    , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
     , trashNowUtc                  = Nothing
     , pendingListReloadAfterCreate = False
@@ -2352,6 +2372,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , confirmEmptyTrash            = False
     , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
+    , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
     , trashNowUtc                  = Nothing
     , pendingListReloadAfterCreate = False
@@ -2768,6 +2789,7 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
     , cachedWritingStats       = emptyWritingStats
     , backlinksState           = resetBacklinksState s.backlinksState
+    , shareModal               = resetDocumentShareModalState s.shareModal
     , previewDebounceSeq       = s.previewDebounceSeq + 1
     , writingStatsDebounceSeq  = s.writingStatsDebounceSeq + 1
     }

@@ -91,7 +91,7 @@ import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Foldable                   (for_)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust)
+import           Data.Maybe                      (isJust, isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -276,7 +276,7 @@ handleGuestDisplaySettingsLoaded guestDs =
 handleSetSyncDisplaySettings :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleSetSyncDisplaySettings env enabled = do
     st <- get
-    unless st.isLoggingOut $ do
+    when (not st.isLoggingOut && isNothing st.publicShareView) $ do
         let nextDs :: DisplaySettings
             nextDs = st.displaySettings { syncDisplaySettings = enabled }
         modify $ \ s -> s
@@ -924,7 +924,7 @@ handleResumeNoticeAutoDismiss =
 handleOpenVersionInfoModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenVersionInfoModal env = do
     st <- get
-    when ((not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) && not st.versionInfo.isRebuildingCache) $ do
+    when (isNothing st.publicShareView && (not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) && not st.versionInfo.isRebuildingCache) $ do
         let nextFetchSeq :: Int
             nextFetchSeq = st.versionInfo.fetchSeq + 1
 

@@ -39,6 +39,7 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , ConflictMergeState(..)
     , DiffBeforeSaveState(..)
+    , DocumentShareModalState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
     , ExtensionParamPromptState(..)
@@ -54,6 +55,8 @@ import           TamaTsuzura.Client.App
     , PrefsSyncStatus(..)
     , RevisionHistoryState(..)
     , ServerVersionLoadState(..)
+    , ShareAction(..)
+    , ShareExpiryPreset(..)
     , TemplateAction(..)
     , TemplateModalState(..)
     , VersionComparison(..)
@@ -117,6 +120,7 @@ import           TamaTsuzura.Client.I18n
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , PrefsSyncUiMessages(..)
+    , ShareUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -167,6 +171,9 @@ import           TamaTsuzura.Client.QuickPalette
     , highlightPaletteText
     , resolveEffectivePaletteInput
     , tokenizePaletteQuery
+    )
+import           TamaTsuzura.Client.Routing
+    ( buildShareAbsoluteUrl
     )
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutTarget(..)
@@ -230,6 +237,10 @@ import           TamaTsuzura.Common.Merge
     , resolveConflictBlock
     )
 import           TamaTsuzura.Common.Preferences (maxExtensionParamValueLength)
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
     , expandTemplateVariables
@@ -365,6 +376,9 @@ viewModals msgs state =
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.templateModal.tplModalOpen && isJust (currentUserProfile state)
                 then viewTemplateModal msgs state
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.shareModal.shareModalOpen && isJust (currentUserProfile state)
+                then viewDocumentShareModal msgs state state.shareModal
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , case (state.diffBeforeSave.diffModalOpen, state.selectedDocument) of
                 (True, Just doc) -> viewDiffBeforeSaveModal msgs state doc
@@ -3777,3 +3791,269 @@ viewExtensionParamPromptModal msgs state pr =
                             | opt <- spec.options
                             ]
                         ]
+
+-- | 読み取り専用公開共有リンク管理モーダルを描画する (M71 Phase 3)。
+viewDocumentShareModal ::
+       UiMessages
+    -> ClientState
+    -> DocumentShareModalState
+    -> View () () ClientState ClientAction
+viewDocumentShareModal msgs state sm =
+    let sUi :: ShareUiMessages
+        sUi = msgs.shareUi
+
+        docLabel :: Text
+        docLabel = if Txt.null sm.shareDocTitle then msgs.untitledDocument else sm.shareDocTitle
+
+        mShareInfo :: Maybe DocumentShareInfo
+        mShareInfo = sm.shareStatus >>= (.share)
+
+        isActiveShared :: Bool
+        isActiveShared = maybe False (.shared) sm.shareStatus
+
+        isExpiredShare :: Bool
+        isExpiredShare = maybe False (.isExpired) mShareInfo
+
+        hasExistingPasscode :: Bool
+        hasExistingPasscode = maybe False (.hasPasscode) mShareInfo
+
+        canKeepExpiry :: Bool
+        canKeepExpiry = maybe False (\ info -> isJust info.expiresAt && not info.isExpired) mShareInfo
+
+        statusBadge :: View () () ClientState ClientAction
+        statusBadge
+            | isActiveShared =
+                H.span_ [ HP.class_ "tt-share-badge tt-share-badge-active" ] [ text (ms sUi.statusActive) ]
+            | isExpiredShare =
+                H.span_ [ HP.class_ "tt-share-badge tt-share-badge-expired" ] [ text (ms sUi.statusExpired) ]
+            | otherwise =
+                H.span_ [ HP.class_ "tt-share-badge tt-share-badge-inactive" ] [ text (ms sUi.statusInactive) ]
+
+        expiryOptions :: [(ShareExpiryPreset, Text)]
+        expiryOptions =
+            [ (ShareExpiryKeep, sUi.expiryKeep) | canKeepExpiry ]
+                <> [ (ShareExpiryNever, sUi.expiryNever)
+                   , (ShareExpiry24h,   sUi.expiry24h)
+                   , (ShareExpiry7d,    sUi.expiry7d)
+                   , (ShareExpiry30d,   sUi.expiry30d)
+                   ]
+
+        renderExpiryBtn :: (ShareExpiryPreset, Text) -> View () () ClientState ClientAction
+        renderExpiryBtn (preset, lbl) =
+            let isSelected :: Bool
+                isSelected = sm.shareExpiryPreset == preset
+
+                btnCls :: Text
+                btnCls =
+                    if isSelected
+                        then "tt-btn tt-btn-secondary tt-btn-xs tt-share-expiry-btn tt-share-expiry-btn-active"
+                        else "tt-btn tt-btn-secondary tt-btn-xs tt-share-expiry-btn"
+            in  H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms btnCls)
+                      , HP.aria_ "pressed" (if isSelected then "true" else "false")
+                      , HE.onClick (ShareAct (ShareActSelectExpiry preset))
+                      ] <> disabledAttr sm.shareSubmitting
+                    )
+                    [ text (ms lbl) ]
+
+        shareLinkSection :: [View () () ClientState ClientAction]
+        shareLinkSection = case mShareInfo of
+            Nothing -> []
+            Just info ->
+                let fullUrl :: Text
+                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.appBasePath info.token
+
+                    expirySummary :: Text
+                    expirySummary = case info.expiresAt of
+                        Nothing    -> sUi.currentExpiresLabel <> sUi.currentExpiresNever
+                        Just expTs -> sUi.currentExpiresLabel <> formatLocalTimestamp state.tzOffsetMinutes expTs
+                in  [ H.div_ [ HP.class_ "tt-share-url-section" ]
+                        [ H.label_ [ HP.for_ "tt-share-url-input", HP.class_ "tt-field-label" ]
+                            [ text (ms sUi.urlLabel) ]
+                        , H.div_ [ HP.class_ "tt-share-url-row" ]
+                            [ H.input_
+                                [ HP.id_ "tt-share-url-input"
+                                , HP.type_ "text"
+                                , HP.class_ "tt-input tt-share-url-input"
+                                , HP.readonly_ True
+                                , HP.value_ (ms fullUrl)
+                                , HP.aria_ "label" (ms sUi.urlLabel)
+                                ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-share-copy-btn"
+                                , HE.onClick (ShareAct ShareActCopyUrl)
+                                ]
+                                [ text (ms (if sm.shareCopiedNotice then sUi.actionCopiedUrl else sUi.actionCopyUrl)) ]
+                            , H.a_
+                                [ HP.href_ (ms fullUrl)
+                                , HP.target_ "_blank"
+                                , textProp "rel" "noopener noreferrer"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-share-open-link"
+                                ]
+                                [ text (ms sUi.actionOpenInNewTab) ]
+                            ]
+                        , H.p_ [ HP.class_ "tt-share-meta-line" ] [ text (ms expirySummary) ]
+                        ]
+                    ]
+
+        manageActionsSection :: [View () () ClientState ClientAction]
+        manageActionsSection = case mShareInfo of
+            Nothing -> []
+            Just _ ->
+                [ H.div_ [ HP.class_ "tt-share-manage-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-share-rotate-btn"
+                          , HE.onClick (ShareAct ShareActRequestRotate)
+                          ] <> disabledAttr (sm.shareSubmitting || sm.shareConfirmRotate)
+                        )
+                        [ text (ms sUi.actionRotateLink) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-share-stop-btn"
+                          , HE.onClick (ShareAct ShareActRequestStop)
+                          ] <> disabledAttr (sm.shareSubmitting || sm.shareConfirmStop)
+                        )
+                        [ text (ms sUi.actionStopSharing) ]
+                    ]
+                , if sm.shareConfirmRotate
+                    then H.div_ [ HP.class_ "tt-share-confirm-box", HP.role_ "alert" ]
+                        [ H.p_ [ HP.class_ "tt-share-confirm-prompt" ] [ text (ms sUi.rotateConfirmPrompt) ]
+                        , H.div_ [ HP.class_ "tt-modal-actions" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-share-rotate-confirm-btn"
+                                  , HE.onClick (ShareAct ShareActConfirmRotate)
+                                  ] <> disabledAttr sm.shareSubmitting
+                                )
+                                [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else sUi.actionRotateLinkConfirm)) ]
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact"
+                                  , HE.onClick (ShareAct ShareActCancelRotate)
+                                  ] <> disabledAttr sm.shareSubmitting
+                                )
+                                [ text (ms msgs.actionCancel) ]
+                            ]
+                        ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                , if sm.shareConfirmStop
+                    then H.div_ [ HP.class_ "tt-share-confirm-box tt-share-confirm-danger", HP.role_ "alert" ]
+                        [ H.p_ [ HP.class_ "tt-share-confirm-prompt" ] [ text (ms sUi.stopConfirmPrompt) ]
+                        , H.div_ [ HP.class_ "tt-modal-actions" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-share-stop-confirm-btn"
+                                  , HE.onClick (ShareAct ShareActConfirmStop)
+                                  ] <> disabledAttr sm.shareSubmitting
+                                )
+                                [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else sUi.actionStopSharingConfirm)) ]
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact"
+                                  , HE.onClick (ShareAct ShareActCancelStop)
+                                  ] <> disabledAttr sm.shareSubmitting
+                                )
+                                [ text (ms msgs.actionCancel) ]
+                            ]
+                        ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                ]
+
+        modalContent :: [View () () ClientState ClientAction]
+        modalContent
+            | sm.shareLoading =
+                [ H.p_ [ HP.class_ "tt-share-loading", HP.role_ "status" ] [ text (ms sUi.loadingStatus) ] ]
+            | otherwise =
+                [ H.div_ [ HP.class_ "tt-share-status-row" ]
+                    ( [ statusBadge ]
+                        <> [ H.span_ [ HP.class_ "tt-share-badge tt-share-badge-passcode" ]
+                                [ text (ms (if hasExistingPasscode then sUi.statusPasscodeBadge else sUi.statusNoPasscodeBadge)) ]
+                           | isJust mShareInfo
+                           ]
+                    )
+                ]
+                    <> shareLinkSection
+                    <> [ H.form_
+                            [ HP.class_ "tt-share-form"
+                            , HE.onSubmit (ShareAct ShareActSubmit)
+                            ]
+                            ( [ H.div_ [ HP.class_ "tt-field" ]
+                                    [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms sUi.expiryLabel) ]
+                                    , H.div_
+                                        [ HP.class_ "tt-share-expiry-group"
+                                        , HP.role_ "group"
+                                        , HP.aria_ "label" (ms sUi.expiryGroupAria)
+                                        ]
+                                        (map renderExpiryBtn expiryOptions)
+                                    ]
+                              , viewPasswordField msgs PasswordFieldConfig
+                                    { fieldId      = "tt-share-passcode-input"
+                                    , fieldName    = "share-passcode"
+                                    , labelText    = sUi.passcodeLabel
+                                    , fieldValue   = sm.sharePasscodeInput
+                                    , placeholder  = Just (if hasExistingPasscode then sUi.passcodePlaceholderReplace else sUi.passcodePlaceholderNew)
+                                    , autoComplete = "new-password"
+                                    , isVisible    = sm.shareShowPasscode
+                                    , isDisabled   = sm.shareSubmitting || sm.shareClearPasscode
+                                    , onInputAct   = ShareAct . ShareActInputPasscode
+                                    , onToggleAct  = ShareAct ShareActTogglePasscodeVisibility
+                                    }
+                              , H.p_ [ HP.class_ "tt-share-hint" ] [ text (ms sUi.passcodeHint) ]
+                              ]
+                                <> [ H.label_ [ HP.class_ "tt-share-clear-passcode" ]
+                                        [ H.input_
+                                            ( [ HP.type_ "checkbox"
+                                              , HP.checked_ sm.shareClearPasscode
+                                              , HE.onChecked (\ (Checked c) -> ShareAct (ShareActToggleClearPasscode c))
+                                              ] <> disabledAttr sm.shareSubmitting
+                                            )
+                                        , H.span_ [] [ text (ms sUi.clearPasscodeLabel) ]
+                                        ]
+                                   | hasExistingPasscode
+                                   ]
+                                <> [ H.div_ [ HP.class_ "tt-modal-actions" ]
+                                        [ H.button_
+                                            ( [ HP.type_ "submit"
+                                              , HP.class_ "tt-btn tt-btn-primary tt-share-submit-btn"
+                                              ] <> disabledAttr sm.shareSubmitting
+                                            )
+                                            [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else if isJust mShareInfo then sUi.actionUpdateShare else sUi.actionCreateShare)) ]
+                                        ]
+                                   ]
+                            )
+                       ]
+                    <> manageActionsSection
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms sUi.modalTitle)
+            ]
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (ShareAct ShareActCloseModal) ] []
+            , H.div_ [ HP.class_ "tt-modal-card tt-share-modal" ]
+                ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms sUi.modalTitle) ]
+                  , H.p_ [ HP.class_ "tt-share-doc-name" ] [ text (ms docLabel) ]
+                  , H.p_ [ HP.class_ "tt-modal-body tt-share-lead" ] [ text (ms sUi.modalLead) ]
+                  , case sm.shareModalError of
+                        Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                        Just errTxt ->
+                            H.div_ [ HP.class_ "tt-banner tt-banner-error tt-share-modal-error", HP.role_ "alert" ]
+                                [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms errTxt) ] ]
+                  ]
+                    <> modalContent
+                    <> [ H.div_ [ HP.class_ "tt-modal-actions tt-share-footer" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-share-close-btn"
+                                  , textProp "data-modal-close" "true"
+                                  , HE.onClick (ShareAct ShareActCloseModal)
+                                  ] <> disabledAttr sm.shareSubmitting
+                                )
+                                [ text (ms msgs.actionCloseHistory) ]
+                            ]
+                       ]
+                )
+            ]

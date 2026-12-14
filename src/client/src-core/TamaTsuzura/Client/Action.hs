@@ -67,6 +67,7 @@ import           TamaTsuzura.Client.I18n
     , MacroUiMessages(..)
     , PaletteUiMessages(..)
     , ResolvedLocale(..)
+    , ShareUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
     , localizeCommandDescription
@@ -216,6 +217,8 @@ import           TamaTsuzura.Client.State
     , TemplateAction(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
+    , DocumentShareModalState(..)
+    , ShareAction(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -1251,6 +1254,8 @@ data ClientAction
       -- ^ 完全 JSON バックアップ用の単一文書リビジョン一覧ページ取得結果
     | BulkExportDocRevisionDetailLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionDetail] ![RevisionNumber] !(Either ApiClientError RevisionDetail)
       -- ^ 完全 JSON バックアップ用の単一リビジョン詳細取得結果
+    | ShareAct !ShareAction
+      -- ^ 読み取り専用公開リンク共有モーダル・公開閲覧ビューの操作 (M71 Phase 3)
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -1356,6 +1361,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId
             AppCmdOpenShortcutsHelp     -> not isAuthed
             AppCmdOpenAccountSettings   -> not isAuthed || state.isLoggingOut || state.versionInfo.isRebuildingCache
+            AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || (hasBlockingModalOpen state && not state.shareModal.shareModalOpen)
             AppCmdOpenVersionInfo       -> not isAuthed
 
 -- | 指定した同梱拡張コマンドが現在のクライアント状態で実行不可か判定する。
@@ -1537,6 +1543,8 @@ buildPaletteCommands msgs state =
                 ["shortcuts", "keymap", "help", "ショートカット", "キー"] (Just ScShortcutsHelp)
             , mkApp AppCmdOpenAccountSettings PalCatSyncAccount pUi.catSyncAccount pUi.cmdOpenAccountSettings pUi.cmdOpenAccountSettingsDesc
                 ["account", "profile", "password", "アカウント", "パスワード"] Nothing
+            , mkApp AppCmdOpenDocumentShare PalCatDocument pUi.catDocument msgs.shareUi.actionOpenShareModal msgs.shareUi.cmdOpenShareModalDesc
+                ["share", "public", "link", "url", "passcode", "共有", "公開", "リンク", "パスコード"] Nothing
             , mkApp AppCmdOpenVersionInfo PalCatSyncAccount pUi.catSyncAccount pUi.cmdOpenVersionInfo pUi.cmdOpenVersionInfoDesc
                 ["version", "about", "sw", "バージョン"] Nothing
             ]
@@ -1943,6 +1951,7 @@ mayAffectPreview action = case action of
     TemplatesLoaded{}                     -> False
     TemplateSaved{}                       -> False
     TemplateDeleted{}                     -> False
+    ShareAct{}                            -> False
     ToggleMergeCleanRegion{}              -> False
     JumpToNextUnresolvedConflict          -> False
     ExpandPreviewBlocks{}                 -> False
@@ -2250,6 +2259,7 @@ mayAffectWritingStats action = case action of
     TemplatesLoaded{}                              -> False
     TemplateSaved{}                                -> False
     TemplateDeleted{}                              -> False
+    ShareAct{}                                     -> False
     OpenDraftCenter                                -> False
     CloseDraftCenter                               -> False
     DraftCenterRequestDiscardAllDrafts             -> False
@@ -2706,6 +2716,8 @@ mayChangeSelectedDocument action = case action of
     TemplatesLoaded{}                         -> False
     TemplateSaved{}                           -> False
     TemplateDeleted{}                         -> False
+    ShareAct ShareActPublicExit               -> True
+    ShareAct{}                                -> False
     RefreshStorageUsage                       -> False
     StorageUsageLoaded{}                      -> False
     LocalCacheUsageLoaded{}                   -> False
@@ -2783,6 +2795,7 @@ mayAffectDocLinkCandidates act = case act of
     OrphanDraftRecovered{}          -> True
     RevisionRestored{}              -> True
     RevisionForked{}                -> True
+    ShareAct ShareActPublicExit     -> True
     PendingBodySynced next _        -> mayAffectDocLinkCandidates next
     _                               -> False
 

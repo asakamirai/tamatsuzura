@@ -109,6 +109,14 @@ module TamaTsuzura.Client.State
     , BacklinksState(..)
     , emptyBacklinksState
     , resetBacklinksState
+    , ShareExpiryPreset(..)
+    , DocumentShareModalState(..)
+    , emptyDocumentShareModalState
+    , resetDocumentShareModalState
+    , PublicShareViewState(..)
+    , initialPublicShareViewState
+    , notFoundPublicShareViewState
+    , ShareAction(..)
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -192,6 +200,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , browserOfflineStore
     , defaultDisplaySettings
@@ -234,6 +243,12 @@ import           TamaTsuzura.Common.Auth
     , StorageUsageResponse(..)
     , UserId
     , UserProfile(..)
+    )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    , ShareToken
     )
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
@@ -928,6 +943,8 @@ data PendingNavigation
       -- ^ 未保存変更を破棄してログアウトする
     | NavPopStateRoute !AppRoute
       -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
+    | NavPopStateInvalidShared !Text
+      -- ^ ブラウザの戻る／進む (@popstate@) による不正な公開共有ルート遷移を確認後に続行する (M71 Phase 3)
     deriving (Eq)
 
 -- | 保留中の 'PendingNavigation' に JS 側マルチファイルインポートセッションハンドルが含まれている場合に取り出す。
@@ -2346,6 +2363,10 @@ data ClientState = ClientState
       -- ^ 文書テンプレート選択・作成・編集モーダルの UI 状態 (M66 Phase 3)
     , backlinksState               :: !BacklinksState
       -- ^ 現在選択中ドキュメントのバックリンク一覧取得・表示状態 (M67 Phase 3)
+    , shareModal                   :: !DocumentShareModalState
+      -- ^ 読み取り専用公開リンク共有管理モーダルの UI 状態 (M71 Phase 3)
+    , publicShareView              :: !(Maybe PublicShareViewState)
+      -- ^ @/shared/<token>@ 公開閲覧ルート表示時の読み取り専用ビュー状態 (M71 Phase 3)
     } deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -2576,6 +2597,8 @@ initialClientStateWithBase initBasePath exts =
             , templates                    = []
             , templateModal                = emptyTemplateModalState
             , backlinksState               = emptyBacklinksState
+            , shareModal                   = emptyDocumentShareModalState
+            , publicShareView              = Nothing
             , draftCenterOpen              = False
             , confirmDiscardAllDrafts      = False
             , idleAutoSaveSeq              = 0
@@ -2884,6 +2907,208 @@ resetBacklinksState bs = emptyBacklinksState
     { backlinksSeq = bs.backlinksSeq + 1
     }
 
+-- | 公開共有リンク管理モーダルで選択可能な有効期限プリセット (M71 Phase 3)。
+data ShareExpiryPreset
+    = ShareExpiryKeep
+      -- ^ 既存の有効期限をそのまま維持する (既存共有のパスコード変更・再発行時)
+    | ShareExpiryNever
+      -- ^ 有効期限なし (無期限)
+    | ShareExpiry24h
+      -- ^ 現在時刻から 24 時間後
+    | ShareExpiry7d
+      -- ^ 現在時刻から 7 日後
+    | ShareExpiry30d
+      -- ^ 現在時刻から 30 日後
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 文書オーナー向けの公開共有リンク管理モーダル UI 状態 (M71 Phase 3)。
+-- パスコード入力値は 'Show' 出力時に伏せ字 (@\"<redacted>\"@) として保護する。
+data DocumentShareModalState = DocumentShareModalState
+    { shareModalOpen      :: !Bool
+      -- ^ 共有管理モーダルが開いているか
+    , shareDocId          :: !(Maybe DocumentId)
+      -- ^ 対象文書 ID
+    , shareDocTitle       :: !Text
+      -- ^ 対象文書タイトル (モーダルヘッダ表示用)
+    , shareFetchSeq       :: !Int
+      -- ^ 非同期応答レース防止用の単調増加世代番号
+    , shareLoading        :: !Bool
+      -- ^ @GET /api/documents/{id}/share@ 読み込み中か
+    , shareSubmitting     :: !Bool
+      -- ^ 作成・更新・再発行・停止 API 実行中か
+    , shareStatus         :: !(Maybe DocumentShareStatusResponse)
+      -- ^ サーバから取得済みの最新共有ステータス
+    , shareOriginUrl      :: !Text
+      -- ^ ブラウザの @window.location.origin@ (空文字時は同一オリジン相対パス表示)
+    , shareExpiryPreset   :: !ShareExpiryPreset
+      -- ^ フォームで選択中の有効期限プリセット
+    , sharePasscodeInput  :: !Text
+      -- ^ 任意パスコードの入力値 (空文字は未変更またはパスコードなし)
+    , shareShowPasscode   :: !Bool
+      -- ^ パスコード入力欄を平文表示しているか
+    , shareClearPasscode  :: !Bool
+      -- ^ 既存パスコード保護を解除するチェックボックス状態
+    , shareConfirmRotate  :: !Bool
+      -- ^ トークン再発行（旧リンク失効）2 段階確認パネル表示中か
+    , shareConfirmStop    :: !Bool
+      -- ^ 公開停止 2 段階確認パネル表示中か
+    , shareModalError     :: !(Maybe Text)
+      -- ^ モーダル内インラインエラーメッセージ
+    , shareCopiedNotice   :: !Bool
+      -- ^ 直近の URL コピー成功インジケータ
+    } deriving (Eq)
+
+-- | 初期状態の 'DocumentShareModalState'。
+emptyDocumentShareModalState :: DocumentShareModalState
+emptyDocumentShareModalState = DocumentShareModalState
+    { shareModalOpen      = False
+    , shareDocId          = Nothing
+    , shareDocTitle       = ""
+    , shareFetchSeq       = 0
+    , shareLoading        = False
+    , shareSubmitting     = False
+    , shareStatus         = Nothing
+    , shareOriginUrl      = ""
+    , shareExpiryPreset   = ShareExpiryNever
+    , sharePasscodeInput  = ""
+    , shareShowPasscode   = False
+    , shareClearPasscode  = False
+    , shareConfirmRotate  = False
+    , shareConfirmStop    = False
+    , shareModalError     = Nothing
+    , shareCopiedNotice   = False
+    }
+
+-- | モーダル閉鎖・文書切替・認証切替時に世代番号を進めて 'DocumentShareModalState' を安全初期化する。
+resetDocumentShareModalState :: DocumentShareModalState -> DocumentShareModalState
+resetDocumentShareModalState sm = emptyDocumentShareModalState
+    { shareFetchSeq = sm.shareFetchSeq + 1
+    }
+
+-- | 未認証公開閲覧ルート (@/shared/<token>@) のスタンドアロン読み取り専用ビュー状態 (M71 Phase 3)。
+data PublicShareViewState = PublicShareViewState
+    { pubShareToken            :: !(Maybe ShareToken)
+      -- ^ URL から解決した公開共有トークン (不正 URL 時は 'Nothing')
+    , pubShareFetchSeq         :: !Int
+      -- ^ 非同期取得・解除レース防止用の世代番号
+    , pubShareLoading          :: !Bool
+      -- ^ @GET /api/public/shared/{token}@ 読み込み中か
+    , pubShareUnlocking        :: !Bool
+      -- ^ @POST /api/public/shared/{token}/unlock@ 送信中か
+    , pubSharePasscodeRequired :: !Bool
+      -- ^ パスコード入力待ち状態か
+    , pubSharePasscodeInput    :: !Text
+      -- ^ 閲覧者が入力中のパスコード
+    , pubShareShowPasscode     :: !Bool
+      -- ^ パスコード入力欄を平文表示しているか
+    , pubShareExpiresAt        :: !(Maybe UTCTime)
+      -- ^ 共有リンクの有効期限 (UTC)
+    , pubShareDocument         :: !(Maybe PublicSharedDocument)
+      -- ^ 閲覧許可済みの読み取り専用文書本体
+    , pubShareWritingDirection :: !PreviewWritingDirection
+      -- ^ 公開閲覧ページの横書き／縦書き表示方向
+    , pubShareErrorMessage     :: !(Maybe Text)
+      -- ^ ネットワーク障害・通信エラー等の表示文言
+    , pubShareNotFound         :: !Bool
+      -- ^ トークン無効・停止済み・期限切れ (HTTP 404 または不正 URL) か
+    , pubShareUnlockError      :: !(Maybe Text)
+      -- ^ パスコード照合失敗・レート制限等のフォーム内インラインエラー
+    } deriving (Eq)
+
+-- | 有効な 'ShareToken' で公開閲覧ルートへ遷移した直後の読み込み状態を生成する。
+initialPublicShareViewState :: Int -> PreviewWritingDirection -> ShareToken -> PublicShareViewState
+initialPublicShareViewState seqNo initDir tok = PublicShareViewState
+    { pubShareToken            = Just tok
+    , pubShareFetchSeq         = seqNo
+    , pubShareLoading          = True
+    , pubShareUnlocking        = False
+    , pubSharePasscodeRequired = False
+    , pubSharePasscodeInput    = ""
+    , pubShareShowPasscode     = False
+    , pubShareExpiresAt        = Nothing
+    , pubShareDocument         = Nothing
+    , pubShareWritingDirection = initDir
+    , pubShareErrorMessage     = Nothing
+    , pubShareNotFound         = False
+    , pubShareUnlockError      = Nothing
+    }
+
+-- | 不正な @/shared/...@ URL で公開閲覧ルートへ遷移した際の 404 表示状態を生成する。
+notFoundPublicShareViewState :: Int -> PreviewWritingDirection -> PublicShareViewState
+notFoundPublicShareViewState seqNo initDir = PublicShareViewState
+    { pubShareToken            = Nothing
+    , pubShareFetchSeq         = seqNo
+    , pubShareLoading          = False
+    , pubShareUnlocking        = False
+    , pubSharePasscodeRequired = False
+    , pubSharePasscodeInput    = ""
+    , pubShareShowPasscode     = False
+    , pubShareExpiresAt        = Nothing
+    , pubShareDocument         = Nothing
+    , pubShareWritingDirection = initDir
+    , pubShareErrorMessage     = Nothing
+    , pubShareNotFound         = True
+    , pubShareUnlockError      = Nothing
+    }
+
+-- | 公開共有リンク管理モーダルおよび公開閲覧ビューのサブアクション型 (M71 Phase 3)。
+data ShareAction
+    = ShareActOpenModal
+      -- ^ 現在選択中の文書の公開共有リンク管理モーダルを開く
+    | ShareActCloseModal
+      -- ^ 公開共有リンク管理モーダルを閉じる
+    | ShareActOriginLoaded !Int !Text
+      -- ^ ブラウザの @window.location.origin@ 読み取り完了 (モーダル世代番号, オリジン文字列)
+    | ShareActStatusLoaded !Int !Int !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
+      -- ^ @GET /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 対象文書 ID, 結果)
+    | ShareActSelectExpiry !ShareExpiryPreset
+      -- ^ 有効期限プリセットを選択する
+    | ShareActInputPasscode !Text
+      -- ^ 任意パスコード入力欄の値を更新する
+    | ShareActTogglePasscodeVisibility
+      -- ^ パスコード入力欄の表示／非表示を切り替える
+    | ShareActToggleClearPasscode !Bool
+      -- ^ 既存パスコード保護解除チェックボックスを切り替える
+    | ShareActSubmit
+      -- ^ 公開リンクの新規作成または設定更新 (@POST /api/documents/{id}/share@) を送信する
+    | ShareActRequestRotate
+      -- ^ トークン再発行（旧リンク失効）2 段階確認パネルを開く
+    | ShareActCancelRotate
+      -- ^ トークン再発行 2 段階確認をキャンセルする
+    | ShareActConfirmRotate
+      -- ^ トークン再発行を確定送信 (@rotate_token: true@) する
+    | ShareActSaved !Int !Int !DocumentId !Bool !(Either ApiClientError DocumentShareStatusResponse)
+      -- ^ @POST /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 再発行か, 結果)
+    | ShareActRequestStop
+      -- ^ 公開停止 2 段階確認パネルを開く
+    | ShareActCancelStop
+      -- ^ 公開停止 2 段階確認をキャンセルする
+    | ShareActConfirmStop
+      -- ^ 公開停止を確定送信 (@DELETE /api/documents/{id}/share@) する
+    | ShareActDeleted !Int !Int !DocumentId !(Either ApiClientError ())
+      -- ^ @DELETE /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 結果)
+    | ShareActCopyUrl
+      -- ^ 公開共有 URL をクリップボードへコピーする
+    | ShareActUrlCopied !Int !(Either Text ())
+      -- ^ 公開共有 URL コピー結果 (モーダル世代, 結果)
+    | ShareActPublicLoaded !Int !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+      -- ^ @GET /api/public/shared/{token}@ の応答受信 (ビュー世代, トークン, 結果)
+    | ShareActPublicInputPasscode !Text
+      -- ^ 公開閲覧ページのパスコード入力欄を更新する
+    | ShareActPublicTogglePasscodeVisibility
+      -- ^ 公開閲覧ページのパスコード入力欄表示／非表示を切り替える
+    | ShareActPublicSubmitUnlock
+      -- ^ 公開閲覧ページのパスコード解除 (@POST /api/public/shared/{token}/unlock@) を送信する
+    | ShareActPublicUnlocked !Int !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+      -- ^ @POST /api/public/shared/{token}/unlock@ の応答受信 (ビュー世代, トークン, 結果)
+    | ShareActPublicToggleWritingDirection
+      -- ^ 公開閲覧ページの横書き／縦書き表示を切り替える
+    | ShareActPublicRetry
+      -- ^ 公開文書読み込みエラー時の再試行
+    | ShareActPublicExit
+      -- ^ 公開閲覧ページからアプリ本体 (@RouteHome@) へ戻る
+    deriving (Eq)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show NoticePersistence
@@ -2931,5 +3156,72 @@ deriving instance Show BulkOrganizeState
 deriving instance Show TemplateAction
 deriving instance Show TemplateModalState
 deriving instance Show BacklinksState
+deriving instance Show ShareExpiryPreset
+
+instance Show DocumentShareModalState where
+    show st =
+        "DocumentShareModalState {shareModalOpen = " <> show st.shareModalOpen
+            <> ", shareDocId = " <> show st.shareDocId
+            <> ", shareDocTitle = " <> show st.shareDocTitle
+            <> ", shareFetchSeq = " <> show st.shareFetchSeq
+            <> ", shareLoading = " <> show st.shareLoading
+            <> ", shareSubmitting = " <> show st.shareSubmitting
+            <> ", shareStatus = " <> show st.shareStatus
+            <> ", shareOriginUrl = " <> show st.shareOriginUrl
+            <> ", shareExpiryPreset = " <> show st.shareExpiryPreset
+            <> ", sharePasscodeInput = " <> (if Txt.null st.sharePasscodeInput then "\"\"" else "\"<redacted>\"")
+            <> ", shareShowPasscode = " <> show st.shareShowPasscode
+            <> ", shareClearPasscode = " <> show st.shareClearPasscode
+            <> ", shareConfirmRotate = " <> show st.shareConfirmRotate
+            <> ", shareConfirmStop = " <> show st.shareConfirmStop
+            <> ", shareModalError = " <> show st.shareModalError
+            <> ", shareCopiedNotice = " <> show st.shareCopiedNotice
+            <> "}"
+
+instance Show PublicShareViewState where
+    show st =
+        "PublicShareViewState {pubShareToken = " <> show st.pubShareToken
+            <> ", pubShareFetchSeq = " <> show st.pubShareFetchSeq
+            <> ", pubShareLoading = " <> show st.pubShareLoading
+            <> ", pubShareUnlocking = " <> show st.pubShareUnlocking
+            <> ", pubSharePasscodeRequired = " <> show st.pubSharePasscodeRequired
+            <> ", pubSharePasscodeInput = " <> (if Txt.null st.pubSharePasscodeInput then "\"\"" else "\"<redacted>\"")
+            <> ", pubShareShowPasscode = " <> show st.pubShareShowPasscode
+            <> ", pubShareExpiresAt = " <> show st.pubShareExpiresAt
+            <> ", pubShareDocument = " <> show st.pubShareDocument
+            <> ", pubShareWritingDirection = " <> show st.pubShareWritingDirection
+            <> ", pubShareErrorMessage = " <> show st.pubShareErrorMessage
+            <> ", pubShareNotFound = " <> show st.pubShareNotFound
+            <> ", pubShareUnlockError = " <> show st.pubShareUnlockError
+            <> "}"
+
+instance Show ShareAction where
+    show ShareActOpenModal                      = "ShareActOpenModal"
+    show ShareActCloseModal                     = "ShareActCloseModal"
+    show (ShareActOriginLoaded sq orig)         = "ShareActOriginLoaded " <> show sq <> " " <> show orig
+    show (ShareActStatusLoaded a b c d)         = "ShareActStatusLoaded " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
+    show (ShareActSelectExpiry p)               = "ShareActSelectExpiry " <> show p
+    show (ShareActInputPasscode _)              = "ShareActInputPasscode \"<redacted>\""
+    show ShareActTogglePasscodeVisibility       = "ShareActTogglePasscodeVisibility"
+    show (ShareActToggleClearPasscode b)        = "ShareActToggleClearPasscode " <> show b
+    show ShareActSubmit                         = "ShareActSubmit"
+    show ShareActRequestRotate                  = "ShareActRequestRotate"
+    show ShareActCancelRotate                   = "ShareActCancelRotate"
+    show ShareActConfirmRotate                  = "ShareActConfirmRotate"
+    show (ShareActSaved a b c d e)              = "ShareActSaved " <> show a <> " " <> show b <> " " <> show c <> " " <> show d <> " " <> show e
+    show ShareActRequestStop                    = "ShareActRequestStop"
+    show ShareActCancelStop                     = "ShareActCancelStop"
+    show ShareActConfirmStop                    = "ShareActConfirmStop"
+    show (ShareActDeleted a b c d)              = "ShareActDeleted " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
+    show ShareActCopyUrl                        = "ShareActCopyUrl"
+    show (ShareActUrlCopied sq r)               = "ShareActUrlCopied " <> show sq <> " " <> show r
+    show (ShareActPublicLoaded sq tok r)        = "ShareActPublicLoaded " <> show sq <> " " <> show tok <> " " <> show r
+    show (ShareActPublicInputPasscode _)        = "ShareActPublicInputPasscode \"<redacted>\""
+    show ShareActPublicTogglePasscodeVisibility = "ShareActPublicTogglePasscodeVisibility"
+    show ShareActPublicSubmitUnlock             = "ShareActPublicSubmitUnlock"
+    show (ShareActPublicUnlocked sq tok r)      = "ShareActPublicUnlocked " <> show sq <> " " <> show tok <> " " <> show r
+    show ShareActPublicToggleWritingDirection   = "ShareActPublicToggleWritingDirection"
+    show ShareActPublicRetry                    = "ShareActPublicRetry"
+    show ShareActPublicExit                     = "ShareActPublicExit"
 #endif
 

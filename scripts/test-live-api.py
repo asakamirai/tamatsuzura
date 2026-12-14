@@ -694,6 +694,8 @@ def run_suite(ctx: SuiteContext) -> int:
             using_existing_account,
             alice_username,
             alice_password,
+            bob_username,
+            bob_password,
             primary_doc,
         )
     finally:
@@ -709,6 +711,8 @@ def _run_authenticated_steps(
     using_existing_account: bool,
     alice_username: str,
     alice_password: str,
+    bob_username: str,
+    bob_password: str,
     primary_doc: Dict[str, Any],
 ) -> int:
 
@@ -2574,6 +2578,134 @@ def _run_authenticated_steps(
 
         run_step(ctx, "Pagination (>50 docs) & sort orders (MT-12)", test_pagination_and_sort)
 
+    # 5.5. M71: Storage usage, trash retention, and read-only public share links (MT-98/MT-100)
+    def test_m71_storage_retention_and_share() -> str:
+        doc_id = primary_doc["id"]
+        cur_doc_resp = alice.request("GET", f"/api/documents/{doc_id}")
+        expect_status(cur_doc_resp, 200, "GET /api/documents/{id} before share check")
+        expected_title = cur_doc_resp.json()["title"]
+
+        # GET /api/auth/storage-usage
+        su_resp = alice.request("GET", "/api/auth/storage-usage")
+        expect_status(su_resp, 200, "GET /api/auth/storage-usage")
+        su = su_resp.json()
+        for key in (
+            "active_documents",
+            "trashed_documents",
+            "active_bytes",
+            "trashed_bytes",
+            "preferences_bytes",
+            "total_bytes",
+            "max_documents_per_user",
+            "max_total_storage_bytes_per_user",
+            "max_revisions_per_document",
+            "trash_retention_days",
+        ):
+            expect(key in su, f"storage-usage missing key {key!r}: {su}")
+        orig_retention = su.get("trash_retention_days")
+
+        try:
+            # PUT /api/auth/trash-retention -> 14 -> verify -> restore
+            tr_set = alice.request(
+                "PUT",
+                "/api/auth/trash-retention",
+                json_body={"trash_retention_days": 14},
+                include_csrf=True,
+            )
+            expect_status(tr_set, 200, "PUT /api/auth/trash-retention (14)")
+            expect(tr_set.json().get("trash_retention_days") == 14, f"expected trash_retention_days=14, got {tr_set.json()}")
+            su2 = alice.request("GET", "/api/auth/storage-usage")
+            expect_status(su2, 200, "GET /api/auth/storage-usage after retention update")
+            expect(su2.json().get("trash_retention_days") == 14, f"storage-usage did not reflect retention=14: {su2.json()}")
+
+            # Read-only public share link lifecycle (GET -> POST -> public GET -> passcode+rotate -> unlock -> DELETE)
+            anon_pub = ctx.new_client()
+            st0 = alice.request("GET", f"/api/documents/{doc_id}/share")
+            expect_status(st0, 200, "GET /api/documents/{id}/share initial")
+            expect(st0.json().get("shared") is False, f"expected shared=false initially, got {st0.json()}")
+
+            sh1_resp = alice.request(
+                "POST",
+                f"/api/documents/{doc_id}/share",
+                json_body={"expires_at": None, "passcode": None, "clear_passcode": False, "rotate_token": False},
+                include_csrf=True,
+            )
+            expect_status(sh1_resp, 200, "POST /api/documents/{id}/share (create)")
+            sh1 = sh1_resp.json()
+            expect(sh1.get("shared") is True and isinstance(sh1.get("share"), dict), f"unexpected share create response: {sh1}")
+            tok1 = sh1["share"]["token"]
+
+            # SPA /shared/<token> route returns HTML + X-Robots-Tag: noindex, nofollow
+            spa_sh = anon_pub.request("GET", f"/shared/{tok1}")
+            expect_status(spa_sh, 200, "GET /shared/<token> SPA route")
+            expect(
+                "noindex" in spa_sh.headers.get("x-robots-tag", "").lower(),
+                f"GET /shared/<token> missing X-Robots-Tag noindex: {spa_sh.headers.get('x-robots-tag')!r}",
+            )
+
+            # Unauthenticated GET /api/public/shared/<token> returns read-only doc without private metadata
+            pub1 = anon_pub.request("GET", f"/api/public/shared/{tok1}")
+            expect_status(pub1, 200, "GET /api/public/shared/<token>")
+            expect(
+                "noindex" in pub1.headers.get("x-robots-tag", "").lower(),
+                f"GET /api/public/shared/<token> missing X-Robots-Tag noindex: {pub1.headers.get('x-robots-tag')!r}",
+            )
+            pub1_json = pub1.json()
+            expect(pub1_json.get("passcode_required") is False, f"expected passcode_required=false, got {pub1_json}")
+            expect(pub1_json.get("document", {}).get("title") == expected_title, "public shared title mismatch")
+            pub1_raw = pub1.text()
+            expect(doc_id not in pub1_raw, "public shared payload must not expose internal document id")
+
+            # Add passcode + rotate token
+            sh2_resp = alice.request(
+                "POST",
+                f"/api/documents/{doc_id}/share",
+                json_body={"expires_at": None, "passcode": "live-share-2026", "clear_passcode": False, "rotate_token": True},
+                include_csrf=True,
+            )
+            expect_status(sh2_resp, 200, "POST /api/documents/{id}/share (passcode + rotate)")
+            tok2 = sh2_resp.json()["share"]["token"]
+            expect(tok2 != tok1, "rotate_token must generate a new token")
+            expect(sh2_resp.json()["share"]["has_passcode"] is True, "expected has_passcode=true")
+
+            # Old token is 404; new token requires passcode
+            expect_status(anon_pub.request("GET", f"/api/public/shared/{tok1}"), 404, "old rotated share token must be 404")
+            pub2_locked = anon_pub.request("GET", f"/api/public/shared/{tok2}")
+            expect_status(pub2_locked, 200, "GET passcode-protected /api/public/shared/<tok2>")
+            expect(pub2_locked.json().get("passcode_required") is True and pub2_locked.json().get("document") is None, f"expected locked response, got {pub2_locked.json()}")
+
+            # Wrong passcode -> 401 (field=passcode), right passcode -> 200
+            bad_unlock = anon_pub.request(
+                "POST",
+                f"/api/public/shared/{tok2}/unlock",
+                json_body={"passcode": "wrong-pass"},
+            )
+            expect_status(bad_unlock, 401, "POST /api/public/shared/<tok2>/unlock (wrong passcode)")
+            expect(bad_unlock.json().get("field") == "passcode", f"expected field=passcode, got {bad_unlock.json()}")
+
+            ok_unlock = anon_pub.request(
+                "POST",
+                f"/api/public/shared/{tok2}/unlock",
+                json_body={"passcode": "live-share-2026"},
+            )
+            expect_status(ok_unlock, 200, "POST /api/public/shared/<tok2>/unlock (valid passcode)")
+            expect(ok_unlock.json().get("document", {}).get("title") == expected_title, "unlocked shared title mismatch")
+
+            # Stop sharing -> 204 -> public GET 404
+            del_sh = alice.request("DELETE", f"/api/documents/{doc_id}/share", include_csrf=True)
+            expect_status(del_sh, 204, "DELETE /api/documents/{id}/share")
+            expect_status(anon_pub.request("GET", f"/api/public/shared/{tok2}"), 404, "stopped share must return 404")
+            return f"storage_bytes={su['total_bytes']}, share_rotated+unlocked+revoked"
+        finally:
+            alice.request(
+                "PUT",
+                "/api/auth/trash-retention",
+                json_body={"trash_retention_days": orig_retention},
+                include_csrf=True,
+            )
+
+    run_step(ctx, "M71 storage usage, trash retention & read-only public share links (MT-98/MT-100)", test_m71_storage_retention_and_share)
+
     # 6. Permanent delete of primary doc (verify 204 -> 404)
     def test_permanent_delete() -> None:
         doc_id = primary_doc["id"]
@@ -2626,6 +2758,31 @@ def _run_authenticated_steps(
             expect_status(alice.request("GET", "/api/auth/me"), 200, "session A after password change")
             expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B must be revoked after password change")
 
+            # Re-login session B and session C with new password to test M71 Phase 2 session list / single revoke / revoke-others (MT-99)
+            login_user(ctx, alice_b, alice_username, new_pw)
+            alice_c = ctx.new_client()
+            login_user(ctx, alice_c, alice_username, new_pw)
+
+            sess_list_resp = alice.request("GET", "/api/auth/sessions")
+            expect_status(sess_list_resp, 200, "GET /api/auth/sessions")
+            sessions_list = sess_list_resp.json().get("sessions", [])
+            expect(len(sessions_list) >= 3, f"expected >=3 active sessions, got {sessions_list}")
+            cur_sessions = [s for s in sessions_list if s.get("is_current")]
+            other_sessions = [s for s in sessions_list if not s.get("is_current")]
+            expect(len(cur_sessions) == 1 and len(other_sessions) >= 2, f"unexpected is_current partition: {sessions_list}")
+
+            # Single session revoke -> 204
+            del_one = alice.request("DELETE", f"/api/auth/sessions/{other_sessions[0]['session_id']}", include_csrf=True)
+            expect_status(del_one, 204, "DELETE /api/auth/sessions/{id}")
+
+            # Revoke remaining other sessions -> keeps current session A valid
+            rev_others = alice.request("POST", "/api/auth/sessions/revoke-others", include_csrf=True)
+            expect_status(rev_others, 200, "POST /api/auth/sessions/revoke-others")
+            expect(rev_others.json().get("revoked_count", 0) >= 1, f"expected >=1 revoked other session, got {rev_others.json()}")
+            expect_status(alice.request("GET", "/api/auth/me"), 200, "session A stays valid after revoke-others")
+            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B revoked after revoke-others")
+            expect_status(alice_c.request("GET", "/api/auth/me"), 401, "session C revoked after revoke-others")
+
             # Re-login session B with new password, then revoke-all from session A
             login_user(ctx, alice_b, alice_username, new_pw)
             rev_all = alice.request("POST", "/api/auth/sessions/revoke-all", include_csrf=True)
@@ -2635,13 +2792,33 @@ def _run_authenticated_steps(
             expect_status(alice.request("GET", "/api/auth/me"), 401, "session A after revoke-all")
             expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B after revoke-all")
 
-            # Standard logout on Bob
-            lo = bob.request("POST", "/api/auth/logout", include_csrf=True)
-            expect_status(lo, 204, "Bob POST /api/auth/logout")
-            expect_status(bob.request("GET", "/api/auth/me"), 401, "Bob after logout")
-            return "profile, password rotation, revoke-all, logout ok"
+            # M71 Phase 2 self-service account deletion on Bob (wrong password 401 -> right password 204 -> 401)
+            bad_del = bob.request(
+                "DELETE",
+                "/api/auth/account",
+                json_body={"current_password": "wrong-delete-pass"},
+                include_csrf=True,
+            )
+            expect_status(bad_del, 401, "Bob DELETE /api/auth/account with wrong password")
+            ok_del = bob.request(
+                "DELETE",
+                "/api/auth/account",
+                json_body={"current_password": bob_password},
+                include_csrf=True,
+            )
+            expect_status(ok_del, 204, "Bob DELETE /api/auth/account with valid password")
+            expect_status(bob.request("GET", "/api/auth/me"), 401, "Bob /api/auth/me after account deletion")
+            bob_relogin = ctx.new_client().request(
+                "POST",
+                "/api/auth/login",
+                json_body={"username": bob_username, "password": bob_password},
+            )
+            expect_status(bob_relogin, 401, "Bob login after account deletion")
+            if bob_username in ctx.created_users:
+                ctx.created_users.remove(bob_username)
+            return "profile, password rotation, sessions list/revoke/revoke-others, revoke-all, self-delete ok"
 
-        run_step(ctx, "Account profile, password change, revoke-all & logout (MT-17)", test_account_management)
+        run_step(ctx, "Account profile, password change, sessions, revoke-all & self-delete (MT-17/MT-99)", test_account_management)
 
     # 8. Optional opt-in brute-force rate limit check (MT-18)
     if ctx.include_rate_limit:

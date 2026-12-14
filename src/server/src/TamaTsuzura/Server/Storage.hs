@@ -1243,6 +1243,10 @@ softDeleteDocumentAt handle ownerId docId now =
                 handle.connection
                 "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ?"
                 (formatSqliteUtcTime deletedAt, toText docId, toText ownerId)
+            SQLite.execute
+                handle.connection
+                "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
+                (toText docId, toText ownerId)
             adjustUserStorageUsageInTx handle.connection ownerId (negate docBytes) docBytes 0
             pure (Right (setDocumentTrashed deletedAt doc))
 
@@ -1746,11 +1750,15 @@ batchMutateDocumentsAt handle ownerId now rawReq =
         BatchSoftDelete -> do
             let deletedAtTxt :: Text
                 deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
-            forM_ eligibleIds $ \ did ->
+            forM_ eligibleIds $ \ did -> do
                 SQLite.execute
                     handle.connection
                     "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
                     (deletedAtTxt, toText did, toText ownerId)
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
+                    (toText did, toText ownerId)
             adjustUserStorageUsageInTx handle.connection ownerId (negate totalBytes) totalBytes 0
             pure (Right ())
         BatchRestore -> do
@@ -1879,6 +1887,17 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
             when (targetCnt > 0) $ do
                 let deletedAtTxt :: Text
                     deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM document_shares\
+                    \ WHERE owner_id = ?\
+                    \   AND document_id IN (\
+                    \     SELECT id FROM documents\
+                    \     WHERE owner_id = ?\
+                    \       AND deleted_at IS NULL\
+                    \       AND (folder = ? OR (folder >= ? AND folder < ?))\
+                    \   )"
+                    (toText ownerId, toText ownerId, folderTxt, lowerBound, upperBound)
                 SQLite.execute
                     handle.connection
                     "UPDATE documents\
