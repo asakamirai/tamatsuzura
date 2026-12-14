@@ -486,6 +486,15 @@
   padding-bottom: 48vh;
 }
 
+.tt-display-advanced-backdrop,
+.tt-display-advanced-sheet-header {
+  display: none;
+}
+
+.tt-display-advanced-body {
+  display: contents;
+}
+
 .tt-display-advanced-section {
   flex: 1 0 100%;
   display: flex;
@@ -502,6 +511,7 @@
   .tt-app-zen .tt-header,
   .tt-app-zen .tt-display-settings-bar,
   .tt-app-zen .tt-sidebar,
+  .tt-app-zen .tt-list-bottom-dock,
   .tt-app-zen .tt-editor-toolbar,
   .tt-app-zen .tt-editor-bottom-dock,
   .tt-app-zen .tt-md-helper-bar,
@@ -555,6 +565,90 @@
     -webkit-overflow-scrolling: touch;
   }
 
+  /* M70 Phase 1: Present advanced display settings as a bottom sheet on narrow mobile viewports */
+  .tt-display-advanced-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 46;
+    background: rgba(15, 23, 42, 0.42);
+  }
+
+  .tt-display-advanced-section {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 47;
+    margin-top: 0;
+    padding: 0.45rem 0.85rem calc(0.75rem + env(safe-area-inset-bottom, 0px));
+    max-height: min(76dvh, calc(var(--tt-viewport-height, 100dvh) - 48px));
+    background: var(--tt-surface);
+    border-top: 1px solid var(--tt-border);
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.26);
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 0.45rem;
+    overflow: hidden;
+  }
+
+  .tt-display-advanced-sheet-header {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
+    padding-bottom: 0.35rem;
+    border-bottom: 1px solid var(--tt-border);
+  }
+
+  .tt-sheet-handle {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--tt-border);
+  }
+
+  @media (forced-colors: active) {
+    .tt-sheet-handle {
+      border: 1px solid CanvasText;
+    }
+  }
+
+  .tt-display-advanced-sheet-title-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .tt-display-advanced-sheet-title {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--tt-text);
+  }
+
+  .tt-display-advanced-body {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.55rem;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-top: 0.1rem;
+  }
+
+  .tt-display-advanced-body .tt-display-setting-group {
+    justify-content: space-between;
+    width: 100%;
+  }
+
   .tt-app-zen .tt-search-panel {
     padding-right: 0.65rem;
     padding-top: calc(3.6rem + env(safe-area-inset-top, 0px));
@@ -571,9 +665,22 @@
   }
 }
 
-:root[data-layout-density="compact"] .tt-display-advanced-section {
-  gap: 0.25rem 0.55rem;
-  padding-top: 0.3rem;
+@media (min-width: 900px) {
+  :root[data-layout-density="compact"] .tt-display-advanced-section {
+    gap: 0.25rem 0.55rem;
+    padding-top: 0.3rem;
+  }
+}
+
+@media (max-width: 899px) {
+  :root[data-layout-density="compact"] .tt-display-advanced-section {
+    padding: 0.38rem 0.65rem calc(0.55rem + env(safe-area-inset-bottom, 0px));
+    gap: 0.32rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-display-advanced-body {
+    gap: 0.36rem;
+  }
 }
 
 :root[data-layout-density="compact"] .tt-zen-exit-btn {
@@ -598,8 +705,12 @@
 
 @media (max-width: 600px) {
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-advanced-section {
-    gap: 0.25rem 0.55rem;
-    padding-top: 0.3rem;
+    padding: 0.38rem 0.65rem calc(0.55rem + env(safe-area-inset-bottom, 0px));
+    gap: 0.32rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-advanced-body {
+    gap: 0.36rem;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn {

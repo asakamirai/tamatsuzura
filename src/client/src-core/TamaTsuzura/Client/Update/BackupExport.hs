@@ -775,6 +775,7 @@ handleOpenBackupZipModal env = do
             , shortcutsModalOpen  = False
             , exportModalOpen     = False
             , headerMenuOpen      = False
+            , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             }
         when shouldRefreshExisting $
@@ -2159,6 +2160,7 @@ handleFileDropped env dropEvt = do
                         , shortcutsModalOpen  = False
                         , exportModalOpen     = False
                         , headerMenuOpen      = False
+                        , listBottomMenuOpen  = False
                         , toolbarMenuOpen     = False
                         }
                     handleBackupOrZipFilePicked env seqNo bzPick

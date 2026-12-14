@@ -22,11 +22,150 @@ import {
   computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
+  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
 } from "./toast-escape.js";
+
+const MODAL_NON_TEXT_INPUT_TYPES = new Set([
+  "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
+]);
+
+function isTextEntryElement(el) {
+  if (!el) {
+    return false;
+  }
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "TEXTAREA") {
+    return true;
+  }
+  if (tag === "INPUT") {
+    const inputType = typeof el.type === "string" ? el.type.toLowerCase() : "text";
+    return !MODAL_NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return Boolean(el.isContentEditable);
+}
+
+/**
+ * Pure predicate deciding whether auto-focusing text inputs inside newly opened modals
+ * should be suppressed to avoid unexpectedly opening the soft keyboard on touch devices (M70 Phase 1).
+ */
+function shouldSuppressTouchModalTextFocus({
+  hasCoarsePointer = false,
+  hasFinePointer = false,
+  lastInteractionKind = "",
+  hasExternalKeyboard = false,
+} = {}) {
+  if (lastInteractionKind === "touch") {
+    return true;
+  }
+  if (hasExternalKeyboard && lastInteractionKind === "keyboard") {
+    return false;
+  }
+  if (hasCoarsePointer && !hasFinePointer && !hasExternalKeyboard) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure selector for the initial modal focus target (M70 Phase 1).
+ * When `suppressTextInput` is true (touch devices without active hardware keyboard interaction),
+ * focuses `.tt-modal-card` (or close button / first non-text focusable) instead of `<input>`/`<textarea>`.
+ */
+function selectInitialModalFocusTarget(backdrop, focusables, suppressTextInput) {
+  if (!backdrop) {
+    return null;
+  }
+  const list = Array.isArray(focusables) ? focusables : [];
+  if (!suppressTextInput) {
+    const preferredInput =
+      typeof backdrop.querySelector === "function"
+        ? backdrop.querySelector("input:not([disabled]), textarea:not([disabled])")
+        : null;
+    return preferredInput || list[0] || null;
+  }
+  const card =
+    typeof backdrop.querySelector === "function"
+      ? backdrop.querySelector(".tt-modal-card")
+      : null;
+  if (card) {
+    return card;
+  }
+  const closeBtn =
+    typeof backdrop.querySelector === "function"
+      ? backdrop.querySelector('[data-modal-close="true"]:not(:disabled)')
+      : null;
+  if (closeBtn) {
+    return closeBtn;
+  }
+  return list.find((el) => !isTextEntryElement(el)) || null;
+}
+
+/**
+ * Pure Tab focus-trap decision inside an active modal (M70 Phase 1).
+ * Handles `.tt-modal-card[tabindex="-1"]` (which is excluded from `focusables`) so `Shift+Tab`
+ * wraps backward to `last` instead of escaping behind the backdrop scrim.
+ */
+function computeModalTabTarget(backdrop, focusables, active, shiftKey) {
+  const list = Array.isArray(focusables) ? focusables : [];
+  if (list.length === 0) {
+    return { prevent: true, target: null };
+  }
+  const first = list[0];
+  const last = list[list.length - 1];
+  const insideBackdrop = Boolean(backdrop && typeof backdrop.contains === "function" && backdrop.contains(active));
+  if (!insideBackdrop) {
+    return { prevent: true, target: shiftKey ? last : first };
+  }
+  const isModalContainer =
+    active === backdrop ||
+    Boolean(active && active.classList && typeof active.classList.contains === "function" && active.classList.contains("tt-modal-card"));
+  if (isModalContainer) {
+    return { prevent: true, target: shiftKey ? last : first };
+  }
+  if (shiftKey && active === first) {
+    return { prevent: true, target: last };
+  }
+  if (!shiftKey && active === last) {
+    return { prevent: true, target: first };
+  }
+  return { prevent: false, target: null };
+}
+
+/**
+ * Computes a stable identity key for the active modal backdrop so direct modal-to-modal
+ * swaps trigger initial focus placement while state-modifier toggles inside the same modal
+ * (e.g. `tt-shortcuts-modal-editing`) do not hijack focus (M70 Phase 1).
+ */
+function computeModalIdentityKey(backdrop) {
+  if (!backdrop) {
+    return "";
+  }
+  const ariaLabelledBy =
+    typeof backdrop.getAttribute === "function" ? backdrop.getAttribute("aria-labelledby") || "" : "";
+  const ariaLabel =
+    typeof backdrop.getAttribute === "function" ? backdrop.getAttribute("aria-label") || "" : "";
+  const card =
+    typeof backdrop.querySelector === "function" ? backdrop.querySelector(".tt-modal-card") : null;
+  let modalTypeClass = "";
+  if (card && typeof card.className === "string") {
+    const classes = card.className
+      .trim()
+      .split(/\s+/)
+      .filter((c) => c && c !== "tt-modal-card" && !c.endsWith("-editing"));
+    modalTypeClass = classes[0] || "";
+  }
+  const titleEl =
+    card && typeof card.querySelector === "function" ? card.querySelector(".tt-modal-title") : null;
+  const titleFallback =
+    !ariaLabelledBy && !ariaLabel && !modalTypeClass && titleEl
+      ? String(titleEl.textContent || "").trim()
+      : "";
+  return `${ariaLabelledBy}|${ariaLabel}|${modalTypeClass}|${titleFallback}`;
+}
 
 function initMobileViewportAndFocusBridge() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -440,7 +579,58 @@ function initMobileViewportAndFocusBridge() {
     ].join(", ");
 
     let lastFocusedBeforeModal = null;
-    let wasModalOpen = false;
+    let activeModalBackdrop = null;
+    let activeModalKey = "";
+    let lastInteractionKind = "";
+
+    const isTouchModalTextFocusSuppressed = () => {
+      let hasCoarsePointer = false;
+      let hasFinePointer = false;
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        try {
+          hasCoarsePointer = Boolean(window.matchMedia("(pointer: coarse)").matches);
+          hasFinePointer = Boolean(window.matchMedia("(pointer: fine)").matches);
+        } catch (_err) {
+          // Ignore matchMedia errors
+        }
+      }
+      const hasExternalKeyboard = Boolean(
+        document.documentElement && document.documentElement.dataset.externalKeyboard === "true"
+      );
+      return shouldSuppressTouchModalTextFocus({
+        hasCoarsePointer,
+        hasFinePointer,
+        lastInteractionKind,
+        hasExternalKeyboard,
+      });
+    };
+
+    globalThis.__tamatsuzuraModalFocus = {
+      isTouchTextFocusSuppressed: isTouchModalTextFocusSuppressed,
+      isLastInteractionTouch: () => lastInteractionKind === "touch",
+    };
+
+    document.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (event.pointerType === "touch") {
+          lastInteractionKind = "touch";
+        } else if (event.pointerType === "mouse" || event.pointerType === "pen") {
+          lastInteractionKind = "mouse";
+        }
+      },
+      { capture: true, passive: true }
+    );
+
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (!event.isComposing && event.keyCode !== 229) {
+          lastInteractionKind = "keyboard";
+        }
+      },
+      true
+    );
 
     const getTopModalBackdrop = () => {
       const backdrops = document.querySelectorAll(".tt-modal-backdrop");
@@ -454,28 +644,56 @@ function initMobileViewportAndFocusBridge() {
       );
     };
 
+    const focusElementWithoutScroll = (el) => {
+      if (!el || typeof el.focus !== "function") {
+        return;
+      }
+      try {
+        el.focus({ preventScroll: true });
+      } catch (_focusErr) {
+        el.focus();
+      }
+    };
+
     if (typeof MutationObserver === "function" && document.body) {
       const syncModalFocusState = () => {
         const backdrop = getTopModalBackdrop();
         const isOpen = Boolean(backdrop);
-        if (isOpen && !wasModalOpen) {
-          wasModalOpen = true;
-          if (document.activeElement && !backdrop.contains(document.activeElement)) {
+        const modalKey = computeModalIdentityKey(backdrop);
+        if (isOpen && (backdrop !== activeModalBackdrop || modalKey !== activeModalKey)) {
+          const isInitialOpen = activeModalBackdrop === null;
+          activeModalBackdrop = backdrop;
+          activeModalKey = modalKey;
+          if (isInitialOpen && document.activeElement && !backdrop.contains(document.activeElement)) {
             lastFocusedBeforeModal = document.activeElement;
           }
           const focusables = getModalFocusables(backdrop);
-          const preferred = backdrop.querySelector("input:not([disabled]), textarea:not([disabled])") || focusables[0];
-          if (preferred && typeof preferred.focus === "function" && !backdrop.contains(document.activeElement)) {
-            preferred.focus();
+          const suppressTextInput = isTouchModalTextFocusSuppressed();
+          const preferred = selectInitialModalFocusTarget(backdrop, focusables, suppressTextInput);
+          const shouldMoveFocus =
+            !isInitialOpen || !backdrop.contains(document.activeElement);
+          if (preferred && typeof preferred.focus === "function" && shouldMoveFocus) {
+            if (
+              suppressTextInput &&
+              preferred.classList &&
+              preferred.classList.contains("tt-modal-card") &&
+              !preferred.hasAttribute("tabindex")
+            ) {
+              preferred.setAttribute("tabindex", "-1");
+            }
+            focusElementWithoutScroll(preferred);
           }
-        } else if (!isOpen && wasModalOpen) {
-          wasModalOpen = false;
+        } else if (!isOpen && activeModalBackdrop !== null) {
+          activeModalBackdrop = null;
+          activeModalKey = "";
+          const suppressTextInput = isTouchModalTextFocusSuppressed();
           if (
             lastFocusedBeforeModal &&
             document.contains(lastFocusedBeforeModal) &&
-            typeof lastFocusedBeforeModal.focus === "function"
+            typeof lastFocusedBeforeModal.focus === "function" &&
+            !(suppressTextInput && isTextEntryElement(lastFocusedBeforeModal))
           ) {
-            lastFocusedBeforeModal.focus();
+            focusElementWithoutScroll(lastFocusedBeforeModal);
           }
           lastFocusedBeforeModal = null;
         }
@@ -754,6 +972,23 @@ function initMobileViewportAndFocusBridge() {
           return;
         }
       }
+      if (event.key === "Escape" && shouldCloseAdvancedSheetOnEscape(event, document, window.innerWidth < 900)) {
+        const sheetCloseBtn = document.querySelector('.tt-display-advanced-section [data-sheet-close="true"]:not(:disabled)');
+        const triggerBtn = document.querySelector(".tt-display-advanced-toggle-btn");
+        if (sheetCloseBtn && typeof sheetCloseBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          sheetCloseBtn.click();
+          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (triggerBtn.isConnected) {
+                triggerBtn.focus();
+              }
+            });
+          }
+          return;
+        }
+      }
       const backdrop = getTopModalBackdrop();
       if (!backdrop) {
         if (event.key === "Escape" && shouldExitZenModeOnEscape(event, document)) {
@@ -785,22 +1020,12 @@ function initMobileViewportAndFocusBridge() {
       // Focus trap inside active modal
       if (event.key === "Tab") {
         const focusables = getModalFocusables(backdrop);
-        if (focusables.length === 0) {
+        const tabDecision = computeModalTabTarget(backdrop, focusables, document.activeElement, event.shiftKey);
+        if (tabDecision.prevent) {
           event.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        if (!backdrop.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
+          if (tabDecision.target && typeof tabDecision.target.focus === "function") {
+            tabDecision.target.focus();
+          }
         }
         return;
       }
@@ -962,4 +1187,12 @@ function resolveMergeModalShortcutSelector(event, doc) {
   }
 }
 
-export { initMobileViewportAndFocusBridge, resolveMergeModalShortcutSelector };
+export {
+  computeModalIdentityKey,
+  computeModalTabTarget,
+  initMobileViewportAndFocusBridge,
+  isTextEntryElement,
+  resolveMergeModalShortcutSelector,
+  selectInitialModalFocusTarget,
+  shouldSuppressTouchModalTextFocus,
+};

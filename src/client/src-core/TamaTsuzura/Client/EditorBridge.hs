@@ -1351,6 +1351,8 @@ data EditorCommand
       -- ^ 元に戻した編集操作をやり直す
     | CmdFocus
       -- ^ エディタへ入力フォーカスを移す
+    | CmdFocusFromModal
+      -- ^ モーダル終了後にエディタへフォーカスを復帰する (タッチ端末ではソフトキーボード誤起動防止のため JS 側でも抑止対象) (M70 Phase 1)
     | CmdFocusSearchInput
       -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
     | CmdFocusCommandPaletteInput
@@ -1481,6 +1483,10 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdFocus = Aeson.object
         [ "type" Aeson..= ("focus" :: Text)
+        ]
+    toJSON CmdFocusFromModal = Aeson.object
+        [ "type"      Aeson..= ("focus" :: Text)
+        , "fromModal" Aeson..= True
         ]
     toJSON CmdFocusSearchInput = Aeson.object
         [ "type" Aeson..= ("focusSearchInput" :: Text)

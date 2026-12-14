@@ -64,6 +64,7 @@ module TamaTsuzura.Client.State.Helpers
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldAutoFocusModalInput
     , buildListQueryFromFilter
     , hasActiveFilters
     , shouldAutoFocusEditorOnOpen
@@ -724,6 +725,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
+    , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False
@@ -1489,6 +1491,13 @@ buildShortcutSyncPayload msgs state =
             , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
             }
 
+-- | モーダル起動時にテキスト入力欄へ自動フォーカスしてよいかを純粋に判定する (M70 Phase 1)。
+-- タッチ主体の環境 (@hasCoarsePointer@ かつ外付けキーボード未検出) では、
+-- 意図しないソフトキーボードの自動展開を防ぐため 'False' を返す。
+shouldAutoFocusModalInput :: ClientState -> Bool
+shouldAutoFocusModalInput state =
+    not state.hasCoarsePointer || state.hasExternalKeyboard
+
 -- | 現在のビューポート・ポインタ種別・外部キーボード検出状態からショートカットカスタマイズ可否を判定する (M69 Phase 3)。
 canCustomizeShortcuts :: ClientState -> Bool
 canCustomizeShortcuts state =
@@ -2016,6 +2025,7 @@ toggleZenModeState s =
             , metadataPanelOpen   = not nextZen && s.metadataPanelOpen
             , statsPopoverOpen    = not nextZen && s.statsPopoverOpen
             , headerMenuOpen      = False
+            , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             , openDocRowMenuId    = Nothing
             }
@@ -2204,6 +2214,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
+    , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False
@@ -2411,6 +2422,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
+    , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False

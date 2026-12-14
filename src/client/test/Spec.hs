@@ -257,6 +257,7 @@ import           TamaTsuzura.Client.App
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldAutoFocusModalInput
     , isNarrowCompactActive
     , shouldGuardUnload
     , applyPendingSavesToBulkDocs
@@ -28091,6 +28092,242 @@ spec = do
                 htmlPal = renderHtml stPal
             Txt.isInfixOf "<kbd class=\"tt-kbd\">F8</kbd>" htmlPal `shouldBe` True
             Txt.isInfixOf "<kbd class=\"tt-kbd\">Ctrl+Alt+B</kbd>" htmlPal `shouldBe` True
+
+    describe "M70 Phase 1: Mobile List One-Handed Bottom Dock, Structured Overflow, Advanced Sheet, Keyboard Quick Actions & Touch Modal Focus" $ do
+        it "renders mobile list bottom dock only in narrow non-Top modes, switches right/left classes, moves tabs without duplication, and manages upward menu lifecycle" $ do
+            authBase <- mkAuthenticatedState
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                mkListSt :: Bool -> MobileToolbarPosition -> ClientState
+                mkListSt isNarrow pos = authBase
+                    { isNarrowViewport = isNarrow
+                    , mobilePane       = PaneList
+                    , displaySettings  = defaultDisplaySettings { mobileToolbarPosition = pos }
+                    , filterState      = defaultFilterState { onlyPinned = True }
+                    }
+
+            -- 1. Desktop wide & narrow ToolbarTop omit list bottom dock and keep top segmented tabs
+            let htmlDesktop :: Text
+                htmlDesktop = renderHtml (mkListSt False ToolbarBottomRight)
+                htmlTop :: Text
+                htmlTop = renderHtml (mkListSt True ToolbarTop)
+            Txt.isInfixOf "tt-list-bottom-dock" htmlDesktop `shouldBe` False
+            Txt.isInfixOf "tt-list-bottom-dock" htmlTop `shouldBe` False
+
+            -- 2. Narrow Bottom-Right & Bottom-Left render list bottom dock with handedness classes, active badge, and single tablist
+            let stRight :: ClientState
+                stRight = mkListSt True ToolbarBottomRight
+                htmlRight :: Text
+                htmlRight = renderHtml stRight
+            Txt.isInfixOf "tt-sidebar-bottom-right" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-dock" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-filter-badge" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-quick-btn" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-create-btn" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-menu-panel" htmlRight `shouldBe` False
+            -- Exactly one status tablist (moved to bottom dock, not duplicated)
+            length (Txt.splitOn ("aria-label=\"" <> jaMessages.editorToolsUi.tablistStatusAria <> "\"") htmlRight) `shouldBe` 2
+
+            let htmlLeft :: Text
+                htmlLeft = renderHtml (mkListSt True ToolbarBottomLeft)
+            Txt.isInfixOf "tt-sidebar-bottom-left" htmlLeft `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-dock" htmlLeft `shouldBe` True
+
+            -- 3. ToggleListBottomMenu opens upward panel, yields to HeaderMenu/CloseOverflowMenus/Desktop/ToolbarTop
+            (stMenuOpen, _) <- runActionQueue env [ToggleListBottomMenu] stRight
+            stMenuOpen.listBottomMenuOpen `shouldBe` True
+            let htmlMenuOpen :: Text
+                htmlMenuOpen = renderHtml stMenuOpen
+            Txt.isInfixOf "tt-list-bottom-menu-panel" htmlMenuOpen `shouldBe` True
+            Txt.isInfixOf "aria-expanded=\"true\"" htmlMenuOpen `shouldBe` True
+
+            (stAfterHeader, _) <- runActionQueue env [ToggleHeaderMenu] stMenuOpen
+            stAfterHeader.listBottomMenuOpen `shouldBe` False
+            stAfterHeader.headerMenuOpen `shouldBe` True
+
+            (stReopen, _) <- runActionQueue env [ToggleListBottomMenu] stAfterHeader
+            stReopen.listBottomMenuOpen `shouldBe` True
+            stReopen.headerMenuOpen `shouldBe` False
+
+            (stClosed, _) <- runActionQueue env [CloseOverflowMenus] stReopen
+            stClosed.listBottomMenuOpen `shouldBe` False
+
+            (stWide, _) <- runActionQueue env [ViewportNarrowChanged False] stReopen
+            stWide.listBottomMenuOpen `shouldBe` False
+
+            (stResetTop, _) <- runActionQueue env [SetMobileToolbarPosition ToolbarTop] stReopen
+            stResetTop.listBottomMenuOpen `shouldBe` False
+
+        it "structures editor overflow menu with category headings, renders mobile advanced sheet header/backdrop, and exposes keyboard accessory Preview/Search" $ do
+            docMd <- mkSampleDocument "doc-m70p1-md" "Markdown 文書"
+            let docPlain :: Document
+                docPlain = Document
+                    { id        = docMd.id
+                    , title     = docMd.title
+                    , body      = docMd.body
+                    , format    = FormatPlainText
+                    , folder    = docMd.folder
+                    , tags      = docMd.tags
+                    , isPinned  = docMd.isPinned
+                    , revision  = docMd.revision
+                    , createdAt = docMd.createdAt
+                    , updatedAt = docMd.updatedAt
+                    , deletedAt = docMd.deletedAt
+                    }
+                docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleUtcTime) docMd
+            authBase <- mkAuthenticatedState
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                stEditableBottom :: ClientState
+                stEditableBottom = authBase
+                    { isNarrowViewport    = True
+                    , mobilePane          = PaneEditor
+                    , selectedDocument    = Just docMd
+                    , draft               = draftFromDocument docMd
+                    , toolbarMenuOpen     = True
+                    , displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , displaySettings     = defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                    }
+                htmlEditable :: Text
+                htmlEditable = renderHtml stEditableBottom
+
+            -- Structured overflow menu headings & dividers (5 categories for editable doc)
+            Txt.isInfixOf "tt-overflow-group-heading" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-overflow-divider" htmlEditable `shouldBe` True
+            Txt.isInfixOf "表示・移動" htmlEditable `shouldBe` True
+            Txt.isInfixOf "編集・ツール" htmlEditable `shouldBe` True
+            Txt.isInfixOf "マクロ" htmlEditable `shouldBe` True
+            Txt.isInfixOf "出力・印刷" htmlEditable `shouldBe` True
+            Txt.isInfixOf "文書操作" htmlEditable `shouldBe` True
+
+            -- Read-only trashed doc omits 文書操作 category heading
+            let htmlTrashed :: Text
+                htmlTrashed = renderHtml stEditableBottom
+                    { selectedDocument = Just docTrashed
+                    , draft            = draftFromDocument docTrashed
+                    }
+            Txt.isInfixOf "表示・移動" htmlTrashed `shouldBe` True
+            Txt.isInfixOf "文書操作" htmlTrashed `shouldBe` False
+
+            -- Mobile advanced display settings bottom sheet markup when displayAdvancedOpen = True
+            Txt.isInfixOf "tt-display-advanced-backdrop" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-display-advanced-sheet-header" htmlEditable `shouldBe` True
+            Txt.isInfixOf "data-sheet-close=\"true\"" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-display-advanced-body" htmlEditable `shouldBe` True
+            let htmlSheetClosed :: Text
+                htmlSheetClosed = renderHtml stEditableBottom { displayAdvancedOpen = False }
+            Txt.isInfixOf "tt-display-advanced-backdrop" htmlSheetClosed `shouldBe` False
+
+            -- Keyboard accessory Search & Preview inside .tt-md-helper-bar when expanded
+            Txt.isInfixOf "tt-kb-search-btn" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-kb-preview-btn" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-kb-quick-actions" htmlEditable `shouldBe` False
+
+            -- PlainText or collapsed MD helper renders .tt-kb-quick-actions with Search & Preview
+            let htmlPlainBottom :: Text
+                htmlPlainBottom = renderHtml stEditableBottom
+                    { selectedDocument = Just docPlain
+                    , draft            = draftFromDocument docPlain
+                    }
+                htmlCollapsedBottom :: Text
+                htmlCollapsedBottom = renderHtml stEditableBottom
+                    { displaySettings = defaultDisplaySettings
+                        { mobileToolbarPosition = ToolbarBottomRight
+                        , mdHelperCollapsed     = True
+                        }
+                    }
+                htmlTopMode :: Text
+                htmlTopMode = renderHtml stEditableBottom
+                    { displaySettings = defaultDisplaySettings { mobileToolbarPosition = ToolbarTop }
+                    }
+            Txt.isInfixOf "tt-kb-quick-actions" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-search-btn" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-preview-btn" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-quick-actions" htmlCollapsedBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-search-btn" htmlTopMode `shouldBe` False
+            Txt.isInfixOf "tt-kb-quick-actions" htmlTopMode `shouldBe` False
+
+        it "suppresses modal input auto-focus commands on touch devices without external keyboard while preserving desktop and external-keyboard focus" $ do
+            doc <- mkSampleDocument "doc-m70p1-focus" "フォーカス検証"
+            authBase <- mkAuthenticatedState
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let macroSlot :: MacroSlot
+                macroSlot = MacroSlot (MacroSlotId "slot-1") "テスト" [MacroInsertText "x"]
+                baseSt :: ClientState
+                baseSt = authBase
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , macroStore       = defaultMacroStore { slots = [macroSlot], activeSlotId = macroSlot.slotId }
+                    }
+                touchSt :: ClientState
+                touchSt = baseSt
+                    { isNarrowViewport    = True
+                    , mobilePane          = PaneEditor
+                    , hasCoarsePointer    = True
+                    , hasExternalKeyboard = False
+                    }
+                touchExtKbdSt :: ClientState
+                touchExtKbdSt = touchSt { hasExternalKeyboard = True }
+
+            shouldAutoFocusModalInput baseSt        `shouldBe` True
+            shouldAutoFocusModalInput touchSt       `shouldBe` False
+            shouldAutoFocusModalInput touchExtKbdSt `shouldBe` True
+
+            -- Touch without external keyboard: OpenQuickSwitcher / ToggleCommandPalette / OpenMacroRepeatModal / CloseMacroRepeatModal emit no focus commands
+            writeIORef cmdRef []
+            (stPalTouch, _) <- runActionQueue env [OpenQuickSwitcher] touchSt
+            stPalTouch.commandPaletteOpen `shouldBe` True
+            cmdsTouchPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsTouchPal `shouldBe` False
+
+            writeIORef cmdRef []
+            (stRepTouch, _) <- runActionQueue env [OpenMacroRepeatModal Nothing] touchSt
+            stRepTouch.macroUiState.macroRepeatModalOpen `shouldBe` True
+            cmdsTouchRep <- readIORef cmdRef
+            elem CmdFocusMacroRepeatInput cmdsTouchRep `shouldBe` False
+
+            writeIORef cmdRef []
+            (stRepClosed, _) <- runActionQueue env [CloseMacroRepeatModal] stRepTouch
+            stRepClosed.macroUiState.macroRepeatModalOpen `shouldBe` False
+            cmdsTouchClose <- readIORef cmdRef
+            elem CmdFocusFromModal cmdsTouchClose `shouldBe` False
+            elem CmdFocus cmdsTouchClose `shouldBe` False
+
+            -- Desktop & Touch+ExternalKeyboard still emit focus commands as expected
+            let focusFromModalJson :: Text
+                focusFromModalJson = encodeEditorCommandJson CmdFocusFromModal
+            focusFromModalJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"focus\""
+            focusFromModalJson `shouldSatisfy` Txt.isInfixOf "\"fromModal\":true"
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env [ToggleCommandPalette] baseSt
+            cmdsDeskPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsDeskPal `shouldBe` True
+
+            writeIORef cmdRef []
+            (stExtRepOpen, _) <- runActionQueue env [OpenQuickSwitcher] touchExtKbdSt
+            cmdsExtPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsExtPal `shouldBe` True
+
+            writeIORef cmdRef []
+            (stExtRep, _) <- runActionQueue env [OpenMacroRepeatModal Nothing] stExtRepOpen
+            cmdsExtRep <- readIORef cmdRef
+            elem CmdFocusMacroRepeatInput cmdsExtRep `shouldBe` True
+
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env [CloseMacroRepeatModal] stExtRep
+            cmdsExtClose <- readIORef cmdRef
+            elem CmdFocusFromModal cmdsExtClose `shouldBe` True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

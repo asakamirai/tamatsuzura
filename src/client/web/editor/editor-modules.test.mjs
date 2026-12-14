@@ -462,6 +462,57 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       flushRafs();
       assert.deepEqual(anchorCalls, ["sec-final"]);
       assert.equal(scrolledBlocks.length, 0);
+
+      // 4. M70 Phase 1: focusCommandPaletteInput, focusMacroRepeatInput & fromModal focus yield on touch guard,
+      //    while standard editor focus (e.g. New Document / Import) still runs!
+      const prevModalFocus = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraModalFocus");
+      try {
+        focused = false;
+        let macroFocused = false;
+        let editorFocused = 0;
+        const origGetById = globalThis.document.getElementById;
+        globalThis.document.getElementById = (id) => {
+          if (id === "tt-macro-repeat-count-input") {
+            return { disabled: false, focus() { macroFocused = true; }, select() {} };
+          }
+          return origGetById(id);
+        };
+        globalThis.document.querySelector = () => null;
+        ctx.view = {
+          dom: { offsetParent: {} },
+          focus() {
+            editorFocused += 1;
+          },
+        };
+        ctx.currentDocId = "doc-1";
+        ctx.currentReadOnly = false;
+        ctx.cancelPendingFocusRetry = () => {};
+        Object.defineProperty(globalThis, "__tamatsuzuraModalFocus", {
+          configurable: true,
+          value: {
+            isTouchTextFocusSuppressed: () => true,
+            isLastInteractionTouch: () => true,
+          },
+        });
+        ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+        ctx.dispatchCommand(JSON.stringify({ type: "focusMacroRepeatInput" }));
+        ctx.dispatchCommand(JSON.stringify({ type: "focus", fromModal: true }));
+        flushRafs();
+        assert.equal(focused, false);
+        assert.equal(macroFocused, false);
+        assert.equal(editorFocused, 0);
+
+        // Non-modal explicit CmdFocus still focuses editor even after touch tap (e.g. New Document)
+        ctx.dispatchCommand(JSON.stringify({ type: "focus" }));
+        flushRafs();
+        assert.equal(editorFocused, 1);
+      } finally {
+        if (prevModalFocus) {
+          Object.defineProperty(globalThis, "__tamatsuzuraModalFocus", prevModalFocus);
+        } else {
+          delete globalThis.__tamatsuzuraModalFocus;
+        }
+      }
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);

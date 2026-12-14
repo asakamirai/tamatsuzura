@@ -110,6 +110,7 @@ handleTemplateAction env act = case act of
                 , exportModalOpen     = False
                 , shortcutsModalOpen  = False
                 , headerMenuOpen      = False
+                , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False
                 , openDocRowMenuId    = Nothing
                 , statsPopoverOpen    = False

@@ -271,6 +271,7 @@ import           TamaTsuzura.Client.State.Helpers
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
     , hasBlockingModalOpen
+    , shouldAutoFocusModalInput
     , collectDraftCenterStoredDrafts
     , buildMergeSaveAsNewRequest
     )
@@ -478,7 +479,8 @@ handleOrphanDraftRecovered env seqNo oldDocId eDoc =
                 for_ (currentUserId stBefore) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid oldDocId))
                 when shouldReloadList (reloadDocumentsForCurrentFilter env)
                 reloadTagsAndFolders env
-                io_ (env.sendEditorCmd CmdFocus)
+                when (shouldAutoFocusModalInput stBefore) $
+                    io_ (env.sendEditorCmd CmdFocus)
             Left _ -> pure ()
 
 -- | 'DiscardOrphanedDraft' アクションを処理する: 孤立ドラフトをローカルから破棄する
@@ -1934,7 +1936,8 @@ handleConflictRecoveredAsNew env seqNo oldDocId eDoc =
                         env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision)
                 when shouldReloadList (reloadDocumentsForCurrentFilter env)
                 reloadTagsAndFolders env
-                io_ (env.sendEditorCmd CmdFocus)
+                when (shouldAutoFocusModalInput stBefore) $
+                    io_ (env.sendEditorCmd CmdFocus)
             Left _ -> pure ()
 
 -- | 'DismissSyncConflict' アクションを処理する: 競合退避レコードをローカルから破棄する
@@ -2449,6 +2452,7 @@ handleOpenDraftCenter = do
             , shortcutsModalOpen      = False
             , exportModalOpen         = False
             , headerMenuOpen          = False
+            , listBottomMenuOpen      = False
             , toolbarMenuOpen         = False
             , openDocRowMenuId        = Nothing
             }
@@ -2764,7 +2768,8 @@ handleMergedSavedAsNew env seqNo origDocId eDoc =
                         env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing newDoc.id newDoc.revision)
                 when shouldReloadList (reloadDocumentsForCurrentFilter env)
                 reloadTagsAndFolders env
-                io_ (env.sendEditorCmd CmdFocus)
+                when (shouldAutoFocusModalInput stBefore) $
+                    io_ (env.sendEditorCmd CmdFocusFromModal)
             Left apiErr ->
                 modify $ \ s -> s
                     { isCreatingDocument           = False

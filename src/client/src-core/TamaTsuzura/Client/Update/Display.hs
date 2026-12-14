@@ -10,6 +10,7 @@ module TamaTsuzura.Client.Update.Display
     , handleToggleDisplaySettings
     , handleToggleDisplayAdvancedSettings
     , handleToggleHeaderMenu
+    , handleToggleListBottomMenu
     , handleToggleToolbarMenu
     , handleCloseOverflowMenus
     , handleToggleDocRowMenu
@@ -306,6 +307,7 @@ handleToggleDisplaySettings =
                 { displaySettingsOpen = nextOpen
                 , displayAdvancedOpen = nextOpen && st.displayAdvancedOpen
                 , headerMenuOpen      = False
+                , listBottomMenuOpen  = False
                 , openDocRowMenuId    = Nothing
                 }
 
@@ -320,31 +322,44 @@ handleToggleDisplayAdvancedSettings =
 handleToggleHeaderMenu :: Effect () () ClientState ClientAction
 handleToggleHeaderMenu =
     modify $ \ st -> st
-        { headerMenuOpen   = not st.headerMenuOpen
-        , toolbarMenuOpen  = False
-        , openDocRowMenuId = Nothing
+        { headerMenuOpen     = not st.headerMenuOpen
+        , listBottomMenuOpen = False
+        , toolbarMenuOpen    = False
+        , openDocRowMenuId   = Nothing
+        }
+
+-- | 'ToggleListBottomMenu' アクションを処理する: モバイル文書一覧下部操作バーの上向きメニュー開閉
+handleToggleListBottomMenu :: Effect () () ClientState ClientAction
+handleToggleListBottomMenu =
+    modify $ \ st -> st
+        { listBottomMenuOpen = not st.listBottomMenuOpen
+        , headerMenuOpen     = False
+        , toolbarMenuOpen    = False
+        , openDocRowMenuId   = Nothing
         }
 
 -- | 'ToggleToolbarMenu' アクションを処理する: モバイルエディタツールバーの「その他」メニュー開閉
 handleToggleToolbarMenu :: Effect () () ClientState ClientAction
 handleToggleToolbarMenu =
     modify $ \ st -> st
-        { toolbarMenuOpen  = not st.toolbarMenuOpen
-        , headerMenuOpen   = False
-        , openDocRowMenuId = Nothing
+        { toolbarMenuOpen    = not st.toolbarMenuOpen
+        , headerMenuOpen     = False
+        , listBottomMenuOpen = False
+        , openDocRowMenuId   = Nothing
         }
 
--- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・ツールバー・サイドバー行メニューを閉じる
+-- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・一覧下部・ツールバー・サイドバー行メニューを閉じる
 handleCloseOverflowMenus :: Effect () () ClientState ClientAction
 handleCloseOverflowMenus =
     modify $ \ st -> st
-        { headerMenuOpen   = False
-        , toolbarMenuOpen  = False
-        , openDocRowMenuId = Nothing
+        { headerMenuOpen     = False
+        , listBottomMenuOpen = False
+        , toolbarMenuOpen    = False
+        , openDocRowMenuId   = Nothing
         }
 
 -- | 'ToggleDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニュー開閉を切り替える。
--- 同時に開ける行メニューは 1 件のみとし、ヘッダ／ツールバーメニューとの重なりを防ぐ。
+-- 同時に開ける行メニューは 1 件のみとし、ヘッダ／一覧下部／ツールバーメニューとの重なりを防ぐ。
 handleToggleDocRowMenu :: DocumentId -> Effect () () ClientState ClientAction
 handleToggleDocRowMenu docId =
     modify $ \ st ->
@@ -354,9 +369,10 @@ handleToggleDocRowMenu docId =
                     then Nothing
                     else Just docId
         in  st
-                { openDocRowMenuId = nextOpen
-                , headerMenuOpen   = False
-                , toolbarMenuOpen  = False
+                { openDocRowMenuId   = nextOpen
+                , headerMenuOpen     = False
+                , listBottomMenuOpen = False
+                , toolbarMenuOpen    = False
                 }
 
 -- | 'CloseDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニューを閉じる
@@ -390,6 +406,7 @@ handleViewportNarrowChanged isNarrow =
                 , editorViewMode          = nextMode
                 , splitFallbackSuppressed = nextSplitSuppressed
                 , headerMenuOpen          = isNarrow && st.headerMenuOpen
+                , listBottomMenuOpen      = isNarrow && st.listBottomMenuOpen
                 , toolbarMenuOpen         = isNarrow && st.toolbarMenuOpen
                 , openDocRowMenuId        = Nothing
                 }
@@ -448,9 +465,11 @@ handleSetLayoutDensity env nextDensity = do
     modify (\ s -> s { listFiltersExpandedOverride = Nothing })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { layoutDensity = nextDensity })
 
--- | 'SetMobileToolbarPosition' アクションを処理する: スマートフォン狭幅向けエディタ操作バー配置 (上部・下部右手・下部左手) の変更
+-- | 'SetMobileToolbarPosition' アクションを処理する: スマートフォン狭幅向け操作バー配置 (上部・下部右手・下部左手) の変更
 handleSetMobileToolbarPosition :: ClientEnv -> MobileToolbarPosition -> Effect () () ClientState ClientAction
-handleSetMobileToolbarPosition env nextPos =
+handleSetMobileToolbarPosition env nextPos = do
+    when (nextPos == ToolbarTop) $
+        modify (\ s -> s { listBottomMenuOpen = False })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { mobileToolbarPosition = nextPos })
 
 -- | 'SetShowInvisibles' アクションを処理する: エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
@@ -648,6 +667,7 @@ handleToggleOutlinePanel = do
                 , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
                 , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
                 , headerMenuOpen          = False
+                , listBottomMenuOpen      = False
                 , toolbarMenuOpen         = False
                 })
 
@@ -826,6 +846,7 @@ handleToggleShortcutsModal = do
             , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
             , exportModalOpen     = not opening && s.exportModalOpen
             , headerMenuOpen      = False
+            , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             }
 

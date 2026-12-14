@@ -7,6 +7,7 @@ module TamaTsuzura.Client.View.Chrome
     ( viewAuthScreen
     , viewDisplaySettingsBar
     , viewHeader
+    , viewHeaderMenuItems
     , viewNotifications
     , viewNoticeToast
     ) where
@@ -312,11 +313,33 @@ viewDisplaySettingsBar msgs state =
                 ]
           ]
             <> [ H.div_
+                    [ HP.class_ "tt-display-advanced-backdrop"
+                    , HE.onClick ToggleDisplayAdvancedSettings
+                    ]
+                    []
+               | advancedOpen
+               ]
+            <> [ H.div_
                     [ HP.class_ "tt-display-advanced-section"
                     , HP.role_ "group"
                     , HP.aria_ "label" (ms toolsUi.displayAdvancedToggle)
                     ]
-                    ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
+                    [ H.div_ [ HP.class_ "tt-display-advanced-sheet-header" ]
+                        [ H.span_ [ HP.class_ "tt-sheet-handle", HP.aria_ "hidden" "true" ] []
+                        , H.div_ [ HP.class_ "tt-display-advanced-sheet-title-row" ]
+                            [ H.span_ [ HP.class_ "tt-display-advanced-sheet-title" ] [ text (ms toolsUi.displayAdvancedToggle) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact tt-display-advanced-sheet-close"
+                                , HP.aria_ "label" (ms toolsUi.actionCloseAdvancedSettingsAria)
+                                , textProp "data-sheet-close" "true"
+                                , HE.onClick ToggleDisplayAdvancedSettings
+                                ]
+                                [ text (ms toolsUi.actionCloseAdvancedSettings) ]
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-advanced-body" ]
+                        ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
                         [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
                         , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
                             [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
@@ -439,7 +462,8 @@ viewDisplaySettingsBar msgs state =
                                     ]
                                 else []
                            )
-                    )
+                        )
+                    ]
                | advancedOpen
                ]
         )
@@ -734,9 +758,7 @@ viewHeader msgs state =
                                | state.headerMenuOpen
                                ]
                             <> [ H.div_ [ HP.class_ (ms headerMenuPanelClass) ]
-                                    ( [ displaySettingsToggleBtn ]
-                                        <> headerSecondaryActions
-                                    )
+                                    (viewHeaderMenuItems msgs state)
                                ]
                         )
                    ]
@@ -754,20 +776,6 @@ viewHeader msgs state =
         if state.headerMenuOpen
             then "tt-overflow-panel tt-overflow-open"
             else "tt-overflow-panel"
-
-    displaySettingsToggleBtn :: View () () ClientState ClientAction
-    displaySettingsToggleBtn =
-        let cls :: Text
-            cls = if state.displaySettingsOpen
-                then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
-                else "tt-btn tt-btn-secondary tt-btn-compact"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "expanded" (if state.displaySettingsOpen then "true" else "false")
-                , HE.onClick ToggleDisplaySettings
-                ]
-                [ text (ms msgs.actionDisplaySettings) ]
 
     headerPrimaryActions :: [View () () ClientState ClientAction]
     headerPrimaryActions = case state.authState of
@@ -803,17 +811,6 @@ viewHeader msgs state =
                 ]
                 [ text (ms msgs.editorToolsUi.actionSidebarShort) ]
 
-    headerSecondaryActions :: [View () () ClientState ClientAction]
-    headerSecondaryActions = case state.authState of
-        AuthAuthenticated session ->
-            workspaceHeaderSecondaryButtons session.user False
-        AuthOfflineCached profile ->
-            workspaceHeaderSecondaryButtons profile True
-        AuthChecking ->
-            [ reloadOnlyButton True ]
-        AuthUnauthenticated form ->
-            [ reloadOnlyButton form.isSubmitting ]
-
     createDocButton :: View () () ClientState ClientAction
     createDocButton =
         H.button_
@@ -825,6 +822,51 @@ viewHeader msgs state =
               ] <> disabledAttr isCreatingOrImporting
             )
             (viewAdaptiveLabel createLabel createCompactLabel)
+
+    createLabel :: Text
+    createLabel =
+        if state.isCreatingDocument
+            then msgs.actionCreating
+            else msgs.actionNewDocument
+
+    createCompactLabel :: Text
+    createCompactLabel =
+        if state.isCreatingDocument
+            then msgs.actionCreatingCompact
+            else msgs.actionNewDocumentCompact
+
+    isCreatingOrImporting :: Bool
+    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut
+
+-- | ヘッダおよび狭幅モバイル文書一覧下部メニューで共有するオーバーフロー項目一覧を描画する (M70 Phase 1)。
+viewHeaderMenuItems :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
+viewHeaderMenuItems msgs state =
+    displaySettingsToggleBtn : headerSecondaryActions
+  where
+    displaySettingsToggleBtn :: View () () ClientState ClientAction
+    displaySettingsToggleBtn =
+        let cls :: Text
+            cls = if state.displaySettingsOpen
+                then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
+                else "tt-btn tt-btn-secondary tt-btn-compact"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "expanded" (if state.displaySettingsOpen then "true" else "false")
+                , HE.onClick ToggleDisplaySettings
+                ]
+                [ text (ms msgs.actionDisplaySettings) ]
+
+    headerSecondaryActions :: [View () () ClientState ClientAction]
+    headerSecondaryActions = case state.authState of
+        AuthAuthenticated session ->
+            workspaceHeaderSecondaryButtons session.user False
+        AuthOfflineCached profile ->
+            workspaceHeaderSecondaryButtons profile True
+        AuthChecking ->
+            [ reloadOnlyButton True ]
+        AuthUnauthenticated form ->
+            [ reloadOnlyButton form.isSubmitting ]
 
     templateModalButton :: View () () ClientState ClientAction
     templateModalButton =
@@ -965,18 +1007,6 @@ viewHeader msgs state =
               ] <> disabledAttr isDisabled
             )
             [ text (ms msgs.actionReload) ]
-
-    createLabel :: Text
-    createLabel =
-        if state.isCreatingDocument
-            then msgs.actionCreating
-            else msgs.actionNewDocument
-
-    createCompactLabel :: Text
-    createCompactLabel =
-        if state.isCreatingDocument
-            then msgs.actionCreatingCompact
-            else msgs.actionNewDocumentCompact
 
     importLabel :: Text
     importLabel =

@@ -113,6 +113,14 @@ export const commandDispatchMethods = {
         break;
       case "focus":
         this.cancelPendingFocusRetry();
+        if (
+          cmd.fromModal &&
+          globalThis.__tamatsuzuraModalFocus &&
+          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
+          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
+        ) {
+          break;
+        }
         if (this.view) {
           const targetView = this.view;
           const targetDocId = this.currentDocId;
@@ -203,6 +211,13 @@ export const commandDispatchMethods = {
           globalThis.__ttSuppressNextPaletteInputFocus = false;
           break;
         }
+        if (
+          globalThis.__tamatsuzuraModalFocus &&
+          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
+          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
+        ) {
+          break;
+        }
         if (typeof document !== "undefined") {
           const tryFocusPalette = (remainingAttempts) => {
             const el = document.getElementById("tt-command-palette-input");
@@ -230,6 +245,13 @@ export const commandDispatchMethods = {
         }
         break;
       case "focusMacroRepeatInput":
+        if (
+          globalThis.__tamatsuzuraModalFocus &&
+          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
+          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
+        ) {
+          break;
+        }
         if (typeof document !== "undefined") {
           const tryFocusMacroRepeat = (remainingAttempts) => {
             const inputEl = document.getElementById("tt-macro-repeat-count-input");

@@ -1752,7 +1752,7 @@ handleToggleMetadataPanel env = do
     stBefore <- get
     let nextOpen :: Bool
         nextOpen = not stBefore.metadataPanelOpen
-    modify (\ st -> st { metadataPanelOpen = nextOpen, headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+    modify (\ st -> st { metadataPanelOpen = nextOpen, headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
     when nextOpen $
         for_ stBefore.selectedDocument $ \ doc ->
             let needsFetch :: Bool
@@ -1803,6 +1803,7 @@ handleSetEditorViewMode env mode = do
                     _                        -> st.viewModeTouchedDocIds
                 , searchPanel             = if enteredPreviewWithSearch then st.searchPanel { showReplace = False } else st.searchPanel
                 , headerMenuOpen          = False
+                , listBottomMenuOpen      = False
                 , toolbarMenuOpen         = False
                 , openDocRowMenuId        = Nothing
                 }

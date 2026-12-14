@@ -1939,6 +1939,32 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 一括 Quick Fix 適用完了通知の接頭辞 (M69 Phase 2)
     , lintNoticeFixAllSuffix          :: !Text
       -- ^ 一括 Quick Fix 適用完了通知の接尾辞 (M69 Phase 2)
+    , overflowCatViewNav              :: !Text
+      -- ^ エディタ「その他」メニューカテゴリ見出し: 表示・移動 (M70 Phase 1)
+    , overflowCatEditTools            :: !Text
+      -- ^ エディタ「その他」メニューカテゴリ見出し: 編集・ツール (M70 Phase 1)
+    , overflowCatMacros               :: !Text
+      -- ^ エディタ「その他」メニューカテゴリ見出し: マクロ (M70 Phase 1)
+    , overflowCatExportPrint          :: !Text
+      -- ^ エディタ「その他」メニューカテゴリ見出し: 出力・印刷 (M70 Phase 1)
+    , overflowCatDocActions           :: !Text
+      -- ^ エディタ「その他」メニューカテゴリ見出し: 文書操作 (M70 Phase 1)
+    , actionCloseAdvancedSettings     :: !Text
+      -- ^ モバイル詳細設定ボトムシートを閉じるボタンラベル (M70 Phase 1)
+    , actionCloseAdvancedSettingsAria :: !Text
+      -- ^ モバイル詳細設定ボトムシートを閉じるボタンの aria-label (M70 Phase 1)
+    , listBottomBarAria               :: !Text
+      -- ^ モバイル文書一覧下部操作バーの aria-label (M70 Phase 1)
+    , actionQuickSwitcherCompact      :: !Text
+      -- ^ 文書一覧下部操作バーのクイック切替短縮ラベル (M70 Phase 1)
+    , kbAccessoryQuickActionsAria     :: !Text
+      -- ^ ソフトキーボード展開時のクイック操作グループ aria-label (M70 Phase 1)
+    , kbAccessorySearchAria           :: !Text
+      -- ^ ソフトキーボード展開時アクセサリバーの検索ボタン aria-label (M70 Phase 1)
+    , actionSearchCompact             :: !Text
+      -- ^ ソフトキーボード展開時アクセサリバーの検索短縮ラベル (M70 Phase 1)
+    , kbAccessoryPreviewAria          :: !Text
+      -- ^ ソフトキーボード展開時アクセサリバーのプレビュー切替ボタン aria-label (M70 Phase 1)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -4012,6 +4038,19 @@ jaMessages = UiMessages
         , lintNoticeFixApplied            = "自動修正を適用しました。"
         , lintNoticeFixAllPrefix          = "自動修正を "
         , lintNoticeFixAllSuffix          = " 件一括適用しました。"
+        , overflowCatViewNav              = "表示・移動"
+        , overflowCatEditTools            = "編集・ツール"
+        , overflowCatMacros               = "マクロ"
+        , overflowCatExportPrint          = "出力・印刷"
+        , overflowCatDocActions           = "文書操作"
+        , actionCloseAdvancedSettings     = "閉じる"
+        , actionCloseAdvancedSettingsAria = "詳細設定を閉じる"
+        , listBottomBarAria               = "文書一覧の操作バー"
+        , actionQuickSwitcherCompact      = "切替"
+        , kbAccessoryQuickActionsAria     = "クイック操作"
+        , kbAccessorySearchAria           = "文書内検索を開く"
+        , actionSearchCompact             = "検索"
+        , kbAccessoryPreviewAria          = "プレビュー表示に切り替え"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"

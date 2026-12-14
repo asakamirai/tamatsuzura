@@ -98,8 +98,13 @@ import {
   syncVerticalWheelListener,
 } from "./bridge/layout-scroll.js";
 import {
+  computeModalIdentityKey,
+  computeModalTabTarget,
   initMobileViewportAndFocusBridge,
+  isTextEntryElement,
   resolveMergeModalShortcutSelector,
+  selectInitialModalFocusTarget,
+  shouldSuppressTouchModalTextFocus,
 } from "./bridge/mobile-viewport.js";
 import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
 import {
@@ -107,6 +112,7 @@ import {
   TamaTsuzuraToastBridge,
   computeRovingTabIndex,
   computeTreeKeyboardAction,
+  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
@@ -181,6 +187,8 @@ export {
   compositeDocKey,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
+  computeModalIdentityKey,
+  computeModalTabTarget,
   computePreviewScrollTopForEditorLine,
   computeRovingTabIndex,
   computeSplitRatioFromPointer,
@@ -206,6 +214,7 @@ export {
   isMacOsJunkPath,
   isOwnedShellCacheName,
   isSplitScrollSyncActive,
+  isTextEntryElement,
   isVerticalWheelListenerAttached,
   normalizeCompositeStoreRecord,
   normalizeDisplaySettings,
@@ -220,10 +229,13 @@ export {
   resolveMergeModalShortcutSelector,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
+  selectInitialModalFocusTarget,
+  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
+  shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   syncVerticalWheelListener,
   toCachedDocSummary,

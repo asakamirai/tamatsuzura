@@ -80,7 +80,8 @@
   gap: 0.2rem;
 }
 
-:root[data-layout-density="compact"] .tt-md-helper-bar .tt-md-helper-btn {
+:root[data-layout-density="compact"] .tt-md-helper-bar .tt-md-helper-btn,
+:root[data-layout-density="compact"] .tt-kb-quick-actions .tt-md-helper-btn {
   min-height: 28px;
   min-width: 28px;
   padding: 0.12rem 0.42rem;
@@ -617,7 +618,8 @@
     gap: 0.2rem;
   }
 
-  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-helper-bar .tt-md-helper-btn {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-helper-bar .tt-md-helper-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-kb-quick-actions .tt-md-helper-btn {
     min-height: 28px;
     min-width: 28px;
     padding: 0.12rem 0.42rem;
@@ -819,6 +821,11 @@
   }
 }
 
+.tt-kb-accessory-only,
+.tt-kb-quick-actions {
+  display: none;
+}
+
 /* ============================================================================
  * M28: One-Handed Mobile Bottom Toolbar Dock & 1-Row Keyboard Accessory Bar
  * Scoped strictly to narrow viewports (< 900px) when data-mobile-toolbar is
@@ -972,6 +979,47 @@
     border-bottom: none;
     padding: 0;
     background: transparent;
+  }
+
+  /* M70 Phase 1: Expose quick Search & Preview triggers in 1-row keyboard accessory bar
+     (inside .tt-md-helper-bar when expanded, or .tt-kb-quick-actions for plain-text / collapsed MD helper). */
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-kb-accessory-only {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-kb-search-btn .tt-label-full,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-kb-preview-btn .tt-label-full {
+    display: none;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-kb-search-btn .tt-label-compact,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-kb-preview-btn .tt-label-compact {
+    display: inline;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock:not(.tt-editor-bottom-dock-has-md-helper) .tt-kb-quick-actions {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    align-items: center;
+    gap: 0.24rem;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"][data-mobile-toolbar="bottom-right"] .tt-editor-shell-accessory-ready .tt-editor-bottom-dock:not(.tt-editor-bottom-dock-has-md-helper) .tt-editor-toolbar {
+    border-left: 1px solid var(--tt-border);
+    padding-left: 0.28rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"][data-mobile-toolbar="bottom-left"] .tt-editor-shell-accessory-ready .tt-editor-bottom-dock:not(.tt-editor-bottom-dock-has-md-helper) .tt-editor-toolbar {
+    border-right: 1px solid var(--tt-border);
+    padding-right: 0.28rem;
   }
 
   :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-editor-toolbar {

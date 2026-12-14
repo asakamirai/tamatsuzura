@@ -2079,6 +2079,8 @@ data ClientState = ClientState
       -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
     , headerMenuOpen               :: !Bool
       -- ^ モバイルヘッダのオーバーフローメニューを展開中か
+    , listBottomMenuOpen           :: !Bool
+      -- ^ モバイル文書一覧下部操作バーの上向きメニューを展開中か (M70 Phase 1)
     , toolbarMenuOpen              :: !Bool
       -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
     , openDocRowMenuId             :: !(Maybe DocumentId)
@@ -2359,6 +2361,7 @@ initialClientStateWithBase initBasePath exts =
             , displayAdvancedOpen          = False
             , zenModeActive                = False
             , headerMenuOpen               = False
+            , listBottomMenuOpen           = False
             , toolbarMenuOpen              = False
             , openDocRowMenuId             = Nothing
             , listFiltersExpandedOverride  = Nothing

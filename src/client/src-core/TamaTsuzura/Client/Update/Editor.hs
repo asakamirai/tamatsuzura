@@ -346,6 +346,7 @@ import           TamaTsuzura.Client.State.Helpers
     , toggleZenModeState
     , isEditorPaneVisible
     , isEditorEditableForMacro
+    , shouldAutoFocusModalInput
     , hasBlockingModalOpen
     , setSearchQueryText
     , setSearchReplaceText
@@ -522,6 +523,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                         , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
                         , searchPanel             = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
                         , headerMenuOpen          = False
+                        , listBottomMenuOpen      = False
                         , toolbarMenuOpen         = False
                         }
                 in  if enteredPreviewWithSearch
@@ -546,6 +548,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                     , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
                     , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
                     , headerMenuOpen          = False
+                    , listBottomMenuOpen      = False
                     , toolbarMenuOpen         = False
                     })
     EvtToggleZenMode -> do
@@ -573,6 +576,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                 , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
                 , exportModalOpen     = not opening && s.exportModalOpen
                 , headerMenuOpen      = False
+                , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False
                 }
     EvtRunExtensionShortcut extId cmdId -> do
@@ -852,7 +856,7 @@ handlePendingBodySynced dispatch env nextAction mPending = do
             modify (\ s -> s { hasPendingEditorBody = False })
     dispatch.runActionCore nextAction
     when (shouldCloseOverflowMenus nextAction) $
-        modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+        modify (\ s -> s { headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
 
 -- | 'FlushSplitPreview' アクションを処理する: 分割プレビュー・編集モードアウトラインのデバウンス完了通知 (世代番号)
 handleFlushSplitPreview :: Int -> Effect () () ClientState ClientAction
@@ -1033,10 +1037,12 @@ handleOpenGoToLinePalette env = do
             , exportModalOpen     = False
             , shortcutsModalOpen  = False
             , headerMenuOpen      = False
+            , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             , statsPopoverOpen    = False
             }
-        io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+        when (shouldAutoFocusModalInput st) $
+            io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
 -- | 'SetPaletteMode' アクションを処理する: パレットモード (文書切替 / コマンド) の切替
 handleSetPaletteMode :: ClientEnv -> PaletteMode -> Effect () () ClientState ClientAction
@@ -1053,7 +1059,8 @@ handleSetPaletteMode env nextMode = do
             }
         when (nextMode == PaletteModeQuickSwitcher) $
             triggerQuickSwitcherFetch env ""
-        io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+        when (shouldAutoFocusModalInput st) $
+            io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
 -- | 'CloseCommandPalette' アクションを処理する: 拡張コマンドパレット／文書クイックスイッチャーモーダルを閉じる
 handleCloseCommandPalette :: Effect () () ClientState ClientAction
@@ -1266,7 +1273,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     , recentCmdKeys       = nextRecent
                     }
                 triggerQuickSwitcherFetch env ""
-                io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+                when (shouldAutoFocusModalInput st) $
+                    io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
             AppCmdGoToLine -> do
                 modify $ \ s -> (resetQuickSwitcherSearchState s)
                     { commandPaletteOpen  = True
@@ -1275,7 +1283,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     , paletteActiveIndex  = 0
                     , recentCmdKeys       = nextRecent
                     }
-                io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+                when (shouldAutoFocusModalInput st) $
+                    io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
             _ -> do
                 modify $ \ s -> (resetQuickSwitcherSearchState s)
                     { commandPaletteOpen  = False
@@ -1469,6 +1478,7 @@ handleToggleExtensionsPanel = do
             else modify $ \ s -> s
                 { extensionsPanelOpen = True
                 , headerMenuOpen      = False
+                , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False
                 , revisionHistory     = resetRevisionHistory s.revisionHistory
                 , mobilePane          = PaneEditor
@@ -2223,6 +2233,7 @@ handleToggleStatsPopover = do
             , goalInput        = if opening then nextGoalTxt else s.goalInput
             , goalInputError   = Nothing
             , headerMenuOpen   = False
+            , listBottomMenuOpen = False
             , toolbarMenuOpen  = False
             , openDocRowMenuId = Nothing
             }
@@ -2420,18 +2431,21 @@ handleOpenMacroRepeatModal env mSlotId = do
                     , macroRepeatError      = Nothing
                     }
                 }
-            io_ (env.sendEditorCmd CmdFocusMacroRepeatInput)
+            when (shouldAutoFocusModalInput st) $
+                io_ (env.sendEditorCmd CmdFocusMacroRepeatInput)
 
 -- | 'CloseMacroRepeatModal' アクションを処理する: 回数指定 / 末尾まで再生モーダルを閉じる
 handleCloseMacroRepeatModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleCloseMacroRepeatModal env = do
+    st <- get
     modify $ \ s -> s
         { macroUiState = s.macroUiState
             { macroRepeatModalOpen = False
             , macroRepeatError     = Nothing
             }
         }
-    io_ (env.sendEditorCmd CmdFocus)
+    when (shouldAutoFocusModalInput st) $
+        io_ (env.sendEditorCmd CmdFocusFromModal)
 
 -- | 'UpdateMacroRepeatSlot' アクションを処理する: 回数指定モーダル内の対象スロットを切り替える
 handleUpdateMacroRepeatSlot :: MacroSlotId -> Effect () () ClientState ClientAction
@@ -2878,12 +2892,14 @@ openOrTogglePalette env targetMode = do
             , exportModalOpen     = not opening && s.exportModalOpen
             , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
             , headerMenuOpen      = False
+            , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             , statsPopoverOpen    = False
             }
         when (opening && targetMode == PaletteModeQuickSwitcher) $
             triggerQuickSwitcherFetch env ""
-        when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+        when (opening && shouldAutoFocusModalInput st) $
+            io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
 -- | クイックスイッチャー向けにサイドバー現フィルタおよびページ 1 の制限を超えたアクティブ文書一覧をサーバから取得する。
 triggerQuickSwitcherFetch :: ClientEnv -> Text -> Effect () () ClientState ClientAction

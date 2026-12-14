@@ -38,6 +38,8 @@ import {
   clearAppShellCacheAndServiceWorkers,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
+  computeModalIdentityKey,
+  computeModalTabTarget,
   computePreviewScrollTopForEditorLine,
   computeRovingTabIndex,
   computeSplitRatioFromPointer,
@@ -54,6 +56,7 @@ import {
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
   isSplitScrollSyncActive,
+  isTextEntryElement,
   isVerticalWheelListenerAttached,
   normalizeDisplaySettings,
   ownerDocKeyRange,
@@ -66,10 +69,13 @@ import {
   resolveMergeModalShortcutSelector,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
+  selectInitialModalFocusTarget,
+  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
+  shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   syncVerticalWheelListener,
   toCachedDocSummary,
@@ -4049,5 +4055,138 @@ describe("M68 Phase 2: idleAutoSaveInterval normalization and 3-way merge keyboa
     assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "2" }), makeDoc([mergeBackdrop], { tagName: "DIV", isContentEditable: true })), null);
     assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([mergeBackdrop, otherBackdrop])), null);
     assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([])), null);
+  });
+});
+
+describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet Escape, and CSS layout guards", () => {
+  it("classifies text-entry elements and decides touch modal text-input suppression accurately", () => {
+    assert.equal(isTextEntryElement({ tagName: "INPUT", type: "text" }), true);
+    assert.equal(isTextEntryElement({ tagName: "INPUT", type: "search" }), true);
+    assert.equal(isTextEntryElement({ tagName: "INPUT", type: "password" }), true);
+    assert.equal(isTextEntryElement({ tagName: "INPUT", type: "checkbox" }), false);
+    assert.equal(isTextEntryElement({ tagName: "INPUT", type: "button" }), false);
+    assert.equal(isTextEntryElement({ tagName: "TEXTAREA" }), true);
+    assert.equal(isTextEntryElement({ tagName: "DIV", isContentEditable: true }), true);
+    assert.equal(isTextEntryElement({ tagName: "BUTTON" }), false);
+
+    // Desktop mouse/keyboard -> do NOT suppress
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: false, hasFinePointer: true, lastInteractionKind: "mouse", hasExternalKeyboard: false }), false);
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: false, hasFinePointer: true, lastInteractionKind: "keyboard", hasExternalKeyboard: false }), false);
+
+    // Touch-primary smartphone/tablet without external keyboard -> suppress
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: true, hasFinePointer: false, lastInteractionKind: "", hasExternalKeyboard: false }), true);
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: true, hasFinePointer: false, lastInteractionKind: "touch", hasExternalKeyboard: false }), true);
+
+    // Touch-primary with external keyboard: keyboard shortcut allows auto-focus; finger tap suppresses
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: true, hasFinePointer: false, lastInteractionKind: "keyboard", hasExternalKeyboard: true }), false);
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: true, hasFinePointer: false, lastInteractionKind: "touch", hasExternalKeyboard: true }), true);
+
+    // Hybrid touchscreen laptop (fine pointer present): finger tap suppresses, mouse does not
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: false, hasFinePointer: true, lastInteractionKind: "touch", hasExternalKeyboard: false }), true);
+    assert.equal(shouldSuppressTouchModalTextFocus({ hasCoarsePointer: false, hasFinePointer: true, lastInteractionKind: "mouse", hasExternalKeyboard: false }), false);
+  });
+
+  it("selects modal card or close button on touch instead of text inputs while preserving desktop input focus", () => {
+    const inputEl = { tagName: "INPUT", type: "text" };
+    const closeBtn = { tagName: "BUTTON", id: "close" };
+    const cardEl = { tagName: "DIV", id: "card" };
+    const backdropWithCard = {
+      querySelector(sel) {
+        if (sel === "input:not([disabled]), textarea:not([disabled])") return inputEl;
+        if (sel === ".tt-modal-card") return cardEl;
+        if (sel === '[data-modal-close="true"]:not(:disabled)') return closeBtn;
+        return null;
+      },
+    };
+    assert.equal(selectInitialModalFocusTarget(backdropWithCard, [inputEl, closeBtn], false), inputEl);
+    assert.equal(selectInitialModalFocusTarget(backdropWithCard, [inputEl, closeBtn], true), cardEl);
+
+    const backdropNoCard = {
+      querySelector(sel) {
+        if (sel === '[data-modal-close="true"]:not(:disabled)') return closeBtn;
+        return null;
+      },
+    };
+    assert.equal(selectInitialModalFocusTarget(backdropNoCard, [inputEl, closeBtn], true), closeBtn);
+
+    const backdropOnlyFocusables = { querySelector: () => null };
+    assert.equal(selectInitialModalFocusTarget(backdropOnlyFocusables, [inputEl, closeBtn], true), closeBtn);
+    assert.equal(selectInitialModalFocusTarget(backdropOnlyFocusables, [inputEl], true), null);
+
+    // Tab / Shift+Tab trap when focus starts on .tt-modal-card[tabindex="-1"]
+    const modalCard = {
+      classList: { contains: (c) => c === "tt-modal-card" },
+    };
+    const firstBtn = { id: "first" };
+    const lastBtn = { id: "last" };
+    const trapBackdrop = {
+      contains: (el) => el === trapBackdrop || el === modalCard || el === firstBtn || el === lastBtn,
+    };
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], modalCard, true), { prevent: true, target: lastBtn });
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], modalCard, false), { prevent: true, target: firstBtn });
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], firstBtn, true), { prevent: true, target: lastBtn });
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], lastBtn, false), { prevent: true, target: firstBtn });
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], firstBtn, false), { prevent: false, target: null });
+    assert.deepEqual(computeModalTabTarget(trapBackdrop, [], modalCard, false), { prevent: true, target: null });
+
+    // Stable modal identity key ignores state-modifier classes (-editing) while detecting modal-to-modal swaps
+    const makeBackdrop = (ariaLabelledBy, cardClass, titleText = "") => ({
+      getAttribute: (k) => (k === "aria-labelledby" ? ariaLabelledBy : ""),
+      querySelector: (sel) =>
+        sel === ".tt-modal-card"
+          ? {
+              className: cardClass,
+              querySelector: (s) => (s === ".tt-modal-title" && titleText ? { textContent: titleText } : null),
+            }
+          : null,
+    });
+    assert.equal(
+      computeModalIdentityKey(makeBackdrop("tt-shortcuts-title", "tt-modal-card tt-shortcuts-modal")),
+      computeModalIdentityKey(makeBackdrop("tt-shortcuts-title", "tt-modal-card tt-shortcuts-modal tt-shortcuts-modal-editing"))
+    );
+    assert.notEqual(
+      computeModalIdentityKey(makeBackdrop("tt-macro-mgr", "tt-modal-card tt-macro-manager-modal")),
+      computeModalIdentityKey(makeBackdrop("tt-macro-rep", "tt-modal-card tt-macro-repeat-modal"))
+    );
+    assert.notEqual(
+      computeModalIdentityKey(makeBackdrop("", "tt-modal-card", "完全削除")),
+      computeModalIdentityKey(makeBackdrop("", "tt-modal-card", "ゴミ箱を空にする"))
+    );
+  });
+
+  it("closes mobile advanced display sheet on Escape only on narrow viewports without higher overlays", () => {
+    const makeDoc = (presentSelectors) => ({
+      querySelector(sel) {
+        return presentSelectors.includes(sel) ? {} : null;
+      },
+    });
+    const esc = { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27 };
+    const sheetSel = '.tt-display-advanced-section [data-sheet-close="true"]:not(:disabled)';
+
+    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel]), true), true);
+    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel]), false), false);
+    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel, ".tt-modal-backdrop"]), true), false);
+    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel, ".tt-overflow-panel.tt-overflow-open"]), true), false);
+    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([]), true), false);
+  });
+
+  it("enforces desktop invariance and keyboard-open hiding in M70 Phase 1 CSS modules", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const stylesDir = path.join(webDir, "styles");
+    const responsiveCss = fs.readFileSync(path.join(stylesDir, "responsive.css"), "utf8");
+    const compactEditorCss = fs.readFileSync(path.join(stylesDir, "compact-editor.css"), "utf8");
+    const compactSidebarCss = fs.readFileSync(path.join(stylesDir, "compact-sidebar-chrome.css"), "utf8");
+    const writingCss = fs.readFileSync(path.join(stylesDir, "writing-modes.css"), "utf8");
+    const modalsCss = fs.readFileSync(path.join(stylesDir, "modals.css"), "utf8");
+
+    assert.ok(responsiveCss.includes(".tt-overflow-group-heading,\n.tt-overflow-divider {\n  display: none;\n}"));
+    assert.ok(compactEditorCss.includes(".tt-kb-accessory-only,\n.tt-kb-quick-actions {\n  display: none;\n}"));
+    assert.ok(compactEditorCss.includes(':root[data-layout-density="compact"] .tt-kb-quick-actions .tt-md-helper-btn'));
+    assert.ok(compactSidebarCss.includes(':root[data-keyboard-open="true"] .tt-pane-list .tt-list-bottom-dock'));
+    assert.ok(compactSidebarCss.includes("overflow: visible;"));
+    assert.ok(compactSidebarCss.includes(".tt-list-bottom-filter-badge {\n    border: 1px solid ButtonText;"));
+    assert.ok(writingCss.includes(".tt-display-advanced-backdrop,\n.tt-display-advanced-sheet-header {\n  display: none;\n}"));
+    assert.ok(writingCss.includes(".tt-sheet-handle {\n      border: 1px solid CanvasText;"));
+    assert.ok(modalsCss.includes(".tt-modal-card:focus-visible {\n  outline: 2px solid var(--tt-focus-ring);"));
   });
 });

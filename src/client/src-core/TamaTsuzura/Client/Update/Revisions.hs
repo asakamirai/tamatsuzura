@@ -413,6 +413,7 @@ handleOpenDiffBeforeSaveModal = do
                         , shortcutsModalOpen  = False
                         , exportModalOpen     = False
                         , headerMenuOpen      = False
+                        , listBottomMenuOpen  = False
                         , toolbarMenuOpen     = False
                         , statsPopoverOpen    = False
                         }

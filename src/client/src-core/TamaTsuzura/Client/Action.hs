@@ -234,6 +234,8 @@ data ClientAction
       -- ^ 表示設定バー内の詳細執筆設定セクションの開閉
     | ToggleHeaderMenu
       -- ^ モバイルヘッダのオーバーフローメニュー開閉
+    | ToggleListBottomMenu
+      -- ^ モバイル文書一覧下部操作バーの上向きメニュー開閉 (M70 Phase 1)
     | ToggleToolbarMenu
       -- ^ モバイルエディタツールバーの「その他」メニュー開閉
     | CloseOverflowMenus
@@ -1734,6 +1736,7 @@ mayAffectPreview action = case action of
     ToggleDisplaySettings                 -> False
     ToggleDisplayAdvancedSettings         -> False
     ToggleHeaderMenu                      -> False
+    ToggleListBottomMenu                  -> False
     ToggleToolbarMenu                     -> False
     CloseOverflowMenus                    -> False
     ToggleDocRowMenu{}                    -> False
@@ -2036,6 +2039,10 @@ mayAffectWritingStats action = case action of
     SetVerticalParagraphIndent{}                   -> False
     DocViewModesLoaded{}                           -> False
     ToggleDisplayAdvancedSettings                  -> False
+    ToggleHeaderMenu                               -> False
+    ToggleListBottomMenu                           -> False
+    ToggleToolbarMenu                              -> False
+    CloseOverflowMenus                             -> False
     ToggleDocRowMenu{}                             -> False
     CloseDocRowMenu                                -> False
     ToggleZenMode                                  -> False
@@ -2364,6 +2371,7 @@ mayChangeSelectedDocument action = case action of
     BootCachedAuthScrubChecked{}              -> False
     CursorPositionTimestamped{}               -> False
     ToggleHeaderMenu                          -> False
+    ToggleListBottomMenu                      -> False
     ToggleToolbarMenu                         -> False
     CloseOverflowMenus                        -> False
     ToggleDocRowMenu{}                        -> False

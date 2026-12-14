@@ -37,6 +37,7 @@ import           TamaTsuzura.Client.App
     , doesFilterMatchSavedSearch
     , hasActiveFilters
     , isListFiltersExpanded
+    , isMobileBottomToolbarActive
     , selectedFirstTag
     , selectedFolderPath
     )
@@ -55,17 +56,24 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , formatDocumentFormat
     )
-import           TamaTsuzura.Client.OfflineSync (NetworkStatus(..), isLocalDocumentId)
+import           TamaTsuzura.Client.OfflineSync
+    ( DisplaySettings(..)
+    , MobileToolbarPosition(..)
+    , NetworkStatus(..)
+    , isLocalDocumentId
+    )
 import           TamaTsuzura.Client.Routing     (AppRoute(..), formatAppRoute)
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutId(..)
     , formatTitleWithCustomShortcut
     )
+import           TamaTsuzura.Client.View.Chrome (viewHeaderMenuItems)
 import           TamaTsuzura.Client.View.Common
     ( disabledAttr
     , displayTitle
     , formatLocalTimestamp
     , toTextFromMiso
+    , viewAdaptiveLabel
     , viewDuplicateIcon
     , viewMoreIcon
     , viewPinIcon
@@ -101,11 +109,34 @@ import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Common.Validation  (maxTagsPerDocument)
 
 -- | 文書一覧サイドバーペイン（通常/ゴミ箱タブ・検索/フィルタ・フォルダ階層ツリー・文書行一覧）を描画する。
+-- 狭幅モバイルの片手下部操作モード時はタブ・絞込・クイック切替・メニュー・新規作成を下部ドックへ集約する (M70 Phase 1)。
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewListPane msgs state =
-    H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ "tt-sidebar" ]
-        [ viewStatusTabs msgs state.filterState.status (state.bulkOrganize.isMutating || state.isBulkTrashMutating)
-        , viewListFilters msgs state
+viewListPane msgs state
+    | bottomMode =
+        H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ (ms bottomSidebarClass) ]
+            [ H.div_ [ HP.class_ "tt-sidebar-main" ] listMainChildren
+            , viewListBottomDock msgs state
+            ]
+    | otherwise =
+        H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ "tt-sidebar" ]
+            ( viewStatusTabs msgs "tt-segmented" state.filterState.status tabsDisabled
+            : listMainChildren
+            )
+  where
+    bottomMode :: Bool
+    bottomMode = isMobileBottomToolbarActive state
+
+    tabsDisabled :: Bool
+    tabsDisabled = state.bulkOrganize.isMutating || state.isBulkTrashMutating
+
+    bottomSidebarClass :: Text
+    bottomSidebarClass = case state.displaySettings.mobileToolbarPosition of
+        ToolbarBottomLeft -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-left"
+        _                 -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-right"
+
+    listMainChildren :: [View () () ClientState ClientAction]
+    listMainChildren =
+        [ viewListFilters msgs state
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
             [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms headingText) ]
             , H.div_ [ HP.class_ "tt-list-header-right" ]
@@ -219,7 +250,7 @@ viewListPane msgs state =
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewDocumentListBody msgs state
         ]
-  where
+
     headingText :: Text
     headingText = case state.filterState.status of
         StatusTrashed -> msgs.tabTrashDocuments
@@ -232,10 +263,10 @@ viewListPane msgs state =
             msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
         | otherwise = msgs.actionBulkExporting
 
-viewStatusTabs :: UiMessages -> DocumentStatusFilter -> Bool -> View () () ClientState ClientAction
-viewStatusTabs msgs currentStatus isDisabled =
+viewStatusTabs :: UiMessages -> Text -> DocumentStatusFilter -> Bool -> View () () ClientState ClientAction
+viewStatusTabs msgs containerClass currentStatus isDisabled =
     H.div_
-        [ HP.class_ "tt-segmented"
+        [ HP.class_ (ms containerClass)
         , HP.role_ "tablist"
         , HP.aria_ "label" (ms msgs.editorToolsUi.tablistStatusAria)
         ]
@@ -261,6 +292,152 @@ viewStatusTabs msgs currentStatus isDisabled =
                   ] <> disabledAttr isDisabled
                 )
                 [ text (ms labelText) ]
+
+-- | 狭幅モバイル文書一覧の片手操作向け下部ドックを描画する (M70 Phase 1)。
+-- 右手／左手設定に応じて主要操作（新規作成・メニュー）と補助操作（通常/ゴミ箱タブ・絞込・クイック切替）を左右反転配置する。
+viewListBottomDock :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewListBottomDock msgs state =
+    H.div_ [ HP.class_ "tt-list-bottom-dock" ]
+        [ H.nav_
+            [ HP.class_ "tt-list-bottom-bar"
+            , HP.aria_ "label" (ms msgs.editorToolsUi.listBottomBarAria)
+            ]
+            [ H.div_ [ HP.class_ "tt-list-bottom-group tt-list-bottom-group-nav" ]
+                [ viewStatusTabs msgs "tt-segmented tt-list-bottom-tabs" state.filterState.status tabsDisabled
+                , filterBottomButton
+                , quickSwitcherBottomButton
+                ]
+            , H.div_ [ HP.class_ "tt-list-bottom-group tt-list-bottom-group-thumb" ]
+                [ menuOverflowWrap
+                , createBottomButton
+                ]
+            ]
+        ]
+  where
+    tabsDisabled :: Bool
+    tabsDisabled = state.bulkOrganize.isMutating || state.isBulkTrashMutating
+
+    filtersExpanded :: Bool
+    filtersExpanded = isListFiltersExpanded state
+
+    detailFilterCount :: Int
+    detailFilterCount = activeDetailFilterCount state.filterState
+
+    filterBottomButton :: View () () ClientState ClientAction
+    filterBottomButton =
+        let btnClass :: Text
+            btnClass =
+                "tt-btn tt-btn-secondary tt-btn-compact tt-list-bottom-filter-btn"
+                    <> (if filtersExpanded then " tt-btn-active" else "")
+                    <> (if detailFilterCount > 0 then " tt-filter-toggle-active" else "")
+
+            baseAria :: Text
+            baseAria =
+                if filtersExpanded
+                    then msgs.actionCollapseListFiltersAria
+                    else msgs.actionExpandListFiltersAria
+
+            ariaLabel :: Text
+            ariaLabel
+                | detailFilterCount > 0 =
+                    baseAria <> "（" <> Txt.pack (show detailFilterCount) <> msgs.filterActiveCountSuffix <> "）"
+                | otherwise = baseAria
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms btnClass)
+                , HP.aria_ "expanded" (if filtersExpanded then "true" else "false")
+                , HP.aria_ "controls" "tt-list-filter-details"
+                , HP.aria_ "label" (ms ariaLabel)
+                , HP.title_ (ms ariaLabel)
+                , HE.onClick ToggleListFilters
+                ]
+                ( H.span_ [] [ text (ms msgs.actionToggleListFilters) ]
+                : [ H.span_
+                        [ HP.class_ "tt-list-bottom-filter-badge"
+                        , HP.aria_ "hidden" "true"
+                        ]
+                        [ text (ms (Txt.pack (show detailFilterCount))) ]
+                  | detailFilterCount > 0
+                  ]
+                )
+
+    quickSwitcherBottomButton :: View () () ClientState ClientAction
+    quickSwitcherBottomButton =
+        let btnClass :: Text
+            btnClass =
+                if state.commandPaletteOpen
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-quick-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-quick-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms btnClass)
+                , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
+                , HE.onClick OpenQuickSwitcher
+                ]
+                (viewAdaptiveLabel msgs.paletteUi.actionOpenQuickSwitcher msgs.editorToolsUi.actionQuickSwitcherCompact)
+
+    menuOverflowWrap :: View () () ClientState ClientAction
+    menuOverflowWrap =
+        let btnClass :: Text
+            btnClass =
+                if state.listBottomMenuOpen
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-menu-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-menu-btn"
+        in  H.div_ [ HP.class_ "tt-overflow-wrap tt-list-bottom-menu-wrap" ]
+                ( [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (ms btnClass)
+                        , HP.aria_ "label" (ms msgs.actionHeaderMenu)
+                        , HP.title_ (ms msgs.actionHeaderMenu)
+                        , HP.aria_ "expanded" (if state.listBottomMenuOpen then "true" else "false")
+                        , HE.onClick ToggleListBottomMenu
+                        ]
+                        (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
+                  ]
+                    <> [ H.div_
+                            [ HP.class_ "tt-overflow-backdrop"
+                            , HE.onClick CloseOverflowMenus
+                            ]
+                            []
+                       | state.listBottomMenuOpen
+                       ]
+                    <> [ H.div_ [ HP.class_ "tt-overflow-panel tt-overflow-open tt-list-bottom-menu-panel" ]
+                            (viewHeaderMenuItems msgs state)
+                       | state.listBottomMenuOpen
+                       ]
+                )
+
+    createLabel :: Text
+    createLabel =
+        if state.isCreatingDocument
+            then msgs.actionCreating
+            else msgs.actionNewDocument
+
+    createCompactLabel :: Text
+    createCompactLabel =
+        if state.isCreatingDocument
+            then msgs.actionCreatingCompact
+            else msgs.actionNewDocumentCompact
+
+    isCreatingOrImporting :: Bool
+    isCreatingOrImporting =
+        state.isCreatingDocument
+            || state.isImportingDocument
+            || isJust state.duplicatingDocId
+            || state.isLoggingOut
+
+    createBottomButton :: View () () ClientState ClientAction
+    createBottomButton =
+        H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn tt-list-bottom-create-btn"
+              , HP.aria_ "label" (ms createLabel)
+              , HP.title_ (ms createLabel)
+              , HE.onClick RequestCreateDocument
+              ] <> disabledAttr isCreatingOrImporting
+            )
+            (viewAdaptiveLabel createLabel createCompactLabel)
 
 viewListFilters :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListFilters msgs state =

@@ -411,6 +411,9 @@ export const shortcutMethods = {
         /^(F([1-9]|1[0-2])|Escape|Tab|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)$/.test(k);
       if (isHardwareSignal) {
         this.hardwareKeyboardDetectedEmitted = true;
+        if (typeof document !== "undefined" && document.documentElement) {
+          document.documentElement.dataset.externalKeyboard = "true";
+        }
         this.emit({ type: "hardwareKeyboardDetected" });
       }
     }

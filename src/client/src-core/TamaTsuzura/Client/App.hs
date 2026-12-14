@@ -142,6 +142,7 @@ module TamaTsuzura.Client.App
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldAutoFocusModalInput
     , isEditorEditableForMacro
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
@@ -463,6 +464,7 @@ import           TamaTsuzura.Client.State.Helpers
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldAutoFocusModalInput
     , buildListQueryFromFilter
     , hasActiveFilters
     , shouldAutoFocusEditorOnOpen
@@ -528,7 +530,7 @@ updateClient env action = do
         else do
             updateClientCore env action
             when (shouldCloseOverflowMenus action) $
-                modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+                modify (\ s -> s { headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
             stAfterDocCheck <- get
             let docChangedOrLeft :: Bool
                 docChangedOrLeft =
@@ -561,6 +563,7 @@ updateClient env action = do
                         || stAfterDocCheck.shortcutsModalOpen
                         || stAfterDocCheck.exportModalOpen
                         || stAfterDocCheck.headerMenuOpen
+                        || stAfterDocCheck.listBottomMenuOpen
                         || stAfterDocCheck.toolbarMenuOpen
                         || isJust stAfterDocCheck.openDocRowMenuId
                    )
@@ -652,6 +655,7 @@ updateClient env action = do
                         && not stFinal0.shortcutsModalOpen
                         && not stFinal0.exportModalOpen
                         && not stFinal0.headerMenuOpen
+                        && not stFinal0.listBottomMenuOpen
                         && not stFinal0.toolbarMenuOpen
                         && not stFinal0.zenModeActive
                         && not (stFinal0.isNarrowViewport && stFinal0.mobilePane == PaneEditor)
@@ -771,6 +775,8 @@ updateClientCore env action = case action of
         UpdateDisplay.handleToggleDisplayAdvancedSettings
     ToggleHeaderMenu ->
         UpdateDisplay.handleToggleHeaderMenu
+    ToggleListBottomMenu ->
+        UpdateDisplay.handleToggleListBottomMenu
     ToggleToolbarMenu ->
         UpdateDisplay.handleToggleToolbarMenu
     CloseOverflowMenus ->

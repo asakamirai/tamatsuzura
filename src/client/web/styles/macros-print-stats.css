@@ -271,11 +271,28 @@
 }
 
 .tt-macro-step-controls .tt-btn-xs {
-  min-width: 24px;
-  min-height: 24px;
   padding: 0.08rem 0.32rem;
   font-size: 0.72rem;
   line-height: 1;
+}
+
+@media (pointer: fine) {
+  .tt-macro-step-controls .tt-btn-xs {
+    min-width: 24px;
+    min-height: 24px;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-macro-step-controls .tt-btn-xs {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-macro-step-controls .tt-btn-xs {
+    min-width: 24px;
+    min-height: 24px;
+  }
 }
 
 .tt-macro-replay-banner {

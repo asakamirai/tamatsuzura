@@ -226,7 +226,7 @@ viewActiveEditor msgs state doc
                 , viewEditorStatusBar msgs state readOnly
                 ]
             , H.div_ [ HP.class_ (ms dockClass) ]
-                [ mdHelperBarSlot
+                [ mdHelperOrKbQuickSlot
                 , viewEditorToolbar msgs state doc
                 ]
             , viewWritingStatsPopover msgs state
@@ -307,10 +307,48 @@ viewActiveEditor msgs state doc
         | state.extensionsPanelOpen = viewExtensionsPanel msgs state readOnly
         | otherwise                 = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
+    kbAccessoryButtons :: [View () () ClientState ClientAction]
+    kbAccessoryButtons =
+        [ H.button_
+            [ HP.type_ "button"
+            , HP.class_
+                ( if state.searchPanel.isOpen
+                    then "tt-btn tt-btn-secondary tt-md-helper-btn tt-kb-accessory-only tt-kb-search-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-md-helper-btn tt-kb-accessory-only tt-kb-search-btn"
+                )
+            , HP.aria_ "label" (ms msgs.editorToolsUi.kbAccessorySearchAria)
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
+            , HE.onClick (ToggleSearchPanel False)
+            ]
+            (viewAdaptiveLabel msgs.actionSearchToggle msgs.editorToolsUi.actionSearchCompact)
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn tt-kb-accessory-only tt-kb-preview-btn"
+            , HP.aria_ "label" (ms msgs.editorToolsUi.kbAccessoryPreviewAria)
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.modePreviewLabel ScTogglePreview))
+            , HE.onClick (SetEditorViewMode ModePreview)
+            ]
+            (viewAdaptiveLabel msgs.modePreviewLabel msgs.modePreviewCompact)
+        ]
+
     mdHelperBarSlot :: View () () ClientState ClientAction
     mdHelperBarSlot
-        | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform state.customShortcuts
+        | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform state.customShortcuts []
         | otherwise    = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    mdHelperOrKbQuickSlot :: View () () ClientState ClientAction
+    mdHelperOrKbQuickSlot
+        | showMdHelper =
+            viewMarkdownHelperBar msgs state.shortcutPlatform state.customShortcuts kbAccessoryButtons
+        | canUseKeyboardAccessoryBar state readOnly =
+            H.div_
+                [ HP.class_ "tt-kb-quick-actions"
+                , HP.role_ "toolbar"
+                , HP.aria_ "label" (ms msgs.editorToolsUi.kbAccessoryQuickActionsAria)
+                ]
+                kbAccessoryButtons
+        | otherwise =
+            H.div_ [ HP.class_ "tt-slot-empty" ] []
 
     lintPanelSlot :: View () () ClientState ClientAction
     lintPanelSlot
@@ -468,7 +506,8 @@ viewEditorToolbar msgs state doc
                    | state.toolbarMenuOpen
                    ]
                 <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
-                        ( [ H.button_
+                        ( [ overflowGroupHeading msgs.editorToolsUi.overflowCatViewNav
+                          , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ (ms searchBtnClass)
                                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
@@ -504,35 +543,37 @@ viewEditorToolbar msgs state doc
                                     , HE.onClick ToggleMetadataPanel
                                     ]
                                     [ text (ms msgs.actionMetadataToggle) ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (if state.diffBeforeSave.diffModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
-                                  , HP.title_ (ms msgs.diffUi.actionOpenDiffBeforeSaveTitle)
-                                  , HE.onClick OpenDiffBeforeSaveModal
-                                  ] <> disabledAttr (readOnly || isBusy || not isDirty)
-                                )
-                                [ text (ms msgs.diffUi.actionOpenDiffBeforeSave) ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms historyBtnClass)
-                                  , HE.onClick ToggleRevisionHistory
-                                  ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
-                                )
-                                [ text (ms msgs.actionHistoryToggle) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ (ms extBtnClass)
-                                , HE.onClick ToggleExtensionsPanel
-                                ]
-                                [ text (ms msgs.actionExtensionsToggle) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
-                                , HE.onClick ToggleCommandPalette
-                                ]
-                                [ text (ms msgs.actionCommandPalette) ]
-                          ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
+                                    , HE.onClick ToggleCommandPalette
+                                    ]
+                                    [ text (ms msgs.actionCommandPalette) ]
+                               , overflowDivider
+                               , overflowGroupHeading msgs.editorToolsUi.overflowCatEditTools
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (if state.diffBeforeSave.diffModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
+                                      , HP.title_ (ms msgs.diffUi.actionOpenDiffBeforeSaveTitle)
+                                      , HE.onClick OpenDiffBeforeSaveModal
+                                      ] <> disabledAttr (readOnly || isBusy || not isDirty)
+                                    )
+                                    [ text (ms msgs.diffUi.actionOpenDiffBeforeSave) ]
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (ms historyBtnClass)
+                                      , HE.onClick ToggleRevisionHistory
+                                      ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
+                                    )
+                                    [ text (ms msgs.actionHistoryToggle) ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ (ms extBtnClass)
+                                    , HE.onClick ToggleExtensionsPanel
+                                    ]
+                                    [ text (ms msgs.actionExtensionsToggle) ]
+                               ]
                             <> ( if state.draft.format == FormatMarkdown
                                      && state.editorViewMode /= ModePreview
                                      && not state.revisionHistory.isHistoryOpen
@@ -580,56 +621,60 @@ viewEditorToolbar msgs state doc
                                          ]
                                      else []
                                )
-                            <> [ H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (if state.macroUiState.macroRecording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))
-                                  , HE.onClick ToggleMacroRecording
-                                  ] <> disabledAttr (not state.macroUiState.macroRecording && (readOnly || isBusy || state.editorViewMode == ModePreview))
-                                )
-                                [ text (ms (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord)) ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayOnce ScMacroPlayOnce))
-                                  , HE.onClick PlayActiveMacroOnce
-                                  ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview || maybe True (null . (.steps)) (getActiveMacroSlot state.macroStore))
-                                )
-                                [ text (ms msgs.macroUi.actionPlayOnce) ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayRepeat ScMacroPlayRepeat))
-                                  , HE.onClick (OpenMacroRepeatModal Nothing)
-                                  ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview)
-                                )
-                                [ text (ms msgs.macroUi.actionPlayRepeat) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionOpenManager ScMacroManager))
-                                , HE.onClick OpenMacroManagerModal
-                                ]
-                                [ text (ms msgs.macroUi.actionOpenManager) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HE.onClick ExportCurrentDocument
-                                ]
-                                [ text (ms msgs.actionExport) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HE.onClick OpenExportModal
-                                ]
-                                [ text (ms msgs.actionExportConverted) ]
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HE.onClick PrintCurrentDocument
-                                ]
-                                [ text (ms msgs.editorToolsUi.actionPrintDocument) ]
-                          ]
+                            <> [ overflowDivider
+                               , overflowGroupHeading msgs.editorToolsUi.overflowCatMacros
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (if state.macroUiState.macroRecording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
+                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))
+                                      , HE.onClick ToggleMacroRecording
+                                      ] <> disabledAttr (not state.macroUiState.macroRecording && (readOnly || isBusy || state.editorViewMode == ModePreview))
+                                    )
+                                    [ text (ms (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord)) ]
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayOnce ScMacroPlayOnce))
+                                      , HE.onClick PlayActiveMacroOnce
+                                      ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview || maybe True (null . (.steps)) (getActiveMacroSlot state.macroStore))
+                                    )
+                                    [ text (ms msgs.macroUi.actionPlayOnce) ]
+                               , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayRepeat ScMacroPlayRepeat))
+                                      , HE.onClick (OpenMacroRepeatModal Nothing)
+                                      ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview)
+                                    )
+                                    [ text (ms msgs.macroUi.actionPlayRepeat) ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionOpenManager ScMacroManager))
+                                    , HE.onClick OpenMacroManagerModal
+                                    ]
+                                    [ text (ms msgs.macroUi.actionOpenManager) ]
+                               , overflowDivider
+                               , overflowGroupHeading msgs.editorToolsUi.overflowCatExportPrint
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , HE.onClick ExportCurrentDocument
+                                    ]
+                                    [ text (ms msgs.actionExport) ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , HE.onClick OpenExportModal
+                                    ]
+                                    [ text (ms msgs.actionExportConverted) ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , HE.onClick PrintCurrentDocument
+                                    ]
+                                    [ text (ms msgs.editorToolsUi.actionPrintDocument) ]
+                               ]
                             <> ( if not readOnly
                                     then
                                         let oUi :: OrganizeUiMessages
@@ -666,7 +711,9 @@ viewEditorToolbar msgs state doc
                                                 if state.duplicatingDocId == Just doc.id
                                                     then oUi.actionDuplicating
                                                     else oUi.actionDuplicateDocument
-                                        in  [ H.button_
+                                        in  [ overflowDivider
+                                            , overflowGroupHeading msgs.editorToolsUi.overflowCatDocActions
+                                            , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ (ms pinBtnClass)
                                                   , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
@@ -696,6 +743,15 @@ viewEditorToolbar msgs state doc
                         )
                    ]
             )
+      where
+        overflowGroupHeading :: Text -> View () () ClientState ClientAction
+        overflowGroupHeading labelTxt =
+            H.div_ [ HP.class_ "tt-overflow-group-heading", HP.role_ "presentation" ]
+                [ text (ms labelTxt) ]
+
+        overflowDivider :: View () () ClientState ClientAction
+        overflowDivider =
+            H.div_ [ HP.class_ "tt-overflow-divider", HP.aria_ "hidden" "true" ] []
 
     toolbarClass :: Text
     toolbarClass =
@@ -1693,28 +1749,35 @@ viewLintDiagnosticsPanel msgs state readOnly =
                     _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                 ]
 
-viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> CustomShortcutMap -> View () () ClientState ClientAction
-viewMarkdownHelperBar msgs platform customShortcuts =
+viewMarkdownHelperBar ::
+       UiMessages
+    -> ShortcutPlatform
+    -> CustomShortcutMap
+    -> [View () () ClientState ClientAction]
+    -> View () () ClientState ClientAction
+viewMarkdownHelperBar msgs platform customShortcuts leadingButtons =
     H.div_
         [ HP.class_ "tt-md-helper-bar"
         , HP.role_ "toolbar"
         , HP.aria_ "label" (ms msgs.mdHelperBarAriaLabel)
         ]
-        [ helperBtn msgs.mdHelperH1      ScHeading1   (SetHeadingLevel Heading1)
-        , helperBtn msgs.mdHelperH2      ScHeading2   (SetHeadingLevel Heading2)
-        , helperBtn msgs.mdHelperBold    ScBold       (ToggleInlineFormat InlineFmtBold)
-        , helperBtn msgs.mdHelperItalic  ScItalic     (ToggleInlineFormat InlineFmtItalic)
-        , helperBtn msgs.mdHelperBullet  ScBulletList (ToggleListFormat ListBullet)
-        , helperBtn msgs.mdHelperTask    ScChecklist  (ToggleListFormat ListChecklist)
-        , helperBtn msgs.mdHelperCode    ScInlineCode (ToggleInlineFormat InlineFmtCode)
-        , helperBtn msgs.mdHelperQuote   ScBlockquote ToggleBlockquote
-        , helperBtn msgs.mdHelperLink    ScLink       InsertLinkSnippet
-        , plainHelperBtn msgs.mdHelperTable msgs.paletteUi.cmdInsertTable InsertMarkdownTable
-        , helperBtn msgs.mdHelperRuby    ScRuby       (ApplyRubySnippet "｜" "《" "》")
-        , helperBtn msgs.mdHelperBouten  ScBouten     (ToggleInlineFormat InlineFmtBouten)
-        , helperBtn msgs.mdHelperIndent  ScIndentMore EditorIndentMore
-        , helperBtn msgs.mdHelperOutdent ScIndentLess EditorIndentLess
-        ]
+        ( leadingButtons
+            <> [ helperBtn msgs.mdHelperH1      ScHeading1   (SetHeadingLevel Heading1)
+               , helperBtn msgs.mdHelperH2      ScHeading2   (SetHeadingLevel Heading2)
+               , helperBtn msgs.mdHelperBold    ScBold       (ToggleInlineFormat InlineFmtBold)
+               , helperBtn msgs.mdHelperItalic  ScItalic     (ToggleInlineFormat InlineFmtItalic)
+               , helperBtn msgs.mdHelperBullet  ScBulletList (ToggleListFormat ListBullet)
+               , helperBtn msgs.mdHelperTask    ScChecklist  (ToggleListFormat ListChecklist)
+               , helperBtn msgs.mdHelperCode    ScInlineCode (ToggleInlineFormat InlineFmtCode)
+               , helperBtn msgs.mdHelperQuote   ScBlockquote ToggleBlockquote
+               , helperBtn msgs.mdHelperLink    ScLink       InsertLinkSnippet
+               , plainHelperBtn msgs.mdHelperTable msgs.paletteUi.cmdInsertTable InsertMarkdownTable
+               , helperBtn msgs.mdHelperRuby    ScRuby       (ApplyRubySnippet "｜" "《" "》")
+               , helperBtn msgs.mdHelperBouten  ScBouten     (ToggleInlineFormat InlineFmtBouten)
+               , helperBtn msgs.mdHelperIndent  ScIndentMore EditorIndentMore
+               , helperBtn msgs.mdHelperOutdent ScIndentLess EditorIndentLess
+               ]
+        )
   where
     helperBtn :: Text -> ShortcutId -> ClientAction -> View () () ClientState ClientAction
     helperBtn labelTxt scId act =
