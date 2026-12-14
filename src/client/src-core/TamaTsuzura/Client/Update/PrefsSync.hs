@@ -132,6 +132,12 @@ import           TamaTsuzura.Client.State
     , defaultEnabledExtensions
     , ShortcutEditorState(..)
     , ClientState(..)
+    , WritingStatsState(..)
+    , PrefsSyncState(..)
+    , SavedSearchState(..)
+    , setSavedSearches
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( isCurrentDocumentDirty
@@ -157,25 +163,27 @@ persistCurrentUserPrefs env = do
                     && stBefore.networkStatus == NetworkOnline
                     && not stBefore.isLoggingOut
         modify $ \ s -> s
-            { prefsDirty           = True
-            , prefsConflictRetries = 0
-            , prefsSyncStatus      =
-                if isOnlineAuthed && s.prefsLocalLoaded
+            { prefsSync = s.prefsSync
+                { prefsDirty           = True
+                , prefsConflictRetries = 0
+                , prefsSyncStatus      =
+                if isOnlineAuthed && s.prefsSync.prefsLocalLoaded
                     then PrefsSyncSyncing
                     else PrefsSyncPending
+                }
             }
         stNow <- get
         -- 起動時の IndexedDB user_ext_prefs 読込進行中 (prefsLocalLoading == True) は
         -- 未読込の既定値で既存の IndexedDB 設定を上書き破壊しないよう永続化を遅延し、
         -- UserExtensionPrefsLoaded 到着時の 3-way マージ後に一括永続化する。
-        unless stNow.prefsLocalLoading $ do
+        unless stNow.prefsSync.prefsLocalLoading $ do
             let prefs :: UserExtensionPrefs
                 prefs = currentUserExtensionPrefs stNow
             io_ $ do
                 env.offlineStore.putUserExtensionPrefs uid prefs
                 env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
-        when (isOnlineAuthed && stNow.prefsLocalLoaded && not stNow.prefsLocalLoading && not stNow.prefsPushInFlight) $
-            if stNow.prefsServerLoaded
+        when (isOnlineAuthed && stNow.prefsSync.prefsLocalLoaded && not stNow.prefsSync.prefsLocalLoading && not stNow.prefsSync.prefsPushInFlight) $
+            if stNow.prefsSync.prefsServerLoaded
                 then pushUserPreferencesToServer env
                 else withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq uid) . fetchUserPreferences)
 
@@ -184,7 +192,7 @@ persistCurrentUserPrefs env = do
 persistLocalRecentDocIds :: ClientEnv -> Effect () () ClientState ClientAction
 persistLocalRecentDocIds env = do
     stNow <- get
-    when (stNow.prefsLocalLoaded && not stNow.prefsLocalLoading && not stNow.isLoggingOut) $
+    when (stNow.prefsSync.prefsLocalLoaded && not stNow.prefsSync.prefsLocalLoading && not stNow.isLoggingOut) $
         for_ (currentUserId stNow) $ \ uid ->
             io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stNow))
 
@@ -204,23 +212,25 @@ applySyncedDisplayUpdate env updateFn mEditorCmd = do
     if isAuthed
         then do
             let preEditSnap :: Maybe SyncedDisplaySettings
-                preEditSnap = case st.prefsPreEditDisplay of
+                preEditSnap = case st.prefsSync.prefsPreEditDisplay of
                     Just existing -> Just existing
                     Nothing       -> Just (extractSyncedDisplaySettings st.displaySettings)
             modify $ \ s -> s
                 { displaySettings                = nextDs
-                , prefsPreEditDisplay            =
+                , prefsSync = s.prefsSync
+                    { prefsPreEditDisplay            =
                     if nextDs.syncDisplaySettings
                         then preEditSnap
-                        else s.prefsPreEditDisplay
-                , prefsUserDisplayLoadedOrEdited =
-                    s.prefsUserDisplayLoadedOrEdited || nextDs.syncDisplaySettings
+                        else s.prefsSync.prefsPreEditDisplay
+                    , prefsUserDisplayLoadedOrEdited =
+                    s.prefsSync.prefsUserDisplayLoadedOrEdited || nextDs.syncDisplaySettings
+                    }
                 }
             io_ $ do
                 env.offlineStore.saveDisplaySettings nextDs
                 for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextDs))
             when nextDs.syncDisplaySettings $ do
-                modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                 persistCurrentUserPrefs env
         else do
             modify (\ s -> s { displaySettings = nextDs, guestDisplaySettings = nextDs })
@@ -256,39 +266,39 @@ currentUserExtensionPrefs :: ClientState -> UserExtensionPrefs
 currentUserExtensionPrefs stNow =
     let syncedDisp :: Maybe SyncedDisplaySettings
         syncedDisp
-            | stNow.displaySettings.syncDisplaySettings && stNow.prefsUserDisplayLoadedOrEdited =
+            | stNow.displaySettings.syncDisplaySettings && stNow.prefsSync.prefsUserDisplayLoadedOrEdited =
                 Just (extractSyncedDisplaySettings stNow.displaySettings)
             | otherwise =
-                stNow.prefsLastSyncedPayload >>= (.display)
+                stNow.prefsSync.prefsLastSyncedPayload >>= (.display)
     in  UserExtensionPrefs
-            { enabledIds        = stNow.enabledExtensions
-            , commandParams     = stNow.extensionParams
+            { enabledIds        = stNow.extRuntime.enabledExtensions
+            , commandParams     = stNow.extRuntime.extensionParams
             , customShortcuts   = stNow.customShortcuts
             , keyboardMacros    = stNow.macroStore
-            , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
-            , savedSearches     = sanitizeSavedSearches stNow.savedSearches
-            , pinnedQuickCommands = stNow.pinnedQuickCommands
-            , saveHookCommands    = stNow.saveHookCommands
-            , savedRecentDocIds = sanitizeRecentDocIds stNow.recentDocIds
+            , writingGoals      = sanitizeWritingGoalsMap stNow.writingStats.writingGoals
+            , savedSearches     = sanitizeSavedSearches stNow.savedSearch.savedSearches
+            , pinnedQuickCommands = stNow.extRuntime.pinnedQuickCommands
+            , saveHookCommands    = stNow.extRuntime.saveHookCommands
+            , savedRecentDocIds = sanitizeRecentDocIds stNow.quickPalette.recentDocIds
             , cachedTemplates   = stNow.templates
             , syncedDisplay     = syncedDisp
-            , prefsVersion      = max 0 stNow.prefsVersion
-            , prefsDirty        = stNow.prefsDirty
-            , lastSyncedPayload = stNow.prefsLastSyncedPayload
+            , prefsVersion      = max 0 stNow.prefsSync.prefsVersion
+            , prefsDirty        = stNow.prefsSync.prefsDirty
+            , lastSyncedPayload = stNow.prefsSync.prefsLastSyncedPayload
             }
 
 -- | 未変更判定の基準となるゲスト表示設定ベースの初期 'UserPreferencesPayload' を生成する。
 defaultSessionBaselinePayload :: ClientState -> UserPreferencesPayload
 defaultSessionBaselinePayload stNow =
     let baseDisplay :: Maybe SyncedDisplaySettings
-        baseDisplay = case stNow.prefsPreEditDisplay of
+        baseDisplay = case stNow.prefsSync.prefsPreEditDisplay of
             Just preEdit -> Just preEdit
             Nothing ->
-                if stNow.prefsUserDisplayLoadedOrEdited
+                if stNow.prefsSync.prefsUserDisplayLoadedOrEdited
                     then Just (extractSyncedDisplaySettings stNow.guestDisplaySettings)
                     else Nothing
     in  userExtensionPrefsToServerPayload UserExtensionPrefs
-            { enabledIds        = defaultEnabledExtensions stNow.extensionCatalog
+            { enabledIds        = defaultEnabledExtensions stNow.extRuntime.extensionCatalog
             , commandParams     = Map.empty
             , customShortcuts   = Map.empty
             , keyboardMacros    = defaultMacroStore
@@ -306,15 +316,15 @@ defaultSessionBaselinePayload stNow =
 
 hasLocalPrefCustomizations :: ClientState -> Bool
 hasLocalPrefCustomizations stNow =
-    stNow.prefsDirty
-        || stNow.enabledExtensions /= defaultEnabledExtensions stNow.extensionCatalog
-        || not (Map.null stNow.extensionParams)
+    stNow.prefsSync.prefsDirty
+        || stNow.extRuntime.enabledExtensions /= defaultEnabledExtensions stNow.extRuntime.extensionCatalog
+        || not (Map.null stNow.extRuntime.extensionParams)
         || not (Map.null stNow.customShortcuts)
         || stNow.macroStore /= defaultMacroStore
-        || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingGoals))
-        || not (null stNow.savedSearches)
-        || isJust stNow.pinnedQuickCommands
-        || not (null stNow.saveHookCommands)
+        || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingStats.writingGoals))
+        || not (null stNow.savedSearch.savedSearches)
+        || isJust stNow.extRuntime.pinnedQuickCommands
+        || not (null stNow.extRuntime.saveHookCommands)
         || (stNow.displaySettings.syncDisplaySettings
                 && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
 
@@ -326,8 +336,8 @@ triggerPreferencesPullOnly env = do
         AuthAuthenticated session
             | stNow.networkStatus == NetworkOnline
                 && not stNow.isLoggingOut
-                && not stNow.prefsPushInFlight -> do
-                modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
+                && not stNow.prefsSync.prefsPushInFlight -> do
+                modify (\ s -> s { prefsSync = s.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
                 withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq session.user.id) . fetchUserPreferences)
         _ -> pure ()
 
@@ -338,8 +348,8 @@ triggerPreferencesAndCursorsSync env = do
     case stNow.authState of
         AuthAuthenticated session
             | stNow.networkStatus == NetworkOnline && not stNow.isLoggingOut -> do
-                unless stNow.prefsPushInFlight $ do
-                    modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
+                unless stNow.prefsSync.prefsPushInFlight $ do
+                    modify (\ s -> s { prefsSync = s.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
                     withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq session.user.id) . fetchUserPreferences)
                 flushDirtyCursorsToServer env
                 withAuthedApi env (fmap (ServerCursorPositionsLoaded stNow.authSessionSeq session.user.id) . fetchUserCursorPositions)
@@ -356,10 +366,10 @@ applyServerPayloadToState ::
     -> ClientState
 applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s =
     let converted :: UserExtensionPrefs
-        converted = serverPayloadToUserExtensionPrefs nextVer payload s.writingGoals
+        converted = serverPayloadToUserExtensionPrefs nextVer payload s.writingStats.writingGoals
 
         allCatalogIds :: Set ExtensionId
-        allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
+        allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extRuntime.extensionCatalog)
 
         knownCmdKeys :: Set (ExtensionId, CommandId)
         knownCmdKeys = knownExtensionCommandKeys s
@@ -380,29 +390,35 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
                 applySyncedDisplaySettings sd s.displaySettings
             _ -> s.displaySettings
     in  s
-            { enabledExtensions              = Set.intersection converted.enabledIds allCatalogIds
-            , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys converted.pinnedQuickCommands
-            , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) converted.saveHookCommands
-            , extensionParams                = sanitizedParams
+            { extRuntime = s.extRuntime
+                { enabledExtensions              = Set.intersection converted.enabledIds allCatalogIds
+                , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys converted.pinnedQuickCommands
+                , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) converted.saveHookCommands
+                , extensionParams                = sanitizedParams
+                }
             , customShortcuts                = sanitizedShortcuts
             , macroStore                     = sanitizeMacroStore converted.keyboardMacros
-            , writingGoals                   = sanitizedGoals
-            , savedSearches                  = sanitizeSavedSearches converted.savedSearches
+            , writingStats = s.writingStats
+                { writingGoals                   = sanitizedGoals
+                , goalInput                      =
+                if s.writingStats.statsPopoverOpen
+                    then s.writingStats.goalInput
+                    else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
+                }
+            , savedSearch = setSavedSearches (sanitizeSavedSearches converted.savedSearches) s.savedSearch
             , displaySettings                = nextDisplay
-            , prefsVersion                   = max 0 nextVer
-            , prefsDirty                     = nextDirty
-            , prefsLastSyncedPayload         = nextLastSynced
-            , prefsUserDisplayLoadedOrEdited =
-                s.prefsUserDisplayLoadedOrEdited || isJust converted.syncedDisplay
-            , prefsServerLoaded              = True
-            , prefsSyncStatus                =
+            , prefsSync = s.prefsSync
+                { prefsVersion                   = max 0 nextVer
+                , prefsDirty                     = nextDirty
+                , prefsLastSyncedPayload         = nextLastSynced
+                , prefsUserDisplayLoadedOrEdited =
+                s.prefsSync.prefsUserDisplayLoadedOrEdited || isJust converted.syncedDisplay
+                , prefsServerLoaded              = True
+                , prefsSyncStatus                =
                 if nextDirty
                     then PrefsSyncPending
                     else PrefsSyncSynced (max 0 nextVer) mUpdatedAt
-            , goalInput                      =
-                if s.statsPopoverOpen
-                    then s.goalInput
-                    else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
+                }
             , shortcutEditor                 = s.shortcutEditor
                 { pendingConflict    = Nothing
                 , confirmingResetAll = False
@@ -427,24 +443,28 @@ reconcileServerUserPreferences env uid srvResp = do
                         st.displaySettings.syncDisplaySettings
                             && extractSyncedDisplaySettings st.displaySettings /= extractSyncedDisplaySettings st.guestDisplaySettings
                 modify $ \ s -> s
-                    { prefsVersion                   = 0
-                    , prefsDirty                     = True
-                    , prefsServerLoaded              = True
-                    , prefsUserDisplayLoadedOrEdited = s.prefsUserDisplayLoadedOrEdited || hasCustomDisplay
-                    , prefsSyncStatus                = PrefsSyncSyncing
+                    { prefsSync = s.prefsSync
+                        { prefsVersion                   = 0
+                        , prefsDirty                     = True
+                        , prefsServerLoaded              = True
+                        , prefsUserDisplayLoadedOrEdited = s.prefsSync.prefsUserDisplayLoadedOrEdited || hasCustomDisplay
+                        , prefsSyncStatus                = PrefsSyncSyncing
+                        }
                     }
                 stAfter <- get
                 io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
                 pushUserPreferencesToServer env
             else
                 modify $ \ s -> s
-                    { prefsVersion           = 0
-                    , prefsDirty             = False
-                    , prefsServerLoaded      = True
-                    , prefsConflictRetries   = 0
-                    , prefsSyncStatus        = PrefsSyncSynced 0 Nothing
+                    { prefsSync = s.prefsSync
+                        { prefsVersion           = 0
+                        , prefsDirty             = False
+                        , prefsServerLoaded      = True
+                        , prefsConflictRetries   = 0
+                        , prefsSyncStatus        = PrefsSyncSynced 0 Nothing
+                        }
                     }
-        else if not st.prefsDirty
+        else if not st.prefsSync.prefsDirty
             then do
                 let prevDisplay :: DisplaySettings
                     prevDisplay = st.displaySettings
@@ -456,8 +476,16 @@ reconcileServerUserPreferences env uid srvResp = do
                         (Just srvResp.preferences)
                         srvResp.preferences
                         s)
-                        { prefsConflictRetries = 0
-                        , prefsPreEditDisplay  = Nothing
+                        { prefsSync = (applyServerPayloadToState
+                        srvResp.version
+                        srvResp.updatedAt
+                        False
+                        (Just srvResp.preferences)
+                        srvResp.preferences
+                        s).prefsSync
+                            { prefsConflictRetries = 0
+                            , prefsPreEditDisplay  = Nothing
+                            }
                         }
                 stAfter <- get
                 io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
@@ -466,13 +494,13 @@ reconcileServerUserPreferences env uid srvResp = do
                 syncEditorShortcuts env
             else do
                 let effectiveBase :: Maybe UserPreferencesPayload
-                    effectiveBase = case st.prefsLastSyncedPayload of
+                    effectiveBase = case st.prefsSync.prefsLastSyncedPayload of
                         Just lastSynced -> Just lastSynced
                         Nothing ->
                             let base0 :: UserPreferencesPayload
-                                base0 = fromMaybe (defaultSessionBaselinePayload st) st.prefsLocalBasePayload
+                                base0 = fromMaybe (defaultSessionBaselinePayload st) st.prefsSync.prefsLocalBasePayload
                                 baseDisp :: Maybe SyncedDisplaySettings
-                                baseDisp = base0.display <|> st.prefsPreEditDisplay
+                                baseDisp = base0.display <|> st.prefsSync.prefsPreEditDisplay
                             in  Just UserPreferencesPayload
                                     { display           = baseDisp
                                     , enabledExtensions = base0.enabledExtensions
@@ -504,8 +532,16 @@ reconcileServerUserPreferences env uid srvResp = do
                         (Just srvResp.preferences)
                         mergedPayload
                         s)
-                        { prefsConflictRetries = if alreadyMatchesServer then 0 else s.prefsConflictRetries
-                        , prefsPreEditDisplay  = Nothing
+                        { prefsSync = (applyServerPayloadToState
+                        srvResp.version
+                        srvResp.updatedAt
+                        (not alreadyMatchesServer)
+                        (Just srvResp.preferences)
+                        mergedPayload
+                        s).prefsSync
+                            { prefsConflictRetries = if alreadyMatchesServer then 0 else s.prefsSync.prefsConflictRetries
+                            , prefsPreEditDisplay  = Nothing
+                            }
                         }
                 stAfter <- get
                 io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
@@ -523,14 +559,14 @@ pushUserPreferencesToServer env = do
         AuthAuthenticated session
             | st.networkStatus == NetworkOnline
                 && not st.isLoggingOut
-                && st.prefsLocalLoaded
-                && st.prefsServerLoaded
-                && not st.prefsPushInFlight -> do
+                && st.prefsSync.prefsLocalLoaded
+                && st.prefsSync.prefsServerLoaded
+                && not st.prefsSync.prefsPushInFlight -> do
                 let authSeq :: Int
                     authSeq = st.authSessionSeq
 
                     sentMutSeq :: Int
-                    sentMutSeq = st.userPrefsMutationSeq
+                    sentMutSeq = st.prefsSync.userPrefsMutationSeq
 
                     uid :: UserId
                     uid = session.user.id
@@ -540,12 +576,14 @@ pushUserPreferencesToServer env = do
 
                     req :: UpdateUserPreferencesRequest
                     req = UpdateUserPreferencesRequest
-                        { baseVersion = Just (max 0 st.prefsVersion)
+                        { baseVersion = Just (max 0 st.prefsSync.prefsVersion)
                         , preferences = payload
                         }
                 modify $ \ s -> s
-                    { prefsPushInFlight = True
-                    , prefsSyncStatus   = PrefsSyncSyncing
+                    { prefsSync = s.prefsSync
+                        { prefsPushInFlight = True
+                        , prefsSyncStatus   = PrefsSyncSyncing
+                        }
                     }
                 withAuthedApi env (\ api -> ServerUserPreferencesSaved authSeq sentMutSeq uid <$> updateUserPreferences api session.csrfToken req)
         _ -> pure ()
@@ -715,17 +753,19 @@ handleServerUserPreferencesLoaded ::
 handleServerUserPreferencesLoaded env seqNo uid eRes =
     guardAuthResponse env seqNo eRes $ do
         st <- get
-        when (currentUserId st == Just uid && not st.prefsPushInFlight) $ case eRes of
+        when (currentUserId st == Just uid && not st.prefsSync.prefsPushInFlight) $ case eRes of
             Right srvResp ->
-                if st.prefsLocalLoaded
+                if st.prefsSync.prefsLocalLoaded
                     then reconcileServerUserPreferences env uid srvResp
-                    else modify (\ s -> s { prefsPendingServerResp = Just srvResp })
+                    else modify (\ s -> s { prefsSync = s.prefsSync { prefsPendingServerResp = Just srvResp } })
             Left err ->
                 modify $ \ s -> s
-                    { prefsSyncStatus =
+                    { prefsSync = s.prefsSync
+                        { prefsSyncStatus =
                         if isNetworkError err
-                            then if s.prefsDirty then PrefsSyncPending else PrefsSyncIdle
+                            then if s.prefsSync.prefsDirty then PrefsSyncPending else PrefsSyncIdle
                             else PrefsSyncError (formatApiClientError env.messages err)
+                        }
                     }
 
 -- | 'ServerUserPreferencesSaved' アクションを処理する: @PUT /api/auth/preferences@ の応答受信 (認証世代, 送信時変更世代, ユーザー ID, 結果)
@@ -740,25 +780,27 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
     guardAuthResponse env seqNo eRes $ do
         stBefore <- get
         when (currentUserId stBefore == Just uid) $ do
-            modify (\ s -> s { prefsPushInFlight = False })
+            modify (\ s -> s { prefsSync = s.prefsSync { prefsPushInFlight = False } })
             case eRes of
                 Right srvResp -> do
                     let hasNewerLocalMutation :: Bool
-                        hasNewerLocalMutation = stBefore.userPrefsMutationSeq /= sentMutSeq
+                        hasNewerLocalMutation = stBefore.prefsSync.userPrefsMutationSeq /= sentMutSeq
 
                         needDeferredPull :: Bool
-                        needDeferredPull = stBefore.prefsNeedPullAfterPush && not hasNewerLocalMutation
+                        needDeferredPull = stBefore.prefsSync.prefsNeedPullAfterPush && not hasNewerLocalMutation
                     modify $ \ s -> s
-                        { prefsVersion           = srvResp.version
-                        , prefsDirty             = hasNewerLocalMutation
-                        , prefsLastSyncedPayload = Just srvResp.preferences
-                        , prefsServerLoaded      = True
-                        , prefsNeedPullAfterPush = stBefore.prefsNeedPullAfterPush && hasNewerLocalMutation
-                        , prefsConflictRetries   = 0
-                        , prefsSyncStatus        =
+                        { prefsSync = s.prefsSync
+                            { prefsVersion           = srvResp.version
+                            , prefsDirty             = hasNewerLocalMutation
+                            , prefsLastSyncedPayload = Just srvResp.preferences
+                            , prefsServerLoaded      = True
+                            , prefsNeedPullAfterPush = stBefore.prefsSync.prefsNeedPullAfterPush && hasNewerLocalMutation
+                            , prefsConflictRetries   = 0
+                            , prefsSyncStatus        =
                             if hasNewerLocalMutation
                                 then PrefsSyncPending
                                 else PrefsSyncSynced srvResp.version srvResp.updatedAt
+                            }
                         }
                     stAfter <- get
                     io_ $ do
@@ -769,27 +811,33 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
                         else when (needDeferredPull && stAfter.networkStatus == NetworkOnline) $
                             triggerPreferencesPullOnly env
                 Left err
-                    | isConflictError err && stBefore.prefsConflictRetries < maxPrefsConflictRetries -> do
+                    | isConflictError err && stBefore.prefsSync.prefsConflictRetries < maxPrefsConflictRetries -> do
                         modify $ \ s -> s
-                            { prefsDirty             = True
-                            , prefsNeedPullAfterPush = False
-                            , prefsConflictRetries   = s.prefsConflictRetries + 1
-                            , prefsSyncStatus        = PrefsSyncSyncing
+                            { prefsSync = s.prefsSync
+                                { prefsDirty             = True
+                                , prefsNeedPullAfterPush = False
+                                , prefsConflictRetries   = s.prefsSync.prefsConflictRetries + 1
+                                , prefsSyncStatus        = PrefsSyncSyncing
+                                }
                             }
                         withAuthedApi env (fmap (ServerUserPreferencesLoaded stBefore.authSessionSeq uid) . fetchUserPreferences)
                     | isNetworkError err ->
                         modify $ \ s -> s
-                            { prefsDirty             = True
-                            , prefsNeedPullAfterPush = False
-                            , prefsConflictRetries   = 0
-                            , prefsSyncStatus        = PrefsSyncPending
+                            { prefsSync = s.prefsSync
+                                { prefsDirty             = True
+                                , prefsNeedPullAfterPush = False
+                                , prefsConflictRetries   = 0
+                                , prefsSyncStatus        = PrefsSyncPending
+                                }
                             }
                     | otherwise -> do
                         modify $ \ s -> s
-                            { prefsDirty             = True
-                            , prefsNeedPullAfterPush = False
-                            , prefsConflictRetries   = 0
-                            , prefsSyncStatus        = PrefsSyncError (formatApiClientError env.messages err)
+                            { prefsSync = s.prefsSync
+                                { prefsDirty             = True
+                                , prefsNeedPullAfterPush = False
+                                , prefsConflictRetries   = 0
+                                , prefsSyncStatus        = PrefsSyncError (formatApiClientError env.messages err)
+                                }
                             }
                         stErr <- get
                         io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stErr))
@@ -876,9 +924,9 @@ handleTriggerSyncPreferencesNow env = do
             | isNothing st.publicShareView
                 && st.networkStatus == NetworkOnline
                 && not st.isLoggingOut
-                && not st.prefsPushInFlight
-                && st.prefsSyncStatus /= PrefsSyncSyncing -> do
-                modify (\ s -> s { prefsConflictRetries = 0 })
+                && not st.prefsSync.prefsPushInFlight
+                && st.prefsSync.prefsSyncStatus /= PrefsSyncSyncing -> do
+                modify (\ s -> s { prefsSync = s.prefsSync { prefsConflictRetries = 0 } })
                 triggerPreferencesAndCursorsSync env
         _ -> pure ()
 

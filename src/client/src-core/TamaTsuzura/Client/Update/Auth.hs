@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Auth
-    ( handleInitialize
+    ( handleAccountSettingsAction
+    , handleInitialize
     , handleInitialRouteLoaded
     , handleBrowserPopState
     , handleRefreshAll
@@ -160,6 +161,7 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , AccountSettingsAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
@@ -187,6 +189,8 @@ import           TamaTsuzura.Client.State
     , PrefsSyncStatus(..)
     , PublicShareViewState(..)
     , ClientState(..)
+    , PrefsSyncState(..)
+    , RoutingState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
@@ -244,7 +248,7 @@ import           TamaTsuzura.Client.Update.Nav
 -- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
-    modify (\ s -> s { initialRoutePending = True, appBasePath = env.router.appBasePath })
+    modify (\ s -> s { routing = s.routing { initialRoutePending = True, appBasePath = env.router.appBasePath } })
     io $
         ClientPreferencesLoaded
             <$> env.offlineStore.getTimezoneOffsetMinutes
@@ -261,16 +265,18 @@ handleInitialize env = do
 -- | 'InitialRouteLoaded' アクションを処理する: 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
 handleInitialRouteLoaded :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleInitialRouteLoaded env rawPath = do
-    modify (\ s -> s { initialRoutePending = False })
+    modify (\ s -> s { routing = s.routing { initialRoutePending = False } })
     case parseAppRoute env.router.appBasePath rawPath of
         InvalidDocumentRoute{} -> do
             modify $ \ s -> s
-                { pendingDeepLinkDocId         = Nothing
-                , suppressInitialDraftAutoOpen = True
-                , pendingRouteError            =
+                { routing = s.routing
+                    { pendingDeepLinkDocId         = Nothing
+                    , suppressInitialDraftAutoOpen = True
+                    , pendingRouteError            =
                     if s.authState == AuthChecking
                         then Just env.messages.errInvalidDocumentUrl
                         else Nothing
+                    }
                 , lastError                    = Just env.messages.errInvalidDocumentUrl
                 }
             syncBrowserUrl env HistoryReplace RouteHome
@@ -279,7 +285,7 @@ handleInitialRouteLoaded env rawPath = do
         ParsedRoute (RouteShared tok) ->
             enterPublicShareRoute env tok
         ParsedRoute (RouteDocument docId) -> do
-            modify (\ s -> s { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False })
+            modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False } })
             stNow <- get
             when (isJust (currentUserProfile stNow)
                     && not stNow.offlineStoreLoading
@@ -288,7 +294,7 @@ handleInitialRouteLoaded env rawPath = do
                     && not stNow.docViewModesLoading) $
                 maybeOpenInitialDocument env stNow.authSessionSeq
         ParsedRoute RouteHome -> do
-            modify (\ s -> s { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False })
+            modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False } })
             stNow <- get
             when (isJust (currentUserProfile stNow)
                     && not stNow.offlineStoreLoading
@@ -305,11 +311,13 @@ handleBrowserPopState env rawPath = do
         InvalidDocumentRoute{} -> do
             modify $ \ s -> s
                 { publicShareView      = Nothing
-                , pendingDeepLinkDocId = Nothing
-                , pendingRouteError    =
+                , routing = s.routing
+                    { pendingDeepLinkDocId = Nothing
+                    , pendingRouteError    =
                     if s.authState == AuthChecking
                         then Just env.messages.errInvalidDocumentUrl
                         else Nothing
+                    }
                 , lastError            = Just env.messages.errInvalidDocumentUrl
                 }
             reconcileFailedDeepLinkRoute env
@@ -353,8 +361,10 @@ handleBrowserPopState env rawPath = do
             modify $ \ s -> s
                 { publicShareView              = Nothing
                 , displaySettingsOpen          = False
-                , pendingDeepLinkDocId         = mTargetDoc
-                , suppressInitialDraftAutoOpen = False
+                , routing = s.routing
+                    { pendingDeepLinkDocId         = mTargetDoc
+                    , suppressInitialDraftAutoOpen = False
+                    }
                 , lastError                    = Nothing
                 }
             case st.authState of
@@ -366,9 +376,9 @@ handleBrowserPopState env rawPath = do
             Nothing ->
                 case targetRoute of
                     RouteDocument docId ->
-                        modify (\ s -> s { pendingDeepLinkDocId = Just docId })
+                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Just docId } })
                     _ ->
-                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
             Just _ -> do
                 let sameRoute :: Bool
                     sameRoute = case targetRoute of
@@ -385,12 +395,14 @@ handleBrowserPopState env rawPath = do
                             modify $ \ s -> s
                                 { openingDocumentId   = Nothing
                                 , autoOpeningDraftId  = Nothing
-                                , openingHistoryMode  = Nothing
-                                , openingFromDeepLink = False
+                                , routing = s.routing
+                                    { openingHistoryMode  = Nothing
+                                    , openingFromDeepLink = False
+                                    }
                                 }
                         case targetRoute of
                             RouteDocument _ | st.mobilePane == PaneList -> do
-                                modify (\ s -> s { mobilePane = PaneEditor, pendingDeepLinkDocId = Nothing })
+                                modify (\ s -> s { mobilePane = PaneEditor, routing = s.routing { pendingDeepLinkDocId = Nothing } })
                                 refreshSelectedDocumentIfClean env
                             _ ->
                                 -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
@@ -409,7 +421,7 @@ handleBrowserPopState env rawPath = do
                                 }
                         else do
                             modify $ \ s -> s
-                                { pendingDeepLinkDocId = Nothing
+                                { routing = s.routing { pendingDeepLinkDocId = Nothing }
                                 , shortcutsModalOpen   = False
                                 , versionInfo          = closeVersionInfoIfIdle s.versionInfo
                                 , backupZip            = closeBackupZipIfIdle s.backupZip
@@ -420,8 +432,10 @@ handleBrowserPopState env rawPath = do
                                     modify $ \ s -> (clearSelectedDocumentState s)
                                         { openingDocumentId   = Nothing
                                         , autoOpeningDraftId  = Nothing
-                                        , openingHistoryMode  = Nothing
-                                        , openingFromDeepLink = False
+                                        , routing = (clearSelectedDocumentState s).routing
+                                            { openingHistoryMode  = Nothing
+                                            , openingFromDeepLink = False
+                                            }
                                         , mobilePane          = PaneList
                                         }
                                     resetEditorForDocumentLeave env
@@ -467,7 +481,7 @@ handleHealthChecked env eHealth = do
             case st.authState of
                 AuthAuthenticated{} -> do
                     unless (Map.null st.pendingSaves) (triggerSyncNext env)
-                    when (st.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
+                    when (st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
                         triggerPreferencesAndCursorsSync env
                 AuthOfflineCached{} ->
                     triggerRevalidateOfflineAuth env False
@@ -612,7 +626,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
                             { connectionStatus     = ConnOnline
                             , networkStatus        = NetworkOnline
-                            , pendingDeepLinkDocId = Nothing
+                            , routing = (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s).routing { pendingDeepLinkDocId = Nothing }
                             }
                     cacheAuthProfileLocally env session.user session.sessionExpiresAt
                     io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
@@ -759,7 +773,7 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
                 when (submittedMode == AuthModeRegister) $ do
                     -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
                     -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。
-                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                    modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                     syncBrowserUrl env HistoryReplace RouteHome
                 cacheAuthProfileLocally env session.user session.sessionExpiresAt
                 io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
@@ -850,9 +864,9 @@ handleToggleAccountSettings env = do
                 when canFetchOnline $ do
                     withAuthedApi env $ \ api -> do
                         now <- env.getCurrentUtcTime
-                        StorageUsageLoaded seqNo now <$> fetchStorageUsage api
-                    withAuthedApi env (fmap (ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
-                io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+                        AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                    withAuthedApi env (fmap (AccountSettingsAct . ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
+                io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
             _ -> pure ()
 
 -- | 'InputAccountDisplayName' アクションを処理する: アカウント設定の表示名入力変更
@@ -882,7 +896,7 @@ handleSubmitAccountProfile env = do
                                 , panelError      = Nothing
                                 }
                             }
-                        withAuthedApi env (\ api -> AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
+                        withAuthedApi env (\ api -> AccountSettingsAct . AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
         _ -> pure ()
 
 -- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
@@ -998,7 +1012,7 @@ handleSubmitChangePassword env = do
                                             , panelError             = Nothing
                                             }
                                         }
-                                    withAuthedApi env (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
+                                    withAuthedApi env (\ api -> AccountSettingsAct . PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
         _ -> pure ()
 
 -- | 'PasswordChanged' アクションを処理する: @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
@@ -1059,7 +1073,7 @@ handlePasswordChanged env seqNo eRes =
                         when (stAfterPw.accountSettings.accountModalOpen && stAfterPw.networkStatus == NetworkOnline) $
                             withAuthedApi
                                 env
-                                (fmap (ActiveSessionsLoaded stAfterPw.authSessionSeq stAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
+                                (fmap (AccountSettingsAct . ActiveSessionsLoaded stAfterPw.authSessionSeq stAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
 
 -- | 'RequestRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを開く
 handleRequestRevokeAllSessions :: Effect () () ClientState ClientAction
@@ -1098,7 +1112,7 @@ handleConfirmRevokeAllSessions env = do
                         , panelError         = Nothing
                         }
                     }
-                withAuthedApi env (\ api -> AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
+                withAuthedApi env (\ api -> AccountSettingsAct . AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
         _ -> pure ()
 
 -- | 'AllSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
@@ -1146,8 +1160,8 @@ handleRefreshStorageUsage env = do
             when canFetchOnline $
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
-                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
-            io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+                    AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+            io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
         _ -> pure ()
 
 -- | 'StorageUsageLoaded' アクションを処理する: @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
@@ -1263,7 +1277,7 @@ handleConfirmClearLocalCache env = do
                         , localCacheError        = Nothing
                         }
                     }
-                io (LocalCacheCleared seqNo <$> env.offlineStore.clearUserCachedDocsChecked uid)
+                io (AccountSettingsAct . LocalCacheCleared seqNo <$> env.offlineStore.clearUserCachedDocsChecked uid)
         _ -> pure ()
 
 -- | 'LocalCacheCleared' アクションを処理する: ローカル文書キャッシュクリア結果の反映 (ドラフト・未同期保存キュー・競合退避は完全保護)
@@ -1296,7 +1310,7 @@ handleLocalCacheCleared env seqNo eRes = do
                 & setAutoDismissNotice env.messages.accountStorageUi.noticeLocalCacheCleared
             case currentUserId st of
                 Just uid | st.accountSettings.accountModalOpen ->
-                    io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+                    io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
                 _ -> pure ()
 
 -- | 'SelectTrashRetentionDays' アクションを処理する: ゴミ箱自動期限削除の保持期間プリセット選択変更
@@ -1344,7 +1358,7 @@ handleSubmitTrashRetention env = do
                             }
                         withAuthedApi env $ \ api -> do
                             now <- env.getCurrentUtcTime
-                            TrashRetentionSaved seqNo now <$> updateTrashRetention api session.csrfToken req
+                            AccountSettingsAct . TrashRetentionSaved seqNo now <$> updateTrashRetention api session.csrfToken req
         _ -> pure ()
 
 -- | 'TrashRetentionSaved' アクションを処理する: @PUT /api/auth/trash-retention@ の応答受信
@@ -1404,7 +1418,7 @@ handleRefreshActiveSessions env = do
                         , sessionsError     = Nothing
                         }
                     }
-                withAuthedApi env (fmap (ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
+                withAuthedApi env (fmap (AccountSettingsAct . ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
         _ -> pure ()
 
 -- | 'ActiveSessionsLoaded' アクションを処理する: @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
@@ -1457,7 +1471,7 @@ handleRevokeActiveSession env sid = do
                         , sessionsError     = Nothing
                         }
                     }
-                withAuthedApi env (\ api -> ActiveSessionRevoked seqNo sid <$> revokeSessionById api session.csrfToken sid)
+                withAuthedApi env (\ api -> AccountSettingsAct . ActiveSessionRevoked seqNo sid <$> revokeSessionById api session.csrfToken sid)
         _ -> pure ()
 
 -- | 'ActiveSessionRevoked' アクションを処理する: @DELETE /api/auth/sessions/{sessionId}@ の応答受信
@@ -1531,7 +1545,7 @@ handleConfirmRevokeOtherSessions env = do
                         , sessionsError           = Nothing
                         }
                     }
-                withAuthedApi env (\ api -> OtherSessionsRevoked seqNo <$> revokeOtherSessions api session.csrfToken)
+                withAuthedApi env (\ api -> AccountSettingsAct . OtherSessionsRevoked seqNo <$> revokeOtherSessions api session.csrfToken)
         _ -> pure ()
 
 -- | 'OtherSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-others@ の応答受信
@@ -1649,7 +1663,7 @@ handleConfirmDeleteAccount env = do
                                 , deleteAccountError        = Nothing
                                 }
                             }
-                        withAuthedApi env (\ api -> AccountDeleted seqNo <$> deleteAccount api session.csrfToken req)
+                        withAuthedApi env (\ api -> AccountSettingsAct . AccountDeleted seqNo <$> deleteAccount api session.csrfToken req)
         _ -> pure ()
 
 -- | 'AccountDeleted' アクションを処理する: @DELETE /api/auth/account@ の応答受信
@@ -1735,14 +1749,14 @@ handleTabBecameHidden env = do
     flushDirtyCursorsToServer env
     stNow <- get
     let isErrorStatus :: Bool
-        isErrorStatus = case stNow.prefsSyncStatus of
+        isErrorStatus = case stNow.prefsSync.prefsSyncStatus of
             PrefsSyncError{} -> True
             _                -> False
-    when (stNow.prefsDirty
+    when (stNow.prefsSync.prefsDirty
             && not isErrorStatus
-            && not stNow.prefsPushInFlight
-            && stNow.prefsLocalLoaded
-            && stNow.prefsServerLoaded
+            && not stNow.prefsSync.prefsPushInFlight
+            && stNow.prefsSync.prefsLocalLoaded
+            && stNow.prefsSync.prefsServerLoaded
             && stNow.networkStatus == NetworkOnline
             && isJust (currentAuthSession stNow)) $
         pushUserPreferencesToServer env
@@ -1756,7 +1770,7 @@ handleBootCachedAuthScrubChecked env seqNo mPrevUid = do
             modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
             syncDisplaySettingsToDomAndEditor env
         (AuthAuthenticated session, Just prevUid) -> do
-            when (prevUid /= session.user.id && not st.prefsUserDisplayLoadedOrEdited) $ do
+            when (prevUid /= session.user.id && not st.prefsSync.prefsUserDisplayLoadedOrEdited) $ do
                 modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
                 syncDisplaySettingsToDomAndEditor env
             when (isNothing st.publicShareView) (loadAuthenticatedWorkspace env)
@@ -1769,3 +1783,87 @@ updateAuthFormField fn =
     modify $ \ st -> case st.authState of
         AuthUnauthenticated form -> st { authState = AuthUnauthenticated (fn form) }
         _                        -> st
+
+-- | アカウント設定モーダル（プロフィール・パスワード・ストレージ・ゴミ箱保持・セッション・退会）のサブアクションを処理する。
+handleAccountSettingsAction :: ClientEnv -> AccountSettingsAction -> Effect () () ClientState ClientAction
+handleAccountSettingsAction env action = case action of
+    ToggleAccountSettings ->
+        handleToggleAccountSettings env
+    InputAccountDisplayName a1 ->
+        handleInputAccountDisplayName a1
+    SubmitAccountProfile ->
+        handleSubmitAccountProfile env
+    AccountProfileUpdated a1 a2 ->
+        handleAccountProfileUpdated env a1 a2
+    InputCurrentPassword a1 ->
+        handleInputCurrentPassword a1
+    InputNewPassword a1 ->
+        handleInputNewPassword a1
+    InputNewPasswordConfirm a1 ->
+        handleInputNewPasswordConfirm a1
+    ToggleCurrentPasswordVisibility ->
+        handleToggleCurrentPasswordVisibility
+    ToggleNewPasswordVisibility ->
+        handleToggleNewPasswordVisibility
+    ToggleNewPasswordConfirmVisibility ->
+        handleToggleNewPasswordConfirmVisibility
+    SubmitChangePassword ->
+        handleSubmitChangePassword env
+    PasswordChanged a1 a2 ->
+        handlePasswordChanged env a1 a2
+    RequestRevokeAllSessions ->
+        handleRequestRevokeAllSessions
+    CancelRevokeAllSessions ->
+        handleCancelRevokeAllSessions
+    ConfirmRevokeAllSessions ->
+        handleConfirmRevokeAllSessions env
+    AllSessionsRevoked a1 a2 ->
+        handleAllSessionsRevoked env a1 a2
+    RefreshStorageUsage ->
+        handleRefreshStorageUsage env
+    StorageUsageLoaded a1 a2 a3 ->
+        handleStorageUsageLoaded env a1 a2 a3
+    LocalCacheUsageLoaded a1 a2 ->
+        handleLocalCacheUsageLoaded a1 a2
+    RequestClearLocalCache ->
+        handleRequestClearLocalCache
+    CancelClearLocalCache ->
+        handleCancelClearLocalCache
+    ConfirmClearLocalCache ->
+        handleConfirmClearLocalCache env
+    LocalCacheCleared a1 a2 ->
+        handleLocalCacheCleared env a1 a2
+    SelectTrashRetentionDays a1 ->
+        handleSelectTrashRetentionDays a1
+    SubmitTrashRetention ->
+        handleSubmitTrashRetention env
+    TrashRetentionSaved a1 a2 a3 ->
+        handleTrashRetentionSaved env a1 a2 a3
+    RefreshActiveSessions ->
+        handleRefreshActiveSessions env
+    ActiveSessionsLoaded a1 a2 a3 ->
+        handleActiveSessionsLoaded env a1 a2 a3
+    RevokeActiveSession a1 ->
+        handleRevokeActiveSession env a1
+    ActiveSessionRevoked a1 a2 a3 ->
+        handleActiveSessionRevoked env a1 a2 a3
+    RequestRevokeOtherSessions ->
+        handleRequestRevokeOtherSessions
+    CancelRevokeOtherSessions ->
+        handleCancelRevokeOtherSessions
+    ConfirmRevokeOtherSessions ->
+        handleConfirmRevokeOtherSessions env
+    OtherSessionsRevoked a1 a2 ->
+        handleOtherSessionsRevoked env a1 a2
+    InputDeleteAccountPassword a1 ->
+        handleInputDeleteAccountPassword a1
+    ToggleDeleteAccountPasswordVisibility ->
+        handleToggleDeleteAccountPasswordVisibility
+    RequestDeleteAccount ->
+        handleRequestDeleteAccount env
+    CancelDeleteAccount ->
+        handleCancelDeleteAccount
+    ConfirmDeleteAccount ->
+        handleConfirmDeleteAccount env
+    AccountDeleted a1 a2 ->
+        handleAccountDeleted env a1 a2

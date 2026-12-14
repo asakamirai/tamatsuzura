@@ -86,10 +86,12 @@ M56 で大規模ファイルを責務別の非循環モジュール群へ分割�
   - **JS ブリッジ**: `browser-bridge.js` は `bridge/` 配下の 8 モジュール（`db` / `toast-escape` / `layout-scroll` / `mobile-viewport` / `draft-storage` / `file-transfer` / `offline-store` / `diagnostics`）を再エクスポートし、`build-assets.mjs` の `esbuild` バンドル（`./zip-writer.js` のみ外部維持）へ統合します。
   - **CodeMirror 6 エディタ**: `editor-entry.js` は `editor/` 配下の 5 モジュール（`extensions` / `scroll-cursor` / `shortcuts` / `macro-runner` / `commands`）を組み合わせます。
   - **JS 単体テスト**: `scripts/test.sh` および `pnpm --dir src/client/web test` は `src/client/web/` 配下の `*.test.mjs` をサブディレクトリ含め再帰的に探索実行します（`node_modules` 除外）。
-- **Haskell クライアントコア (`src/client/src-core/TamaTsuzura/Client/`)**:
-  - 公開ファサード `App.hs` / `View.hs` を維持しつつ、`client-core` の内部 `other-modules` として状態・アクション・純粋ロジック層（`State.hs`, `State/Helpers.hs`, `Action.hs`, `Logic.hs`）、ドメイン更新層（`Update/{Core,PrefsSync,Nav,Auth,Display,Documents,Editor,Revisions,BackupExport,OfflineSync}.hs`）、およびビュー層（`View/{Common,Chrome,List,Diff,Editor,Modals}.hs`, `View/Modals/Tools.hs`）へ非循環に分割しています。
-- **Haskell サーバストレージ (`src/server/src/TamaTsuzura/Server/`)**:
-  - `Storage/IpCidr.hs`（純粋な IPv4/IPv6/RFC 5952 正規化・CIDR・信頼プロキシ判定）、`Storage/RateLimit.hs`（SQLite ブルートフォース／バースト制限）、`Storage/Auth.hs`（ユーザー・セッション CRUD＋再エクスポート）、`Storage/Schema.hs`（スキーマ初期化・共通トランザクションラッパ `runImmediateTx`/`runReadTx`）、`Storage.hs`（文書 CRUD・楽観リトライ共通化）、および既存の `Storage/{Revision,Preferences,FileMode,Types}.hs` へ責務分離しています。
+- **Haskell クライアントコア (`src/client/src-core/TamaTsuzura/Client/`) およびテスト (`src/client/test/`)**:
+  - 公開ファサード `App.hs` / `View.hs` を維持しつつ、`client-core` の内部 `other-modules` として状態・アクション・純粋ロジック層（`State.hs`, `State/SubStates.hs`, `State/Helpers.hs`, `Action.hs`, `Action/SubActions.hs`, `Logic.hs`）、ドメイン更新層（`Update/{Core,PrefsSync,Nav,Auth,Display,Documents,Editor,Revisions,BackupExport,OfflineSync,Share,Templates}.hs`）、およびビュー層（`View/{Common,Chrome,List,Diff,Editor,Modals,PublicShare}.hs`, `View/Modals/Tools.hs`）へ非循環に分割しています（M56 / M72 Phase 3）。
+  - `ClientState` は 12 ドメイン別サブステート（`State/SubStates.hs`）へ、`ClientAction` は 7 ドメイン別サブアクション（`Action/SubActions.hs`）＋既存 4 サブアクションへ再編しており、`Action.hs` の全 6 アクション分類器では `ClientAction` トップレベルおよび抽出した 7 サブアクション ADT・`ShareAction`・`TemplateAction` に対し `-Werror=incomplete-patterns` 下で `_ ->` ワイルドカードなしの完全網羅マッチを強制しています。
+  - クライアントテスト（`tamatsuzura-client-test`）は軽量エントリ `Spec.hs`・共通モック `TestHelpers.hs`・9 ドメイン別モジュール（`ApiRoutingSpec`, `AuthAccountSpec`, `BackupTransferSpec`, `DocumentsOrganizeSpec`, `EditorDisplaySpec`, `ExtensionsMacrosSpec`, `MarkdownViewSpec`, `OfflineSyncSpec`, `RevisionsDiffSpec`）へ分割し、並列・インクリメンタルコンパイルを可能にしています。
+- **Haskell サーバストレージ・ログ (`src/server/src/TamaTsuzura/Server/`)**:
+  - `Storage/IpCidr.hs`（純粋な IPv4/IPv6/RFC 5952 正規化・CIDR・信頼プロキシ判定）、`Storage/RateLimit.hs`（SQLite ブルートフォース／バースト制限）、`Storage/Auth.hs`（ユーザー・セッション CRUD＋再エクスポート）、`Storage/Share.hs`（公開共有リンク CRUD）、`Storage/Schema.hs`（スキーマ初期化・共通トランザクションラッパ `runImmediateTx`/`runReadTx`）、`Storage/Pool.hs`（Warp 常駐モード向け非同期例外安全 SQLite 接続プール）、`Logging.hs`（構造化 JSONL ログ・`/shared/<token>` 伏せ字）、`Storage.hs`（文書 CRUD・楽観リトライ共通化）、および `Storage/{Revision,Preferences,FileMode,Types}.hs` へ責務分離しています。
 
 ---
 

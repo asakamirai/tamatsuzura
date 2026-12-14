@@ -54,6 +54,10 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , currentAuthSession
     , currentUserProfile
+    , BulkTrashState(..)
+    , WritingStatsState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
@@ -104,16 +108,18 @@ handleTemplateAction env act = case act of
             let authSeq :: Int
                 authSeq = st.authSessionSeq
             modify $ \ s -> (resetQuickSwitcherSearchState s)
-                { commandPaletteOpen  = False
-                , commandPaletteQuery = ""
-                , paletteActiveIndex  = 0
+                { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                    { commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    , paletteActiveIndex  = 0
+                    }
                 , exportModalOpen     = False
                 , shortcutsModalOpen  = False
                 , headerMenuOpen      = False
                 , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False
                 , openDocRowMenuId    = Nothing
-                , statsPopoverOpen    = False
+                , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
                 , templateModal       = s.templateModal
                     { tplModalOpen       = True
                     , tplConfirmDeleteId = Nothing
@@ -165,7 +171,7 @@ handleTemplateAction env act = case act of
                     || st.isImportingDocument
                     || isJust st.duplicatingDocId
                     || st.bulkOrganize.isMutating
-                    || st.isBulkTrashMutating
+                    || st.bulkTrash.isBulkTrashMutating
                     || st.templateModal.tplSaving
                     || isJust st.templateModal.tplDeletingId
         unless isBusy $
@@ -178,7 +184,7 @@ handleTemplateAction env act = case act of
                         }
                 Just tpl -> do
                     let fromPalette :: Bool
-                        fromPalette = st.commandPaletteOpen
+                        fromPalette = st.quickPalette.commandPaletteOpen
 
                         customTitle :: Text
                         customTitle =
@@ -189,13 +195,15 @@ handleTemplateAction env act = case act of
                         nextRecent :: [PaletteCommandKey]
                         nextRecent =
                             if fromPalette
-                                then recordMruItem maxRecentCommands (PalKeyTemplateCreate tid) st.recentCmdKeys
-                                else st.recentCmdKeys
+                                then recordMruItem maxRecentCommands (PalKeyTemplateCreate tid) st.quickPalette.recentCmdKeys
+                                else st.quickPalette.recentCmdKeys
                     modify $ \ s -> (if fromPalette then resetQuickSwitcherSearchState s else s)
-                        { commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , paletteActiveIndex  = 0
-                        , recentCmdKeys       = nextRecent
+                        { quickPalette = (if fromPalette then resetQuickSwitcherSearchState s else s).quickPalette
+                            { commandPaletteOpen  = False
+                            , commandPaletteQuery = ""
+                            , paletteActiveIndex  = 0
+                            , recentCmdKeys       = nextRecent
+                            }
                         , templateModal       = s.templateModal
                             { tplModalOpen       = False
                             , tplConfirmDeleteId = Nothing
@@ -421,7 +429,7 @@ handleTemplateDeleted env authSeq deletedId eRes =
                                 else s.templateModal
                     in  setAutoDismissNotice env.messages.templateUi.noticeTemplateDeleted s
                             { templates     = nextList
-                            , recentCmdKeys = removeMruItem (PalKeyTemplateCreate deletedId) s.recentCmdKeys
+                            , quickPalette = s.quickPalette { recentCmdKeys = removeMruItem (PalKeyTemplateCreate deletedId) s.quickPalette.recentCmdKeys }
                             , templateModal = baseModal
                                 { tplDeletingId      = Nothing
                                 , tplConfirmDeleteId = Nothing
@@ -456,7 +464,7 @@ handleTemplateDocReadyToCreate env authSeq createReq = do
                     modify $ \ s -> s
                         { isCreatingDocument           = True
                         , pendingListReloadAfterCreate = fromTrash
-                        , pendingSearchJump            = Nothing
+                        , savedSearch = s.savedSearch { pendingSearchJump            = Nothing }
                         , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                         , templateModal                = s.templateModal
                             { tplPendingCreateReq = Just createReq

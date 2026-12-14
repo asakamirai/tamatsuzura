@@ -41,6 +41,12 @@ import           TamaTsuzura.Client.App
     , isMobileBottomToolbarActive
     , selectedFirstTag
     , selectedFolderPath
+    , BulkExportState(..)
+    , BulkTrashState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
+    , BackupZipAction(..)
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -133,7 +139,7 @@ viewListPane msgs state
     bottomMode = isMobileBottomToolbarActive state
 
     tabsDisabled :: Bool
-    tabsDisabled = state.bulkOrganize.isMutating || state.isBulkTrashMutating
+    tabsDisabled = state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating
 
     bottomSidebarClass :: Text
     bottomSidebarClass = case state.displaySettings.mobileToolbarPosition of
@@ -152,8 +158,8 @@ viewListPane msgs state
                     <> [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                              , HE.onClick RequestBulkExport
-                              ] <> disabledAttr (state.isBulkExporting || state.isLoggingOut)
+                              , HE.onClick (BackupZipAct RequestBulkExport)
+                              ] <> disabledAttr (state.bulkExport.isBulkExporting || state.isLoggingOut)
                             )
                             [ text (ms bulkExportBtnLabel) ]
                        | state.filterState.status /= StatusTrashed
@@ -163,8 +169,8 @@ viewListPane msgs state
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-backup-zip-btn"
                               , HP.aria_ "label" (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HP.title_ (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
-                              , HE.onClick OpenBackupZipModal
-                              ] <> disabledAttr (state.isLoggingOut || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.isBulkTrashMutating)
+                              , HE.onClick (BackupZipAct OpenBackupZipModal)
+                              ] <> disabledAttr (state.isLoggingOut || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating)
                             )
                             [ text (ms msgs.backupZipUi.actionOpenBackupZipModal) ]
                        | state.filterState.status /= StatusTrashed
@@ -174,7 +180,7 @@ viewListPane msgs state
                               , HP.class_ (if state.bulkOrganize.bulkSelectMode then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-select-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-select-toggle-btn")
                               , HP.aria_ "pressed" (if state.bulkOrganize.bulkSelectMode then "true" else "false")
                               , HE.onClick (BulkOrganizeAct BulkActToggleSelectMode)
-                              ] <> disabledAttr (state.bulkOrganize.isMutating || state.isLoggingOut || state.isBulkTrashMutating)
+                              ] <> disabledAttr (state.bulkOrganize.isMutating || state.isLoggingOut || state.bulkTrash.isBulkTrashMutating)
                             )
                             [ text (ms (if state.bulkOrganize.bulkSelectMode then msgs.organizeUi.actionExitBulkSelect else msgs.organizeUi.actionToggleBulkSelect)) ]
                        | state.bulkOrganize.bulkSelectMode || not (null state.documentSummaries)
@@ -191,10 +197,10 @@ viewListPane msgs state
                     <> [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                            , HE.onClick CancelBulkExport
+                            , HE.onClick (BackupZipAct CancelBulkExport)
                             ]
                             [ text (ms msgs.actionCancel) ]
-                       | state.isBulkExporting
+                       | state.bulkExport.isBulkExporting
                        ]
                 )
             ]
@@ -225,22 +231,22 @@ viewListPane msgs state
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                   , HE.onClick RequestRestoreAllTrash
-                                  ] <> disabledAttr (state.isBulkTrashMutating || state.bulkOrganize.isMutating)
+                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating)
                                 )
                                 [ text (ms restoreBtnLabel) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
                                   , HE.onClick RequestEmptyTrash
-                                  ] <> disabledAttr (state.isBulkTrashMutating || state.bulkOrganize.isMutating)
+                                  ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating)
                                 )
                                 [ text (ms emptyBtnLabel) ]
                           ]
-                            <> ( if state.isBulkTrashMutating
+                            <> ( if state.bulkTrash.isBulkTrashMutating
                                     then
                                         [ H.span_ [ HP.class_ "tt-count" ]
                                             [ text (ms (Txt.pack (show doneCnt) <> " / " <> Txt.pack (show totalCnt) <> msgs.documentsCountUnit)) ]
-                                        | Just (doneCnt, totalCnt) <- [state.bulkTrashProgress]
+                                        | Just (doneCnt, totalCnt) <- [state.bulkTrash.bulkTrashProgress]
                                         , totalCnt > 0
                                         ]
                                             <> [ H.button_
@@ -264,8 +270,8 @@ viewListPane msgs state
 
     bulkExportBtnLabel :: Text
     bulkExportBtnLabel
-        | not state.isBulkExporting = msgs.actionBulkExport
-        | Just (done, total) <- state.bulkExportProgress, total > 0 =
+        | not state.bulkExport.isBulkExporting = msgs.actionBulkExport
+        | Just (done, total) <- state.bulkExport.bulkExportProgress, total > 0 =
             msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
         | otherwise = msgs.actionBulkExporting
 
@@ -321,7 +327,7 @@ viewListBottomDock msgs state =
         ]
   where
     tabsDisabled :: Bool
-    tabsDisabled = state.bulkOrganize.isMutating || state.isBulkTrashMutating
+    tabsDisabled = state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating
 
     filtersExpanded :: Bool
     filtersExpanded = isListFiltersExpanded state
@@ -368,7 +374,7 @@ viewListBottomDock msgs state =
     quickSwitcherBottomButton =
         let btnClass :: Text
             btnClass =
-                if state.commandPaletteOpen
+                if state.quickPalette.commandPaletteOpen
                     then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-quick-btn tt-btn-active"
                     else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-list-bottom-quick-btn"
         in  H.button_
@@ -665,7 +671,7 @@ viewListFilters msgs state =
                                           , HP.aria_ "label" (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
                                           , HP.title_ (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
                                           , HE.onClick (RequestCreateDocumentInFolder row.path)
-                                          ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.isBulkTrashMutating)
+                                          ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.bulkTrash.isBulkTrashMutating)
                                         )
                                         [ text "+" ]
                                   ]
@@ -676,7 +682,7 @@ viewListFilters msgs state =
                                               , HP.title_ (ms (oUi.actionManageFolderAria <> toText row.path))
                                               , HP.aria_ "expanded" (if isManaging then "true" else "false")
                                               , HE.onClick (BulkOrganizeAct (BulkActOpenFolderManage row.path))
-                                              ] <> disabledAttr (bo.isMutating || state.isBulkTrashMutating)
+                                              ] <> disabledAttr (bo.isMutating || state.bulkTrash.isBulkTrashMutating)
                                             )
                                             [ text "…" ]
                                        | isOnlineAuthed
@@ -717,7 +723,7 @@ viewListFilters msgs state =
             viewFolderManagePanel = case bo.managingFolder of
                 Just managedFp | flt.status /= StatusTrashed && isOnlineAuthed ->
                     let isFolderBusy :: Bool
-                        isFolderBusy = bo.isMutating || state.isBulkTrashMutating
+                        isFolderBusy = bo.isMutating || state.bulkTrash.isBulkTrashMutating
                     in  H.div_ [ HP.class_ "tt-folder-manage-panel" ]
                             [ H.div_ [ HP.class_ "tt-folder-manage-header" ]
                                 [ H.span_ [ HP.class_ "tt-folder-manage-title", HP.title_ (ms (toText managedFp)) ]
@@ -812,7 +818,7 @@ viewListFilters msgs state =
                 bo = state.bulkOrganize
 
                 isTagBusy :: Bool
-                isTagBusy = bo.isMutating || state.isBulkTrashMutating
+                isTagBusy = bo.isMutating || state.bulkTrash.isBulkTrashMutating
 
                 renderTagRow :: Tag -> View () () ClientState ClientAction
                 renderTagRow tg =
@@ -950,7 +956,7 @@ viewListFilters msgs state =
 
     viewSavedSearchesStrip :: View () () ClientState ClientAction
     viewSavedSearchesStrip
-        | null state.savedSearches = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | null state.savedSearch.savedSearches = H.div_ [ HP.class_ "tt-slot-empty" ] []
         | otherwise =
             let oUi :: OrganizeUiMessages
                 oUi = msgs.organizeUi
@@ -988,14 +994,14 @@ viewListFilters msgs state =
                     , HP.role_ "group"
                     , HP.aria_ "label" (ms oUi.savedSearchesHeading)
                     ]
-                    (map renderSavedChip state.savedSearches)
+                    (map renderSavedChip state.savedSearch.savedSearches)
 
     viewSavedSearchControls :: View () () ClientState ClientAction
     viewSavedSearchControls =
         let oUi :: OrganizeUiMessages
             oUi = msgs.organizeUi
         in  H.div_ [ HP.class_ "tt-saved-searches-controls" ]
-                [ if state.savedSearchFormOpen
+                [ if state.savedSearch.savedSearchFormOpen
                     then H.form_
                         [ HP.class_ "tt-saved-search-form"
                         , HE.onSubmit SaveCurrentSearch
@@ -1003,7 +1009,7 @@ viewListFilters msgs state =
                         [ H.input_
                             [ HP.type_ "text"
                             , HP.class_ "tt-input tt-saved-search-name-input"
-                            , HP.value_ (ms state.savedSearchNameInput)
+                            , HP.value_ (ms state.savedSearch.savedSearchNameInput)
                             , HP.placeholder_ (ms oUi.savedSearchNamePlaceholder)
                             , HP.aria_ "label" (ms oUi.savedSearchNamePlaceholder)
                             , HE.onInput (UpdateSavedSearchName . toTextFromMiso)
@@ -1414,7 +1420,7 @@ viewBulkActionBar msgs state =
     isOnlineAuthed = isJust (currentAuthSession state) && state.networkStatus == NetworkOnline
 
     canRunAction :: Bool
-    canRunAction = selectedCount > 0 && not bo.isMutating && not state.isBulkTrashMutating && isOnlineAuthed
+    canRunAction = selectedCount > 0 && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     panelBtnClass :: BulkPanelMode -> Text
     panelBtnClass pm =
@@ -1423,7 +1429,7 @@ viewBulkActionBar msgs state =
             else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-panel-btn"
 
     canSubmitInline :: Bool
-    canSubmitInline = selectedCount > 0 && not bo.isMutating && not state.isBulkTrashMutating && isOnlineAuthed
+    canSubmitInline = selectedCount > 0 && not bo.isMutating && not state.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     viewInlinePanel :: View () () ClientState ClientAction
     viewInlinePanel = case bo.activePanel of
@@ -1575,7 +1581,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
             -- Miso 1.15 の diffProps は "draggable" in node のため DOM プロパティ代入を行う。
             -- 文字列 "false" は JS truthy 変換で draggable=true になるため必ず boolProp False を渡す。
             H.a_
-                ( [ HP.href_ (ms (formatAppRoute state.appBasePath (RouteDocument summary.id)))
+                ( [ HP.href_ (ms (formatAppRoute state.routing.appBasePath (RouteDocument summary.id)))
                   , HP.class_ "tt-doc-select-btn"
                   , boolProp "draggable" False
                   ]
@@ -1607,7 +1613,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
     viewRowSearchHit :: View () () ClientState ClientAction
     viewRowSearchHit
         | not hasPositiveSearch = H.div_ [ HP.class_ "tt-slot-empty" ] []
-        | otherwise = case Map.lookup summary.id state.listSearchMatches of
+        | otherwise = case Map.lookup summary.id state.savedSearch.listSearchMatches of
             Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             Just matchInfo
                 | matchInfo.matchCount <= 0 && Txt.null matchInfo.snippet ->
@@ -1717,7 +1723,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                 || fmap fst state.savingDocument == Just summary.id
                 || state.restoringRevisionDoc == Just summary.id
                 || isJust state.mutatingDocumentId
-                || state.isBulkTrashMutating
+                || state.bulkTrash.isBulkTrashMutating
                 || state.bulkOrganize.isMutating
                 || state.syncingDocId == Just summary.id
 
@@ -1729,7 +1735,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                 || isJust state.savingDocument
                 || isJust state.restoringRevisionDoc
                 || isJust state.mutatingDocumentId
-                || state.isBulkTrashMutating
+                || state.bulkTrash.isBulkTrashMutating
                 || state.bulkOrganize.isMutating
 
         pinMenuLabel :: Text
@@ -1844,7 +1850,7 @@ viewTrashQuickActions msgs state docId =
         ]
   where
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || state.bulkOrganize.isMutating
+    isBusy = isJust state.mutatingDocumentId || state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline

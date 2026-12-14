@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.OfflineSync
-    ( handleDraftsLoaded
+    ( handleDraftCenterMergeAction
+    , handleDraftsLoaded
     , handleDraftStorageEventReceived
     , handleApplyStaleDraft
     , handleDiscardCurrentDraft
@@ -203,6 +204,7 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyDraftsLoaded
@@ -246,6 +248,14 @@ import           TamaTsuzura.Client.State
     , resolveMergeMetadata
     , ConflictMergeState(..)
     , ClientState(..)
+    , BulkTrashState(..)
+    , DraftCenterState(..)
+    , WritingStatsState(..)
+    , PrefsSyncState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
@@ -381,16 +391,20 @@ handleApplyStaleDraft env = do
                     , splitFallbackSuppressed = s.splitFallbackSuppressed
                     , canUndo                 = False
                     , canRedo            = False
-                    , commandPaletteOpen  = False
-                    , commandPaletteQuery = ""
+                    , quickPalette = s.quickPalette
+                        { commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        }
                     , exportModalOpen     = False
                     , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
-                    , lintDiagnostics     = []
-                    , extParamPrompt      = Nothing
+                    , extRuntime = s.extRuntime
+                        { lintDiagnostics     = []
+                        , extParamPrompt      = Nothing
+                        }
                     , restoredDraftDocId  = Just doc.id
                     , staleDraftPrompt    = Nothing
                     }
-                unless (null st.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
                 syncLocalDraftForCurrentState env
                 syncEditorFromCurrentState env True
         _ -> pure ()
@@ -425,12 +439,14 @@ handleDiscardCurrentDraft env = do
                             , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
                             , splitFallbackSuppressed = s.splitFallbackSuppressed
                             , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
-                            , lintDiagnostics         = []
-                            , extParamPrompt          = Nothing
+                            , extRuntime = s.extRuntime
+                                { lintDiagnostics         = []
+                                , extParamPrompt          = Nothing
+                                }
                             , canUndo            = False
                             , canRedo            = False
                             }
-                        unless (null st.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                        unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
                         syncEditorFromCurrentState env True
                 for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
 
@@ -474,7 +490,7 @@ handleOrphanDraftRecovered env seqNo oldDocId eDoc =
         syncEditorFromCurrentState env False
         case eDoc of
             Right doc -> do
-                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                 syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stBefore) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid oldDocId))
                 when shouldReloadList (reloadDocumentsForCurrentFilter env)
@@ -674,10 +690,10 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
             mPending = Map.lookup docId st.pendingSaves
 
             mHistoryMode :: Maybe HistoryMode
-            mHistoryMode = st.openingHistoryMode
+            mHistoryMode = st.routing.openingHistoryMode
 
             wasDeepLink :: Bool
-            wasDeepLink = st.openingFromDeepLink
+            wasDeepLink = st.routing.openingFromDeepLink
         in  case (currentUserId st, eCached) of
                 (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
                     let effectiveDoc :: Document
@@ -720,9 +736,11 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
                         modify $ \ s -> s
                             { openingDocumentId   = Nothing
                             , autoOpeningDraftId  = Nothing
-                            , openingHistoryMode  = Nothing
-                            , openingFromDeepLink = False
-                            , pendingSearchJump   = Nothing
+                            , routing = s.routing
+                                { openingHistoryMode  = Nothing
+                                , openingFromDeepLink = False
+                                }
+                            , savedSearch = s.savedSearch { pendingSearchJump   = Nothing }
                             , mobilePane          = if isAutoOpen || wasDeepLink then PaneList else s.mobilePane
                             , lastError           =
                                 if isAutoOpen
@@ -837,7 +855,7 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
                         , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
                         , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
                         , pendingNavAfterSave      = Nothing
-                        , pendingSearchJump        = Nothing
+                        , savedSearch = s.savedSearch { pendingSearchJump        = Nothing }
                         , diffBeforeSave           =
                             if isSelected
                                 then closeDiffBeforeSaveState s.diffBeforeSave
@@ -880,7 +898,7 @@ handleTriggerSyncQueue env = do
                         ConnError{} -> io (HealthChecked <$> fetchHealth env.apiClient)
                         _           -> pure ()
                     triggerSyncNext env
-                    when (st.prefsLocalLoaded || st.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
+                    when (st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
                         triggerPreferencesAndCursorsSync env
 
 -- | 'SyncLockAcquired' アクションを処理する: タブ間排他同期ロックの取得結果 (認証世代, 取得成功か)
@@ -961,8 +979,8 @@ handleTabEventReceived env ev = do
                         , cursorNeedsStamp         = maybe s.cursorNeedsStamp (\ oldId -> renameDocIdInSet oldId newDocId s.cursorNeedsStamp) mOldId
                         , docViewModes             = maybe s.docViewModes (\ oldId -> renameDocViewModeInMap oldId newDocId s.docViewModes) mOldId
                         , viewModeTouchedDocIds    = maybe s.viewModeTouchedDocIds (\ oldId -> renameDocIdInSet oldId newDocId s.viewModeTouchedDocIds) mOldId
-                        , writingGoals             = maybe s.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId s.writingGoals) mOldId
-                        , recentDocIds             = maybe s.recentDocIds (\ oldId -> renameMruItem oldId newDocId s.recentDocIds) mOldId
+                        , writingStats = s.writingStats { writingGoals             = maybe s.writingStats.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId s.writingStats.writingGoals) mOldId }
+                        , quickPalette = s.quickPalette { recentDocIds             = maybe s.quickPalette.recentDocIds (\ oldId -> renameMruItem oldId newDocId s.quickPalette.recentDocIds) mOldId }
                         , cachedDocuments          = maybe id Map.delete mOldId s.cachedDocuments
                         , cachedDocSummaries       = maybe id Map.delete mOldId s.cachedDocSummaries
                         , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaves)
@@ -1079,7 +1097,7 @@ handleTabEventReceived env ev = do
 
                     base :: ClientState
                     base = (if shouldClearLocalSelected then clearDirtyFlags else id) s
-                        { confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
+                        { bulkTrash = s.bulkTrash { confirmSoftDelete        = if s.bulkTrash.confirmSoftDelete == Just docId then Nothing else s.bulkTrash.confirmSoftDelete }
                         , confirmPermanentDelete   = if isPermanent && s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
                         , bulkOrganize             = nextBulkOrganize
                         , pendingSaves             = Map.delete docId s.pendingSaves
@@ -1096,9 +1114,11 @@ handleTabEventReceived env ev = do
                         , cursorNeedsStamp         = if isPermanent then Set.delete docId s.cursorNeedsStamp else s.cursorNeedsStamp
                         , docViewModes             = if isPermanent then Map.delete docId s.docViewModes else s.docViewModes
                         , viewModeTouchedDocIds    = if isPermanent then Set.delete docId s.viewModeTouchedDocIds else s.viewModeTouchedDocIds
-                        , writingGoals             = if isPermanent then Map.delete docId s.writingGoals else s.writingGoals
-                        , recentDocIds             = removeMruItem docId s.recentDocIds
-                        , quickSwitcherDocs        = filter (\ d -> d.id /= docId) s.quickSwitcherDocs
+                        , writingStats = s.writingStats { writingGoals             = if isPermanent then Map.delete docId s.writingStats.writingGoals else s.writingStats.writingGoals }
+                        , quickPalette = s.quickPalette
+                            { recentDocIds             = removeMruItem docId s.quickPalette.recentDocIds
+                            , quickSwitcherDocs        = filter (\ d -> d.id /= docId) s.quickPalette.quickSwitcherDocs
+                            }
                         , cachedDocuments          = nextCachedDocs
                         , cachedDocSummaries       = nextCachedSummaries
                         , selectedDocument         = nextSelectedDoc
@@ -1113,7 +1133,7 @@ handleTabEventReceived env ev = do
                         , editorViewMode           = if shouldClearLocalSelected then ModeEdit else s.editorViewMode
                         , splitFallbackSuppressed  = not shouldClearLocalSelected && s.splitFallbackSuppressed
                         , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
-                        , extensionsPanelOpen      = not shouldClearLocalSelected && s.extensionsPanelOpen
+                        , extRuntime = s.extRuntime { extensionsPanelOpen      = not shouldClearLocalSelected && s.extRuntime.extensionsPanelOpen }
                         , mobilePane               = if shouldClearLocalSelected then PaneList else s.mobilePane
                         }
                         & (if matchSelected then setStickyNotice env.messages.noticeOtherTabDeleted else id)
@@ -1161,8 +1181,8 @@ handleTabEventReceived env ev = do
                 else when (not (Map.null st.pendingSaves) && isNothing st.syncingDocId && not st.syncLockHeld) $
                     triggerSyncNext env
         (Just uid, TabUserPrefsUpdated evUid) | uid == evUid ->
-            unless st.prefsPushInFlight $
-                io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            unless st.prefsSync.prefsPushInFlight $
+                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
         (Just uid, TabDocViewModeUpdated evUid docId mode) | uid == evUid ->
             modify (\ s -> s { docViewModes = Map.insert docId mode s.docViewModes })
         _ -> pure ()
@@ -1201,11 +1221,11 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                 , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
                                 , splitFallbackSuppressed = s.splitFallbackSuppressed
                                 , editorSyncVersion       = if bodyUnchanged && not editorConfigChanged then s.editorSyncVersion else s.editorSyncVersion + 1
-                                , lintDiagnostics         = if bodyUnchanged then s.lintDiagnostics else []
+                                , extRuntime = s.extRuntime { lintDiagnostics         = if bodyUnchanged then s.extRuntime.lintDiagnostics else [] }
                                 , canUndo           = bodyUnchanged && s.canUndo
                                 , canRedo           = bodyUnchanged && s.canRedo
                                 }
-                            when (not bodyUnchanged && not (null st.lintDiagnostics)) $
+                            when (not bodyUnchanged && not (null st.extRuntime.lintDiagnostics)) $
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                             when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
                 Left err | fromDelete && isNotFoundError err -> do
@@ -1221,11 +1241,13 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                         , cursorNeedsStamp       = Set.delete docId s.cursorNeedsStamp
                         , docViewModes           = Map.delete docId s.docViewModes
                         , viewModeTouchedDocIds  = Set.delete docId s.viewModeTouchedDocIds
-                        , writingGoals           = Map.delete docId s.writingGoals
-                        , extensionsPanelOpen = False
-                        , lintDiagnostics     = []
-                        , lintPanelOpen       = False
-                        , extParamPrompt      = Nothing
+                        , writingStats = s.writingStats { writingGoals           = Map.delete docId s.writingStats.writingGoals }
+                        , extRuntime = s.extRuntime
+                            { extensionsPanelOpen = False
+                            , lintDiagnostics     = []
+                            , lintPanelOpen       = False
+                            , extParamPrompt      = Nothing
+                            }
                         , mobilePane          = PaneList
                         }
                         & setStickyNotice env.messages.noticeOtherTabDeleted
@@ -1392,7 +1414,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
                         mergedMatches = Map.union memMatches idbMatches
                     in  s
                             { documentSummaries = merged
-                            , listSearchMatches = mergedMatches
+                            , savedSearch = s.savedSearch { listSearchMatches = mergedMatches }
                             , totalDocuments    = length merged
                             }
         _ -> pure ()
@@ -1604,14 +1626,18 @@ handleSyncItemCompleted env seqNo docId eDoc =
                                 if idChanged
                                     then renameDocIdInSet docId doc.id s.viewModeTouchedDocIds
                                     else s.viewModeTouchedDocIds
-                            , writingGoals             =
+                            , writingStats = s.writingStats
+                                { writingGoals             =
                                 if idChanged
-                                    then renameWritingGoalInMap docId doc.id s.writingGoals
-                                    else s.writingGoals
-                            , recentDocIds       =
+                                    then renameWritingGoalInMap docId doc.id s.writingStats.writingGoals
+                                    else s.writingStats.writingGoals
+                                }
+                            , quickPalette = s.quickPalette
+                                { recentDocIds       =
                                 if idChanged
-                                    then renameMruItem docId doc.id s.recentDocIds
-                                    else s.recentDocIds
+                                    then renameMruItem docId doc.id s.quickPalette.recentDocIds
+                                    else s.quickPalette.recentDocIds
+                                }
                             , syncConflicts      = nextConflicts
                             , documentSummaries  = nextSummaries
                             , selectedDocument   = if isSameSelected then Just doc else s.selectedDocument
@@ -1620,10 +1646,12 @@ handleSyncItemCompleted env seqNo docId eDoc =
                                 if idChanged && s.openingDocumentId == Just docId
                                     then Just doc.id
                                     else s.openingDocumentId
-                            , pendingDeepLinkDocId =
-                                if idChanged && s.pendingDeepLinkDocId == Just docId
+                            , routing = s.routing
+                                { pendingDeepLinkDocId =
+                                if idChanged && s.routing.pendingDeepLinkDocId == Just docId
                                     then Just doc.id
-                                    else s.pendingDeepLinkDocId
+                                    else s.routing.pendingDeepLinkDocId
+                                }
                             , restoredDraftDocId =
                                 if idChanged && s.restoredDraftDocId == Just docId
                                     then if stillDirty then Just doc.id else Nothing
@@ -1641,8 +1669,8 @@ handleSyncItemCompleted env seqNo docId eDoc =
                             }
                             & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
                 cacheDocumentLocally env doc
-                when (idChanged && Map.member docId stBefore.writingGoals) $ do
-                    modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
+                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                     persistCurrentUserPrefs env
                 stPostSync <- get
                 let mMigratedDraft :: Maybe StoredDraft
@@ -1689,7 +1717,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                         effectiveDoc = maybe doc (`applyPendingSaveToDocument` doc) mSupersededPending
 
                         mHistoryMode :: Maybe HistoryMode
-                        mHistoryMode = if idChanged then Just HistoryReplace else stBefore.openingHistoryMode
+                        mHistoryMode = if idChanged then Just HistoryReplace else stBefore.routing.openingHistoryMode
                     modify $ \ s ->
                         applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (s { openingDocumentId = Just doc.id })
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument doc.id))
@@ -1820,7 +1848,7 @@ handleSyncReconnectProbed env authSeq retrySeq _attempt eHealth = do
                 case stOnline.authState of
                     AuthAuthenticated{} -> do
                         unless (Map.null stOnline.pendingSaves) (triggerSyncNext env)
-                        when (stOnline.prefsLocalLoaded || stOnline.prefsDirty || not (Set.null stOnline.dirtyCursorDocIds)) $
+                        when (stOnline.prefsSync.prefsLocalLoaded || stOnline.prefsSync.prefsDirty || not (Set.null stOnline.dirtyCursorDocIds)) $
                             triggerPreferencesAndCursorsSync env
                     AuthOfflineCached{} ->
                         triggerRevalidateOfflineAuth env False
@@ -1925,7 +1953,7 @@ handleConflictRecoveredAsNew env seqNo oldDocId eDoc =
         syncEditorFromCurrentState env False
         case eDoc of
             Right doc -> do
-                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                 cacheDocumentLocally env doc
                 syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stBefore) $ \ uid ->
@@ -1990,7 +2018,7 @@ handleOpenConflictMerge env docId = do
             withAuthedApi env $ \ api -> do
                 eServerDoc <- getDocument api docId
                 eBaseRev   <- getDocumentRevision api docId conflict.localSave.baseRevision
-                pure (ConflictMergeLoaded authSeq nextSeq docId eServerDoc eBaseRev)
+                pure (DraftCenterMergeAct (ConflictMergeLoaded authSeq nextSeq docId eServerDoc eBaseRev))
         _ -> pure ()
 
 -- | 'ConflictMergeLoaded' アクションを処理する: 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
@@ -2160,7 +2188,7 @@ handleSaveResolvedMerge env = do
                                 { conflictMerge = Just (MergeReady ms { isSavingMerge = True })
                                 , lastError     = Nothing
                                 }
-                            withAuthedApi env (\ api -> ConflictMergeSaved st.authSessionSeq ms.docId <$> updateDocument api session.csrfToken ms.docId updateReq)
+                            withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeSaved st.authSessionSeq ms.docId <$> updateDocument api session.csrfToken ms.docId updateReq)
         _ -> pure ()
 
 -- | 'ConflictMergeSaved' アクションを処理する: 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
@@ -2220,7 +2248,7 @@ handleConflictMergeSaved env seqNo docId eDoc =
                             , conflictWriteRollbacks   = Map.delete doc.id s.conflictWriteRollbacks
                             , documentSummaries        = nextSummaries
                             , selectedDocument         = if shouldOpenOrSync then Just doc else s.selectedDocument
-                            , pendingDeepLinkDocId     = if shouldOpenOrSync then Nothing else s.pendingDeepLinkDocId
+                            , routing = s.routing { pendingDeepLinkDocId     = if shouldOpenOrSync then Nothing else s.routing.pendingDeepLinkDocId }
                             , draft                    = if shouldOpenOrSync then draftFromDocument doc else s.draft
                             , draftSyncState           = if shouldOpenOrSync then DraftSyncIdle else s.draftSyncState
                             , restoredDraftDocId       = if shouldOpenOrSync then Nothing else s.restoredDraftDocId
@@ -2304,7 +2332,7 @@ handleConflictMergeSaved env seqNo docId eDoc =
                             , conflictMerge   = Just (MergeReady ms { isSavingMerge = True })
                             , lastError       = Nothing
                             }
-                        withAuthedApi env (\ api -> ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument api docId)
+                        withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument api docId)
                     _ ->
                         modify $ \ s -> s
                             { conflictMerge = case s.conflictMerge of
@@ -2443,12 +2471,16 @@ handleOpenDraftCenter = do
     st <- get
     when (isJust (currentUserProfile st)
             && not st.isLoggingOut
-            && (not (hasBlockingModalOpen st) || st.draftCenterOpen)) $
+            && (not (hasBlockingModalOpen st) || st.draftCenter.draftCenterOpen)) $
         modify $ \ s -> s
-            { draftCenterOpen         = True
-            , confirmDiscardAllDrafts = False
-            , commandPaletteOpen      = False
-            , commandPaletteQuery     = ""
+            { draftCenter = s.draftCenter
+                { draftCenterOpen         = True
+                , confirmDiscardAllDrafts = False
+                }
+            , quickPalette = s.quickPalette
+                { commandPaletteOpen      = False
+                , commandPaletteQuery     = ""
+                }
             , shortcutsModalOpen      = False
             , exportModalOpen         = False
             , headerMenuOpen          = False
@@ -2461,8 +2493,10 @@ handleOpenDraftCenter = do
 handleCloseDraftCenter :: Effect () () ClientState ClientAction
 handleCloseDraftCenter =
     modify $ \ s -> s
-        { draftCenterOpen         = False
-        , confirmDiscardAllDrafts = False
+        { draftCenter = s.draftCenter
+            { draftCenterOpen         = False
+            , confirmDiscardAllDrafts = False
+            }
         }
 
 -- | 'DraftCenterDiscardDraft' アクションを処理する: ドラフトセンターから指定文書の未保存ローカルドラフトを破棄する (M68 Phase 2)
@@ -2480,7 +2514,7 @@ handleDraftCenterDiscardDraft env docId = do
                     , draftSyncState          = DraftSyncIdle
                     , restoredDraftDocId      = Nothing
                     , staleDraftPrompt        = Nothing
-                    , confirmDiscardAllDrafts = False
+                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
                     , editorSyncVersion       = s.editorSyncVersion + 1
                     , editorStats             = computeTextStats (toText serverDraft.body)
                     , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
@@ -2497,7 +2531,7 @@ handleDraftCenterDiscardDraft env docId = do
                     , staleDraftPrompt        = case s.staleDraftPrompt of
                         Just sd | sd.docId == docId -> Nothing
                         other                       -> other
-                    , confirmDiscardAllDrafts = False
+                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
                     }
         for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid docId))
 
@@ -2506,12 +2540,12 @@ handleDraftCenterRequestDiscardAllDrafts :: Effect () () ClientState ClientActio
 handleDraftCenterRequestDiscardAllDrafts = do
     st <- get
     when (isNothing st.savingDocument && not (null (collectDraftCenterStoredDrafts st))) $
-        modify (\ s -> s { confirmDiscardAllDrafts = True })
+        modify (\ s -> s { draftCenter = s.draftCenter { confirmDiscardAllDrafts = True } })
 
 -- | 'DraftCenterCancelDiscardAllDrafts' アクションを処理する: 未保存ドラフト全件破棄の 2 段階確認をキャンセルする (M68 Phase 2)
 handleDraftCenterCancelDiscardAllDrafts :: Effect () () ClientState ClientAction
 handleDraftCenterCancelDiscardAllDrafts =
-    modify (\ s -> s { confirmDiscardAllDrafts = False })
+    modify (\ s -> s { draftCenter = s.draftCenter { confirmDiscardAllDrafts = False } })
 
 -- | 'DraftCenterConfirmDiscardAllDrafts' アクションを処理する: 孤立ドラフトを除く全未保存ローカルドラフトを一括破棄する (M68 Phase 2)
 handleDraftCenterConfirmDiscardAllDrafts :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2538,7 +2572,7 @@ handleDraftCenterConfirmDiscardAllDrafts env = do
                     , draftSyncState          = DraftSyncIdle
                     , restoredDraftDocId      = Nothing
                     , staleDraftPrompt        = Nothing
-                    , confirmDiscardAllDrafts = False
+                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
                     , editorSyncVersion       = s.editorSyncVersion + 1
                     , editorStats             = computeTextStats (toText serverDraft.body)
                     , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
@@ -2557,7 +2591,7 @@ handleDraftCenterConfirmDiscardAllDrafts env = do
                     , staleDraftPrompt        = case s.staleDraftPrompt of
                         Just sd | Set.member sd.docId targetIdSet -> Nothing
                         other                                     -> other
-                    , confirmDiscardAllDrafts = False
+                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
                     }
         for_ (currentUserId st) $ \ uid ->
             for_ targetIds (io_ . env.draftStorage.deleteStoredDraft uid)
@@ -2756,7 +2790,7 @@ handleMergedSavedAsNew env seqNo origDocId eDoc =
                             , lastError                = Nothing
                             }
                 syncEditorFromCurrentState env False
-                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                 cacheDocumentLocally env newDoc
                 syncBrowserUrl env HistoryPush (RouteDocument newDoc.id)
                 for_ (currentUserId stBefore) $ \ uid ->
@@ -2779,3 +2813,73 @@ handleMergedSavedAsNew env seqNo origDocId eDoc =
                         other                                        -> other
                     , lastError                    = Just (formatApiClientError env.messages apiErr)
                     }
+
+-- | ドラフトセンターおよび 3-way 競合マージモーダルのサブアクションを処理する。
+handleDraftCenterMergeAction :: ClientEnv -> DraftCenterMergeAction -> Effect () () ClientState ClientAction
+handleDraftCenterMergeAction env action = case action of
+    OpenConflictMerge a1 ->
+        handleOpenConflictMerge env a1
+    ConflictMergeLoaded a1 a2 a3 a4 a5 ->
+        handleConflictMergeLoaded env a1 a2 a3 a4 a5
+    SelectMergeChoice a1 a2 ->
+        handleSelectMergeChoice a1 a2
+    SelectMergeMetadataChoice a1 a2 ->
+        handleSelectMergeMetadataChoice a1 a2
+    SelectAllMergeChoices a1 ->
+        handleSelectAllMergeChoices a1
+    ToggleMergeCleanRegion a1 ->
+        handleToggleMergeCleanRegion a1
+    JumpToNextUnresolvedConflict ->
+        handleJumpToNextUnresolvedConflict
+    SaveResolvedMerge ->
+        handleSaveResolvedMerge env
+    ConflictMergeSaved a1 a2 a3 ->
+        handleConflictMergeSaved env a1 a2 a3
+    ConflictMergeReloaded a1 a2 a3 a4 a5 ->
+        handleConflictMergeReloaded env a1 a2 a3 a4 a5
+    CloseConflictMerge ->
+        handleCloseConflictMerge
+    OpenDraftCenter ->
+        handleOpenDraftCenter
+    CloseDraftCenter ->
+        handleCloseDraftCenter
+    DraftCenterOpenDocument _ ->
+        handleCloseDraftCenter
+    DraftCenterDiscardDraft a1 ->
+        handleDraftCenterDiscardDraft env a1
+    DraftCenterRequestDiscardAllDrafts ->
+        handleDraftCenterRequestDiscardAllDrafts
+    DraftCenterCancelDiscardAllDrafts ->
+        handleDraftCenterCancelDiscardAllDrafts
+    DraftCenterConfirmDiscardAllDrafts ->
+        handleDraftCenterConfirmDiscardAllDrafts env
+    DraftCenterSyncNow ->
+        handleDraftCenterSyncNow env
+    DraftCenterOpenMerge a1 ->
+        handleDraftCenterOpenMerge env a1
+    DraftCenterRecoverOrphan a1 ->
+        handleDraftCenterRecoverOrphan env a1
+    DraftCenterDiscardOrphan a1 ->
+        handleDraftCenterDiscardOrphan env a1
+    DraftCenterRecoverConflictAsNew a1 ->
+        handleDraftCenterRecoverConflictAsNew env a1
+    DraftCenterDiscardConflict a1 ->
+        handleDraftCenterDiscardConflict env a1
+    SetMergeViewTab a1 ->
+        handleSetMergeViewTab a1
+    SetMergeCompareBaseline a1 ->
+        handleSetMergeCompareBaseline a1
+    SetMergePreviewBaseline a1 ->
+        handleSetMergePreviewBaseline a1
+    ExpandMergePreviewDiff a1 ->
+        handleExpandMergePreviewDiff a1
+    FocusMergeConflict a1 ->
+        handleFocusMergeConflict a1
+    JumpToMergeConflictStep a1 ->
+        handleJumpToMergeConflictStep a1
+    InsertConflictCustomTemplate a1 a2 ->
+        handleInsertConflictCustomTemplate a1 a2
+    SaveMergedAsNewDocument ->
+        handleSaveMergedAsNewDocument env
+    MergedSavedAsNew a1 a2 a3 ->
+        handleMergedSavedAsNew env a1 a2 a3

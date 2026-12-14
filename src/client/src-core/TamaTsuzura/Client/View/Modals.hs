@@ -75,6 +75,19 @@ import           TamaTsuzura.Client.App
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
     , shouldGuardUnload
+    , BulkExportState(..)
+    , BulkTrashState(..)
+    , DraftCenterState(..)
+    , PrefsSyncState(..)
+    , RoutingState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
+    , VersionInfoAction(..)
+    , ExportModalAction(..)
+    , AccountSettingsAction(..)
+    , BackupZipAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.BackupZip
@@ -276,7 +289,7 @@ viewModals msgs state =
 
     workspaceModals :: [View () () ClientState ClientAction]
     workspaceModals =
-        [ case state.confirmSoftDelete of
+        [ case state.bulkTrash.confirmSoftDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
                     if isLocalDocumentId docId
@@ -316,7 +329,7 @@ viewModals msgs state =
                             (ConfirmPermanentDelete docId)
                             CancelPermanentDelete
                             "tt-btn tt-btn-danger"
-            , if state.confirmEmptyTrash
+            , if state.bulkTrash.confirmEmptyTrash
                 then
                     let hasTrashFilter :: Bool
                         hasTrashFilter = hasActiveFilters state.filterState
@@ -350,8 +363,8 @@ viewModals msgs state =
                         msgs.confirmRestoreRevBody
                         msgs.actionConfirmRestoreRev
                         msgs.actionCancel
-                        (ConfirmRestoreRevision revNo)
-                        CancelRestoreRevision
+                        (RevisionDiffAct (ConfirmRestoreRevision revNo))
+                        (RevisionDiffAct CancelRestoreRevision)
                         "tt-btn tt-btn-primary"
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -359,7 +372,7 @@ viewModals msgs state =
             , case (state.accountSettings.accountModalOpen, currentUserProfile state) of
                 (True, Just userProf) -> viewAccountSettingsModal msgs state userProf state.accountSettings
                 _                     -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.commandPaletteOpen && isJust (currentUserProfile state)
+            , if state.quickPalette.commandPaletteOpen && isJust (currentUserProfile state)
                 then viewCommandPaletteModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.exportModalOpen && isJust state.selectedDocument
@@ -392,10 +405,10 @@ viewModals msgs state =
             , if state.macroUiState.macroManagerModalOpen
                 then viewMacroManagerModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.draftCenterOpen && isJust (currentUserProfile state)
+            , if state.draftCenter.draftCenterOpen && isJust (currentUserProfile state)
                 then viewDraftCenterModal msgs state
                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
-            , case state.extParamPrompt of
+            , case state.extRuntime.extParamPrompt of
                 Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                 Just pr -> viewExtensionParamPromptModal msgs state pr
             , case state.pendingNavigation of
@@ -600,14 +613,14 @@ viewVersionInfoModal msgs state =
                                 [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-version-cache-rebuild-confirm-btn"
-                                      , HE.onClick ConfirmRebuildAppCache
+                                      , HE.onClick (VersionInfoAct ConfirmRebuildAppCache)
                                       ] <> disabledAttr isBusy
                                     )
                                     [ text (ms vui.versionRebuildConfirmAction) ]
                                 , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-cancel-btn"
-                                    , HE.onClick CancelRebuildAppCache
+                                    , HE.onClick (VersionInfoAct CancelRebuildAppCache)
                                     ]
                                     [ text (ms vui.versionRebuildCancelAction) ]
                                 ]
@@ -635,7 +648,7 @@ viewVersionInfoModal msgs state =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms vui.versionModalTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseVersionInfoModal ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (VersionInfoAct CloseVersionInfoModal) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-version-modal" ]
                 [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms vui.versionModalTitle) ]
                 , H.p_ [ HP.class_ "tt-modal-body tt-version-lead" ] [ text (ms vui.versionModalLead) ]
@@ -667,14 +680,14 @@ viewVersionInfoModal msgs state =
                         [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-version-sw-check-btn"
-                              , HE.onClick TriggerSwUpdateCheck
+                              , HE.onClick (VersionInfoAct TriggerSwUpdateCheck)
                               ] <> disabledAttr isBusy
                             )
                             [ text (ms (if vi.isCheckingSw then vui.versionActionCheckingSwUpdate else vui.versionActionCheckSwUpdate)) ]
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-btn"
-                              , HE.onClick RequestRebuildAppCache
+                              , HE.onClick (VersionInfoAct RequestRebuildAppCache)
                               ] <> disabledAttr (isBusy || vi.confirmingCacheRebuild)
                             )
                             [ text (ms (if vi.isRebuildingCache then vui.versionActionRebuildingCache else vui.versionActionRebuildCache)) ]
@@ -687,7 +700,7 @@ viewVersionInfoModal msgs state =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-version-refresh-btn"
-                          , HE.onClick RefreshVersionInfo
+                          , HE.onClick (VersionInfoAct RefreshVersionInfo)
                           ] <> disabledAttr isBusy
                         )
                         [ text (ms vui.versionActionRefresh) ]
@@ -695,7 +708,7 @@ viewVersionInfoModal msgs state =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary"
                           , textProp "data-modal-close" "true"
-                          , HE.onClick CloseVersionInfoModal
+                          , HE.onClick (VersionInfoAct CloseVersionInfoModal)
                           ] <> disabledAttr vi.isRebuildingCache
                         )
                         [ text (ms vui.versionActionClose) ]
@@ -718,7 +731,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
         , HP.aria_ "modal" "true"
         , HP.aria_ "label" (ms msgs.exportModalTitle)
         ]
-        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseExportModal ] []
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (ExportModalAct CloseExportModal) ] []
         , H.div_ [ HP.class_ "tt-modal-card tt-export-modal" ]
             [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.exportModalTitle) ]
             , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms msgs.exportModalDesc) ]
@@ -728,7 +741,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                     , H.select_
                         [ HP.class_ "tt-select"
                         , HP.value_ (ms (encodeExportTargetText opts.target))
-                        , HE.onChange (SetExportTarget . decodeExportTargetText . fromMisoString)
+                        , HE.onChange (ExportModalAct . SetExportTarget . decodeExportTargetText . fromMisoString)
                         ]
                         [ targetOpt ExportOriginal      msgs.exportTargetOriginal
                         , targetOpt ExportHtml          msgs.exportTargetHtml
@@ -745,7 +758,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                             , H.select_
                                 [ HP.class_ "tt-select tt-export-html-writing-select"
                                 , HP.value_ (ms (encodeHtmlWritingDirectionText opts.htmlWritingDirection))
-                                , HE.onChange (SetExportHtmlWritingDirection . decodeHtmlWritingDirectionText . fromMisoString)
+                                , HE.onChange (ExportModalAct . SetExportHtmlWritingDirection . decodeHtmlWritingDirectionText . fromMisoString)
                                 ]
                                 [ htmlWritingOpt HtmlWritingHorizontal msgs.editorToolsUi.exportHtmlWritingHorizontal
                                 , htmlWritingOpt HtmlWritingVertical   msgs.editorToolsUi.exportHtmlWritingVertical
@@ -759,7 +772,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                             , H.select_
                                 [ HP.class_ "tt-select"
                                 , HP.value_ (ms (encodeHtmlBoutenStyleText opts.htmlBoutenStyle))
-                                , HE.onChange (SetExportHtmlBoutenStyle . decodeHtmlBoutenStyleText . fromMisoString)
+                                , HE.onChange (ExportModalAct . SetExportHtmlBoutenStyle . decodeHtmlBoutenStyleText . fromMisoString)
                                 ]
                                 [ htmlBoutenOpt HtmlBoutenCss      msgs.exportHtmlBoutenCss
                                 , htmlBoutenOpt HtmlBoutenRubyDots msgs.exportHtmlBoutenRubyDots
@@ -774,7 +787,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                             , H.select_
                                 [ HP.class_ "tt-select"
                                 , HP.value_ (ms (encodeExportBoutenOptionText opts.boutenOption))
-                                , HE.onChange (SetExportBoutenOption . decodeExportBoutenOptionText . fromMisoString)
+                                , HE.onChange (ExportModalAct . SetExportBoutenOption . decodeExportBoutenOptionText . fromMisoString)
                                 ]
                                 [ boutenOpt ExportBoutenPreset     msgs.exportBoutenPreset
                                 , boutenOpt ExportBoutenKakuyomu   msgs.exportBoutenKakuyomu
@@ -791,7 +804,7 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                                 [ H.input_
                                     [ HP.type_ "checkbox"
                                     , HP.checked_ opts.stripMarkdown
-                                    , HE.onChecked (const ToggleExportStripMarkdown)
+                                    , HE.onChecked (const (ExportModalAct ToggleExportStripMarkdown))
                                     ]
                                 , H.span_ [] [ text (ms msgs.exportStripMarkdownLabel) ]
                                 ]
@@ -830,13 +843,13 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary"
                     , textProp "data-modal-close" "true"
-                    , HE.onClick CloseExportModal
+                    , HE.onClick (ExportModalAct CloseExportModal)
                     ]
                     [ text (ms msgs.actionCancel) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary tt-export-copy-btn"
-                    , HE.onClick CopyConvertedExport
+                    , HE.onClick (ExportModalAct CopyConvertedExport)
                     ]
                     [ text (ms (if opts.target == ExportHtml then msgs.editorToolsUi.actionCopyHtmlSource else msgs.actionCopyConvertedExport)) ]
                 , if opts.target == ExportHtml
@@ -844,14 +857,14 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
                         H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-export-copy-rich-btn"
-                            , HE.onClick CopyConvertedRichHtml
+                            , HE.onClick (ExportModalAct CopyConvertedRichHtml)
                             ]
                             [ text (ms msgs.editorToolsUi.actionCopyRichHtml) ]
                     else H.span_ [ HP.class_ "tt-slot-empty" ] []
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary"
-                    , HE.onClick ExecuteConvertedExport
+                    , HE.onClick (ExportModalAct ExecuteConvertedExport)
                     ]
                     [ text (ms msgs.actionExecuteExport) ]
                 ]
@@ -932,7 +945,7 @@ viewBackupZipModal msgs state =
         bz = state.backupZip
 
         isBusy :: Bool
-        isBusy = bz.isZipExporting || bz.isRestoring || state.isBulkExporting
+        isBusy = bz.isZipExporting || bz.isRestoring || state.bulkExport.isBulkExporting
 
         isWorkspaceImportBusy :: Bool
         isWorkspaceImportBusy =
@@ -940,7 +953,7 @@ viewBackupZipModal msgs state =
                 || state.isCreatingDocument
                 || isJust state.duplicatingDocId
                 || state.bulkOrganize.isMutating
-                || state.isBulkTrashMutating
+                || state.bulkTrash.isBulkTrashMutating
 
         isOfflineCtx :: Bool
         isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
@@ -948,24 +961,24 @@ viewBackupZipModal msgs state =
         scrimAttrs :: [Attribute ClientState ClientAction]
         scrimAttrs =
             HP.class_ "tt-modal-scrim"
-                : [ HE.onClick CloseBackupZipModal | not isBusy ]
+                : [ HE.onClick (BackupZipAct CloseBackupZipModal) | not isBusy ]
 
         bulkProgressView :: View () () ClientState ClientAction
-        bulkProgressView = case state.bulkExportProgress of
-            Just (doneCnt, totalCnt) | state.isBulkExporting ->
-                renderProgressRow msgs.actionBulkExporting doneCnt totalCnt CancelBulkExport
+        bulkProgressView = case state.bulkExport.bulkExportProgress of
+            Just (doneCnt, totalCnt) | state.bulkExport.isBulkExporting ->
+                renderProgressRow msgs.actionBulkExporting doneCnt totalCnt (BackupZipAct CancelBulkExport)
             _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
 
         zipProgressView :: View () () ClientState ClientAction
         zipProgressView = case bz.zipExportProgress of
             Just (doneCnt, totalCnt) | bz.isZipExporting ->
-                renderProgressRow bUi.actionZipExporting doneCnt totalCnt CancelZipExport
+                renderProgressRow bUi.actionZipExporting doneCnt totalCnt (BackupZipAct CancelZipExport)
             _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
         restoreProgressView :: View () () ClientState ClientAction
         restoreProgressView = case bz.restoreProgress of
             Just (doneCnt, totalCnt) | bz.isRestoring ->
-                renderProgressRow bUi.actionRestoring doneCnt totalCnt CancelBackupRestore
+                renderProgressRow bUi.actionRestoring doneCnt totalCnt (BackupZipAct CancelBackupRestore)
             _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
         previewStats :: Maybe (Int, Int, Int, Int, [BackupEntryIssue])
@@ -1074,7 +1087,7 @@ viewBackupZipModal msgs state =
                                     [ H.button_
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-primary tt-backup-restore-run-btn"
-                                          , HE.onClick StartBackupRestore
+                                          , HE.onClick (BackupZipAct StartBackupRestore)
                                           ] <> disabledAttr (not canStartRestore)
                                         )
                                         [ text (ms startLabel) ]
@@ -1131,7 +1144,7 @@ viewBackupZipModal msgs state =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                           , textProp "data-modal-close" "true"
-                          , HE.onClick CloseBackupZipModal
+                          , HE.onClick (BackupZipAct CloseBackupZipModal)
                           ] <> disabledAttr isBusy
                         )
                         [ text (ms msgs.actionDismissError) ]
@@ -1146,8 +1159,8 @@ viewBackupZipModal msgs state =
                                 ( [ HP.type_ "checkbox"
                                   , HP.class_ "tt-backup-include-trashed-checkbox"
                                   , HP.checked_ bz.backupIncludeTrashed
-                                  , HE.onChange (const ToggleBackupIncludeTrashed)
-                                  ] <> disabledAttr (isBusy || state.isBulkExporting || state.isLoggingOut)
+                                  , HE.onChange (const (BackupZipAct ToggleBackupIncludeTrashed))
+                                  ] <> disabledAttr (isBusy || state.bulkExport.isBulkExporting || state.isLoggingOut)
                                 )
                             , H.span_ [] [ text (ms bUi.jsonBackupIncludeTrashedLabel) ]
                             ]
@@ -1156,8 +1169,8 @@ viewBackupZipModal msgs state =
                                 ( [ HP.type_ "checkbox"
                                   , HP.class_ "tt-backup-include-revisions-checkbox"
                                   , HP.checked_ (bz.backupIncludeRevisions && not isOfflineCtx)
-                                  , HE.onChange (const ToggleBackupIncludeRevisions)
-                                  ] <> disabledAttr (isBusy || state.isBulkExporting || state.isLoggingOut || isOfflineCtx)
+                                  , HE.onChange (const (BackupZipAct ToggleBackupIncludeRevisions))
+                                  ] <> disabledAttr (isBusy || state.bulkExport.isBulkExporting || state.isLoggingOut || isOfflineCtx)
                                 )
                             , H.span_ [] [ text (ms bUi.jsonBackupIncludeRevisionsLabel) ]
                             ]
@@ -1165,13 +1178,13 @@ viewBackupZipModal msgs state =
                     , if isOfflineCtx
                         then H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.jsonBackupRevisionsOfflineHint) ]
                         else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                    , if state.isBulkExporting
+                    , if state.bulkExport.isBulkExporting
                         then H.span_ [ HP.class_ "tt-slot-empty" ] []
                         else H.div_ [ HP.class_ "tt-backup-action-row" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-json-backup-run-btn"
-                                  , HE.onClick RequestBulkExport
+                                  , HE.onClick (BackupZipAct RequestBulkExport)
                                   ] <> disabledAttr (isBusy || state.isLoggingOut)
                                 )
                                 [ text (ms bUi.actionStartJsonBackup) ]
@@ -1197,7 +1210,7 @@ viewBackupZipModal msgs state =
                                 [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-primary tt-zip-export-run-btn"
-                                      , HE.onClick RequestZipExport
+                                      , HE.onClick (BackupZipAct RequestZipExport)
                                       ] <> disabledAttr (isBusy || state.isLoggingOut)
                                     )
                                     [ text (ms bUi.actionStartZipExport) ]
@@ -1217,7 +1230,7 @@ viewBackupZipModal msgs state =
                                 ( [ H.button_
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-secondary tt-backup-pick-btn"
-                                          , HE.onClick RequestPickBackupJsonFile
+                                          , HE.onClick (BackupZipAct RequestPickBackupJsonFile)
                                           ] <> disabledAttr (isBusy || isWorkspaceImportBusy || state.isLoggingOut)
                                         )
                                         [ text (ms (if isJust bz.parsedBundle || isJust bz.parsedZipArchive then bUi.actionChangeBackupFile else bUi.actionPickBackupFile)) ]
@@ -1225,7 +1238,7 @@ viewBackupZipModal msgs state =
                                     <> [ H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                              , HE.onClick ClearBackupRestoreFile
+                                              , HE.onClick (BackupZipAct ClearBackupRestoreFile)
                                               ] <> disabledAttr isBusy
                                             )
                                             [ text (ms bUi.actionClearBackupFile) ]
@@ -1246,7 +1259,7 @@ viewBackupZipModal msgs state =
                             ( [ HP.type_ "checkbox"
                               , HP.class_ "tt-import-frontmatter-checkbox"
                               , HP.checked_ state.importParseFrontmatter
-                              , HE.onChange (const ToggleImportParseFrontmatter)
+                              , HE.onChange (const (BackupZipAct ToggleImportParseFrontmatter))
                               ] <> disabledAttr (isBusy || state.isImportingDocument || state.isLoggingOut)
                             )
                         , H.span_ [] [ text (ms bUi.importFrontmatterLabel) ]
@@ -1257,7 +1270,7 @@ viewBackupZipModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
                               , HE.onClick RequestImportDocument
-                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.isBulkTrashMutating || state.isLoggingOut)
+                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating || state.isLoggingOut)
                             )
                             [ text (ms msgs.actionImport) ]
                         ]
@@ -1273,7 +1286,7 @@ viewBackupZipModal msgs state =
                   , HP.name_ "tt-zip-export-scope"
                   , HP.value_ (ms rawVal)
                   , HP.checked_ (state.backupZip.zipScope == scopeVal)
-                  , HE.onChange (const (SetZipExportScope scopeVal))
+                  , HE.onChange (const (BackupZipAct (SetZipExportScope scopeVal)))
                   ] <> disabledAttr (state.backupZip.isZipExporting || state.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
@@ -1287,7 +1300,7 @@ viewBackupZipModal msgs state =
                   , HP.name_ "tt-backup-restore-policy"
                   , HP.value_ (ms rawVal)
                   , HP.checked_ (state.backupZip.conflictPolicy == polVal)
-                  , HE.onChange (const (SetBackupRestoreConflictPolicy polVal))
+                  , HE.onChange (const (BackupZipAct (SetBackupRestoreConflictPolicy polVal)))
                   ] <> disabledAttr (state.backupZip.isZipExporting || state.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
@@ -1336,7 +1349,7 @@ viewCommandPaletteModal msgs state =
         pUi = msgs.paletteUi
 
         effectiveInput :: EffectivePaletteInput
-        effectiveInput = resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery
+        effectiveInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
 
         isQuickTabActive :: Bool
         isQuickTabActive = case effectiveInput of
@@ -1431,7 +1444,7 @@ viewCommandPaletteModal msgs state =
             PaletteInputGoToLine{} -> maybe 0 (const 1) mGoToLineTarget
 
         activeIdx :: Int
-        activeIdx = clampActiveIndex totalCount state.paletteActiveIndex
+        activeIdx = clampActiveIndex totalCount state.quickPalette.paletteActiveIndex
 
         optionIdFor :: Int -> Text
         optionIdFor idx = "tt-palette-opt-" <> Txt.pack (show idx)
@@ -1667,7 +1680,7 @@ viewCommandPaletteModal msgs state =
 
         isQuickDocsLoading :: Bool
         isQuickDocsLoading = case effectiveInput of
-            PaletteInputDocs{} -> state.quickSwitcherLoading
+            PaletteInputDocs{} -> state.quickPalette.quickSwitcherLoading
             _                  -> False
 
         statusCountText :: Text
@@ -1719,7 +1732,7 @@ viewCommandPaletteModal msgs state =
                       , HP.aria_ "controls" "tt-command-palette-listbox"
                       , textProp "autocomplete" "off"
                       , textProp "spellcheck" "false"
-                      , HP.value_ (ms state.commandPaletteQuery)
+                      , HP.value_ (ms state.quickPalette.commandPaletteQuery)
                       , HP.placeholder_ (ms inputPlaceholder)
                       , HE.onInput (UpdateCommandPaletteQuery . toTextFromMiso)
                       ] <> activeDescAttr
@@ -1797,7 +1810,7 @@ viewAccountSettingsModal msgs state userProf acc =
                 <> sUi.accountCreatedAtLabel
                 <> formatLocalTimestamp state.tzOffsetMinutes userProf.createdAt
     in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
-            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick ToggleAccountSettings ] [] | not busy ]
+            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (AccountSettingsAct ToggleAccountSettings) ] [] | not busy ]
                 <> [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
                 [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.accountSettingsTitle) ]
                 , H.p_ [ HP.class_ "tt-modal-body tt-account-identity" ] [ text (ms accountIdentityLine) ]
@@ -1813,7 +1826,7 @@ viewAccountSettingsModal msgs state userProf acc =
                     [ H.h3_ [] [ text (ms msgs.accountProfileSectionTitle) ]
                     , H.form_
                         [ HP.class_ "tt-account-form"
-                        , HE.onSubmit SubmitAccountProfile
+                        , HE.onSubmit (AccountSettingsAct SubmitAccountProfile)
                         ]
                         [ H.label_ [ HP.class_ "tt-field" ]
                             [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authDisplayNameLabel) ]
@@ -1823,7 +1836,7 @@ viewAccountSettingsModal msgs state userProf acc =
                                   , HP.class_ "tt-input"
                                   , HP.value_ (ms acc.accountDisplayNameInput)
                                   , HP.placeholder_ (ms msgs.authDisplayNamePlaceholder)
-                                  , HE.onInput (InputAccountDisplayName . fromMisoString)
+                                  , HE.onInput (AccountSettingsAct . InputAccountDisplayName . fromMisoString)
                                   ] <> disabledAttr onlineDisabled
                                 )
                             ]
@@ -1839,7 +1852,7 @@ viewAccountSettingsModal msgs state userProf acc =
                     [ H.h3_ [] [ text (ms msgs.accountPasswordSectionTitle) ]
                     , H.form_
                         [ HP.class_ "tt-account-form"
-                        , HE.onSubmit SubmitChangePassword
+                        , HE.onSubmit (AccountSettingsAct SubmitChangePassword)
                         ]
                         [ viewPasswordField msgs PasswordFieldConfig
                             { fieldId      = "tt-account-current-password"
@@ -1850,8 +1863,8 @@ viewAccountSettingsModal msgs state userProf acc =
                             , autoComplete = "current-password"
                             , isVisible    = acc.showCurrentPassword
                             , isDisabled   = onlineDisabled
-                            , onInputAct   = InputCurrentPassword
-                            , onToggleAct  = ToggleCurrentPasswordVisibility
+                            , onInputAct   = AccountSettingsAct . InputCurrentPassword
+                            , onToggleAct  = AccountSettingsAct ToggleCurrentPasswordVisibility
                             }
                         , viewPasswordField msgs PasswordFieldConfig
                             { fieldId      = "tt-account-new-password"
@@ -1862,8 +1875,8 @@ viewAccountSettingsModal msgs state userProf acc =
                             , autoComplete = "new-password"
                             , isVisible    = acc.showNewPassword
                             , isDisabled   = onlineDisabled
-                            , onInputAct   = InputNewPassword
-                            , onToggleAct  = ToggleNewPasswordVisibility
+                            , onInputAct   = AccountSettingsAct . InputNewPassword
+                            , onToggleAct  = AccountSettingsAct ToggleNewPasswordVisibility
                             }
                         , H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authPasswordHint) ]
                         , viewPasswordField msgs PasswordFieldConfig
@@ -1875,8 +1888,8 @@ viewAccountSettingsModal msgs state userProf acc =
                             , autoComplete = "new-password"
                             , isVisible    = acc.showNewPasswordConfirm
                             , isDisabled   = onlineDisabled
-                            , onInputAct   = InputNewPasswordConfirm
-                            , onToggleAct  = ToggleNewPasswordConfirmVisibility
+                            , onInputAct   = AccountSettingsAct . InputNewPasswordConfirm
+                            , onToggleAct  = AccountSettingsAct ToggleNewPasswordConfirmVisibility
                             }
                         , H.button_
                             ( [ HP.type_ "submit"
@@ -1904,7 +1917,7 @@ viewAccountSettingsModal msgs state userProf acc =
                                 [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
                             ]
                       ]
-                        <> case state.prefsSyncStatus of
+                        <> case state.prefsSync.prefsSyncStatus of
                             PrefsSyncError errDetail ->
                                 [ H.div_
                                     [ HP.class_ "tt-prefs-sync-error"
@@ -1939,7 +1952,7 @@ viewAccountSettingsModal msgs state userProf acc =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary"
                           , textProp "data-modal-close" "true"
-                          , HE.onClick ToggleAccountSettings
+                          , HE.onClick (AccountSettingsAct ToggleAccountSettings)
                           ] <> disabledAttr busy
                         )
                         [ text (ms msgs.actionDismissError) ]
@@ -2019,7 +2032,7 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                         else H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-btn"
-                              , HE.onClick (RevokeActiveSession info.sessionId)
+                              , HE.onClick (AccountSettingsAct (RevokeActiveSession info.sessionId))
                               ] <> disabledAttr onlineDisabled
                             )
                             [ text (ms (if isRevokingThis then sUi.sessionRevokingOne else sUi.sessionRevokeOneAction)) ]
@@ -2045,14 +2058,14 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-session-revoke-others-confirm-btn"
-                          , HE.onClick ConfirmRevokeOtherSessions
+                          , HE.onClick (AccountSettingsAct ConfirmRevokeOtherSessions)
                           ] <> disabledAttr onlineDisabled
                         )
                         [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersConfirm)) ]
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                          , HE.onClick CancelRevokeOtherSessions
+                          , HE.onClick (AccountSettingsAct CancelRevokeOtherSessions)
                           ] <> disabledAttr busy
                         )
                         [ text (ms msgs.actionCancel) ]
@@ -2060,7 +2073,7 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                 else H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-others-btn"
-                      , HE.onClick RequestRevokeOtherSessions
+                      , HE.onClick (AccountSettingsAct RequestRevokeOtherSessions)
                       ] <> disabledAttr (not canRevokeOthers)
                     )
                     [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersAction)) ]
@@ -2072,14 +2085,14 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger"
-                          , HE.onClick ConfirmRevokeAllSessions
+                          , HE.onClick (AccountSettingsAct ConfirmRevokeAllSessions)
                           ] <> disabledAttr onlineDisabled
                         )
                         [ text (ms (if acc.isRevokingSessions then msgs.accountRevokingSessions else msgs.accountConfirmRevokeAll)) ]
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary"
-                          , HE.onClick CancelRevokeAllSessions
+                          , HE.onClick (AccountSettingsAct CancelRevokeAllSessions)
                           ] <> disabledAttr busy
                         )
                         [ text (ms msgs.actionCancel) ]
@@ -2087,7 +2100,7 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                 else H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-danger"
-                      , HE.onClick RequestRevokeAllSessions
+                      , HE.onClick (AccountSettingsAct RequestRevokeAllSessions)
                       ] <> disabledAttr onlineDisabled
                     )
                     [ text (ms msgs.accountRevokeAllSessions) ]
@@ -2096,7 +2109,7 @@ viewAccountSessionsSection msgs state acc busy isOffline =
             , H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-sessions-refresh-btn"
-                  , HE.onClick RefreshActiveSessions
+                  , HE.onClick (AccountSettingsAct RefreshActiveSessions)
                   ] <> disabledAttr (onlineDisabled || acc.isLoadingSessions)
                 )
                 [ text (ms sUi.sessionsRefreshAction) ]
@@ -2145,8 +2158,8 @@ viewAccountDeleteSection msgs acc busy isOffline =
                         , autoComplete = "current-password"
                         , isVisible    = acc.showDeleteAccountPassword
                         , isDisabled   = onlineDisabled
-                        , onInputAct   = InputDeleteAccountPassword
-                        , onToggleAct  = ToggleDeleteAccountPasswordVisibility
+                        , onInputAct   = AccountSettingsAct . InputDeleteAccountPassword
+                        , onToggleAct  = AccountSettingsAct ToggleDeleteAccountPasswordVisibility
                         }
                     , if acc.confirmDeleteAccount
                         then H.div_ [ HP.class_ "tt-account-delete-confirm", HP.role_ "alert" ]
@@ -2155,14 +2168,14 @@ viewAccountDeleteSection msgs acc busy isOffline =
                                 [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-danger tt-account-delete-confirm-btn"
-                                      , HE.onClick ConfirmDeleteAccount
+                                      , HE.onClick (AccountSettingsAct ConfirmDeleteAccount)
                                       ] <> disabledAttr onlineDisabled
                                     )
                                     [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountConfirmAction)) ]
                                 , H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary"
-                                      , HE.onClick CancelDeleteAccount
+                                      , HE.onClick (AccountSettingsAct CancelDeleteAccount)
                                       ] <> disabledAttr busy
                                     )
                                     [ text (ms msgs.actionCancel) ]
@@ -2171,7 +2184,7 @@ viewAccountDeleteSection msgs acc busy isOffline =
                         else H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-danger tt-account-delete-request-btn"
-                              , HE.onClick RequestDeleteAccount
+                              , HE.onClick (AccountSettingsAct RequestDeleteAccount)
                               ] <> disabledAttr onlineDisabled
                             )
                             [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountRequestAction)) ]
@@ -2307,14 +2320,14 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                                 [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-local-cache-confirm-btn"
-                                      , HE.onClick ConfirmClearLocalCache
+                                      , HE.onClick (AccountSettingsAct ConfirmClearLocalCache)
                                       ] <> disabledAttr (busy || isOffline)
                                     )
                                     [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearConfirm)) ]
                                 , H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                      , HE.onClick CancelClearLocalCache
+                                      , HE.onClick (AccountSettingsAct CancelClearLocalCache)
                                       ] <> disabledAttr busy
                                     )
                                     [ text (ms msgs.actionCancel) ]
@@ -2322,7 +2335,7 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                             else H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-local-cache-clear-btn"
-                                  , HE.onClick RequestClearLocalCache
+                                  , HE.onClick (AccountSettingsAct RequestClearLocalCache)
                                   ] <> disabledAttr (busy || isOffline || acc.isLoadingLocalCache)
                                 )
                                 [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearAction)) ]
@@ -2333,7 +2346,7 @@ viewAccountStorageSection msgs _state acc busy isOffline =
             , H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-storage-refresh-btn"
-                  , HE.onClick RefreshStorageUsage
+                  , HE.onClick (AccountSettingsAct RefreshStorageUsage)
                   ] <> disabledAttr (busy || acc.isLoadingStorageUsage)
                 )
                 [ text (ms sUi.storageRefreshAction) ]
@@ -2375,7 +2388,7 @@ viewAccountTrashRetentionSection msgs state acc busy isOffline =
                     ( [ HP.type_ "button"
                       , HP.class_ (ms cls)
                       , HP.aria_ "pressed" (if isActive then "true" else "false")
-                      , HE.onClick (SelectTrashRetentionDays mDays)
+                      , HE.onClick (AccountSettingsAct (SelectTrashRetentionDays mDays))
                       ] <> disabledAttr (busy || isOffline)
                     )
                     [ text (ms labelTxt) ]
@@ -2408,7 +2421,7 @@ viewAccountTrashRetentionSection msgs state acc busy isOffline =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-trash-ret-save-btn"
-                          , HE.onClick SubmitTrashRetention
+                          , HE.onClick (AccountSettingsAct SubmitTrashRetention)
                           ] <> disabledAttr (busy || isOffline || acc.trashRetentionDraft == currentSaved)
                         )
                         [ text (ms (if acc.isSavingTrashRetention then sUi.trashRetentionSaving else sUi.trashRetentionSaveAction)) ]
@@ -2441,7 +2454,7 @@ viewConflictMergeModal msgs state mergeState =
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary"
                             , textProp "data-modal-close" "true"
-                            , HE.onClick CloseConflictMerge
+                            , HE.onClick (DraftCenterMergeAct CloseConflictMerge)
                             ]
                             [ text (ms msgs.actionCloseHistory) ]
                         ]
@@ -2493,7 +2506,7 @@ viewConflictMergeModal msgs state mergeState =
                                 , HP.role_ "tab"
                                 , HP.aria_ "selected" (if active then "true" else "false")
                                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                                , HE.onClick (SetMergeViewTab tab)
+                                , HE.onClick (DraftCenterMergeAct (SetMergeViewTab tab))
                                 ]
                                 [ text (ms lbl) ]
 
@@ -2505,7 +2518,7 @@ viewConflictMergeModal msgs state mergeState =
                                 [ HP.type_ "button"
                                 , HP.aria_ "pressed" (if active then "true" else "false")
                                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                                , HE.onClick (SetMergeCompareBaseline baseline)
+                                , HE.onClick (DraftCenterMergeAct (SetMergeCompareBaseline baseline))
                                 ]
                                 [ text (ms lbl) ]
 
@@ -2517,7 +2530,7 @@ viewConflictMergeModal msgs state mergeState =
                                 [ HP.type_ "button"
                                 , HP.aria_ "pressed" (if active then "true" else "false")
                                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                                , HE.onClick (SetMergePreviewBaseline baseline)
+                                , HE.onClick (DraftCenterMergeAct (SetMergePreviewBaseline baseline))
                                 ]
                                 [ text (ms lbl) ]
 
@@ -2534,7 +2547,7 @@ viewConflictMergeModal msgs state mergeState =
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-merge-prev-conflict-btn"
                                                   , textProp "data-merge-shortcut" "prev"
-                                                  , HE.onClick (JumpToMergeConflictStep (-1))
+                                                  , HE.onClick (DraftCenterMergeAct (JumpToMergeConflictStep (-1)))
                                                   ] <> disabledAttr isBusy
                                                 )
                                                 [ text (ms dUi.mergeActionPrevConflict) ]
@@ -2542,28 +2555,28 @@ viewConflictMergeModal msgs state mergeState =
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-merge-next-conflict-btn"
                                                   , textProp "data-merge-shortcut" "next"
-                                                  , HE.onClick (JumpToMergeConflictStep 1)
+                                                  , HE.onClick (DraftCenterMergeAct (JumpToMergeConflictStep 1))
                                                   ] <> disabledAttr isBusy
                                                 )
                                                 [ text (ms dUi.mergeActionNextConflictStep) ]
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                                  , HE.onClick JumpToNextUnresolvedConflict
+                                                  , HE.onClick (DraftCenterMergeAct JumpToNextUnresolvedConflict)
                                                   ] <> disabledAttr (isBusy || unresolvedCount == 0)
                                                 )
                                                 [ text (ms msgs.mergeActionNextConflict) ]
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                                  , HE.onClick (SelectAllMergeChoices ChooseOurs)
+                                                  , HE.onClick (DraftCenterMergeAct (SelectAllMergeChoices ChooseOurs))
                                                   ] <> disabledAttr isBusy
                                                 )
                                                 [ text (ms msgs.mergeActionAllOurs) ]
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                                  , HE.onClick (SelectAllMergeChoices ChooseTheirs)
+                                                  , HE.onClick (DraftCenterMergeAct (SelectAllMergeChoices ChooseTheirs))
                                                   ] <> disabledAttr isBusy
                                                 )
                                                 [ text (ms msgs.mergeActionAllTheirs) ]
@@ -2610,7 +2623,7 @@ viewConflictMergeModal msgs state mergeState =
                                     , H.div_ [ HP.class_ "tt-merge-preview-diff-body" ]
                                         [ if null parsedDiff.hunks
                                             then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.mergePreviewNoDiff) ]
-                                            else viewRichParsedDiff msgs state mSess.previewDiffLineLimit ExpandMergePreviewDiff Nothing parsedDiff
+                                            else viewRichParsedDiff msgs state mSess.previewDiffLineLimit (DraftCenterMergeAct . ExpandMergePreviewDiff) Nothing parsedDiff
                                         ]
                                     ]
                         MergeTabResolve ->
@@ -2632,21 +2645,21 @@ viewConflictMergeModal msgs state mergeState =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary"
                                   , textProp "data-modal-close" "true"
-                                  , HE.onClick CloseConflictMerge
+                                  , HE.onClick (DraftCenterMergeAct CloseConflictMerge)
                                   ] <> disabledAttr isBusy
                                 )
                                 [ text (ms msgs.actionCloseHistory) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-merge-save-as-new-btn"
-                                  , HE.onClick SaveMergedAsNewDocument
+                                  , HE.onClick (DraftCenterMergeAct SaveMergedAsNewDocument)
                                   ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || state.isCreatingDocument || state.isImportingDocument)
                                 )
                                 [ text (ms saveAsNewLabel) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-merge-save-btn"
-                                  , HE.onClick SaveResolvedMerge
+                                  , HE.onClick (DraftCenterMergeAct SaveResolvedMerge)
                                   ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline)
                                 )
                                 [ text (ms saveLabel) ]
@@ -2658,7 +2671,7 @@ viewConflictMergeModal msgs state mergeState =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms msgs.mergeModalTitle)
             ]
-            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseConflictMerge ] [] | not isSaving ]
+            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (DraftCenterMergeAct CloseConflictMerge) ] [] | not isSaving ]
                 <> [ modalCard ]
             )
   where
@@ -2731,7 +2744,7 @@ viewConflictMergeModal msgs state mergeState =
                     in  H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ (ms btnClass)
-                              , HE.onClick (SelectMergeMetadataChoice field ch)
+                              , HE.onClick (DraftCenterMergeAct (SelectMergeMetadataChoice field ch))
                               ] <> disabledAttr (mSess.isSavingMerge || mSess.isSavingAsNew)
                             )
                             [ text (ms btnLabel) ]
@@ -2776,7 +2789,7 @@ viewConflictMergeModal msgs state mergeState =
                                 , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                    , HE.onClick (ToggleMergeCleanRegion regionIdx)
+                                    , HE.onClick (DraftCenterMergeAct (ToggleMergeCleanRegion regionIdx))
                                     ]
                                     [ text (ms msgs.mergeActionCollapseClean) ]
                                 ]
@@ -2799,7 +2812,7 @@ viewConflictMergeModal msgs state mergeState =
                                     , H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                        , HE.onClick (ToggleMergeCleanRegion regionIdx)
+                                        , HE.onClick (DraftCenterMergeAct (ToggleMergeCleanRegion regionIdx))
                                         ]
                                         [ text (ms msgs.mergeActionExpandClean) ]
                                     ]
@@ -2881,7 +2894,7 @@ viewConflictMergeModal msgs state mergeState =
                 in  H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ (ms btnClass)
-                          , HE.onClick (SelectMergeChoice cb.conflictIndex choice)
+                          , HE.onClick (DraftCenterMergeAct (SelectMergeChoice cb.conflictIndex choice))
                           ] <> shortcutAttr shortcutKey <> disabledAttr isBusy
                         )
                         [ text (ms labelText) ]
@@ -2897,7 +2910,7 @@ viewConflictMergeModal msgs state mergeState =
                 H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-merge-custom-tpl-btn"
-                      , HE.onClick (InsertConflictCustomTemplate cb.conflictIndex tplChoice)
+                      , HE.onClick (DraftCenterMergeAct (InsertConflictCustomTemplate cb.conflictIndex tplChoice))
                       ] <> disabledAttr isBusy
                     )
                     [ text (ms lbl) ]
@@ -2936,7 +2949,7 @@ viewConflictMergeModal msgs state mergeState =
                 ]
                 [ H.div_
                     [ HP.class_ "tt-merge-conflict-head"
-                    , HE.onClick (FocusMergeConflict cb.conflictIndex)
+                    , HE.onClick (DraftCenterMergeAct (FocusMergeConflict cb.conflictIndex))
                     ]
                     [ H.span_ [ HP.class_ "tt-merge-conflict-num" ]
                         [ text (ms ("#" <> Txt.pack (show (cb.conflictIndex + 1)) <> " / " <> Txt.pack (show mSess.mergeOutcome.conflictCount))) ]
@@ -2957,7 +2970,7 @@ viewConflictMergeModal msgs state mergeState =
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ (ms customBtnClass)
-                          , HE.onClick (SelectMergeChoice cb.conflictIndex (ChooseCustom customInitialText))
+                          , HE.onClick (DraftCenterMergeAct (SelectMergeChoice cb.conflictIndex (ChooseCustom customInitialText)))
                           ] <> shortcutAttr "custom" <> disabledAttr isBusy
                         )
                         [ text (ms msgs.mergeChoiceCustom) ]
@@ -2980,7 +2993,7 @@ viewConflictMergeModal msgs state mergeState =
                                       , HP.rows_ "8"
                                       , HP.placeholder_ (ms msgs.mergeCustomPlaceholder)
                                       , HP.value_ (ms customTxt)
-                                      , HE.onInput (SelectMergeChoice cb.conflictIndex . ChooseCustom . toTextFromMiso)
+                                      , HE.onInput (DraftCenterMergeAct . SelectMergeChoice cb.conflictIndex . ChooseCustom . toTextFromMiso)
                                       ] <> disabledAttr isBusy
                                     )
                                 ]
@@ -3056,13 +3069,13 @@ viewDraftCenterModal msgs state =
                         [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-center-open-btn"
-                            , HE.onClick (DraftCenterOpenDocument docId)
+                            , HE.onClick (DraftCenterMergeAct (DraftCenterOpenDocument docId))
                             ]
                             [ text (ms dUi.draftCenterActionOpen) ]
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-draft-center-discard-btn"
-                              , HE.onClick (DraftCenterDiscardDraft docId)
+                              , HE.onClick (DraftCenterMergeAct (DraftCenterDiscardDraft docId))
                               ] <> disabledAttr isSaving
                             )
                             [ text (ms dUi.draftCenterActionDiscard) ]
@@ -3089,7 +3102,7 @@ viewDraftCenterModal msgs state =
                     [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-center-open-btn"
-                        , HE.onClick (DraftCenterOpenDocument ps.docId)
+                        , HE.onClick (DraftCenterMergeAct (DraftCenterOpenDocument ps.docId))
                         ]
                         [ text (ms dUi.draftCenterActionOpen) ]
                     ]
@@ -3108,7 +3121,7 @@ viewDraftCenterModal msgs state =
                     ( [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-merge-btn"
-                              , HE.onClick (DraftCenterOpenMerge conflict.docId)
+                              , HE.onClick (DraftCenterMergeAct (DraftCenterOpenMerge conflict.docId))
                               ] <> disabledAttr (isOffline || isJust state.conflictMerge)
                             )
                             [ text (ms msgs.actionOpenConflictMerge) ]
@@ -3117,14 +3130,14 @@ viewDraftCenterModal msgs state =
                         <> [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                  , HE.onClick (DraftCenterRecoverConflictAsNew conflict.docId)
+                                  , HE.onClick (DraftCenterMergeAct (DraftCenterRecoverConflictAsNew conflict.docId))
                                   ] <> disabledAttr (isOffline || isDocCreateBusy)
                                 )
                                 [ text (ms msgs.actionRecoverConflictAsNew) ]
                            , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                , HE.onClick (DraftCenterDiscardConflict conflict.docId)
+                                , HE.onClick (DraftCenterMergeAct (DraftCenterDiscardConflict conflict.docId))
                                 ]
                                 [ text (ms msgs.actionDismissConflict) ]
                            ]
@@ -3148,14 +3161,14 @@ viewDraftCenterModal msgs state =
                         [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                              , HE.onClick (DraftCenterRecoverOrphan sd.docId)
+                              , HE.onClick (DraftCenterMergeAct (DraftCenterRecoverOrphan sd.docId))
                               ] <> disabledAttr (isOffline || isDocCreateBusy)
                             )
                             [ text (ms msgs.actionRecoverOrphanDraft) ]
                         , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                            , HE.onClick (DraftCenterDiscardOrphan sd.docId)
+                            , HE.onClick (DraftCenterMergeAct (DraftCenterDiscardOrphan sd.docId))
                             ]
                             [ text (ms msgs.actionDiscardDraft) ]
                         ]
@@ -3163,19 +3176,19 @@ viewDraftCenterModal msgs state =
 
         discardAllControls :: View () () ClientState ClientAction
         discardAllControls
-            | state.confirmDiscardAllDrafts =
+            | state.draftCenter.confirmDiscardAllDrafts =
                 H.div_ [ HP.class_ "tt-draft-center-section-actions" ]
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-draft-center-confirm-discard-all-btn"
-                          , HE.onClick DraftCenterConfirmDiscardAllDrafts
+                          , HE.onClick (DraftCenterMergeAct DraftCenterConfirmDiscardAllDrafts)
                           ] <> disabledAttr isSaving
                         )
                         [ text (ms dUi.draftCenterConfirmDiscardAll) ]
                     , H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                        , HE.onClick DraftCenterCancelDiscardAllDrafts
+                        , HE.onClick (DraftCenterMergeAct DraftCenterCancelDiscardAllDrafts)
                         ]
                         [ text (ms msgs.actionCancel) ]
                     ]
@@ -3184,7 +3197,7 @@ viewDraftCenterModal msgs state =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-draft-center-discard-all-btn"
-                          , HE.onClick DraftCenterRequestDiscardAllDrafts
+                          , HE.onClick (DraftCenterMergeAct DraftCenterRequestDiscardAllDrafts)
                           ] <> disabledAttr (isSaving || null storedItems)
                         )
                         [ text (ms dUi.draftCenterActionDiscardAll) ]
@@ -3195,7 +3208,7 @@ viewDraftCenterModal msgs state =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms dUi.draftCenterTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseDraftCenter ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (DraftCenterMergeAct CloseDraftCenter) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-draft-center-modal" ]
                 [ H.div_ [ HP.class_ "tt-modal-header-row" ]
                     [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms dUi.draftCenterTitle) ]
@@ -3203,7 +3216,7 @@ viewDraftCenterModal msgs state =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                         , textProp "data-modal-close" "true"
-                        , HE.onClick CloseDraftCenter
+                        , HE.onClick (DraftCenterMergeAct CloseDraftCenter)
                         ]
                         [ text (ms msgs.actionDismissError) ]
                     ]
@@ -3232,7 +3245,7 @@ viewDraftCenterModal msgs state =
                                     , H.button_
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-sync-btn"
-                                          , HE.onClick DraftCenterSyncNow
+                                          , HE.onClick (DraftCenterMergeAct DraftCenterSyncNow)
                                           ] <> disabledAttr (isOffline || isSaving || isJust state.syncingDocId)
                                         )
                                         [ text (ms dUi.draftCenterActionSyncAll) ]
@@ -3261,7 +3274,7 @@ viewDraftCenterModal msgs state =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary"
                         , textProp "data-modal-close" "true"
-                        , HE.onClick CloseDraftCenter
+                        , HE.onClick (DraftCenterMergeAct CloseDraftCenter)
                         ]
                         [ text (ms msgs.shortcutsModalClose) ]
                     ]
@@ -3371,7 +3384,7 @@ viewTemplateModal msgs state =
                 || state.isImportingDocument
                 || isJust state.duplicatingDocId
                 || state.bulkOrganize.isMutating
-                || state.isBulkTrashMutating
+                || state.bulkTrash.isBulkTrashMutating
                 || isMutatingTpl
 
         countLabel :: Text
@@ -3729,7 +3742,7 @@ viewExtensionParamPromptModal msgs state pr =
   where
     lookupCmd :: Maybe ExtensionCommandInfo
     lookupCmd = do
-        entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.extensionCatalog
+        entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.extRuntime.extensionCatalog
         find (\ c -> c.commandId == pr.promptCmdId) entry.commands
 
     renderField :: ExtensionCommandInfo -> ExtensionParamSpec -> View () () ClientState ClientAction
@@ -3862,7 +3875,7 @@ viewDocumentShareModal msgs state sm =
             Nothing -> []
             Just info ->
                 let fullUrl :: Text
-                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.appBasePath info.token
+                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.routing.appBasePath info.token
 
                     expirySummary :: Text
                     expirySummary = case info.expiresAt of

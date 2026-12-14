@@ -219,7 +219,6 @@ import           TamaTsuzura.Client.OfflineSync
     )
 import           TamaTsuzura.Client.QuickPalette
     ( EffectivePaletteInput(..)
-    , PaletteMode(..)
     , QuickDocCandidate(..)
     , QuickHeadingCandidate(..)
     , mergeQuickDocSummaries
@@ -349,17 +348,14 @@ import           TamaTsuzura.Client.State
     , MergeSession(..)
     , resolveMergeMetadata
     , resetRevisionHistory
-    , PrefsSyncStatus(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
     , initialDiffBeforeSaveState
     , closeDiffBeforeSaveState
     , MergeSession(..)
-    , defaultPreviewRenderLimit
     , defaultDiffLineLimit
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
-    , defaultEnabledExtensions
     , emptyShortcutEditorState
     , MacroUiState(..)
     , emptyMacroUiState
@@ -377,6 +373,25 @@ import           TamaTsuzura.Client.State
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
+    , PreviewCacheState(..)
+    , resetPreviewCacheState
+    , OutlineState(..)
+    , emptyOutlineState
+    , resetBulkExportState
+    , BulkTrashState(..)
+    , resetBulkTrashState
+    , DraftCenterState(..)
+    , resetDraftCenterState
+    , WritingStatsState(..)
+    , resetWritingStatsState
+    , resetPrefsSyncState
+    , RoutingState(..)
+    , resetRoutingTransientState
+    , emptySavedSearchState
+    , QuickPaletteState(..)
+    , resetQuickPaletteState
+    , ExtensionRuntimeState(..)
+    , resetExtensionRuntimeState
     )
 
 -- | サーバから取得した 'Document' から編集ドラフトを初期化する。
@@ -626,24 +641,13 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
-    , listSearchMatches            = Map.empty
-    , pendingSearchJump            = Nothing
-    , savedSearches                = []
-    , savedSearchFormOpen          = False
-    , savedSearchNameInput         = ""
+    , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
-    , isBulkExporting              = False
-    , bulkExportSeq                = state.bulkExportSeq + 1
-    , bulkExportProgress           = Nothing
-    , bulkExportHandle             = Nothing
-    , isBulkTrashMutating          = False
-    , bulkTrashSeq                 = state.bulkTrashSeq + 1
-    , bulkTrashProgress            = Nothing
-    , confirmEmptyTrash            = False
-    , confirmSoftDelete            = Nothing
+    , bulkExport                   = resetBulkExportState state.bulkExport
+    , bulkTrash                    = resetBulkTrashState state.bulkTrash
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -653,8 +657,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , openingDocumentId            = Nothing
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
-    , openingHistoryMode           = Nothing
-    , openingFromDeepLink          = False
+    , routing                      = resetRoutingTransientState state.routing
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing
@@ -666,16 +669,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , draftBodyDirty               = False
     , draftMetaDirty               = False
     , hasPendingEditorBody         = False
-    , previewDebounceSeq           = state.previewDebounceSeq + 1
-    , hasCachedPreview             = False
-    , cachedPreviewSource          = ""
-    , cachedPreviewBlocks          = []
-    , previewRenderLimit           = defaultPreviewRenderLimit
-    , outlinePanelOpen             = False
-    , hasCachedOutline             = False
-    , cachedOutlineSource          = ""
-    , cachedOutlineHeadings        = []
-    , cachedOutlineCharCounts      = []
+    , previewCache                 = resetPreviewCacheState state.previewCache
+    , outline                      = emptyOutlineState
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -715,73 +710,30 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
-    , draftCenterOpen              = False
-    , confirmDiscardAllDrafts      = False
-    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
-    , bulkExportOptions            = (False, False)
+    , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
-    , writingGoals                 = Map.empty
-    , statsPopoverOpen             = False
-    , goalInput                    = ""
-    , goalInputError               = Nothing
-    , cachedWritingStatsSource     = ""
-    , cachedWritingStatsFormat     = FormatMarkdown
-    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
-    , cachedWritingStats           = emptyWritingStats
-    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
+    , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extensionsPanelOpen          = False
+    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
-    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
-    , pinnedQuickCommands          = Nothing
-    , saveHookCommands             = []
-    , extensionParams              = Map.empty
-    , lintDiagnostics              = []
-    , lintPanelOpen                = False
-    , lastLintCommand              = Nothing
-    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
         { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
         , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
         }
-    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
-    , prefsVersion                 = 0
-    , prefsDirty                   = False
-    , prefsLastSyncedPayload       = Nothing
-    , prefsLocalLoaded             = False
-    , prefsLocalLoading            = False
-    , prefsLocalBasePayload        = Nothing
-    , prefsPreEditDisplay          = Nothing
-    , prefsUserDisplayLoadedOrEdited = False
-    , prefsServerLoaded            = False
-    , prefsPendingServerResp       = Nothing
-    , prefsPushInFlight            = False
-    , prefsNeedPullAfterPush       = False
-    , prefsConflictRetries         = 0
-    , prefsSyncStatus              = PrefsSyncIdle
-    , commandPaletteOpen           = False
-    , commandPaletteQuery          = ""
-    , paletteMode                  = PaletteModeCommands
-    , paletteActiveIndex           = 0
-    , recentDocIds                 = []
-    , recentCmdKeys                = []
-    , quickSwitcherDocs            = []
-    , quickSwitcherSearchQuery     = ""
-    , quickSwitcherLoading         = False
-    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
-    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
+    , prefsSync                    = resetPrefsSyncState state.prefsSync
+    , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -790,8 +742,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = mErr <|> state.pendingRouteError
-    , pendingRouteError            = Nothing
+    , lastError                    = mErr <|> state.routing.pendingRouteError
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
@@ -1230,7 +1181,7 @@ shouldGuardUnload state =
         || not (Set.null state.pinningDocIds)
         || isJust state.duplicatingDocId
         || isJust state.restoringRevisionDoc
-        || state.isBulkTrashMutating
+        || state.bulkTrash.isBulkTrashMutating
         || state.bulkOrganize.isMutating
         || state.isImportingDocument
         || state.backupZip.isRestoring
@@ -1310,23 +1261,23 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
 -- | 現在の有効化済み拡張とピン留め設定 ('pinnedQuickCommands') から、拡張クイックバーの表示対象コマンド列を順序通りに解決する。
 -- 'pinnedQuickCommands' が 'Nothing' の場合は各有効拡張の先頭 1 コマンド（既定挙動）を返す。
 effectiveQuickBarCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-effectiveQuickBarCommands state = case state.pinnedQuickCommands of
+effectiveQuickBarCommands state = case state.extRuntime.pinnedQuickCommands of
     Nothing ->
         [ (entry, cmd)
-        | entry <- state.extensionCatalog
-        , Set.member entry.metadata.extensionId state.enabledExtensions
+        | entry <- state.extRuntime.extensionCatalog
+        , Set.member entry.metadata.extensionId state.extRuntime.enabledExtensions
         , cmd <- take 1 entry.commands
         ]
     Just pins ->
         [ (entry, cmd)
         | (extId, cmdId) <- pins
-        , Set.member extId state.enabledExtensions
+        , Set.member extId state.extRuntime.enabledExtensions
         , Just (entry, cmd) <- [lookupCatalogCmd extId cmdId]
         ]
   where
     lookupCatalogCmd :: ExtensionId -> CommandId -> Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
     lookupCatalogCmd extId cmdId =
-        case filter (\ e -> e.metadata.extensionId == extId) state.extensionCatalog of
+        case filter (\ e -> e.metadata.extensionId == extId) state.extRuntime.extensionCatalog of
             (entry : _) ->
                 case filter (\ c -> c.commandId == cmdId) entry.commands of
                     (cmd : _) -> Just (entry, cmd)
@@ -1337,7 +1288,7 @@ effectiveQuickBarCommands state = case state.pinnedQuickCommands of
 knownSaveHookCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
 knownSaveHookCommandKeys state = Set.fromList
     [ (entry.metadata.extensionId, cmd.commandId)
-    | entry <- state.extensionCatalog
+    | entry <- state.extRuntime.extensionCatalog
     , cmd <- entry.commands
     , cmd.supportsSaveHook
     ]
@@ -1413,17 +1364,17 @@ shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
             && not state.hasCoarsePointer
             && state.editorViewMode /= ModePreview
             && not state.revisionHistory.isHistoryOpen
-            && not state.extensionsPanelOpen
+            && not state.extRuntime.extensionsPanelOpen
             && not state.searchPanel.isOpen
-            && not state.commandPaletteOpen
+            && not state.quickPalette.commandPaletteOpen
             && not state.exportModalOpen
             && not state.shortcutsModalOpen
             && not state.accountSettings.accountModalOpen
             && not state.versionInfo.modalOpen
             && not state.backupZip.backupModalOpen
             && not state.diffBeforeSave.diffModalOpen
-            && not state.confirmEmptyTrash
-            && isNothing state.confirmSoftDelete
+            && not state.bulkTrash.confirmEmptyTrash
+            && isNothing state.bulkTrash.confirmSoftDelete
             && isNothing state.confirmPermanentDelete
             && isNothing state.pendingNavigation
             && isNothing state.conflictMerge
@@ -1497,8 +1448,8 @@ buildShortcutSyncPayload msgs state =
     let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
         enabledExtCmds =
             [ (entry.metadata.extensionId, cmd.commandId, cmd.markdownOnly)
-            | entry <- state.extensionCatalog
-            , Set.member entry.metadata.extensionId state.enabledExtensions
+            | entry <- state.extRuntime.extensionCatalog
+            , Set.member entry.metadata.extensionId state.extRuntime.enabledExtensions
             , cmd <- entry.commands
             ]
 
@@ -1565,9 +1516,9 @@ buildQuickDocCandidates msgs state =
         cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
 
         effectiveQuery :: Text
-        effectiveQuery = case resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery of
+        effectiveQuery = case resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery of
             PaletteInputDocs q -> q
-            _                  -> state.commandPaletteQuery
+            _                  -> state.quickPalette.commandPaletteQuery
 
         isOnlineAuthed :: Bool
         isOnlineAuthed =
@@ -1577,7 +1528,7 @@ buildQuickDocCandidates msgs state =
         liveQuickSwitcherDocs :: [DocumentSummary]
         liveQuickSwitcherDocs =
             if isOnlineAuthed
-                then state.quickSwitcherDocs
+                then state.quickPalette.quickSwitcherDocs
                 else []
 
         mergedActiveDocs :: [DocumentSummary]
@@ -1591,7 +1542,7 @@ buildQuickDocCandidates msgs state =
         serverMatchedIds
             | isOnlineAuthed
                 && not (Txt.null (Txt.strip effectiveQuery))
-                && Txt.strip state.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
+                && Txt.strip state.quickPalette.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
                 Set.fromList (map (.id) liveQuickSwitcherDocs)
             | otherwise = Set.empty
 
@@ -1600,7 +1551,7 @@ buildQuickDocCandidates msgs state =
     in  rankQuickDocCandidatesWithServerMatches
             effectiveQuery
             msgs.untitledDocument
-            state.recentDocIds
+            state.quickPalette.recentDocIds
             mCurrentId
             cachedDocIdSet
             serverMatchedIds
@@ -1617,7 +1568,7 @@ buildQuickHeadingCandidates state rawHeadingQuery
 
             headings :: [OutlineHeading]
             headings
-                | state.hasCachedOutline && state.cachedOutlineSource == rawBody = state.cachedOutlineHeadings
+                | state.outline.hasCachedOutline && state.outline.cachedOutlineSource == rawBody = state.outline.cachedOutlineHeadings
                 | otherwise                                                      = extractOutlineHeadingsFast rawBody
 
             activeIdx :: Maybe Int
@@ -1627,16 +1578,18 @@ buildQuickHeadingCandidates state rawHeadingQuery
 -- | クイックスイッチャーの一時検索結果キャッシュおよび進行中リクエスト・デバウンス世代を破棄する。
 resetQuickSwitcherSearchState :: ClientState -> ClientState
 resetQuickSwitcherSearchState s = s
-    { quickSwitcherDocs        = []
-    , quickSwitcherSearchQuery = ""
-    , quickSwitcherLoading     = False
-    , quickSwitcherReqSeq      = s.quickSwitcherReqSeq + 1
-    , quickSwitcherDebSeq      = s.quickSwitcherDebSeq + 1
+    { quickPalette = s.quickPalette
+        { quickSwitcherDocs        = []
+        , quickSwitcherSearchQuery = ""
+        , quickSwitcherLoading     = False
+        , quickSwitcherReqSeq      = s.quickPalette.quickSwitcherReqSeq + 1
+        , quickSwitcherDebSeq      = s.quickPalette.quickSwitcherDebSeq + 1
+        }
     }
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
-dismissError state = state { lastError = Nothing, pendingRouteError = Nothing }
+dismissError state = state { lastError = Nothing, routing = state.routing { pendingRouteError = Nothing } }
 
 -- | 表示中の通知トーストをクリアする。
 dismissNotice :: ClientState -> ClientState
@@ -1735,7 +1688,7 @@ writingStatsDebounceMs = 450
 -- | 現在選択中の文書に設定されている目標文字数を取得する。
 currentDocWritingGoal :: ClientState -> Maybe Int
 currentDocWritingGoal state =
-    state.selectedDocument >>= (\ doc -> Map.lookup doc.id state.writingGoals)
+    state.selectedDocument >>= (\ doc -> Map.lookup doc.id state.writingStats.writingGoals)
 
 
 -- | 執筆統計詳細ポップオーバー展開中または現在文書に目標文字数が設定されている場合のみ、
@@ -1743,19 +1696,21 @@ currentDocWritingGoal state =
 syncWritingStatsCache :: ClientState -> ClientState
 syncWritingStatsCache state = case state.selectedDocument of
     Nothing ->
-        if Txt.null state.cachedWritingStatsSource
-            && state.cachedWritingStatsFormat == FormatMarkdown
-            && state.cachedWritingStatsSpeed == defaultReadingSpeedCpm
-            && state.cachedWritingStats == emptyWritingStats
+        if Txt.null state.writingStats.cachedWritingStatsSource
+            && state.writingStats.cachedWritingStatsFormat == FormatMarkdown
+            && state.writingStats.cachedWritingStatsSpeed == defaultReadingSpeedCpm
+            && state.writingStats.cachedWritingStats == emptyWritingStats
             then state
             else state
-                { cachedWritingStatsSource = ""
-                , cachedWritingStatsFormat = FormatMarkdown
-                , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
-                , cachedWritingStats       = emptyWritingStats
+                { writingStats = state.writingStats
+                    { cachedWritingStatsSource = ""
+                    , cachedWritingStatsFormat = FormatMarkdown
+                    , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
+                    , cachedWritingStats       = emptyWritingStats
+                    }
                 }
     Just _
-        | not state.statsPopoverOpen && isNothing (currentDocWritingGoal state) ->
+        | not state.writingStats.statsPopoverOpen && isNothing (currentDocWritingGoal state) ->
             state
         | otherwise ->
             let rawBody :: Text
@@ -1766,31 +1721,35 @@ syncWritingStatsCache state = case state.selectedDocument of
 
                 speedCpm :: Int
                 speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm
-            in  if rawBody == state.cachedWritingStatsSource
-                    && curFmt == state.cachedWritingStatsFormat
-                    && speedCpm == state.cachedWritingStatsSpeed
+            in  if rawBody == state.writingStats.cachedWritingStatsSource
+                    && curFmt == state.writingStats.cachedWritingStatsFormat
+                    && speedCpm == state.writingStats.cachedWritingStatsSpeed
                     then state
                     else state
-                        { cachedWritingStatsSource = rawBody
-                        , cachedWritingStatsFormat = curFmt
-                        , cachedWritingStatsSpeed  = speedCpm
-                        , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
+                        { writingStats = state.writingStats
+                            { cachedWritingStatsSource = rawBody
+                            , cachedWritingStatsFormat = curFmt
+                            , cachedWritingStatsSpeed  = speedCpm
+                            , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
+                            }
                         }
 
 -- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
 invalidateOutlineCache :: ClientState -> ClientState
 invalidateOutlineCache state
-    | not state.hasCachedOutline
-        && Txt.null state.cachedOutlineSource
-        && null state.cachedOutlineHeadings
-        && null state.cachedOutlineCharCounts =
+    | not state.outline.hasCachedOutline
+        && Txt.null state.outline.cachedOutlineSource
+        && null state.outline.cachedOutlineHeadings
+        && null state.outline.cachedOutlineCharCounts =
         state
     | otherwise =
         state
-            { hasCachedOutline        = False
-            , cachedOutlineSource     = ""
-            , cachedOutlineHeadings   = []
-            , cachedOutlineCharCounts = []
+            { outline = state.outline
+                { hasCachedOutline        = False
+                , cachedOutlineSource     = ""
+                , cachedOutlineHeadings   = []
+                , cachedOutlineCharCounts = []
+                }
             }
 
 -- | プレビュー表示中またはライブアウトライン表示中かつ本文・形式が変更された場合のみ、
@@ -1800,44 +1759,52 @@ invalidateOutlineCache state
 syncPreviewCache :: ClientState -> ClientState
 syncPreviewCache state
     | isNothing state.selectedDocument =
-        if not state.hasCachedPreview
-            && Txt.null state.cachedPreviewSource
-            && null state.cachedPreviewBlocks
-            && not state.hasCachedOutline
-            && Txt.null state.cachedOutlineSource
-            && null state.cachedOutlineHeadings
-            && null state.cachedOutlineCharCounts
+        if not state.previewCache.hasCachedPreview
+            && Txt.null state.previewCache.cachedPreviewSource
+            && null state.previewCache.cachedPreviewBlocks
+            && not state.outline.hasCachedOutline
+            && Txt.null state.outline.cachedOutlineSource
+            && null state.outline.cachedOutlineHeadings
+            && null state.outline.cachedOutlineCharCounts
             then state
             else state
-                { hasCachedPreview        = False
-                , cachedPreviewFormat     = FormatMarkdown
-                , cachedPreviewSource     = ""
-                , cachedPreviewBlocks     = []
-                , hasCachedOutline        = False
-                , cachedOutlineSource     = ""
-                , cachedOutlineHeadings   = []
-                , cachedOutlineCharCounts = []
+                { previewCache = state.previewCache
+                    { hasCachedPreview        = False
+                    , cachedPreviewFormat     = FormatMarkdown
+                    , cachedPreviewSource     = ""
+                    , cachedPreviewBlocks     = []
+                    }
+                , outline = state.outline
+                    { hasCachedOutline        = False
+                    , cachedOutlineSource     = ""
+                    , cachedOutlineHeadings   = []
+                    , cachedOutlineCharCounts = []
+                    }
                 }
     | state.draft.format /= FormatMarkdown =
         let clearedOutline :: ClientState
             clearedOutline =
-                if not state.hasCachedOutline
-                    && Txt.null state.cachedOutlineSource
-                    && null state.cachedOutlineHeadings
-                    && null state.cachedOutlineCharCounts
+                if not state.outline.hasCachedOutline
+                    && Txt.null state.outline.cachedOutlineSource
+                    && null state.outline.cachedOutlineHeadings
+                    && null state.outline.cachedOutlineCharCounts
                     then state
                     else state
-                        { hasCachedOutline        = False
-                        , cachedOutlineSource     = ""
-                        , cachedOutlineHeadings   = []
-                        , cachedOutlineCharCounts = []
+                        { outline = state.outline
+                            { hasCachedOutline        = False
+                            , cachedOutlineSource     = ""
+                            , cachedOutlineHeadings   = []
+                            , cachedOutlineCharCounts = []
+                            }
                         }
         in  if previewStale
                 then clearedOutline
-                    { hasCachedPreview    = True
-                    , cachedPreviewFormat = state.draft.format
-                    , cachedPreviewSource = rawBody
-                    , cachedPreviewBlocks = parsePlainTextLocated rawBody
+                    { previewCache = clearedOutline.previewCache
+                        { hasCachedPreview    = True
+                        , cachedPreviewFormat = state.draft.format
+                        , cachedPreviewSource = rawBody
+                        , cachedPreviewBlocks = parsePlainTextLocated rawBody
+                        }
                     }
                 else clearedOutline
     | not previewStale && not outlineStale =
@@ -1845,20 +1812,22 @@ syncPreviewCache state
     | not previewStale && outlineStale =
         let headings :: [OutlineHeading]
             headings
-                | state.hasCachedPreview
-                    && state.cachedPreviewFormat == FormatMarkdown
-                    && state.cachedPreviewSource == rawBody =
-                    extractOutlineHeadings state.cachedPreviewBlocks
+                | state.previewCache.hasCachedPreview
+                    && state.previewCache.cachedPreviewFormat == FormatMarkdown
+                    && state.previewCache.cachedPreviewSource == rawBody =
+                    extractOutlineHeadings state.previewCache.cachedPreviewBlocks
                 | otherwise =
                     extractOutlineHeadingsFast rawBody
 
             charCounts :: [Int]
             charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
         in  state
-                { hasCachedOutline        = True
-                , cachedOutlineSource     = rawBody
-                , cachedOutlineHeadings   = headings
-                , cachedOutlineCharCounts = charCounts
+                { outline = state.outline
+                    { hasCachedOutline        = True
+                    , cachedOutlineSource     = rawBody
+                    , cachedOutlineHeadings   = headings
+                    , cachedOutlineCharCounts = charCounts
+                    }
                 }
     | otherwise =
         let located :: [LocatedMarkdownBlock]
@@ -1866,10 +1835,12 @@ syncPreviewCache state
 
             withPreview :: ClientState
             withPreview = state
-                { hasCachedPreview    = True
-                , cachedPreviewFormat = FormatMarkdown
-                , cachedPreviewSource = rawBody
-                , cachedPreviewBlocks = located
+                { previewCache = state.previewCache
+                    { hasCachedPreview    = True
+                    , cachedPreviewFormat = FormatMarkdown
+                    , cachedPreviewSource = rawBody
+                    , cachedPreviewBlocks = located
+                    }
                 }
         in  if outlineStale
                 then
@@ -1879,10 +1850,12 @@ syncPreviewCache state
                         charCounts :: [Int]
                         charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
                     in  withPreview
-                            { hasCachedOutline        = True
-                            , cachedOutlineSource     = rawBody
-                            , cachedOutlineHeadings   = headings
-                            , cachedOutlineCharCounts = charCounts
+                            { outline = withPreview.outline
+                                { hasCachedOutline        = True
+                                , cachedOutlineSource     = rawBody
+                                , cachedOutlineHeadings   = headings
+                                , cachedOutlineCharCounts = charCounts
+                                }
                             }
                 else withPreview
   where
@@ -1893,18 +1866,18 @@ syncPreviewCache state
     needsPreview = state.editorViewMode /= ModeEdit
 
     needsOutline :: Bool
-    needsOutline = state.outlinePanelOpen
+    needsOutline = state.outline.outlinePanelOpen
 
     previewStale :: Bool
     previewStale =
         needsPreview
-            && not (state.hasCachedPreview
-                        && state.cachedPreviewFormat == state.draft.format
-                        && state.cachedPreviewSource == rawBody)
+            && not (state.previewCache.hasCachedPreview
+                        && state.previewCache.cachedPreviewFormat == state.draft.format
+                        && state.previewCache.cachedPreviewSource == rawBody)
 
     outlineStale :: Bool
     outlineStale =
-        needsOutline && not (state.hasCachedOutline && state.cachedOutlineSource == rawBody)
+        needsOutline && not (state.outline.hasCachedOutline && state.outline.cachedOutlineSource == rawBody)
 
 -- | プレビュー専用モード (@ModePreview@) の検索一致件数・アクティブ一致番号・ブロック展開上限を同期する。
 -- @mTargetLine@ が 'Just ln' の場合は該当ソース行以降で最初に出現する一致を選択し、
@@ -1921,7 +1894,7 @@ syncPreviewSearchStatus mTargetLine state
             synced = syncPreviewCache state
 
             blocks :: [LocatedMarkdownBlock]
-            blocks = synced.cachedPreviewBlocks
+            blocks = synced.previewCache.cachedPreviewBlocks
 
             sp :: SearchPanelState
             sp = synced.searchPanel
@@ -1955,10 +1928,10 @@ syncPreviewSearchStatus mTargetLine state
 
             nextLimit :: Int
             nextLimit = case locatedRes.psActiveBlockIdx of
-                Just blkIdx | blkIdx >= synced.previewRenderLimit -> blkIdx + 1
-                _                                                 -> synced.previewRenderLimit
+                Just blkIdx | blkIdx >= synced.previewCache.previewRenderLimit -> blkIdx + 1
+                _                                                 -> synced.previewCache.previewRenderLimit
         in  synced
-                { previewRenderLimit = nextLimit
+                { previewCache = synced.previewCache { previewRenderLimit = nextLimit }
                 , searchPanel        = updatePreviewSearchPanel False locatedRes.psMatchCount chosenActive locatedRes.psMatchCapped sp
                 }
 
@@ -2009,7 +1982,7 @@ canRunEditableHelper st =
         && isEditorPaneVisible st
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
-        && not st.extensionsPanelOpen
+        && not st.extRuntime.extensionsPanelOpen
 
 -- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
 canRunMarkdownHelper :: ClientState -> Bool
@@ -2025,7 +1998,7 @@ canFoldMarkdownEditor st =
         && isEditorPaneVisible st
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
-        && not st.extensionsPanelOpen
+        && not st.extRuntime.extensionsPanelOpen
 
 -- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
 -- 編集・分割・プレビューの全モードおよびゴミ箱内の読み取り専用 Markdown 文書で許可する。
@@ -2035,7 +2008,7 @@ canToggleOutlinePanel st =
         && st.draft.format == FormatMarkdown
         && isEditorPaneVisible st
         && not st.revisionHistory.isHistoryOpen
-        && not st.extensionsPanelOpen
+        && not st.extRuntime.extensionsPanelOpen
 
 -- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
 -- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴／拡張パネル展開時は解除する。
@@ -2044,7 +2017,7 @@ canToggleZenMode st =
     isJust st.selectedDocument
         && isEditorPaneVisible st
         && not st.revisionHistory.isHistoryOpen
-        && not st.extensionsPanelOpen
+        && not st.extRuntime.extensionsPanelOpen
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
 -- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtToggleZenMode') で単一ソース化し、
@@ -2058,7 +2031,7 @@ toggleZenModeState s =
             , displaySettingsOpen = not nextZen && s.displaySettingsOpen
             , displayAdvancedOpen = not nextZen && s.displayAdvancedOpen
             , metadataPanelOpen   = not nextZen && s.metadataPanelOpen
-            , statsPopoverOpen    = not nextZen && s.statsPopoverOpen
+            , writingStats = s.writingStats { statsPopoverOpen    = not nextZen && s.writingStats.statsPopoverOpen }
             , headerMenuOpen      = False
             , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
@@ -2078,7 +2051,7 @@ isEditorEditableForMacro stNow = case stNow.selectedDocument of
             && isEditorPaneVisible stNow
             && stNow.editorViewMode /= ModePreview
             && not stNow.revisionHistory.isHistoryOpen
-            && not stNow.extensionsPanelOpen
+            && not stNow.extRuntime.extensionsPanelOpen
             && isNothing stNow.savingDocument
             && isNothing stNow.mutatingDocumentId
             && isNothing stNow.restoringRevisionDoc
@@ -2096,15 +2069,15 @@ hasBlockingModalOpen st =
         || st.macroUiState.macroManagerModalOpen
         || isJust st.conflictMerge
         || isJust st.pendingNavigation
-        || isJust st.confirmSoftDelete
+        || isJust st.bulkTrash.confirmSoftDelete
         || isJust st.confirmPermanentDelete
-        || st.confirmEmptyTrash
+        || st.bulkTrash.confirmEmptyTrash
         || st.bulkOrganize.confirmBulkPermanentDelete
         || st.templateModal.tplModalOpen
         || st.shareModal.shareModalOpen
-        || st.draftCenterOpen
+        || st.draftCenter.draftCenterOpen
         || isJust st.revisionHistory.confirmRestoreRev
-        || isJust st.extParamPrompt
+        || isJust st.extRuntime.extParamPrompt
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
 -- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
@@ -2142,24 +2115,13 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
-    , listSearchMatches            = Map.empty
-    , pendingSearchJump            = Nothing
-    , savedSearches                = []
-    , savedSearchFormOpen          = False
-    , savedSearchNameInput         = ""
+    , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
-    , isBulkExporting              = False
-    , bulkExportSeq                = state.bulkExportSeq + 1
-    , bulkExportProgress           = Nothing
-    , bulkExportHandle             = Nothing
-    , isBulkTrashMutating          = False
-    , bulkTrashSeq                 = state.bulkTrashSeq + 1
-    , bulkTrashProgress            = Nothing
-    , confirmEmptyTrash            = False
-    , confirmSoftDelete            = Nothing
+    , bulkExport                   = resetBulkExportState state.bulkExport
+    , bulkTrash                    = resetBulkTrashState state.bulkTrash
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -2169,8 +2131,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , openingDocumentId            = Nothing
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
-    , openingHistoryMode           = Nothing
-    , openingFromDeepLink          = False
+    , routing                      = resetRoutingTransientState state.routing
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing
@@ -2182,16 +2143,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , draftBodyDirty               = False
     , draftMetaDirty               = False
     , hasPendingEditorBody         = False
-    , previewDebounceSeq           = state.previewDebounceSeq + 1
-    , hasCachedPreview             = False
-    , cachedPreviewSource          = ""
-    , cachedPreviewBlocks          = []
-    , previewRenderLimit           = defaultPreviewRenderLimit
-    , outlinePanelOpen             = False
-    , hasCachedOutline             = False
-    , cachedOutlineSource          = ""
-    , cachedOutlineHeadings        = []
-    , cachedOutlineCharCounts      = []
+    , previewCache                 = resetPreviewCacheState state.previewCache
+    , outline                      = emptyOutlineState
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -2231,73 +2184,30 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
-    , draftCenterOpen              = False
-    , confirmDiscardAllDrafts      = False
-    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
-    , bulkExportOptions            = (False, False)
+    , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
-    , writingGoals                 = Map.empty
-    , statsPopoverOpen             = False
-    , goalInput                    = ""
-    , goalInputError               = Nothing
-    , cachedWritingStatsSource     = ""
-    , cachedWritingStatsFormat     = FormatMarkdown
-    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
-    , cachedWritingStats           = emptyWritingStats
-    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
+    , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extensionsPanelOpen          = False
+    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
-    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
-    , pinnedQuickCommands          = Nothing
-    , saveHookCommands             = []
-    , extensionParams              = Map.empty
-    , lintDiagnostics              = []
-    , lintPanelOpen                = False
-    , lastLintCommand              = Nothing
-    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
         { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
         , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
         }
-    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
-    , prefsVersion                 = 0
-    , prefsDirty                   = False
-    , prefsLastSyncedPayload       = Nothing
-    , prefsLocalLoaded             = False
-    , prefsLocalLoading            = False
-    , prefsLocalBasePayload        = Nothing
-    , prefsPreEditDisplay          = Nothing
-    , prefsUserDisplayLoadedOrEdited = False
-    , prefsServerLoaded            = False
-    , prefsPendingServerResp       = Nothing
-    , prefsPushInFlight            = False
-    , prefsNeedPullAfterPush       = False
-    , prefsConflictRetries         = 0
-    , prefsSyncStatus              = PrefsSyncIdle
-    , commandPaletteOpen           = False
-    , commandPaletteQuery          = ""
-    , paletteMode                  = PaletteModeCommands
-    , paletteActiveIndex           = 0
-    , recentDocIds                 = []
-    , recentCmdKeys                = []
-    , quickSwitcherDocs            = []
-    , quickSwitcherSearchQuery     = ""
-    , quickSwitcherLoading         = False
-    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
-    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
+    , prefsSync                    = resetPrefsSyncState state.prefsSync
+    , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -2306,8 +2216,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = state.pendingRouteError
-    , pendingRouteError            = Nothing
+    , lastError                    = state.routing.pendingRouteError
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
@@ -2353,24 +2262,13 @@ resetWorkspaceForAuthenticated session mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
-    , listSearchMatches            = Map.empty
-    , pendingSearchJump            = Nothing
-    , savedSearches                = []
-    , savedSearchFormOpen          = False
-    , savedSearchNameInput         = ""
+    , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
-    , isBulkExporting              = False
-    , bulkExportSeq                = state.bulkExportSeq + 1
-    , bulkExportProgress           = Nothing
-    , bulkExportHandle             = Nothing
-    , isBulkTrashMutating          = False
-    , bulkTrashSeq                 = state.bulkTrashSeq + 1
-    , bulkTrashProgress            = Nothing
-    , confirmEmptyTrash            = False
-    , confirmSoftDelete            = Nothing
+    , bulkExport                   = resetBulkExportState state.bulkExport
+    , bulkTrash                    = resetBulkTrashState state.bulkTrash
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -2380,8 +2278,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , openingDocumentId            = Nothing
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
-    , openingHistoryMode           = Nothing
-    , openingFromDeepLink          = False
+    , routing                      = resetRoutingTransientState state.routing
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing
@@ -2393,16 +2290,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , draftBodyDirty               = False
     , draftMetaDirty               = False
     , hasPendingEditorBody         = False
-    , previewDebounceSeq           = state.previewDebounceSeq + 1
-    , hasCachedPreview             = False
-    , cachedPreviewSource          = ""
-    , cachedPreviewBlocks          = []
-    , previewRenderLimit           = defaultPreviewRenderLimit
-    , outlinePanelOpen             = False
-    , hasCachedOutline             = False
-    , cachedOutlineSource          = ""
-    , cachedOutlineHeadings        = []
-    , cachedOutlineCharCounts      = []
+    , previewCache                 = resetPreviewCacheState state.previewCache
+    , outline                      = emptyOutlineState
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -2442,73 +2331,30 @@ resetWorkspaceForAuthenticated session mNotice state =
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
-    , draftCenterOpen              = False
-    , confirmDiscardAllDrafts      = False
-    , idleAutoSaveSeq              = state.idleAutoSaveSeq + 1
-    , bulkExportOptions            = (False, False)
+    , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
-    , writingGoals                 = Map.empty
-    , statsPopoverOpen             = False
-    , goalInput                    = ""
-    , goalInputError               = Nothing
-    , cachedWritingStatsSource     = ""
-    , cachedWritingStatsFormat     = FormatMarkdown
-    , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
-    , cachedWritingStats           = emptyWritingStats
-    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
+    , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extensionsPanelOpen          = False
+    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
     , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
-    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
-    , pinnedQuickCommands          = Nothing
-    , saveHookCommands             = []
-    , extensionParams              = Map.empty
-    , lintDiagnostics              = []
-    , lintPanelOpen                = False
-    , lastLintCommand              = Nothing
-    , extParamPrompt               = Nothing
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
         { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
         , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
         }
-    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
-    , prefsVersion                 = 0
-    , prefsDirty                   = False
-    , prefsLastSyncedPayload       = Nothing
-    , prefsLocalLoaded             = False
-    , prefsLocalLoading            = False
-    , prefsLocalBasePayload        = Nothing
-    , prefsPreEditDisplay          = Nothing
-    , prefsUserDisplayLoadedOrEdited = False
-    , prefsServerLoaded            = False
-    , prefsPendingServerResp       = Nothing
-    , prefsPushInFlight            = False
-    , prefsNeedPullAfterPush       = False
-    , prefsConflictRetries         = 0
-    , prefsSyncStatus              = PrefsSyncIdle
-    , commandPaletteOpen           = False
-    , commandPaletteQuery          = ""
-    , paletteMode                  = PaletteModeCommands
-    , paletteActiveIndex           = 0
-    , recentDocIds                 = []
-    , recentCmdKeys                = []
-    , quickSwitcherDocs            = []
-    , quickSwitcherSearchQuery     = ""
-    , quickSwitcherLoading         = False
-    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
-    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
+    , prefsSync                    = resetPrefsSyncState state.prefsSync
+    , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -2517,8 +2363,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = state.pendingRouteError
-    , pendingRouteError            = Nothing
+    , lastError                    = state.routing.pendingRouteError
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
@@ -2771,27 +2616,33 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , restoredDraftDocId       = Nothing
     , staleDraftPrompt         = Nothing
     , revisionHistory          = resetRevisionHistory s.revisionHistory
-    , extensionsPanelOpen      = False
-    , lintDiagnostics          = []
-    , lintPanelOpen            = False
-    , lastLintCommand          = Nothing
-    , extParamPrompt           = Nothing
-    , commandPaletteOpen       = False
-    , commandPaletteQuery      = ""
+    , extRuntime = s.extRuntime
+        { extensionsPanelOpen      = False
+        , lintDiagnostics          = []
+        , lintPanelOpen            = False
+        , lastLintCommand          = Nothing
+        , extParamPrompt           = Nothing
+        }
+    , quickPalette = s.quickPalette
+        { commandPaletteOpen       = False
+        , commandPaletteQuery      = ""
+        }
     , exportModalOpen          = False
     , diffBeforeSave           = closeDiffBeforeSaveState s.diffBeforeSave
     , searchPanel              = emptySearchPanelState
-    , statsPopoverOpen         = False
-    , goalInput                = ""
-    , goalInputError           = Nothing
-    , cachedWritingStatsSource = ""
-    , cachedWritingStatsFormat = FormatMarkdown
-    , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
-    , cachedWritingStats       = emptyWritingStats
+    , writingStats = s.writingStats
+        { statsPopoverOpen         = False
+        , goalInput                = ""
+        , goalInputError           = Nothing
+        , cachedWritingStatsSource = ""
+        , cachedWritingStatsFormat = FormatMarkdown
+        , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
+        , cachedWritingStats       = emptyWritingStats
+        , writingStatsDebounceSeq  = s.writingStats.writingStatsDebounceSeq + 1
+        }
     , backlinksState           = resetBacklinksState s.backlinksState
     , shareModal               = resetDocumentShareModalState s.shareModal
-    , previewDebounceSeq       = s.previewDebounceSeq + 1
-    , writingStatsDebounceSeq  = s.writingStatsDebounceSeq + 1
+    , previewCache = s.previewCache { previewDebounceSeq       = s.previewCache.previewDebounceSeq + 1 }
     }
 
 -- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク・一括取込中断由来エラーかを判定する。
@@ -2871,7 +2722,7 @@ collectActiveLinkSummaryMap state = case currentUserId state of
         let fromQuick :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromQuick = Map.fromList
                 [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
-                | sm <- state.quickSwitcherDocs
+                | sm <- state.quickPalette.quickSwitcherDocs
                 , not (isSummaryTrashed sm)
                 ]
 

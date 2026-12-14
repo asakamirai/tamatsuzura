@@ -60,6 +60,7 @@ import           TamaTsuzura.Client.App
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
     , currentAuthSession
+    , PrefsSyncState(..)
     )
 import           TamaTsuzura.Client.I18n
     ( PrefsSyncUiMessages(..)
@@ -73,7 +74,7 @@ import           TamaTsuzura.Common.Text        (ToText(..))
 -- | ユーザー設定マルチ端末同期が現在実行中かを判定する。
 isPrefsSyncBusy :: ClientState -> Bool
 isPrefsSyncBusy state =
-    state.prefsSyncStatus == PrefsSyncSyncing || state.prefsPushInFlight
+    state.prefsSync.prefsSyncStatus == PrefsSyncSyncing || state.prefsSync.prefsPushInFlight
 
 -- | 認証済みかつオンライン状態で手動設定同期を実行可能か判定する。
 canSyncPrefsNow :: ClientState -> Bool
@@ -96,7 +97,7 @@ viewPrefsSyncBadge msgs state showTimestamp =
         stateCls :: Text
         labelTxt :: Text
         mTitle :: Maybe Text
-        (stateCls, labelTxt, mTitle) = case state.prefsSyncStatus of
+        (stateCls, labelTxt, mTitle) = case state.prefsSync.prefsSyncStatus of
             PrefsSyncIdle ->
                 ("is-idle", pUi.syncStatusIdle, Nothing)
             PrefsSyncSyncing ->

@@ -40,6 +40,8 @@ import           TamaTsuzura.Client.App
     , defaultRevBodyDisplayLimit
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
+    , BulkTrashState(..)
+    , RevisionDiffAction(..)
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
@@ -114,14 +116,14 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 [ H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                      , HE.onClick RefreshRevisionHistory
+                      , HE.onClick (RevisionDiffAct RefreshRevisionHistory)
                       ] <> disabledAttr (rh.isLoadingList || rh.isLoadingMore || isRestoring)
                     )
                     [ text (ms msgs.actionRefreshHistory) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                    , HE.onClick ToggleRevisionHistory
+                    , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
                     ]
                     [ text (ms msgs.actionCloseHistory) ]
                 ]
@@ -176,7 +178,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
         H.div_ [ HP.class_ "tt-history-filter-bar" ]
             [ H.form_
                 [ HP.class_ "tt-history-search-form"
-                , HE.onSubmit SubmitRevisionSearch
+                , HE.onSubmit (RevisionDiffAct SubmitRevisionSearch)
                 ]
                 [ H.input_
                     [ HP.type_ "search"
@@ -184,7 +186,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     , HP.value_ (ms rh.revSearchInput)
                     , HP.placeholder_ (ms dUi.historySearchPlaceholder)
                     , HP.aria_ "label" (ms dUi.historySearchAria)
-                    , HE.onInput (SetRevisionSearchInput . toTextFromMiso)
+                    , HE.onInput (RevisionDiffAct . SetRevisionSearchInput . toTextFromMiso)
                     ]
                 , H.button_
                     ( [ HP.type_ "submit"
@@ -197,7 +199,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-history-clear-btn"
-                              , HE.onClick ClearRevisionSearch
+                              , HE.onClick (RevisionDiffAct ClearRevisionSearch)
                               ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
                             )
                             [ text (ms dUi.historySearchClear) ]
@@ -208,7 +210,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     ( [ HP.type_ "button"
                       , HP.class_ (if rh.namedOnly then "tt-btn tt-btn-primary tt-btn-xs tt-history-named-only-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-history-named-only-btn")
                       , HP.aria_ "pressed" (if rh.namedOnly then "true" else "false")
-                      , HE.onClick ToggleRevisionNamedOnly
+                      , HE.onClick (RevisionDiffAct ToggleRevisionNamedOnly)
                       ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
                     )
                     [ text (ms dUi.historyNamedOnlyLabel) ]
@@ -229,7 +231,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 : [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-auth-submit"
-                          , HE.onClick LoadMoreRevisions
+                          , HE.onClick (RevisionDiffAct LoadMoreRevisions)
                           ] <> disabledAttr (rh.isLoadingList || rh.isLoadingMore || isRestoring)
                         )
                         [ text (ms (if rh.isLoadingMore then msgs.historyLoadingList else msgs.actionLoadMoreHistory)) ]
@@ -265,7 +267,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-rev-select-btn"
-                    , HE.onClick (SelectRevision summary.revision)
+                    , HE.onClick (RevisionDiffAct (SelectRevision summary.revision))
                     ]
                     [ H.div_ [ HP.class_ "tt-rev-row-top" ]
                         [ H.span_ [ HP.class_ "tt-rev-num" ]
@@ -352,7 +354,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
                             , if rh.activeTab == RevTabDiff
                                 then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewRichDiffWithExtra msgs state rh.diffLineLimit ExpandRevisionDiff (Just viewDetailContextSelector) detail.diff ]
+                                    [ viewRichDiffWithExtra msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just viewDetailContextSelector) detail.diff ]
                                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
                             , if rh.activeTab == RevTabCompare
                                 then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
@@ -389,7 +391,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
     viewRevisionMetaEditorForm =
         H.form_
             [ HP.class_ "tt-rev-meta-editor"
-            , HE.onSubmit SaveRevisionMeta
+            , HE.onSubmit (RevisionDiffAct SaveRevisionMeta)
             ]
             [ H.div_ [ HP.class_ "tt-rev-meta-fields" ]
                 [ H.label_ [ HP.class_ "tt-field" ]
@@ -400,7 +402,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         , HP.value_ (ms rh.editLabelInput)
                         , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
                         , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
-                        , HE.onInput (SetEditRevisionLabelInput . toTextFromMiso)
+                        , HE.onInput (RevisionDiffAct . SetEditRevisionLabelInput . toTextFromMiso)
                         ]
                     ]
                 , H.label_ [ HP.class_ "tt-field" ]
@@ -411,7 +413,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         , HP.value_ (ms rh.editNoteInput)
                         , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
                         , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
-                        , HE.onInput (SetEditRevisionNoteInput . toTextFromMiso)
+                        , HE.onInput (RevisionDiffAct . SetEditRevisionNoteInput . toTextFromMiso)
                         ]
                     ]
                 ]
@@ -430,7 +432,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                      , HE.onClick CancelEditRevisionMeta
+                      , HE.onClick (RevisionDiffAct CancelEditRevisionMeta)
                       ] <> disabledAttr rh.isSavingMeta
                     )
                     [ text (ms msgs.actionCancel) ]
@@ -458,7 +460,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
       where
         onDetailContextChange :: Text -> ClientAction
         onDetailContextChange rawTxt =
-            SetRevisionDetailContextLines (fromMaybe rh.detailContextLines (readMaybe (Txt.unpack rawTxt)))
+            RevisionDiffAct (SetRevisionDetailContextLines (fromMaybe rh.detailContextLines (readMaybe (Txt.unpack rawTxt))))
 
     standardContextChoices :: [(Int, Text)]
     standardContextChoices =
@@ -511,7 +513,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         [ HP.class_ "tt-select tt-diff-context-select tt-draft-diff-context-select"
                         , HP.value_ (ms curCtxVal)
                         , HP.aria_ "label" (ms dUi.diffContextLabel)
-                        , HE.onChange (SetRevisionDraftDiffContext . parseContextValue . toTextFromMiso)
+                        , HE.onChange (RevisionDiffAct . SetRevisionDraftDiffContext . parseContextValue . toTextFromMiso)
                         ]
                         [ H.option_
                             [ HP.value_ (ms val)
@@ -539,7 +541,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     , H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-diff-refresh-btn"
-                        , HE.onClick RefreshRevisionDraftDiff
+                        , HE.onClick (RevisionDiffAct RefreshRevisionDraftDiff)
                         ]
                         [ text (ms dUi.historyDraftDiffRefresh) ]
                     ]
@@ -547,7 +549,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffUnchanged) ]
                     else if bodyUnchanged
                         then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffBodyUnchanged) ]
-                        else viewRichParsedDiff msgs state rh.diffLineLimit ExpandRevisionDiff (Just draftContextSelector) rh.draftDiffParsed
+                        else viewRichParsedDiff msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just draftContextSelector) rh.draftDiffParsed
                 ]
 
     viewRevisionCompareTab :: View () () ClientState ClientAction
@@ -560,7 +562,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         [ HP.class_ "tt-select"
                         , HP.value_ (ms (maybe "" toText rh.compareFromRev))
                         , HP.aria_ "label" (ms msgs.historyCompareFromLabel)
-                        , HE.onChange (onCompareRevChange SetCompareFromRevision . toTextFromMiso)
+                        , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareFromRevision) . toTextFromMiso)
                         ]
                         (map (revOption rh.compareFromRev) rh.revisions)
                     ]
@@ -570,7 +572,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         [ HP.class_ "tt-select"
                         , HP.value_ (ms (maybe "" toText rh.compareToRev))
                         , HP.aria_ "label" (ms msgs.historyCompareToLabel)
-                        , HE.onChange (onCompareRevChange SetCompareToRevision . toTextFromMiso)
+                        , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareToRevision) . toTextFromMiso)
                         ]
                         (map (revOption rh.compareToRev) rh.revisions)
                     ]
@@ -587,7 +589,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                      , HE.onClick CompareRevisions
+                      , HE.onClick (RevisionDiffAct CompareRevisions)
                       ] <> disabledAttr (rh.isLoadingCompare || isNothing rh.compareFromRev || isNothing rh.compareToRev)
                     )
                     [ text (ms msgs.actionRunCompare) ]
@@ -606,7 +608,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
         onCompareRevChange :: (RevisionNumber -> ClientAction) -> Text -> ClientAction
         onCompareRevChange mkAct rawTxt =
             maybe
-                (SetRevisionDetailTab rh.activeTab)
+                (RevisionDiffAct (SetRevisionDetailTab rh.activeTab))
                 mkAct
                 (readMaybe (Txt.unpack rawTxt) >>= either (const Nothing) Just . mkRevisionNumber)
 
@@ -630,7 +632,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
 
         onCompareContextChange :: Text -> ClientAction
         onCompareContextChange rawTxt =
-            SetCompareContextLines (fromMaybe rh.compareContextLines (readMaybe (Txt.unpack rawTxt)))
+            RevisionDiffAct (SetCompareContextLines (fromMaybe rh.compareContextLines (readMaybe (Txt.unpack rawTxt))))
 
         viewCompareResultBody :: View () () ClientState ClientAction
         viewCompareResultBody
@@ -654,7 +656,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                    | cmp.formatChanged
                                    ]
                             )
-                        , viewRichDiff msgs state rh.diffLineLimit ExpandRevisionDiff cmp.bodyDiff
+                        , viewRichDiff msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) cmp.bodyDiff
                         ]
 
     viewDetailActionBar ::
@@ -670,7 +672,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-rev-restore-btn"
-                          , HE.onClick (RequestRestoreRevision detail.revision)
+                          , HE.onClick (RevisionDiffAct (RequestRestoreRevision detail.revision))
                           ] <> disabledAttr (isRestoring || isSaving || isMutating || not isOnlineAuthed)
                         )
                         [ text (ms restoreLabel) ]
@@ -680,7 +682,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-edit-meta-btn"
-                          , HE.onClick (StartEditRevisionMeta detail.revision)
+                          , HE.onClick (RevisionDiffAct (StartEditRevisionMeta detail.revision))
                           ] <> disabledAttr (isRestoring || rh.isSavingMeta || not isOnlineAuthed)
                         )
                         [ text (ms dUi.historyEditMetaAction) ]
@@ -688,7 +690,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
             , H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-fork-btn"
-                  , HE.onClick (ForkFromRevision detail.revision)
+                  , HE.onClick (RevisionDiffAct (ForkFromRevision detail.revision))
                   ] <> disabledAttr
                         ( isRestoring
                             || isSaving
@@ -698,7 +700,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                             || state.isImportingDocument
                             || isJust state.duplicatingDocId
                             || state.bulkOrganize.isMutating
-                            || state.isBulkTrashMutating
+                            || state.bulkTrash.isBulkTrashMutating
                             || state.isLoggingOut
                             || not isOnlineAuthed
                         )
@@ -707,13 +709,13 @@ viewRevisionHistoryPanel msgs state doc readOnly =
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-copy-btn"
-                , HE.onClick CopyRevisionBody
+                , HE.onClick (RevisionDiffAct CopyRevisionBody)
                 ]
                 [ text (ms dUi.historyActionCopyBody) ]
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-export-btn"
-                , HE.onClick ExportRevisionBody
+                , HE.onClick (RevisionDiffAct ExportRevisionBody)
                 ]
                 [ text (ms dUi.historyActionExportBody) ]
             , if readOnly
@@ -736,7 +738,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 , HP.role_ "tab"
                 , HP.aria_ "selected" (if isActive then "true" else "false")
                 , textProp "tabindex" (if isActive then "0" else "-1")
-                , HE.onClick (SetRevisionDetailTab tab)
+                , HE.onClick (RevisionDiffAct (SetRevisionDetailTab tab))
                 ]
                 [ text (ms labelText) ]
 
@@ -753,13 +755,13 @@ viewRevisionBodyPre msgs charLimit rawBody =
                         [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                            , HE.onClick (ExpandRevisionBody False)
+                            , HE.onClick (RevisionDiffAct (ExpandRevisionBody False))
                             ]
                             [ text (ms msgs.actionShowMoreContent) ]
                         , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                            , HE.onClick (ExpandRevisionBody True)
+                            , HE.onClick (RevisionDiffAct (ExpandRevisionBody True))
                             ]
                             [ text (ms msgs.actionShowAllContent) ]
                         ]
@@ -1015,7 +1017,7 @@ viewDiffControlsBar msgs state mExtraControl =
                     ( [ HP.type_ "button"
                       , HP.class_ (ms cls)
                       , HP.aria_ "pressed" (if isActive then "true" else "false")
-                      , HE.onClick (SetDiffDisplayMode mode)
+                      , HE.onClick (RevisionDiffAct (SetDiffDisplayMode mode))
                       ] <> titleAttrs <> disabledAttr isDisabled
                     )
                     [ text (ms labelTxt) ]
@@ -1113,7 +1115,7 @@ viewDiffBeforeSaveModal msgs state doc =
                     [ HP.class_ "tt-select tt-diff-context-select"
                     , HP.value_ (ms curCtxVal)
                     , HP.aria_ "label" (ms dUi.diffContextLabel)
-                    , HE.onChange (SetDiffBeforeSaveContext . parseContextValue . toTextFromMiso)
+                    , HE.onChange (RevisionDiffAct . SetDiffBeforeSaveContext . parseContextValue . toTextFromMiso)
                     ]
                     [ H.option_
                         [ HP.value_ (ms val)
@@ -1179,14 +1181,14 @@ viewDiffBeforeSaveModal msgs state doc =
             | null ds.saveDiffParsed.hunks =
                 H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.saveDiffBodyUnchanged) ]
             | otherwise =
-                viewRichParsedDiff msgs state ds.saveDiffLineLimit ExpandDiffBeforeSave (Just contextSelector) ds.saveDiffParsed
+                viewRichParsedDiff msgs state ds.saveDiffLineLimit (RevisionDiffAct . ExpandDiffBeforeSave) (Just contextSelector) ds.saveDiffParsed
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms dUi.saveDiffModalTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseDiffBeforeSaveModal ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-save-diff-modal" ]
                 [ H.div_ [ HP.class_ "tt-save-diff-header" ]
                     [ H.div_ [ HP.class_ "tt-save-diff-title-group" ]
@@ -1205,7 +1207,7 @@ viewDiffBeforeSaveModal msgs state doc =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                         , textProp "data-modal-close" "true"
-                        , HE.onClick CloseDiffBeforeSaveModal
+                        , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
                         ]
                         [ text (ms msgs.actionDismissError) ]
                     ]
@@ -1235,7 +1237,7 @@ viewDiffBeforeSaveModal msgs state doc =
                                     , HP.value_ (ms ds.saveDiffLabelInput)
                                     , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
                                     , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
-                                    , HE.onInput (SetDiffBeforeSaveLabel . toTextFromMiso)
+                                    , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveLabel . toTextFromMiso)
                                     ]
                                 ]
                             , H.label_ [ HP.class_ "tt-field" ]
@@ -1246,7 +1248,7 @@ viewDiffBeforeSaveModal msgs state doc =
                                     , HP.value_ (ms ds.saveDiffNoteInput)
                                     , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
                                     , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
-                                    , HE.onInput (SetDiffBeforeSaveNote . toTextFromMiso)
+                                    , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveNote . toTextFromMiso)
                                     ]
                                 ]
                             ]
@@ -1258,13 +1260,13 @@ viewDiffBeforeSaveModal msgs state doc =
                     [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary"
-                        , HE.onClick CloseDiffBeforeSaveModal
+                        , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
                         ]
                         [ text (ms msgs.actionCancel) ]
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-primary tt-save-diff-submit-btn"
-                          , HE.onClick SaveFromDiffBeforeSave
+                          , HE.onClick (RevisionDiffAct SaveFromDiffBeforeSave)
                           ] <> disabledAttr (not hasChanges || isJust ds.saveDiffValidation || isBusy)
                         )
                         [ text (ms saveBtnLabel) ]

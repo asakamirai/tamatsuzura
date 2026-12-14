@@ -38,6 +38,8 @@ import           TamaTsuzura.Client.App
     , canCustomizeShortcuts
     , currentUserProfile
     , isEditorEditableForMacro
+    , ExtensionRuntimeState(..)
+    , MacroAction(..)
     )
 import           TamaTsuzura.Client.I18n
     ( MacroUiMessages(..)
@@ -205,7 +207,7 @@ viewShortcutsHelpModal msgs state =
     knownExtCmds :: Set (ExtensionId, CommandId)
     knownExtCmds = Set.fromList
         [ (entry.metadata.extensionId, cmd.commandId)
-        | entry <- state.extensionCatalog
+        | entry <- state.extRuntime.extensionCatalog
         , cmd <- entry.commands
         ]
 
@@ -353,7 +355,7 @@ viewShortcutsHelpModal msgs state =
         let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
             found = case
                 [ (entry, cmd)
-                | entry <- state.extensionCatalog
+                | entry <- state.extRuntime.extensionCatalog
                 , entry.metadata.extensionId == extId
                 , cmd <- entry.commands
                 , cmd.commandId == cmdId
@@ -371,7 +373,7 @@ viewShortcutsHelpModal msgs state =
 
             inactiveSuffix :: Text
             inactiveSuffix =
-                if Set.member extId state.enabledExtensions
+                if Set.member extId state.extRuntime.enabledExtensions
                     then ""
                     else " [" <> scUi.shortcutsBadgeExtInactive <> "]"
         in  baseName <> inactiveSuffix
@@ -570,7 +572,7 @@ viewShortcutsHelpModal msgs state =
         let allExtCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
             allExtCommands =
                 [ (entry, cmd)
-                | entry <- state.extensionCatalog
+                | entry <- state.extRuntime.extensionCatalog
                 , cmd <- entry.commands
                 ]
 
@@ -756,7 +758,7 @@ viewShortcutsHelpModal msgs state =
             hasBinding = not (null chords)
 
             isEnabled :: Bool
-            isEnabled = Set.member extId state.enabledExtensions
+            isEnabled = Set.member extId state.extRuntime.enabledExtensions
 
             isRecording :: Bool
             isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
@@ -906,7 +908,7 @@ viewMacroRepeatModal msgs state =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms ui.repeatModalTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseMacroRepeatModal ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (MacroAct CloseMacroRepeatModal) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-macro-repeat-modal" ]
                 [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.repeatModalTitle) ]
                 , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.repeatModalLead) ]
@@ -914,7 +916,7 @@ viewMacroRepeatModal msgs state =
                 , H.form_
                     [ HP.class_ "tt-macro-repeat-form"
                     , boolProp "noValidate" True
-                    , HE.onSubmit ExecuteMacroRepeat
+                    , HE.onSubmit (MacroAct ExecuteMacroRepeat)
                     ]
                     [ H.label_ [ HP.class_ "tt-field" ]
                         [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms ui.repeatSlotLabel) ]
@@ -922,7 +924,7 @@ viewMacroRepeatModal msgs state =
                             [ HP.id_ "tt-macro-repeat-slot-select"
                             , HP.class_ "tt-select"
                             , HP.value_ (ms (toText effectiveSlotId))
-                            , HE.onChange (UpdateMacroRepeatSlot . MacroSlotId . toTextFromMiso)
+                            , HE.onChange (MacroAct . UpdateMacroRepeatSlot . MacroSlotId . toTextFromMiso)
                             ]
                             slotOptions
                         ]
@@ -936,7 +938,7 @@ viewMacroRepeatModal msgs state =
                               , textProp "inputmode" "numeric"
                               , HP.class_ "tt-input"
                               , HP.value_ (ms msUi.macroRepeatCountInput)
-                              , HE.onInput (UpdateMacroRepeatCountInput . toTextFromMiso)
+                              , HE.onInput (MacroAct . UpdateMacroRepeatCountInput . toTextFromMiso)
                               ] <> disabledAttr msUi.macroRepeatUntilEnd
                             )
                         ]
@@ -945,7 +947,7 @@ viewMacroRepeatModal msgs state =
                             [ HP.id_ "tt-macro-repeat-until-end"
                             , HP.type_ "checkbox"
                             , HP.checked_ msUi.macroRepeatUntilEnd
-                            , HE.onChecked (\ (Checked _) -> ToggleMacroRepeatUntilEnd)
+                            , HE.onChecked (\ (Checked _) -> MacroAct ToggleMacroRepeatUntilEnd)
                             ]
                         , H.span_ [] [ text (ms ui.repeatUntilEndLabel) ]
                         ]
@@ -958,7 +960,7 @@ viewMacroRepeatModal msgs state =
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary"
                             , textProp "data-modal-close" "true"
-                            , HE.onClick CloseMacroRepeatModal
+                            , HE.onClick (MacroAct CloseMacroRepeatModal)
                             ]
                             [ text (ms ui.repeatActionCancel) ]
                         , H.button_
@@ -1002,7 +1004,7 @@ viewMacroManagerModal msgs state =
             let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
                 found = case
                     [ (entry, cmd)
-                    | entry <- state.extensionCatalog
+                    | entry <- state.extRuntime.extensionCatalog
                     , entry.metadata.extensionId == extId
                     , cmd <- entry.commands
                     , cmd.commandId == cmdId
@@ -1041,7 +1043,7 @@ viewMacroManagerModal msgs state =
                                       , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-macro-step-move-up"
                                       , HP.aria_ "label" (ms ui.managerStepMoveUpAria)
                                       , HP.title_ (ms ui.managerStepMoveUpAria)
-                                      , HE.onClick (MoveMacroStepAct slot.slotId idx (-1))
+                                      , HE.onClick (MacroAct (MoveMacroStepAct slot.slotId idx (-1)))
                                       ] <> disabledAttr (idx <= 0)
                                     )
                                     [ text "↑" ]
@@ -1050,7 +1052,7 @@ viewMacroManagerModal msgs state =
                                       , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-macro-step-move-down"
                                       , HP.aria_ "label" (ms ui.managerStepMoveDownAria)
                                       , HP.title_ (ms ui.managerStepMoveDownAria)
-                                      , HE.onClick (MoveMacroStepAct slot.slotId idx 1)
+                                      , HE.onClick (MacroAct (MoveMacroStepAct slot.slotId idx 1))
                                       ] <> disabledAttr (idx >= totalSteps - 1)
                                     )
                                     [ text "↓" ]
@@ -1059,7 +1061,7 @@ viewMacroManagerModal msgs state =
                                     , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-step-delete"
                                     , HP.aria_ "label" (ms ui.managerStepDeleteAria)
                                     , HP.title_ (ms ui.managerStepDeleteAria)
-                                    , HE.onClick (DeleteMacroStepAct slot.slotId idx)
+                                    , HE.onClick (MacroAct (DeleteMacroStepAct slot.slotId idx))
                                     ]
                                     [ text "×" ]
                                 ]
@@ -1111,14 +1113,14 @@ viewMacroManagerModal msgs state =
                             then H.form_
                                 [ HP.class_ "tt-macro-rename-form"
                                 , boolProp "noValidate" True
-                                , HE.onSubmit ConfirmRenameMacroSlot
+                                , HE.onSubmit (MacroAct ConfirmRenameMacroSlot)
                                 ]
                                 [ H.input_
                                     [ HP.type_ "text"
                                     , HP.class_ "tt-input tt-input-compact"
                                     , HP.aria_ "label" (ms ui.managerActionRename)
                                     , HP.value_ (ms msUi.macroRenameInput)
-                                    , HE.onInput (UpdateMacroRenameInput . toTextFromMiso)
+                                    , HE.onInput (MacroAct . UpdateMacroRenameInput . toTextFromMiso)
                                     ]
                                 , H.button_
                                     [ HP.type_ "submit"
@@ -1128,7 +1130,7 @@ viewMacroManagerModal msgs state =
                                 , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                    , HE.onClick CancelRenameMacroSlot
+                                    , HE.onClick (MacroAct CancelRenameMacroSlot)
                                     ]
                                     [ text (ms ui.managerActionRenameCancel) ]
                                 ]
@@ -1136,7 +1138,7 @@ viewMacroManagerModal msgs state =
                                 ( [ H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                        , HE.onClick (SelectMacroSlot slot.slotId)
+                                        , HE.onClick (MacroAct (SelectMacroSlot slot.slotId))
                                         ]
                                         [ text (ms ui.managerActionSelect) ]
                                   | not isActive
@@ -1144,34 +1146,34 @@ viewMacroManagerModal msgs state =
                                     <> [ H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                                              , HE.onClick (PlayMacroSlotOnce slot.slotId)
+                                              , HE.onClick (MacroAct (PlayMacroSlotOnce slot.slotId))
                                               ] <> disabledAttr (not canEditEditor || null slot.steps)
                                             )
                                             [ text (ms ui.managerActionPlay) ]
                                        , H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                              , HE.onClick (OpenMacroRepeatModal (Just slot.slotId))
+                                              , HE.onClick (MacroAct (OpenMacroRepeatModal (Just slot.slotId)))
                                               ] <> disabledAttr (not canEditEditor || null slot.steps)
                                             )
                                             [ text (ms ui.managerActionRepeat) ]
                                        , H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-macro-dup-btn"
-                                              , HE.onClick (DuplicateMacroSlotAct slot.slotId)
+                                              , HE.onClick (MacroAct (DuplicateMacroSlotAct slot.slotId))
                                               ] <> disabledAttr (null slot.steps)
                                             )
                                             [ text (ms ui.managerActionDuplicate) ]
                                        , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                            , HE.onClick (StartRenameMacroSlot slot.slotId)
+                                            , HE.onClick (MacroAct (StartRenameMacroSlot slot.slotId))
                                             ]
                                             [ text (ms ui.managerActionRename) ]
                                        , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-delete-btn"
-                                            , HE.onClick (RequestDeleteMacroSlot slot.slotId)
+                                            , HE.onClick (MacroAct (RequestDeleteMacroSlot slot.slotId))
                                             ]
                                             [ text (ms ui.managerActionDelete) ]
                                        ]
@@ -1184,13 +1186,13 @@ viewMacroManagerModal msgs state =
                                     [ H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-macro-delete-confirm-btn"
-                                        , HE.onClick (DeleteMacroSlotAct slot.slotId)
+                                        , HE.onClick (MacroAct (DeleteMacroSlotAct slot.slotId))
                                         ]
                                         [ text (ms ui.managerDeleteConfirmAction) ]
                                     , H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-macro-delete-cancel-btn"
-                                        , HE.onClick CancelDeleteMacroSlot
+                                        , HE.onClick (MacroAct CancelDeleteMacroSlot)
                                         ]
                                         [ text (ms ui.managerActionRenameCancel) ]
                                     ]
@@ -1204,7 +1206,7 @@ viewMacroManagerModal msgs state =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms ui.managerModalTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseMacroManagerModal ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (MacroAct CloseMacroManagerModal) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-macro-manager-modal" ]
                 ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.managerModalTitle) ]
                   , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
@@ -1215,7 +1217,7 @@ viewMacroManagerModal msgs state =
                             , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-macro-replay-cancel-btn"
-                                , HE.onClick CancelMacroReplay
+                                , HE.onClick (MacroAct CancelMacroReplay)
                                 ]
                                 [ text (ms ui.actionCancelReplay) ]
                             ]
@@ -1229,14 +1231,14 @@ viewMacroManagerModal msgs state =
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-export-btn"
-                                  , HE.onClick ExportMacrosJson
+                                  , HE.onClick (MacroAct ExportMacrosJson)
                                   ] <> disabledAttr (null slots || state.isLoggingOut)
                                 )
                                 [ text (ms pUi.actionExportMacrosJson) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-import-btn"
-                                  , HE.onClick RequestImportMacrosJson
+                                  , HE.onClick (MacroAct RequestImportMacrosJson)
                                   ] <> disabledAttr (isJust msUi.macroActiveReplayId || state.isLoggingOut)
                                 )
                                 [ text (ms pUi.actionImportMacrosJson) ]
@@ -1246,7 +1248,7 @@ viewMacroManagerModal msgs state =
                     <> [ H.form_
                             [ HP.class_ "tt-macro-save-form"
                             , boolProp "noValidate" True
-                            , HE.onSubmit SaveActiveMacroAsNewSlot
+                            , HE.onSubmit (MacroAct SaveActiveMacroAsNewSlot)
                             ]
                             [ H.input_
                                 [ HP.id_ "tt-macro-new-slot-input"
@@ -1255,7 +1257,7 @@ viewMacroManagerModal msgs state =
                                 , HP.value_ (ms msUi.macroNewSlotName)
                                 , HP.placeholder_ (ms ui.managerSaveNewPlaceholder)
                                 , HP.aria_ "label" (ms ui.managerSaveNewTitle)
-                                , HE.onInput (UpdateMacroNewSlotName . toTextFromMiso)
+                                , HE.onInput (MacroAct . UpdateMacroNewSlotName . toTextFromMiso)
                                 ]
                             , H.button_
                                 ( [ HP.type_ "submit"
@@ -1272,7 +1274,7 @@ viewMacroManagerModal msgs state =
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary"
                                 , textProp "data-modal-close" "true"
-                                , HE.onClick CloseMacroManagerModal
+                                , HE.onClick (MacroAct CloseMacroManagerModal)
                                 ]
                                 [ text (ms ui.managerActionClose) ]
                             ]

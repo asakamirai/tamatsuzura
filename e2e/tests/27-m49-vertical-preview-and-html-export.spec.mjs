@@ -251,8 +251,8 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
           .toBeLessThan(scrollBeforeWheel - 50);
 
         // 5. Verify readable-width (本文幅: 読書幅) caps column height cleanly in vertical mode
-        // Use height: 1180 so the preview pane exceeds 700px even with multi-row desktop toolbars
-        await page.setViewportSize({ width: 1280, height: 1180 });
+        // Use height: 1280 so the preview pane exceeds 700px even with multi-row desktop toolbars
+        await page.setViewportSize({ width: 1280, height: 1280 });
         await page.waitForTimeout(150);
         const fullVerticalHeight = await page.evaluate(
           () => document.querySelector('.tt-md-preview-vertical')?.getBoundingClientRect().height || 0

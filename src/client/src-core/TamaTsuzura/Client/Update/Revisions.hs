@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Revisions
-    ( handleToggleRevisionHistory
+    ( handleRevisionDiffAction
+    , handleToggleRevisionHistory
     , handleRefreshRevisionHistory
     , handleLoadMoreRevisions
     , handleRevisionListLoaded
@@ -125,6 +126,8 @@ import           TamaTsuzura.Common.Validation
     )
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , RevisionDiffAction(..)
+    , ExportModalAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentCreated
@@ -153,6 +156,11 @@ import           TamaTsuzura.Client.State
     , defaultRevBodyDisplayLimit
     , defaultDiffLineLimit
     , ClientState(..)
+    , BulkTrashState(..)
+    , WritingStatsState(..)
+    , RoutingState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( buildDiffBeforeSaveState
@@ -192,7 +200,7 @@ handleToggleRevisionHistory env = do
                         }
                     else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $ do
                         modify $ \ s -> s
-                            { extensionsPanelOpen = False
+                            { extRuntime = s.extRuntime { extensionsPanelOpen = False }
                             , revisionHistory     = (resetRevisionHistory s.revisionHistory)
                                 { isHistoryOpen = True
                                 , documentId    = Just doc.id
@@ -408,14 +416,16 @@ handleOpenDiffBeforeSaveModal = do
                     nextDiffState = buildDiffBeforeSaveState st.diffBeforeSave.saveDiffContext doc st.draft
                 in  modify $ \ s -> s
                         { diffBeforeSave      = nextDiffState
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
+                        , quickPalette = s.quickPalette
+                            { commandPaletteOpen  = False
+                            , commandPaletteQuery = ""
+                            }
                         , shortcutsModalOpen  = False
                         , exportModalOpen     = False
                         , headerMenuOpen      = False
                         , listBottomMenuOpen  = False
                         , toolbarMenuOpen     = False
-                        , statsPopoverOpen    = False
+                        , writingStats = s.writingStats { statsPopoverOpen    = False }
                         }
         _ -> pure ()
 
@@ -775,7 +785,7 @@ handleSaveRevisionMeta env = do
                             , lastError = Nothing
                             }
                         withAuthedApi env
-                            (\ api -> RevisionMetaSaved st.authSessionSeq doc.id targetRev <$> updateRevisionMetadata api session.csrfToken doc.id targetRev req)
+                            (\ api -> RevisionDiffAct . RevisionMetaSaved st.authSessionSeq doc.id targetRev <$> updateRevisionMetadata api session.csrfToken doc.id targetRev req)
         _ -> pure ()
 
 -- | 'RevisionMetaSaved' アクションを処理する (M68 Phase 1)。
@@ -802,7 +812,7 @@ handleForkFromRevision env revNo = do
                 || st.isImportingDocument
                 || isJust st.duplicatingDocId
                 || st.bulkOrganize.isMutating
-                || st.isBulkTrashMutating
+                || st.bulkTrash.isBulkTrashMutating
                 || isJust st.savingDocument
                 || isJust st.mutatingDocumentId
                 || isJust st.restoringRevisionDoc
@@ -836,7 +846,7 @@ handleRevisionForked env seqNo eDoc =
                         base = (applyDocumentCreated env.messages (Right newDoc) s)
                             { revisionHistory              = resetRevisionHistory s.revisionHistory
                             , pendingListReloadAfterCreate = False
-                            , pendingDeepLinkDocId         = Nothing
+                            , routing = (applyDocumentCreated env.messages (Right newDoc) s).routing { pendingDeepLinkDocId         = Nothing }
                             }
                         nextState :: ClientState
                         nextState = if shouldReloadList then base { filterState = defaultFilterState } else base
@@ -861,7 +871,7 @@ handleCopyRevisionBody env = do
     st <- get
     case st.revisionHistory.revisionDetail of
         Just detail | st.revisionHistory.isHistoryOpen ->
-            io (RevisionBodyCopied st.authSessionSeq <$> env.fileTransfer.copyText (toText detail.body))
+            io (RevisionDiffAct . RevisionBodyCopied st.authSessionSeq <$> env.fileTransfer.copyText (toText detail.body))
         _ -> pure ()
 
 -- | 'RevisionBodyCopied' アクションを処理する (M68 Phase 1)。
@@ -892,7 +902,7 @@ handleExportRevisionBody env = do
 
                 spec :: ExportSpec
                 spec = buildExportSpec revTitle detail.body detail.format
-            in  io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+            in  io (ExportModalAct . ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
         _ -> pure ()
 
 -- | 'CompareRevisions' アクションを処理する: 現在選択中の比較元・比較先リビジョンで比較 API を実行する
@@ -961,7 +971,7 @@ handleConfirmRestoreRevision env revNo = do
                     , lastError            = Nothing
                     , statusNotice         = Nothing
                     }
-                withAuthedApi env (\ api -> RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision api session.csrfToken doc.id revNo req)
+                withAuthedApi env (\ api -> RevisionDiffAct . RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision api session.csrfToken doc.id revNo req)
         _ ->
             modify $ \ s -> s
                 { revisionHistory = s.revisionHistory { confirmRestoreRev = Nothing }
@@ -1050,7 +1060,7 @@ loadRevisionDetailForDocument env docId revNo = do
                     , isLoadingDetail  = True
                     }
                 }
-            withAuthedApi env (\ api -> RevisionDetailLoaded authSeq nextDetailSeq docId revNo <$> getDocumentRevisionWithContext api docId revNo mContextParam)
+            withAuthedApi env (\ api -> RevisionDiffAct . RevisionDetailLoaded authSeq nextDetailSeq docId revNo <$> getDocumentRevisionWithContext api docId revNo mContextParam)
 
 loadRevisionCompare :: ClientEnv -> DocumentId -> RevisionNumber -> RevisionNumber -> Effect () () ClientState ClientAction
 loadRevisionCompare env docId fromRev toRev = do
@@ -1081,7 +1091,7 @@ loadRevisionCompare env docId fromRev toRev = do
                     }
                 , lastError = Nothing
                 }
-            withAuthedApi env (\ api -> RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisionsWithContext api docId fromRev toRev mContextParam)
+            withAuthedApi env (\ api -> RevisionDiffAct . RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisionsWithContext api docId fromRev toRev mContextParam)
 
 defaultComparePair ::
        Maybe RevisionNumber
@@ -1096,3 +1106,95 @@ defaultComparePair mSelected revs = case revs of
                 Just sel | sel /= newest.revision -> sel
                 _                                 -> second.revision
         in  (Just fromCandidate, Just newest.revision)
+
+-- | リビジョン履歴・2 版比較・保存前差分確認・メタデータ編集・複製のサブアクションを処理する。
+handleRevisionDiffAction :: ClientEnv -> RevisionDiffAction -> Effect () () ClientState ClientAction
+handleRevisionDiffAction env action = case action of
+    ToggleRevisionHistory ->
+        handleToggleRevisionHistory env
+    RefreshRevisionHistory ->
+        handleRefreshRevisionHistory env
+    LoadMoreRevisions ->
+        handleLoadMoreRevisions env
+    RevisionListLoaded a1 a2 a3 a4 a5 ->
+        handleRevisionListLoaded env a1 a2 a3 a4 a5
+    SelectRevision a1 ->
+        handleSelectRevision env a1
+    RevisionDetailLoaded a1 a2 a3 a4 a5 ->
+        handleRevisionDetailLoaded env a1 a2 a3 a4 a5
+    SetRevisionDetailTab a1 ->
+        handleSetRevisionDetailTab env a1
+    SetCompareFromRevision a1 ->
+        handleSetCompareFromRevision a1
+    SetCompareToRevision a1 ->
+        handleSetCompareToRevision a1
+    SetCompareContextLines a1 ->
+        handleSetCompareContextLines env a1
+    SetDiffDisplayMode a1 ->
+        handleSetDiffDisplayMode a1
+    OpenDiffBeforeSaveModal ->
+        handleOpenDiffBeforeSaveModal
+    CloseDiffBeforeSaveModal ->
+        handleCloseDiffBeforeSaveModal
+    SetDiffBeforeSaveContext a1 ->
+        handleSetDiffBeforeSaveContext a1
+    SetDiffBeforeSaveNote a1 ->
+        handleSetDiffBeforeSaveNote a1
+    SetDiffBeforeSaveLabel a1 ->
+        handleSetDiffBeforeSaveLabel a1
+    ExpandDiffBeforeSave a1 ->
+        handleExpandDiffBeforeSave a1
+    SaveFromDiffBeforeSave ->
+        handleSaveFromDiffBeforeSave env
+    ToggleRevisionNamedOnly ->
+        handleToggleRevisionNamedOnly env
+    SetRevisionSearchInput a1 ->
+        handleSetRevisionSearchInput a1
+    SubmitRevisionSearch ->
+        handleSubmitRevisionSearch env
+    ClearRevisionSearch ->
+        handleClearRevisionSearch env
+    SetRevisionDetailContextLines a1 ->
+        handleSetRevisionDetailContextLines env a1
+    SetRevisionDraftDiffContext a1 ->
+        handleSetRevisionDraftDiffContext a1
+    RefreshRevisionDraftDiff ->
+        handleRefreshRevisionDraftDiff
+    StartEditRevisionMeta a1 ->
+        handleStartEditRevisionMeta a1
+    CancelEditRevisionMeta ->
+        handleCancelEditRevisionMeta
+    SetEditRevisionNoteInput a1 ->
+        handleSetEditRevisionNoteInput a1
+    SetEditRevisionLabelInput a1 ->
+        handleSetEditRevisionLabelInput a1
+    SaveRevisionMeta ->
+        handleSaveRevisionMeta env
+    RevisionMetaSaved a1 a2 a3 a4 ->
+        handleRevisionMetaSaved env a1 a2 a3 a4
+    ForkFromRevision a1 ->
+        handleForkFromRevision env a1
+    RevisionForked a1 a2 ->
+        handleRevisionForked env a1 a2
+    CopyRevisionBody ->
+        handleCopyRevisionBody env
+    RevisionBodyCopied a1 a2 ->
+        handleRevisionBodyCopied env a1 a2
+    ExportRevisionBody ->
+        handleExportRevisionBody env
+    CompareRevisions ->
+        handleCompareRevisions env
+    RevisionsCompared a1 a2 a3 a4 ->
+        handleRevisionsCompared env a1 a2 a3 a4
+    RequestRestoreRevision a1 ->
+        handleRequestRestoreRevision a1
+    CancelRestoreRevision ->
+        handleCancelRestoreRevision
+    ConfirmRestoreRevision a1 ->
+        handleConfirmRestoreRevision env a1
+    RevisionRestored a1 a2 a3 ->
+        handleRevisionRestored env a1 a2 a3
+    ExpandRevisionBody a1 ->
+        handleExpandRevisionBody a1
+    ExpandRevisionDiff a1 ->
+        handleExpandRevisionDiff a1

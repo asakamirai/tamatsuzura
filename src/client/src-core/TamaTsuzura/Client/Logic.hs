@@ -191,6 +191,10 @@ import           TamaTsuzura.Client.State
     , defaultRevBodyDisplayLimit
     , defaultDiffLineLimit
     , ClientState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
@@ -384,7 +388,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                     }
 
                 cmdParams :: Map Text Text
-                cmdParams = fromMaybe (Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams) mOverrideParams
+                cmdParams = fromMaybe (Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extRuntime.extensionParams) mOverrideParams
 
                 isDiagCmd :: Bool
                 isDiagCmd = maybe False (.producesDiagnostics) (findExtensionCommand ext targetCmdId)
@@ -489,11 +493,11 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
 -- エラー時は保存自体を阻害せずスキップする。変更が発生したコマンド件数を併せて返す。
 runSaveHooksBeforeSave :: [Extension] -> ClientState -> (ClientState, Int)
 runSaveHooksBeforeSave exts initState =
-    foldl' stepHook (initState, 0) initState.saveHookCommands
+    foldl' stepHook (initState, 0) initState.extRuntime.saveHookCommands
   where
     stepHook :: (ClientState, Int) -> (ExtensionId, CommandId) -> (ClientState, Int)
     stepHook (st, !changedCount) (extId, cmdId)
-        | not (Set.member extId st.enabledExtensions) = (st, changedCount)
+        | not (Set.member extId st.extRuntime.enabledExtensions) = (st, changedCount)
         | otherwise = case find (\ ext -> ext.metadata.extensionId == extId) exts of
             Nothing -> (st, changedCount)
             Just ext -> case findExtensionCommand ext cmdId of
@@ -507,7 +511,7 @@ runSaveHooksBeforeSave exts initState =
                                 { body      = st.draft.body
                                 , format    = st.draft.format
                                 , selection = Nothing
-                                , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+                                , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams
                                 , docMeta   = Just (buildExtensionDocumentMeta st.draft)
                                 , locale    = localeCode (resolveStateLocale st)
                                 }
@@ -633,7 +637,7 @@ runExtensionCommandForMacroReplay ::
     -> ClientState
     -> MacroReplayExtResult
 runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepParams currentBody anc hd state
-    | not (Set.member targetExtId state.enabledExtensions) =
+    | not (Set.member targetExtId state.extRuntime.enabledExtensions) =
         MacroReplayExtResult
             { replayId  = rid
             , ok        = False
@@ -652,7 +656,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepPar
                 }
         Just ext ->
             let baseParams :: Map Text Text
-                baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+                baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extRuntime.extensionParams
                 effectiveParams :: Map Text Text
                 effectiveParams = fromMaybe baseParams mStepParams
                 ctx :: ExtensionContext
@@ -837,7 +841,7 @@ applyDocumentsResult msgs reqSeq result state
                 mergedMatches = Map.union res.searchMatches localPendingMatches
             in  state
                     { documentSummaries      = mergedSummaries
-                    , listSearchMatches      = mergedMatches
+                    , savedSearch = state.savedSearch { listSearchMatches      = mergedMatches }
                     , totalDocuments         = res.total + length localPendingSummaries
                     , serverListOffset       = length res.documents
                     , isLoadingDocuments     = False
@@ -870,7 +874,7 @@ applyDocumentsResult msgs reqSeq result state
                             | otherwise                             -> Just (formatApiClientError msgs err)
                 in  state
                         { documentSummaries      = cachedSummaries
-                        , listSearchMatches      = cachedMatches
+                        , savedSearch = state.savedSearch { listSearchMatches      = cachedMatches }
                         , totalDocuments         = length cachedSummaries
                         , serverListOffset       = 0
                         , availableTags          = cachedTags
@@ -922,7 +926,7 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state
                         else sentOffset + length res.documents
             in  state
                     { documentSummaries      = sortDocumentSummaries state.filterState.sortOrder (state.documentSummaries <> appended)
-                    , listSearchMatches      = Map.union res.searchMatches state.listSearchMatches
+                    , savedSearch = state.savedSearch { listSearchMatches      = Map.union res.searchMatches state.savedSearch.listSearchMatches }
                     , totalDocuments         = res.total + localCount
                     , serverListOffset       = nextServerOffset
                     , isLoadingMoreDocuments = False
@@ -1147,8 +1151,8 @@ applyDocumentLoaded msgs reqId result state
             let nextRecent :: [DocumentId]
                 nextRecent =
                     if isTrashed doc
-                        then removeMruItem doc.id state.recentDocIds
-                        else recordMruItem maxRecentDocuments doc.id state.recentDocIds
+                        then removeMruItem doc.id state.quickPalette.recentDocIds
+                        else recordMruItem maxRecentDocuments doc.id state.quickPalette.recentDocIds
 
                 isNarrow :: Bool
                 isNarrow = state.isNarrowViewport || state.isCompactViewport
@@ -1169,10 +1173,17 @@ applyDocumentLoaded msgs reqId result state
                     in  setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
                         { openingDocumentId       = Nothing
                         , autoOpeningDraftId      = Nothing
-                        , openingHistoryMode      = Nothing
-                        , openingFromDeepLink     = False
+                        , routing = state.routing
+                            { openingHistoryMode      = Nothing
+                            , openingFromDeepLink     = False
+                            }
                         , selectedDocument        = Just doc
-                        , recentDocIds            = nextRecent
+                        , quickPalette = state.quickPalette
+                            { recentDocIds            = nextRecent
+                            , commandPaletteOpen      = False
+                            , commandPaletteQuery     = ""
+                            , paletteActiveIndex      = 0
+                            }
                         , draft                   = editorDraftFromStored sd
                         , draftSyncState          = DraftSyncSaved sd.savedAt
                         , restoredDraftDocId      = Just doc.id
@@ -1185,14 +1196,13 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen     = False
-                        , lintDiagnostics         = []
-                        , lintPanelOpen           = False
-                        , lastLintCommand         = Nothing
-                        , extParamPrompt          = Nothing
-                        , commandPaletteOpen      = False
-                        , commandPaletteQuery     = ""
-                        , paletteActiveIndex      = 0
+                        , extRuntime = state.extRuntime
+                            { extensionsPanelOpen     = False
+                            , lintDiagnostics         = []
+                            , lintPanelOpen           = False
+                            , lastLintCommand         = Nothing
+                            , extParamPrompt          = Nothing
+                            }
                         , exportModalOpen         = False
                         , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane              = PaneEditor
@@ -1203,10 +1213,17 @@ applyDocumentLoaded msgs reqId result state
                     in  clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId       = Nothing
                         , autoOpeningDraftId      = Nothing
-                        , openingHistoryMode      = Nothing
-                        , openingFromDeepLink     = False
+                        , routing = state.routing
+                            { openingHistoryMode      = Nothing
+                            , openingFromDeepLink     = False
+                            }
                         , selectedDocument        = Just doc
-                        , recentDocIds            = nextRecent
+                        , quickPalette = state.quickPalette
+                            { recentDocIds            = nextRecent
+                            , commandPaletteOpen      = False
+                            , commandPaletteQuery     = ""
+                            , paletteActiveIndex      = 0
+                            }
                         , draft                   = draftFromDocument doc
                         , draftSyncState          = DraftSyncIdle
                         , restoredDraftDocId      = Nothing
@@ -1219,14 +1236,13 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen     = False
-                        , lintDiagnostics         = []
-                        , lintPanelOpen           = False
-                        , lastLintCommand         = Nothing
-                        , extParamPrompt          = Nothing
-                        , commandPaletteOpen      = False
-                        , commandPaletteQuery     = ""
-                        , paletteActiveIndex      = 0
+                        , extRuntime = state.extRuntime
+                            { extensionsPanelOpen     = False
+                            , lintDiagnostics         = []
+                            , lintPanelOpen           = False
+                            , lastLintCommand         = Nothing
+                            , extParamPrompt          = Nothing
+                            }
                         , exportModalOpen         = False
                         , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane              = PaneEditor
@@ -1237,10 +1253,17 @@ applyDocumentLoaded msgs reqId result state
                     in  clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId       = Nothing
                         , autoOpeningDraftId      = Nothing
-                        , openingHistoryMode      = Nothing
-                        , openingFromDeepLink     = False
+                        , routing = state.routing
+                            { openingHistoryMode      = Nothing
+                            , openingFromDeepLink     = False
+                            }
                         , selectedDocument        = Just doc
-                        , recentDocIds            = nextRecent
+                        , quickPalette = state.quickPalette
+                            { recentDocIds            = nextRecent
+                            , commandPaletteOpen      = False
+                            , commandPaletteQuery     = ""
+                            , paletteActiveIndex      = 0
+                            }
                         , draft                   = draftFromDocument doc
                         , storedDrafts            = Map.delete doc.id state.storedDrafts
                         , draftSyncState          = DraftSyncIdle
@@ -1254,14 +1277,13 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen     = False
-                        , lintDiagnostics         = []
-                        , lintPanelOpen           = False
-                        , lastLintCommand         = Nothing
-                        , extParamPrompt          = Nothing
-                        , commandPaletteOpen      = False
-                        , commandPaletteQuery     = ""
-                        , paletteActiveIndex      = 0
+                        , extRuntime = state.extRuntime
+                            { extensionsPanelOpen     = False
+                            , lintDiagnostics         = []
+                            , lintPanelOpen           = False
+                            , lastLintCommand         = Nothing
+                            , extParamPrompt          = Nothing
+                            }
                         , exportModalOpen         = False
                         , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane              = PaneEditor
@@ -1272,10 +1294,17 @@ applyDocumentLoaded msgs reqId result state
                     in  clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId       = Nothing
                         , autoOpeningDraftId      = Nothing
-                        , openingHistoryMode      = Nothing
-                        , openingFromDeepLink     = False
+                        , routing = state.routing
+                            { openingHistoryMode      = Nothing
+                            , openingFromDeepLink     = False
+                            }
                         , selectedDocument        = Just doc
-                        , recentDocIds            = nextRecent
+                        , quickPalette = state.quickPalette
+                            { recentDocIds            = nextRecent
+                            , commandPaletteOpen      = False
+                            , commandPaletteQuery     = ""
+                            , paletteActiveIndex      = 0
+                            }
                         , draft                   = draftFromDocument doc
                         , draftSyncState          = DraftSyncIdle
                         , restoredDraftDocId      = Nothing
@@ -1288,14 +1317,13 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen     = False
-                        , lintDiagnostics         = []
-                        , lintPanelOpen           = False
-                        , lastLintCommand         = Nothing
-                        , extParamPrompt          = Nothing
-                        , commandPaletteOpen      = False
-                        , commandPaletteQuery     = ""
-                        , paletteActiveIndex      = 0
+                        , extRuntime = state.extRuntime
+                            { extensionsPanelOpen     = False
+                            , lintDiagnostics         = []
+                            , lintPanelOpen           = False
+                            , lastLintCommand         = Nothing
+                            , extParamPrompt          = Nothing
+                            }
                         , exportModalOpen         = False
                         , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane              = PaneEditor
@@ -1306,7 +1334,7 @@ applyDocumentLoaded msgs reqId result state
                 wasAutoOpen = state.autoOpeningDraftId == Just reqId
 
                 wasDeepLink :: Bool
-                wasDeepLink = state.openingFromDeepLink
+                wasDeepLink = state.routing.openingFromDeepLink
 
                 mOrphan :: Maybe StoredDraft
                 mOrphan =
@@ -1322,9 +1350,11 @@ applyDocumentLoaded msgs reqId result state
                     Just sd -> state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , pendingSearchJump   = Nothing
+                        , routing = state.routing
+                            { openingHistoryMode  = Nothing
+                            , openingFromDeepLink = False
+                            }
+                        , savedSearch = state.savedSearch { pendingSearchJump   = Nothing }
                         , mobilePane          = PaneList
                         , orphanedDrafts      = Map.insert reqId sd state.orphanedDrafts
                         , lastError           = if wasAutoOpen then Nothing else Just errMessage
@@ -1332,9 +1362,11 @@ applyDocumentLoaded msgs reqId result state
                     Nothing -> state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , pendingSearchJump   = Nothing
+                        , routing = state.routing
+                            { openingHistoryMode  = Nothing
+                            , openingFromDeepLink = False
+                            }
+                        , savedSearch = state.savedSearch { pendingSearchJump   = Nothing }
                         , mobilePane          = if wasAutoOpen || wasDeepLink then PaneList else state.mobilePane
                         , lastError           = Just errMessage
                         }
@@ -1387,7 +1419,11 @@ applyDocumentCreated _ (Right doc) state =
             , openingDocumentId       = Nothing
             , autoOpeningDraftId      = Nothing
             , selectedDocument        = Just doc
-            , recentDocIds            = recordMruItem maxRecentDocuments doc.id state.recentDocIds
+            , quickPalette = state.quickPalette
+                { recentDocIds            = recordMruItem maxRecentDocuments doc.id state.quickPalette.recentDocIds
+                , commandPaletteOpen      = False
+                , commandPaletteQuery     = ""
+                }
             , draft                   = draftFromDocument doc
             , draftSyncState          = DraftSyncIdle
             , restoredDraftDocId      = Nothing
@@ -1399,13 +1435,13 @@ applyDocumentCreated _ (Right doc) state =
             , canUndo                 = False
             , canRedo                 = False
             , revisionHistory         = resetRevisionHistory state.revisionHistory
-            , extensionsPanelOpen     = False
-            , lintDiagnostics         = []
-            , lintPanelOpen           = False
-            , lastLintCommand         = Nothing
-            , extParamPrompt          = Nothing
-            , commandPaletteOpen      = False
-            , commandPaletteQuery     = ""
+            , extRuntime = state.extRuntime
+                { extensionsPanelOpen     = False
+                , lintDiagnostics         = []
+                , lintPanelOpen           = False
+                , lastLintCommand         = Nothing
+                , extParamPrompt          = Nothing
+                }
             , exportModalOpen         = False
             , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
             , mobilePane              = PaneEditor
@@ -1694,7 +1730,7 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , selectedDocument   = if wasSelected then Nothing else state.selectedDocument
                 , draft              = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts       = Map.delete targetId state.storedDrafts
-                , recentDocIds       = removeMruItem targetId state.recentDocIds
+                , quickPalette = state.quickPalette { recentDocIds       = removeMruItem targetId state.quickPalette.recentDocIds }
                 , draftSyncState     = if wasSelected then DraftSyncIdle else state.draftSyncState
                 , restoredDraftDocId = if wasSelected then Nothing else state.restoredDraftDocId
                 , staleDraftPrompt   = if wasSelected then Nothing else state.staleDraftPrompt
@@ -1702,10 +1738,12 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , canUndo             = not wasSelected && state.canUndo
                 , canRedo             = not wasSelected && state.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
-                , extensionsPanelOpen = not wasSelected && state.extensionsPanelOpen
-                , lintDiagnostics     = if wasSelected then [] else state.lintDiagnostics
-                , lintPanelOpen       = not wasSelected && state.lintPanelOpen
-                , extParamPrompt      = if wasSelected then Nothing else state.extParamPrompt
+                , extRuntime = state.extRuntime
+                    { extensionsPanelOpen = not wasSelected && state.extRuntime.extensionsPanelOpen
+                    , lintDiagnostics     = if wasSelected then [] else state.extRuntime.lintDiagnostics
+                    , lintPanelOpen       = not wasSelected && state.extRuntime.lintPanelOpen
+                    , extParamPrompt      = if wasSelected then Nothing else state.extRuntime.extParamPrompt
+                    }
                 , diffBeforeSave      = if wasSelected then closeDiffBeforeSaveState state.diffBeforeSave else state.diffBeforeSave
                 , mobilePane          = if wasSelected then PaneList else state.mobilePane
                 , lastError          = Nothing
@@ -1800,7 +1838,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , selectedDocument       = if wasSelected then Nothing else state.selectedDocument
                 , draft                  = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts           = Map.delete targetId state.storedDrafts
-                , recentDocIds           = removeMruItem targetId state.recentDocIds
+                , quickPalette = state.quickPalette { recentDocIds           = removeMruItem targetId state.quickPalette.recentDocIds }
                 , draftSyncState         = if wasSelected then DraftSyncIdle else state.draftSyncState
                 , restoredDraftDocId     = if wasSelected then Nothing else state.restoredDraftDocId
                 , staleDraftPrompt       = if wasSelected then Nothing else state.staleDraftPrompt
@@ -1808,7 +1846,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , canUndo                = not wasSelected && state.canUndo
                 , canRedo                = not wasSelected && state.canRedo
                 , revisionHistory        = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
-                , extensionsPanelOpen    = not wasSelected && state.extensionsPanelOpen
+                , extRuntime = state.extRuntime { extensionsPanelOpen    = not wasSelected && state.extRuntime.extensionsPanelOpen }
                 , mobilePane             = if wasSelected then PaneList else state.mobilePane
                 , lastError              = Nothing
                 }
@@ -2104,8 +2142,10 @@ applyRevisionRestored msgs targetId result state
                     , canUndo                 = not isSameSelected && state.canUndo
                     , canRedo              = not isSameSelected && state.canRedo
                     , revisionHistory      = nextRevisionHistory
-                    , lintDiagnostics      = if isSameSelected then [] else state.lintDiagnostics
-                    , extParamPrompt       = if isSameSelected then Nothing else state.extParamPrompt
+                    , extRuntime = state.extRuntime
+                        { lintDiagnostics      = if isSameSelected then [] else state.extRuntime.lintDiagnostics
+                        , extParamPrompt       = if isSameSelected then Nothing else state.extRuntime.extParamPrompt
+                        }
                     , lastError            = Nothing
                     }
                     & setAutoDismissNotice msgs.noticeRevisionRestored
@@ -2155,7 +2195,7 @@ applyEditorEvent evt state = case evt of
                     in  clearAutoDismissNotice $ syncBodyDirtyFlag state
                             { draft           = setDraftBody nextBody state.draft
                             , editorStats     = stats
-                            , lintDiagnostics = if bodyChanged then [] else state.lintDiagnostics
+                            , extRuntime = state.extRuntime { lintDiagnostics = if bodyChanged then [] else state.extRuntime.lintDiagnostics }
                             }
             _ ->
                 state

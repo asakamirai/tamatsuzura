@@ -1,0 +1,2370 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+-- | リビジョン履歴・2 版比較・保存前差分確認・3-way 競合マージテスト。
+module RevisionsDiffSpec
+    ( spec
+    ) where
+
+import           Control.Monad                        (when)
+import qualified Data.Aeson                           as Aeson
+import qualified Data.ByteString.Lazy                 as LazyBS
+import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict                      as Map
+import           Data.Maybe                           (isJust)
+import qualified Data.Set                             as Set
+import           Data.Text                            (Text)
+import qualified Data.Text                            as Txt
+import qualified Data.Text.Encoding                   as TxtEnc
+import           Miso.Html.Render                     (toHtmlWith)
+import           TamaTsuzura.Client.Api
+    ( ApiBaseUrl
+    , ApiClient(..)
+    , ApiClientError(..)
+    , HttpMethod(..)
+    , HttpRequest(..)
+    , HttpResponse(..)
+    , HttpTransport(..)
+    , buildCompareRevisionsRequest
+    , buildCompareRevisionsRequestWithContext
+    , buildGetRevisionRequest
+    , buildListRevisionsRequest
+    , buildListRevisionsRequestWithFilter
+    , buildGetRevisionRequestWithContext
+    , buildUpdateRevisionMetadataRequest
+    , buildRestoreRevisionRequest
+    , buildRevisionListQueryString
+    , compareDocumentRevisions
+    , csrfHeaderName
+    , defaultApiBaseUrl
+    , getDocumentRevision
+    , listDocumentRevisions
+    , mkApiBaseUrl
+    , mkHttpResponse
+    , restoreDocumentRevision
+    )
+import           TamaTsuzura.Client.App
+    ( AuthState(..)
+    , BackupZipModalState(..)
+    , ClientAction(..)
+    , ClientEnv(..)
+    , ClientState(..)
+    , ConflictMergeState(..)
+    , DiffBeforeSaveContext(..)
+    , DiffBeforeSaveState(..)
+    , EditorDraft(..)
+    , FilterState(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
+    , MergeSession(..)
+    , MergeViewTab(..)
+    , MetadataChoice(..)
+    , MetadataField(..)
+    , MobilePane(..)
+    , PendingNavigation(..)
+    , RevisionDetailTab(..)
+    , RevisionHistoryState(..)
+    , applyDocumentLoaded
+    , applyDocumentSoftDeleted
+    , applyRevisionCompareLoaded
+    , applyRevisionDetailLoaded
+    , applyRevisionListLoaded
+    , applyRevisionRestored
+    , buildForkDocumentRequest
+    , computeRevisionDraftDiff
+    , validateRevisionMetaInputs
+    , canUseSideBySideDiff
+    , currentUserId
+    , VersionInfoModalState(..)
+    , statusNoticeMessage
+    , draftFromDocument
+    , emptyAuthFormState
+    , emptyRevisionHistoryState
+    , initialClientState
+    , defaultDiffLineLimit
+    , diffBeforeSaveHasChanges
+    , effectiveDiffDisplayMode
+    , resetRevisionHistory
+    , resetWorkspaceForUnauthenticated
+    , BackupZipAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
+    )
+import           TamaTsuzura.Client.DraftStorage      (StoredDraft(..))
+import           TamaTsuzura.Client.EditorBridge      (EditorCommand(..), EditorSyncPayload(..), PendingEditorBody(..), computeTextStats)
+import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
+import           TamaTsuzura.Client.FileTransfer      (ExportSpec(..), FilePickResult(..))
+import           TamaTsuzura.Client.I18n              (DiffUiMessages(..), UiMessages(..), formatDocumentFormat, jaMessages)
+import           TamaTsuzura.Client.OfflineSync
+    ( CachedDocument(..)
+    , ConflictKind(..)
+    , DisplaySettings(..)
+    , LayoutDensity(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , SyncConflict(..)
+    , buildSyncUpdateRequest
+    , decodeSyncConflictListJson
+    , defaultDisplaySettings
+    , encodePendingSyncSaveJson
+    , encodeSyncConflictJson
+    , enqueuePendingSave
+    , isMergeableConflict
+    , noopOfflineStore
+    )
+import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..))
+import           TamaTsuzura.Client.View              (viewClient)
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , CreateDocumentRequest(..)
+    , DocumentSortOrder(..)
+    , UpdateDocumentRequest(..)
+    , emptyFolderListResponse
+    , emptyTagListResponse
+    , mkDocumentListResponse
+    , mkListLimit
+    , mkListOffset
+    )
+import           TamaTsuzura.Common.Diff
+    ( DiffHunk(..)
+    , ParsedDiff(..)
+    , UnifiedDiff(..)
+    , emptyUnifiedDiff
+    , generateUnifiedDiff
+    )
+import           TamaTsuzura.Common.InlineDiff        (DiffDisplayMode(..))
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , RevisionNumber
+    , emptyTagSet
+    , initialRevisionNumber
+    , mkDocumentId
+    , mkDocumentTitle
+    , mkFolderPath
+    , mkRevisionNumber
+    , mkTag
+    , nextRevisionNumber
+    , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Merge
+    ( ConflictBlock(..)
+    , ConflictChoice(..)
+    , MergeOutcome(..)
+    , MergeRegion(..)
+    , mergeThreeWay
+    )
+import           TamaTsuzura.Common.Revision
+    ( RestoreRevisionRequest(..)
+    , RevisionCompareResponse(..)
+    , RevisionDetail(..)
+    , RevisionListResponse(..)
+    , RevisionSummary(..)
+    , UpdateRevisionMetadataRequest(..)
+    , mkContentHash
+    , mkRevisionId
+    , mkRevisionNote
+    , mkSnapshotLabel
+    , toRevisionSummary
+    )
+import           TamaTsuzura.Common.Text              (ToText(..))
+import           TamaTsuzura.Common.Validation        (ValidationError(..))
+import           Test.Hspec
+    ( Spec
+    , describe
+    , expectationFailure
+    , it
+    , shouldBe
+    , shouldReturn
+    , shouldSatisfy
+    )
+import           TestHelpers
+    ( encodeStrict
+    , sampleUtcTime
+    , sampleLaterUtcTime
+    , mkSampleDocument
+    , expectRight
+    , isLeftEither
+    , withDocBody
+    , withDocDeletedAt
+    , withDocRevision
+    , expectPureTagSet
+    , withDraftTitle
+    , withDraftBody
+    , withDraftFolder
+    , mkMockClientEnv
+    , mkFullMockClientEnv
+    , runUpdateStep
+    , runActionQueue
+    , mkSampleUserId
+    , mkSampleCsrfToken
+    , mkAuthenticatedState
+    )
+
+-- | リビジョン履歴・2 版比較・保存前差分確認・3-way 競合マージテスト。
+spec :: Spec
+spec = do
+    describe "M4 Phase 3: Revision history API, MVU flow, and View" $ do
+        it "builds revision list/detail/restore requests with query encoding and CSRF header" $ do
+            docId <- expectRight (mkDocumentId "doc-rev")
+            rev2  <- expectRight (mkRevisionNumber 2)
+            rev3  <- expectRight (mkRevisionNumber 3)
+            lim   <- expectRight (mkListLimit 10)
+            off   <- expectRight (mkListOffset 5)
+            csrf  <- mkSampleCsrfToken
+            let base :: ApiBaseUrl
+                base = mkApiBaseUrl "/app/"
+
+                listDefaultReq :: HttpRequest
+                listDefaultReq = buildListRevisionsRequest base docId Nothing Nothing
+
+                listPagedReq :: HttpRequest
+                listPagedReq = buildListRevisionsRequest base docId (Just lim) (Just off)
+
+                detailReq :: HttpRequest
+                detailReq = buildGetRevisionRequest base docId rev2
+
+                restoreReq :: HttpRequest
+                restoreReq = buildRestoreRevisionRequest base csrf docId rev2 (RestoreRevisionRequest (Just rev3))
+
+            buildRevisionListQueryString Nothing Nothing `shouldBe` ""
+            buildRevisionListQueryString (Just lim) (Just off) `shouldBe` "?limit=10&offset=5"
+            (listDefaultReq.method, listDefaultReq.url) `shouldBe` (MethodGet, "/app/api/documents/doc-rev/revisions")
+            (listPagedReq.method, listPagedReq.url) `shouldBe` (MethodGet, "/app/api/documents/doc-rev/revisions?limit=10&offset=5")
+            (detailReq.method, detailReq.url) `shouldBe` (MethodGet, "/app/api/documents/doc-rev/revisions/2")
+            (restoreReq.method, restoreReq.url) `shouldBe` (MethodPost, "/app/api/documents/doc-rev/revisions/2/restore")
+            lookup csrfHeaderName restoreReq.headers `shouldBe` Just (toText csrf)
+            restoreReq.body `shouldSatisfy` maybe False (Txt.isInfixOf "\"base_revision\":3" . TxtEnc.decodeUtf8Lenient)
+
+        it "executes listDocumentRevisions, getDocumentRevision, and restoreDocumentRevision against HttpTransport" $ do
+            doc <- mkSampleDocument "doc-rev-io" "最新タイトル"
+            revId1 <- expectRight (mkRevisionId "rev-1")
+            hash1  <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            csrf   <- mkSampleCsrfToken
+            let detail1 :: RevisionDetail
+                detail1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = doc.format
+                    , diff             = generateUnifiedDiff "" (toText doc.body)
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+                listRes :: RevisionListResponse
+                listRes = RevisionListResponse
+                    { revisions = [toRevisionSummary detail1]
+                    , total     = 1
+                    }
+                mkClient :: HttpResponse -> ApiClient
+                mkClient fixed = ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Right fixed))
+                    , expectedUserId = Nothing
+                    }
+            eList <- listDocumentRevisions (mkClient (mkHttpResponse 200 (encodeStrict listRes))) doc.id Nothing Nothing
+            eList `shouldBe` Right listRes
+            eDetail <- getDocumentRevision (mkClient (mkHttpResponse 200 (encodeStrict detail1))) doc.id initialRevisionNumber
+            eDetail `shouldBe` Right detail1
+            eRestored <- restoreDocumentRevision
+                (mkClient (mkHttpResponse 200 (encodeStrict doc)))
+                csrf
+                doc.id
+                initialRevisionNumber
+                (RestoreRevisionRequest (Just doc.revision))
+            eRestored `shouldBe` Right doc
+
+        it "handles pure revision state transitions with stale-sequence guards and resetRevisionHistory" $ do
+            doc1 <- mkSampleDocument "doc-pure-rev" "版2タイトル"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            rev3 <- expectRight (mkRevisionNumber 3)
+            revId1 <- expectRight (mkRevisionId "rev-p1")
+            revId2 <- expectRight (mkRevisionId "rev-p2")
+            hash1  <- expectRight (mkContentHash (Txt.replicate 64 "1"))
+            hash2  <- expectRight (mkContentHash (Txt.replicate 64 "2"))
+            let docAtRev2 :: Document
+                docAtRev2 = withDocRevision rev2 doc1
+
+                detail1 :: RevisionDetail
+                detail1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc1.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc1.title
+                    , body             = DocumentBody "初版本文"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "初版本文"
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                detail2 :: RevisionDetail
+                detail2 = RevisionDetail
+                    { id               = revId2
+                    , documentId       = doc1.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc1.title
+                    , body             = DocumentBody "第2版本文"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "初版本文" "第2版本文"
+                    , contentHash      = hash2
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                listRes :: RevisionListResponse
+                listRes = RevisionListResponse
+                    { revisions = [toRevisionSummary detail2, toRevisionSummary detail1]
+                    , total     = 2
+                    }
+
+                sOpen :: ClientState
+                sOpen = (initialClientState bundledExtensions)
+                    { selectedDocument = Just docAtRev2
+                    , draft            = draftFromDocument docAtRev2
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen  = True
+                        , documentId     = Just doc1.id
+                        , listRequestSeq = 1
+                        , isLoadingList  = True
+                        }
+                    }
+
+                -- Stale list sequence must be ignored
+                sStaleList :: ClientState
+                sStaleList = applyRevisionListLoaded jaMessages 999 doc1.id False (Right listRes) sOpen
+
+                -- Closed panel response must be ignored without touching lastError
+                sClosedPanel :: ClientState
+                sClosedPanel = applyRevisionListLoaded
+                    jaMessages
+                    1
+                    doc1.id
+                    False
+                    (Left (ClientNetworkError "closed"))
+                    (sOpen { revisionHistory = sOpen.revisionHistory { isHistoryOpen = False }, lastError = Just "keep-me" })
+
+                sListLoaded :: ClientState
+                sListLoaded = applyRevisionListLoaded jaMessages 1 doc1.id False (Right listRes) sOpen
+
+                sDetailWait :: ClientState
+                sDetailWait = sListLoaded
+                    { revisionHistory = sListLoaded.revisionHistory
+                        { detailRequestSeq = 2
+                        , isLoadingDetail  = True
+                        }
+                    }
+
+                -- Stale detail sequence must be ignored
+                sStaleDetail :: ClientState
+                sStaleDetail = applyRevisionDetailLoaded jaMessages 1 doc1.id rev2 (Right detail2) sDetailWait
+
+                sDetailLoaded :: ClientState
+                sDetailLoaded = applyRevisionDetailLoaded jaMessages 2 doc1.id rev2 (Right detail2) sDetailWait
+
+                restoredDoc :: Document
+                restoredDoc = withDocRevision rev3 (withDocBody (DocumentBody "初版本文") docAtRev2)
+
+                -- Unmatched restoringRevisionDoc must be ignored
+                sStaleRestore :: ClientState
+                sStaleRestore = applyRevisionRestored jaMessages doc1.id (Right restoredDoc) sDetailLoaded
+
+                sRestored :: ClientState
+                sRestored = applyRevisionRestored
+                    jaMessages
+                    doc1.id
+                    (Right restoredDoc)
+                    (sDetailLoaded { restoringRevisionDoc = Just doc1.id })
+
+                rhReset :: RevisionHistoryState
+                rhReset = resetRevisionHistory sDetailLoaded.revisionHistory
+            sStaleList.revisionHistory.revisions `shouldBe` []
+            sClosedPanel.lastError `shouldBe` Just "keep-me"
+            sListLoaded.revisionHistory.totalRevisions `shouldBe` 2
+            sListLoaded.revisionHistory.selectedRevision `shouldBe` Just rev2
+            sStaleDetail.revisionHistory.revisionDetail `shouldBe` Nothing
+            sDetailLoaded.revisionHistory.revisionDetail `shouldBe` Just detail2
+            fmap (.revision) sStaleRestore.selectedDocument `shouldBe` Just rev2
+            fmap (.revision) sRestored.selectedDocument `shouldBe` Just rev3
+            sRestored.restoringRevisionDoc `shouldBe` Nothing
+            sRestored.draft.body `shouldBe` DocumentBody "初版本文"
+            statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeRevisionRestored
+            rhReset.isHistoryOpen `shouldBe` False
+            rhReset.listRequestSeq `shouldBe` sDetailLoaded.revisionHistory.listRequestSeq + 1
+            rhReset.detailRequestSeq `shouldBe` sDetailLoaded.revisionHistory.detailRequestSeq + 1
+
+        it "runs full MVU revision browse, detail inspect, restore, and save auto-refresh flow" $ do
+            baseState <- mkAuthenticatedState
+            docBase <- mkSampleDocument "doc-mvu-rev" "v2 タイトル"
+            titleV1 <- expectRight (mkDocumentTitle "v1 タイトル")
+            rev2 <- expectRight (mkRevisionNumber 2)
+            rev3 <- expectRight (mkRevisionNumber 3)
+            revId1 <- expectRight (mkRevisionId "rev-m1")
+            revId2 <- expectRight (mkRevisionId "rev-m2")
+            revId3 <- expectRight (mkRevisionId "rev-m3")
+            hash1  <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            hash2  <- expectRight (mkContentHash (Txt.replicate 64 "b"))
+            hash3  <- expectRight (mkContentHash (Txt.replicate 64 "c"))
+
+            let docV2 :: Document
+                docV2 = withDocRevision rev2 (withDocBody (DocumentBody "line1\nline2-v2\n") docBase)
+
+                docV3 :: Document
+                docV3 = Document
+                    { id        = docV2.id
+                    , title     = titleV1
+                    , body      = DocumentBody "line1\nline2-v1\n"
+                    , format    = FormatMarkdown
+                    , folder    = docV2.folder
+                    , tags      = docV2.tags
+                    , isPinned  = docV2.isPinned
+                    , revision  = rev3
+                    , createdAt = docV2.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                detail1 :: RevisionDetail
+                detail1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = docV2.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = titleV1
+                    , body             = DocumentBody "line1\nline2-v1\n"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "line1\nline2-v1\n"
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                detail2 :: RevisionDetail
+                detail2 = RevisionDetail
+                    { id               = revId2
+                    , documentId       = docV2.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = docV2.title
+                    , body             = docV2.body
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "line1\nline2-v1\n" "line1\nline2-v2\n"
+                    , contentHash      = hash2
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                detail3 :: RevisionDetail
+                detail3 = RevisionDetail
+                    { id               = revId3
+                    , documentId       = docV2.id
+                    , revision         = rev3
+                    , parentRevisionId = Just revId2
+                    , title            = titleV1
+                    , body             = DocumentBody "line1\nline2-v1\n"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "line1\nline2-v2\n" "line1\nline2-v1\n"
+                    , contentHash      = hash3
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+            restoredFlagRef <- newIORef False
+            let handler :: HttpRequest -> IO (Either Text HttpResponse)
+                handler req
+                    | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions" = do
+                        wasRestored <- readIORef restoredFlagRef
+                        let summaries :: [RevisionSummary]
+                            summaries =
+                                if wasRestored
+                                    then [toRevisionSummary detail3, toRevisionSummary detail2, toRevisionSummary detail1]
+                                    else [toRevisionSummary detail2, toRevisionSummary detail1]
+                            res :: RevisionListResponse
+                            res = RevisionListResponse
+                                { revisions = summaries
+                                , total     = length summaries
+                                }
+                        pure (Right (mkHttpResponse 200 (encodeStrict res)))
+                    | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/1" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail1)))
+                    | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/2" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail2)))
+                    | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/3" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail3)))
+                    | req.method == MethodPost && req.url == "/api/documents/doc-mvu-rev/revisions/1/restore" = do
+                        writeIORef restoredFlagRef True
+                        pure (Right (mkHttpResponse 200 (encodeStrict docV3)))
+                    | req.method == MethodPut && req.url == "/api/documents/doc-mvu-rev" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict docV3)))
+                    | req.method == MethodGet && req.url == "/api/tags" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    | req.method == MethodGet && req.url == "/api/folders" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    | otherwise =
+                        pure (Left ("unexpected request: " <> showMethodUrl req))
+
+                showMethodUrl :: HttpRequest -> Text
+                showMethodUrl r = toText r.method <> " " <> r.url
+
+            (env, reqRef, cmdRef, _, deletedDraftsRef, _) <-
+                mkFullMockClientEnv handler (pure (Right [])) (pure FilePickCancelled)
+
+            let s0 :: ClientState
+                s0 = baseState
+                    { documentSummaries = [toDocumentSummary docV2]
+                    , totalDocuments    = 1
+                    , selectedDocument  = Just docV2
+                    , draft             = draftFromDocument docV2
+                    , mobilePane        = PaneEditor
+                    }
+
+            -- 1. Open history panel -> loads list and auto-fetches latest revision detail (r2)
+            (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] s0
+            s1.revisionHistory.isHistoryOpen `shouldBe` True
+            s1.revisionHistory.totalRevisions `shouldBe` 2
+            s1.revisionHistory.selectedRevision `shouldBe` Just rev2
+            s1.revisionHistory.revisionDetail `shouldBe` Just detail2
+
+            -- 2. Requesting restore on current revision (r2) is a no-op
+            (s1Noop, _) <- runActionQueue env [RevisionDiffAct (RequestRestoreRevision rev2)] s1
+            s1Noop.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            -- 3. Select older revision (r1) -> fetches detail1 and opens restore confirmation modal
+            (s2, _) <- runActionQueue env
+                [ RevisionDiffAct (SelectRevision initialRevisionNumber)
+                , RevisionDiffAct (SetRevisionDetailTab RevTabDiff)
+                , RevisionDiffAct (RequestRestoreRevision initialRevisionNumber)
+                ]
+                s1
+            s2.revisionHistory.selectedRevision `shouldBe` Just initialRevisionNumber
+            s2.revisionHistory.revisionDetail `shouldBe` Just detail1
+            s2.revisionHistory.activeTab `shouldBe` RevTabDiff
+            s2.revisionHistory.confirmRestoreRev `shouldBe` Just initialRevisionNumber
+
+            -- Verify view renders history panel, diff lines, and confirmation modal
+            let htmlWithModal :: Text
+                htmlWithModal =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s2 (viewClient jaMessages s2)))
+            htmlWithModal `shouldSatisfy` Txt.isInfixOf jaMessages.historyHeading
+            htmlWithModal `shouldSatisfy` Txt.isInfixOf jaMessages.historyCurrentBadge
+            htmlWithModal `shouldSatisfy` Txt.isInfixOf "tt-diff-add"
+            htmlWithModal `shouldSatisfy` Txt.isInfixOf jaMessages.confirmRestoreRevTitle
+            htmlWithModal `shouldSatisfy` Txt.isInfixOf "r2"
+
+            -- 4. Confirm restore -> calls POST restore, updates doc to r3, resets editor, reloads list (3 items)
+            (s3, _) <- runActionQueue env [RevisionDiffAct (ConfirmRestoreRevision initialRevisionNumber)] s2
+            fmap (.revision) s3.selectedDocument `shouldBe` Just rev3
+            s3.draft.body `shouldBe` DocumentBody "line1\nline2-v1\n"
+            s3.draft.titleInput `shouldBe` "v1 タイトル"
+            s3.revisionHistory.totalRevisions `shouldBe` 3
+            s3.revisionHistory.selectedRevision `shouldBe` Just rev3
+            s3.revisionHistory.revisionDetail `shouldBe` Just detail3
+            statusNoticeMessage s3 `shouldBe` Just jaMessages.noticeRevisionRestored
+
+            deletedIds <- readIORef deletedDraftsRef
+            deletedIds `shouldSatisfy` elem docV2.id
+
+            let isResetSyncCmd :: EditorCommand -> Bool
+                isResetSyncCmd (CmdSyncDocument payload) =
+                    payload.resetHistory && payload.body == "line1\nline2-v1\n"
+                isResetSyncCmd _ = False
+            cmds <- readIORef cmdRef
+            cmds `shouldSatisfy` any isResetSyncCmd
+
+            reqs <- readIORef reqRef
+            reqs `shouldSatisfy` any (\ r ->
+                r.method == MethodPost
+                    && r.url == "/api/documents/doc-mvu-rev/revisions/1/restore"
+                    && maybe False (Txt.isInfixOf "\"base_revision\":2" . TxtEnc.decodeUtf8Lenient) r.body)
+
+            -- 5. CancelRestoreRevision and RefreshRevisionHistory work cleanly, and SaveCurrentDocument auto-refreshes open history
+            (s3Cancel, _) <- runActionQueue env
+                [ RevisionDiffAct (RequestRestoreRevision initialRevisionNumber)
+                , RevisionDiffAct CancelRestoreRevision
+                , RevisionDiffAct RefreshRevisionHistory
+                ]
+                s3
+            s3Cancel.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            writeIORef reqRef []
+            (sSaved, _) <- runActionQueue env
+                [ UpdateDraftTitle "v3 保存タイトル"
+                , SaveCurrentDocument
+                ]
+                s3Cancel
+            reqsAfterSave <- readIORef reqRef
+            reqsAfterSave `shouldSatisfy` any (\ r ->
+                r.method == MethodGet && r.url == "/api/documents/doc-mvu-rev/revisions")
+
+            -- 6. Close history panel
+            (s4, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] sSaved
+            s4.revisionHistory.isHistoryOpen `shouldBe` False
+
+        it "handles pagination (LoadMoreRevisions), 409 conflict, 401 expiry, and in-flight restore doc-switch race safely" $ do
+            baseState <- mkAuthenticatedState
+            doc1 <- mkSampleDocument "doc-page" "ページ文書"
+            doc2 <- mkSampleDocument "doc-other" "別文書"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            rev3 <- expectRight (mkRevisionNumber 3)
+            revId1 <- expectRight (mkRevisionId "rev-pg1")
+            revId2 <- expectRight (mkRevisionId "rev-pg2")
+            hash1  <- expectRight (mkContentHash (Txt.replicate 64 "e"))
+            hash2  <- expectRight (mkContentHash (Txt.replicate 64 "f"))
+            let doc1V2 :: Document
+                doc1V2 = withDocRevision rev2 doc1
+
+                detail1 :: RevisionDetail
+                detail1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc1.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc1.title
+                    , body             = DocumentBody "v1-no-nl"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "v1-no-nl"
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                detail2 :: RevisionDetail
+                detail2 = RevisionDetail
+                    { id               = revId2
+                    , documentId       = doc1.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc1.title
+                    , body             = DocumentBody "lineA\nv2"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "lineA\nv1" "lineA\nv2"
+                    , contentHash      = hash2
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                page1 :: RevisionListResponse
+                page1 = RevisionListResponse { revisions = [toRevisionSummary detail2], total = 2 }
+
+                page2 :: RevisionListResponse
+                page2 = RevisionListResponse { revisions = [toRevisionSummary detail1], total = 2 }
+
+                conflictErr :: ApiError
+                conflictErr = ApiError ErrConflict "base_revision mismatch" Nothing
+
+                unauthErr :: ApiError
+                unauthErr = ApiError ErrUnauthorized "session expired" Nothing
+
+            let pageHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                pageHandler req
+                    | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict page1)))
+                    | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions?offset=1" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict page2)))
+                    | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions/2" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail2)))
+                    | req.method == MethodPost && req.url == "/api/documents/doc-page/revisions/1/restore" =
+                        pure (Right (mkHttpResponse 409 (encodeStrict conflictErr)))
+                    | otherwise =
+                        pure (Right (mkHttpResponse 401 (encodeStrict unauthErr)))
+
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv pageHandler (pure (Right [])) (pure FilePickCancelled)
+
+            let s0 :: ClientState
+                s0 = baseState
+                    { selectedDocument = Just doc1V2
+                    , draft            = draftFromDocument doc1V2
+                    }
+
+            -- Page 1 loads 1/2 revisions and renders load-more button + diff lines (ctx/del/add)
+            (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory, RevisionDiffAct (SetRevisionDetailTab RevTabDiff)] s0
+            length s1.revisionHistory.revisions `shouldBe` 1
+            let htmlPage1 :: Text
+                htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf "1 / 2件"
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreHistory
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-ctx"
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-del"
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-add"
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.diffNoTrailingNewline
+
+            -- LoadMoreRevisions appends page 2
+            (s2, _) <- runActionQueue env [RevisionDiffAct LoadMoreRevisions] s1
+            length s2.revisionHistory.revisions `shouldBe` 2
+            s2.revisionHistory.totalRevisions `shouldBe` 2
+
+            -- 409 Conflict clears restoringRevisionDoc and reports conflict error
+            (sConflict, _) <- runActionQueue env [RevisionDiffAct (ConfirmRestoreRevision initialRevisionNumber)] s2
+            sConflict.restoringRevisionDoc `shouldBe` Nothing
+            sConflict.lastError `shouldBe` Just jaMessages.errConflictMessage
+
+            -- In-flight restore arriving after switching to doc2 must NOT reset doc2's editor history
+            writeIORef cmdRef []
+            let sSwitched :: ClientState
+                sSwitched = baseState
+                    { selectedDocument     = Just doc2
+                    , draft                = draftFromDocument doc2
+                    , restoringRevisionDoc = Just doc1.id
+                    }
+                doc1V3 :: Document
+                doc1V3 = withDocRevision rev3 doc1
+            (sAfterLateRestore, _) <- runUpdateStep env (RevisionDiffAct (RevisionRestored baseState.authSessionSeq doc1.id (Right doc1V3))) sSwitched
+            sAfterLateRestore.restoringRevisionDoc `shouldBe` Nothing
+            fmap (.id) sAfterLateRestore.selectedDocument `shouldBe` Just doc2.id
+            cmdsAfterLate <- readIORef cmdRef
+            let isNonDocLinkSync :: EditorCommand -> Bool
+                isNonDocLinkSync CmdSyncDocLinkCandidates{} = False
+                isNonDocLinkSync _                          = True
+            filter isNonDocLinkSync cmdsAfterLate `shouldBe` []
+
+            -- 401 Unauthorized on revision detail expires session
+            (s401, _) <- runActionQueue env [RevisionDiffAct (SelectRevision initialRevisionNumber)] s2
+            currentUserId s401 `shouldBe` Nothing
+            s401.lastError `shouldBe` Just jaMessages.errSessionExpired
+
+            -- Empty diff and malformed diff fallback rendering
+            let detailEmptyDiff :: RevisionDetail
+                detailEmptyDiff = detail2 { diff = emptyUnifiedDiff }
+
+                detailBadDiff :: RevisionDetail
+                detailBadDiff = detail2 { diff = UnifiedDiff "not-a-valid-unified-diff" }
+
+                stEmptyDiff :: ClientState
+                stEmptyDiff = s1 { revisionHistory = s1.revisionHistory { revisionDetail = Just detailEmptyDiff, activeTab = RevTabDiff } }
+
+                stBadDiff :: ClientState
+                stBadDiff = s1 { revisionHistory = s1.revisionHistory { revisionDetail = Just detailBadDiff, activeTab = RevTabDiff } }
+
+                htmlEmptyDiff :: Text
+                htmlEmptyDiff = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stEmptyDiff (viewClient jaMessages stEmptyDiff)))
+
+                htmlBadDiff :: Text
+                htmlBadDiff = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBadDiff (viewClient jaMessages stBadDiff)))
+            htmlEmptyDiff `shouldSatisfy` Txt.isInfixOf jaMessages.historyDiffEmpty
+            htmlBadDiff `shouldSatisfy` Txt.isInfixOf "tt-diff-raw"
+
+        it "shows read-only restore hint for trashed documents in revision history view" $ do
+            baseState <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-rev-trash" "ゴミ箱文書"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            revId1 <- expectRight (mkRevisionId "rev-t1")
+            hash1  <- expectRight (mkContentHash (Txt.replicate 64 "d"))
+            let trashedDoc :: Document
+                trashedDoc = withDocRevision rev2 (withDocDeletedAt (Just sampleUtcTime) doc)
+
+                detail1 :: RevisionDetail
+                detail1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" (toText doc.body)
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                st :: ClientState
+                st = baseState
+                    { selectedDocument = Just trashedDoc
+                    , draft            = draftFromDocument trashedDoc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen    = True
+                        , documentId       = Just doc.id
+                        , revisions        = [toRevisionSummary detail1]
+                        , totalRevisions   = 1
+                        , selectedRevision = Just initialRevisionNumber
+                        , revisionDetail   = Just detail1
+                        }
+                    }
+
+                htmlText :: Text
+                htmlText =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+            htmlText `shouldSatisfy` Txt.isInfixOf jaMessages.historyTrashedRestoreHint
+            htmlText `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionRestoreRevision)
+
+
+    describe "M7 Phase 2: Revision comparison UI and 3-way conflict merge resolution" $ do
+        it "builds and executes GET /api/documents/{id}/revisions/compare and updates RevisionHistoryState" $ do
+            doc <- mkSampleDocument "doc-m7-cmp" "比較テスト"
+            revId1 <- expectRight (mkRevisionId "rev-m7-1")
+            revId2 <- expectRight (mkRevisionId "rev-m7-2")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let rev1 :: RevisionNumber
+                rev1 = initialRevisionNumber
+
+                rev2 :: RevisionNumber
+                rev2 = nextRevisionNumber rev1
+
+                sum1 :: RevisionSummary
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
+
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hashVal sampleLaterUtcTime Nothing Nothing 0 0
+
+                cmpResp :: RevisionCompareResponse
+                cmpResp = RevisionCompareResponse
+                    { documentId    = doc.id
+                    , fromRevision  = sum1
+                    , toRevision    = sum2
+                    , titleChanged  = False
+                    , formatChanged = False
+                    , bodyDiff      = generateUnifiedDiff "old\n" "new\n"
+                    }
+
+                req :: HttpRequest
+                req = buildCompareRevisionsRequest (mkApiBaseUrl "/app") doc.id rev1 rev2
+                reqCtx0 :: HttpRequest
+                reqCtx0 = buildCompareRevisionsRequestWithContext (mkApiBaseUrl "/app") doc.id rev1 rev2 (Just 0)
+                reqCtx10 :: HttpRequest
+                reqCtx10 = buildCompareRevisionsRequestWithContext (mkApiBaseUrl "/app") doc.id rev1 rev2 (Just 10)
+            req.method `shouldBe` MethodGet
+            req.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2"
+            reqCtx0.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2&context=0"
+            reqCtx10.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2&context=10"
+
+            authBase <- mkAuthenticatedState
+            (env, _, _) <- mkMockClientEnv $ \ httpReq ->
+                if httpReq.method == MethodGet && httpReq.url == "/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2"
+                    then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
+                    else pure (Left "unexpected request")
+
+            eCmp <- compareDocumentRevisions env.apiClient doc.id rev1 rev2
+            eCmp `shouldBe` Right cmpResp
+
+            let histState :: ClientState
+                histState = authBase
+                    { selectedDocument = Just doc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen    = True
+                        , documentId       = Just doc.id
+                        , revisions        = [sum2, sum1]
+                        , totalRevisions   = 2
+                        , selectedRevision = Just rev2
+                        }
+                    }
+
+            -- Switching to RevTabCompare picks default pair (r1 -> r2) and loads comparison automatically
+            (sCompared, _) <- runActionQueue env [RevisionDiffAct (SetRevisionDetailTab RevTabCompare)] histState
+            sCompared.revisionHistory.activeTab `shouldBe` RevTabCompare
+            sCompared.revisionHistory.compareFromRev `shouldBe` Just rev1
+            sCompared.revisionHistory.compareToRev `shouldBe` Just rev2
+            sCompared.revisionHistory.compareResult `shouldBe` Just cmpResp
+
+        it "runs full 3-way conflict merge flow: loads base+server, blocks unresolved save, resolves conflict, and saves with server base_revision" $ do
+            docBase <- mkSampleDocument "doc-m7-merge" "マージ対象"
+            uid <- mkSampleUserId "user-alice"
+            revId1 <- expectRight (mkRevisionId "rev-merge-1")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "b"))
+            let rev1 :: RevisionNumber
+                rev1 = initialRevisionNumber
+
+                rev2 :: RevisionNumber
+                rev2 = nextRevisionNumber rev1
+
+                rev3 :: RevisionNumber
+                rev3 = nextRevisionNumber rev2
+
+                baseDetail :: RevisionDetail
+                baseDetail = RevisionDetail
+                    { id               = revId1
+                    , documentId       = docBase.id
+                    , revision         = rev1
+                    , parentRevisionId = Nothing
+                    , title            = docBase.title
+                    , body             = DocumentBody "header\noriginal\nfooter\n"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "header\noriginal\nfooter\n"
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                serverDoc :: Document
+                serverDoc = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "header\nserver-edit\nfooter\n"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = rev2
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                mergedSavedDoc :: Document
+                mergedSavedDoc = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "header\nlocal-edit\nserver-edit\nfooter\n"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = rev3
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                conflict :: SyncConflict
+                conflict = SyncConflict
+                    { docId      = docBase.id
+                    , ownerId    = uid
+                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime Nothing Nothing
+                    , detectedAt = sampleLaterUtcTime
+                    , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
+                    }
+
+            authBase <- mkAuthenticatedState
+            delConflictRef <- newIORef []
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ httpReq ->
+                case (httpReq.method, httpReq.url) of
+                    (MethodGet, "/api/documents/doc-m7-merge") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/documents/doc-m7-merge/revisions/1") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict baseDetail)))
+                    (MethodPut, "/api/documents/doc-m7-merge") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
+                    (MethodGet, "/api/tags") ->
+                        pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
+                    (MethodGet, "/api/folders") ->
+                        pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
+                    _ | httpReq.method == MethodGet && Txt.isPrefixOf "/api/documents" httpReq.url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary mergedSavedDoc] 1))))
+                    _ -> pure (Left ("unexpected request: " <> httpReq.url))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { deleteSyncConflict = \ _ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
+                        }
+                    }
+
+                conflictState :: ClientState
+                conflictState = authBase
+                    { syncConflicts = Map.singleton docBase.id conflict
+                    }
+
+            -- 1. OpenConflictMerge loads serverDoc + baseDetail and detects 1 conflict block
+            (sReady, _) <- runActionQueue env [DraftCenterMergeAct (OpenConflictMerge docBase.id)] conflictState
+            case sReady.conflictMerge of
+                Just (MergeReady ms) -> do
+                    ms.mergeOutcome.hasConflicts `shouldBe` True
+                    ms.mergeOutcome.conflictCount `shouldBe` 1
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+
+            -- 2. Saving before resolving conflicts returns validation error without PUT
+            writeIORef reqRef []
+            (sUnresolved, _) <- runUpdateStep env (DraftCenterMergeAct SaveResolvedMerge) sReady
+            sUnresolved.lastError `shouldBe` Just jaMessages.errMergeUnresolved
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- 3. Selecting ChooseBothOursFirst and saving sends PUT with base_revision = r2 and clears conflict
+            (sChosen, _) <- runUpdateStep env (DraftCenterMergeAct (SelectMergeChoice 0 ChooseBothOursFirst)) sReady
+            (sMerged, _) <- runActionQueue env [DraftCenterMergeAct SaveResolvedMerge] sChosen
+            sMerged.conflictMerge `shouldBe` Nothing
+            sMerged.syncConflicts `shouldBe` Map.empty
+            fmap (.revision) sMerged.selectedDocument `shouldBe` Just rev3
+            statusNoticeMessage sMerged `shouldBe` Just jaMessages.noticeMergeSaved
+            readIORef delConflictRef >>= (`shouldBe` [docBase.id])
+
+            putReqs <- filter (\ r -> r.method == MethodPut) <$> readIORef reqRef
+            case putReqs of
+                [putReq] -> case putReq.body of
+                    Just rawBody -> case Aeson.eitherDecodeStrict' rawBody :: Either String UpdateDocumentRequest of
+                        Right upd -> do
+                            upd.baseRevision `shouldBe` Just rev2
+                            upd.body `shouldBe` DocumentBody "header\nlocal-edit\nserver-edit\nfooter\n"
+                        Left err -> expectationFailure ("Decode PUT failed: " <> err)
+                    Nothing -> expectationFailure "Expected PUT JSON body"
+                _ -> expectationFailure "Expected 1 PUT request"
+
+        it "handles compare manual selection, stale/closed/error/401 guards, and renders compare & merge views" $ do
+            doc <- mkSampleDocument "doc-m7-edge" "エッジ比較"
+            docOther <- mkSampleDocument "doc-m7-other" "別文書"
+            uid <- mkSampleUserId "user-alice"
+            revId1 <- expectRight (mkRevisionId "rev-edge-1")
+            revId2 <- expectRight (mkRevisionId "rev-edge-2")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "c"))
+            let rev1 :: RevisionNumber
+                rev1 = initialRevisionNumber
+
+                rev2 :: RevisionNumber
+                rev2 = nextRevisionNumber rev1
+
+                sum1 :: RevisionSummary
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
+
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatPlainText hashVal sampleLaterUtcTime Nothing Nothing 0 0
+
+                cmpResp :: RevisionCompareResponse
+                cmpResp = RevisionCompareResponse
+                    { documentId    = doc.id
+                    , fromRevision  = sum2
+                    , toRevision    = sum1
+                    , titleChanged  = True
+                    , formatChanged = True
+                    , bodyDiff      = generateUnifiedDiff "new\n" "old\n"
+                    }
+
+                detail2 :: RevisionDetail
+                detail2 = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "new\n") FormatPlainText (generateUnifiedDiff "old\n" "new\n") hashVal sampleLaterUtcTime Nothing Nothing 1 1
+
+            authBase <- mkAuthenticatedState
+            let histOpen :: ClientState
+                histOpen = authBase
+                    { selectedDocument = Just doc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen     = True
+                        , documentId        = Just doc.id
+                        , revisions         = [sum2, sum1]
+                        , totalRevisions    = 2
+                        , selectedRevision  = Just rev2
+                        , revisionDetail    = Just detail2
+                        , compareRequestSeq = 5
+                        }
+                    }
+
+            -- 1. Pure stale seq / closed panel / docId mismatch / error guards
+            (applyRevisionCompareLoaded jaMessages 4 doc.id (Right cmpResp) histOpen).revisionHistory.compareResult
+                `shouldBe` Nothing
+            (applyRevisionCompareLoaded jaMessages 5 docOther.id (Right cmpResp) histOpen).revisionHistory.compareResult
+                `shouldBe` Nothing
+            (applyRevisionCompareLoaded jaMessages 5 doc.id (Right cmpResp) (histOpen { revisionHistory = resetRevisionHistory histOpen.revisionHistory })).revisionHistory.compareResult
+                `shouldBe` Nothing
+            let errCmp :: ClientState
+                errCmp = applyRevisionCompareLoaded jaMessages 5 doc.id (Left (ClientNetworkError "timeout")) histOpen
+            errCmp.revisionHistory.compareResult `shouldBe` Nothing
+            errCmp.lastError `shouldSatisfy` isJust
+
+            -- 2. Manual SetCompareFromRevision / SetCompareToRevision / CompareRevisions and 401 expiry
+            (envCmp, _, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodGet && req.url == "/api/documents/doc-m7-edge/revisions/compare?from=2&to=1"
+                    then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
+                    else pure (Left "unexpected")
+            (sPicked, _) <- runActionQueue envCmp [RevisionDiffAct (SetCompareFromRevision rev2), RevisionDiffAct (SetCompareToRevision rev1), RevisionDiffAct CompareRevisions] histOpen
+            sPicked.revisionHistory.compareResult `shouldBe` Just cmpResp
+
+            let sCompareView :: ClientState
+                sCompareView = sPicked { revisionHistory = sPicked.revisionHistory { activeTab = RevTabCompare } }
+
+                htmlCompare :: Text
+                htmlCompare = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCompareView (viewClient jaMessages sCompareView)))
+            htmlCompare `shouldSatisfy` Txt.isInfixOf jaMessages.historyCompareTitleChanged
+            htmlCompare `shouldSatisfy` Txt.isInfixOf jaMessages.historyCompareFmtChanged
+
+            -- 401 on RevisionsCompared expires session
+            (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared 1 6 doc.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))) sPicked
+            case sExpiredCmp.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 3. 3-way merge edge cases: SelectAllMergeChoices, 409 re-conflict, CloseConflictMerge guard, auto-clean merge, and other-doc preservation
+            let baseDet :: RevisionDetail
+                baseDet = RevisionDetail revId1 doc.id rev1 Nothing doc.title (DocumentBody "a\nb\nc\n") FormatMarkdown (generateUnifiedDiff "" "a\nb\nc\n") hashVal sampleUtcTime Nothing Nothing 3 0
+
+                serverCleanDoc :: Document
+                serverCleanDoc = Document doc.id doc.title (DocumentBody "a\nb\nC-SERVER\n") FormatMarkdown Nothing emptyTagSet False rev2 sampleUtcTime sampleLaterUtcTime Nothing
+
+                conflictClean :: SyncConflict
+                conflictClean = SyncConflict
+                    { docId      = doc.id
+                    , ownerId    = uid
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime Nothing Nothing
+                    , detectedAt = sampleLaterUtcTime
+                    , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
+                    }
+
+            (envClean, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-m7-edge")             -> pure (Right (mkHttpResponse 200 (encodeStrict serverCleanDoc)))
+                    (MethodGet, "/api/documents/doc-m7-edge/revisions/1") -> pure (Right (mkHttpResponse 200 (encodeStrict baseDet)))
+                    (MethodPut, "/api/documents/doc-m7-edge")             -> pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"stale\"}"))
+                    _                                                     -> pure (Left "unexpected")
+
+            -- Auto-clean merge (0 conflicts) allows immediate save; 409 re-conflict keeps modal open and shows error inside modal
+            let initConflict :: ClientState
+                initConflict = authBase
+                    { selectedDocument = Just docOther
+                    , draft            = draftFromDocument docOther
+                    , syncConflicts    = Map.singleton doc.id conflictClean
+                    }
+            (sLoading, _) <- runUpdateStep envClean (DraftCenterMergeAct (OpenConflictMerge doc.id)) initConflict
+            let htmlLoading :: Text
+                htmlLoading = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoading (viewClient jaMessages sLoading)))
+            htmlLoading `shouldSatisfy` Txt.isInfixOf jaMessages.mergeLoadingMessage
+
+            -- Closing while loading invalidates late ConflictMergeLoaded
+            (sClosed, _) <- runUpdateStep envClean (DraftCenterMergeAct CloseConflictMerge) sLoading
+            sClosed.conflictMerge `shouldBe` Nothing
+            (sIgnoredLate, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Right serverCleanDoc) (Right baseDet))) sClosed
+            sIgnoredLate.conflictMerge `shouldBe` Nothing
+
+            -- Load clean merge -> Save -> 409 re-conflict reloads latest server doc & keeps modal open with notice rendered inside modal (M18 Phase 3)
+            (sAutoReady, _) <- runActionQueue envClean [DraftCenterMergeAct (OpenConflictMerge doc.id)] initConflict
+            (sAfter409, _) <- runActionQueue envClean [DraftCenterMergeAct SaveResolvedMerge] sAutoReady
+            case sAfter409.conflictMerge of
+                Just (MergeReady ms) -> ms.isSavingMerge `shouldBe` False
+                other                -> expectationFailure ("Expected MergeReady after 409, got: " <> show other)
+            sAfter409.lastError `shouldBe` Nothing
+            statusNoticeMessage sAfter409 `shouldBe` Just jaMessages.noticeMergeReloaded
+            let htmlErrModal :: Text
+                htmlErrModal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfter409 (viewClient jaMessages sAfter409)))
+            htmlErrModal `shouldSatisfy` Txt.isInfixOf "tt-merge-modal"
+            htmlErrModal `shouldSatisfy` Txt.isInfixOf jaMessages.noticeMergeReloaded
+
+            -- CloseConflictMerge is blocked while isSavingMerge == True
+            let savingModalState :: ClientState
+                savingModalState = case sAfter409.conflictMerge of
+                    Just (MergeReady ms) -> sAfter409 { conflictMerge = Just (MergeReady ms { isSavingMerge = True }) }
+                    _                    -> sAfter409
+            (sStillSaving, _) <- runUpdateStep envClean (DraftCenterMergeAct CloseConflictMerge) savingModalState
+            sStillSaving.conflictMerge `shouldSatisfy` isJust
+
+            -- SelectAllMergeChoices populates all conflicts, and ConflictMergeSaved while another doc is open preserves selectedDocument
+            let mergedOtherRes :: Document
+                mergedOtherRes = withDocBody (DocumentBody "A-LOCAL\nb\nC-SERVER\n") serverCleanDoc
+            (sSavedOther, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeSaved 1 doc.id (Right mergedOtherRes))) sAutoReady
+            fmap (.id) sSavedOther.selectedDocument `shouldBe` Just docOther.id
+            sSavedOther.syncConflicts `shouldBe` Map.empty
+
+            -- 401 on ConflictMergeLoaded expires session
+            (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
+            case sExpiredMerge.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+        it "supports metadata conflict choices, ChooseCustom editing, 404 merge guard, post-save conflict clearing, and revision restore queue cleanup" $ do
+            uid <- mkSampleUserId "user-alice"
+            docBase <- mkSampleDocument "doc-p3-merge" "ベースタイトル"
+            serverTitle <- expectRight (mkDocumentTitle "サーバタイトル")
+            localTitle  <- expectRight (mkDocumentTitle "ローカルタイトル")
+            serverFolder <- expectRight (mkFolderPath "server/dir")
+            localFolder  <- expectRight (mkFolderPath "local/dir")
+            serverTag <- expectRight (mkTag "srv")
+            localTag  <- expectRight (mkTag "loc")
+            revId1    <- expectRight (mkRevisionId "rev-p3-1")
+            hash1     <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let rev1 = initialRevisionNumber
+                rev2 = nextRevisionNumber rev1
+                rev3 = nextRevisionNumber rev2
+
+                serverDoc :: Document
+                serverDoc = Document
+                    { id        = docBase.id
+                    , title     = serverTitle
+                    , body      = DocumentBody "top\nserver-line\nbottom\n"
+                    , format    = FormatPlainText
+                    , folder    = Just serverFolder
+                    , tags      = expectPureTagSet serverTag
+                    , isPinned  = False
+                    , revision  = rev2
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                baseDet :: RevisionDetail
+                baseDet = RevisionDetail
+                    revId1
+                    docBase.id
+                    rev1
+                    Nothing
+                    docBase.title
+                    (DocumentBody "top\nbase-line\nbottom\n")
+                    FormatMarkdown
+                    (generateUnifiedDiff "" "top\nbase-line\nbottom\n")
+                    hash1
+                    sampleUtcTime
+                    Nothing
+                    Nothing
+                    3
+                    0
+
+                localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = uid
+                    , title         = localTitle
+                    , body          = DocumentBody "top\nlocal-line\nbottom\n"
+                    , format        = FormatMarkdown
+                    , folder        = Just localFolder
+                    , tags          = expectPureTagSet localTag
+                    , isPinned      = Nothing
+                    , baseRevision  = rev1
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+
+                conflict409 :: SyncConflict
+                conflict409 = SyncConflict docBase.id uid localPending sampleLaterUtcTime jaMessages.errSyncConflictReason ConflictRevisionMismatch
+
+                conflict404 :: SyncConflict
+                conflict404 = SyncConflict docBase.id uid localPending sampleLaterUtcTime jaMessages.errSyncNotFoundReason ConflictServerNotFound
+
+            -- 1. Legacy SyncConflict JSON without kind defaults to ConflictRevisionMismatch; 404 is not mergeable
+            isMergeableConflict conflict409 `shouldBe` True
+            isMergeableConflict conflict404 `shouldBe` False
+            let legacyConflictJson :: Text
+                legacyConflictJson =
+                    "{\"ok\":true,\"items\":[{\"docId\":\"doc-p3-merge\",\"ownerId\":\"user-alice\","
+                        <> "\"localSave\":" <> encodePendingSyncSaveJson localPending
+                        <> ",\"detectedAt\":\"2026-11-20T09:35:00Z\",\"reason\":\"conflict\"}]}"
+            decodedConflicts <- expectRight (decodeSyncConflictListJson legacyConflictJson)
+            map (.kind) decodedConflicts `shouldBe` [ConflictRevisionMismatch]
+
+            -- 2. OpenConflictMerge is blocked for 404 conflict
+            authBase <- mkAuthenticatedState
+            (envNoop, _, _) <- mkMockClientEnv (\ _ -> pure (Left "should not call"))
+            let st404 :: ClientState
+                st404 = authBase { syncConflicts = Map.singleton docBase.id conflict404 }
+            (sAfterOpen404, acts404) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) st404
+            sAfterOpen404.conflictMerge `shouldBe` Nothing
+            acts404 `shouldBe` []
+
+            -- 3. Metadata selection (title=Theirs, format=Ours, folder=Theirs, tags=Ours) + ChooseCustom body
+            let mergedSavedDoc :: Document
+                mergedSavedDoc = Document
+                    { id        = docBase.id
+                    , title     = serverTitle
+                    , body      = DocumentBody "top\ncustom-merged-line\nbottom\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just serverFolder
+                    , tags      = expectPureTagSet localTag
+                    , isPinned  = False
+                    , revision  = rev3
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+            putBodyRef <- newIORef Nothing
+            (envMerge, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-p3-merge")             -> pure (Right (mkHttpResponse 200 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/documents/doc-p3-merge/revisions/1") -> pure (Right (mkHttpResponse 200 (encodeStrict baseDet)))
+                    (MethodPut, "/api/documents/doc-p3-merge") -> do
+                        writeIORef putBodyRef req.body
+                        pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
+                    (MethodGet, url)
+                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                        | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise                             -> pure (Left "unexpected")
+                    _ -> pure (Left "unexpected")
+            let st409 :: ClientState
+                st409 = authBase { syncConflicts = Map.singleton docBase.id conflict409 }
+            (sMergeOpen, _) <- runActionQueue envMerge [DraftCenterMergeAct (OpenConflictMerge docBase.id)] st409
+            (sMergeDone, _) <- runActionQueue envMerge
+                [ DraftCenterMergeAct (SelectMergeMetadataChoice MetaFieldTitle  MetaChooseTheirs)
+                , DraftCenterMergeAct (SelectMergeMetadataChoice MetaFieldFolder MetaChooseTheirs)
+                , DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "custom-merged-line\n"))
+                , DraftCenterMergeAct SaveResolvedMerge
+                ]
+                sMergeOpen
+            sMergeDone.conflictMerge `shouldBe` Nothing
+            sMergeDone.syncConflicts `shouldBe` Map.empty
+            mPutBytes <- readIORef putBodyRef
+            case mPutBytes >>= Aeson.decodeStrict' :: Maybe UpdateDocumentRequest of
+                Nothing -> expectationFailure "Expected decoded UpdateDocumentRequest"
+                Just upd -> do
+                    upd.title `shouldBe` serverTitle
+                    -- M15 Phase 3: baseDet.format == local.format /= server.format のためサーバ変更 (FormatPlainText) が既定保護される
+                    upd.format `shouldBe` FormatPlainText
+                    upd.folder `shouldBe` Just serverFolder
+                    upd.tags `shouldBe` expectPureTagSet localTag
+                    upd.body `shouldBe` DocumentBody "top\ncustom-merged-line\nbottom\n"
+
+            -- 4. DocumentSaved clears syncConflicts automatically (after ApplyConflictLocalCopy -> Save)
+            delConflictSaveRef <- newIORef []
+            let envSaveClear :: ClientEnv
+                envSaveClear = envMerge
+                    { offlineStore = noopOfflineStore
+                        { deleteSyncConflict = \ _ did -> modifyIORef' delConflictSaveRef (did :)
+                        }
+                    }
+                stManualApply :: ClientState
+                stManualApply = authBase
+                    { selectedDocument = Just serverDoc
+                    , draft            = withDraftBody (DocumentBody "手動調整後") (draftFromDocument serverDoc)
+                    , syncConflicts    = Map.singleton docBase.id conflict409
+                    }
+            (sSavedManual, _) <- runActionQueue envSaveClear [SaveCurrentDocument] stManualApply
+            sSavedManual.syncConflicts `shouldBe` Map.empty
+            delConfs <- readIORef delConflictSaveRef
+            (docBase.id `elem` delConfs) `shouldBe` True
+
+            -- 5. RevisionRestored clears pendingSaves and syncConflicts from memory and IndexedDB
+            delPendingRevRef  <- newIORef []
+            delConflictRevRef <- newIORef []
+            let envRev :: ClientEnv
+                envRev = envMerge
+                    { offlineStore = noopOfflineStore
+                        { deletePendingSave  = \ _ did -> modifyIORef' delPendingRevRef (did :)
+                        , deleteSyncConflict = \ _ did -> modifyIORef' delConflictRevRef (did :)
+                        }
+                    }
+                stBeforeRestore :: ClientState
+                stBeforeRestore = authBase
+                    { restoringRevisionDoc = Just docBase.id
+                    , selectedDocument     = Just serverDoc
+                    , draft                = draftFromDocument serverDoc
+                    , pendingSaves         = Map.singleton docBase.id localPending
+                    , syncConflicts        = Map.singleton docBase.id conflict409
+                    , syncSkippedDocIds    = Set.singleton docBase.id
+                    }
+            (sRestored, _) <- runUpdateStep envRev
+                (RevisionDiffAct (RevisionRestored authBase.authSessionSeq docBase.id (Right mergedSavedDoc)))
+                stBeforeRestore
+            sRestored.pendingSaves `shouldBe` Map.empty
+            sRestored.syncConflicts `shouldBe` Map.empty
+            sRestored.syncSkippedDocIds `shouldBe` Set.empty
+            readIORef delPendingRevRef `shouldReturn` [docBase.id]
+            readIORef delConflictRevRef `shouldReturn` [docBase.id]
+
+            -- 6. ConflictKind JSON round-trip, SyncItemCompleted 404/4xx kind assignment, SelectAllMergeChoices metadata sync, and View rendering checks
+            let conflictPerm :: SyncConflict
+                conflictPerm = SyncConflict docBase.id uid localPending sampleLaterUtcTime "rejected" ConflictPermanentRejected
+            isMergeableConflict conflictPerm `shouldBe` False
+            decodeSyncConflictListJson ("{\"ok\":true,\"items\":[" <> encodeSyncConflictJson conflict404 <> "," <> encodeSyncConflictJson conflictPerm <> "]}")
+                `shouldBe` Right [conflict404, conflictPerm]
+
+            let syncingForKind :: ClientState
+                syncingForKind = authBase
+                    { syncingDocId = Just docBase.id
+                    , syncingItem  = Just localPending
+                    , pendingSaves = Map.singleton docBase.id localPending
+                    }
+            (sKind404, _) <- runUpdateStep envNoop
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing))))
+                syncingForKind
+            fmap (.kind) (Map.lookup docBase.id sKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
+
+            (sKind413, _) <- runUpdateStep envNoop
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (ApiError ErrPayloadTooLarge "too big" Nothing))))
+                syncingForKind
+            fmap (.kind) (Map.lookup docBase.id sKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
+            (sPermOpen, _) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) sKind413
+            sPermOpen.conflictMerge `shouldBe` Nothing
+
+            -- SelectAllMergeChoices updates all 4 metadata fields
+            (sAllTheirs, _) <- runUpdateStep envMerge (DraftCenterMergeAct (SelectAllMergeChoices ChooseTheirs)) sMergeOpen
+            case sAllTheirs.conflictMerge of
+                Just (MergeReady ms) -> do
+                    Map.lookup MetaFieldTitle  ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFormat ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFolder ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldTags   ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+
+            -- View rendering: 404 banner hides merge button; merge modal renders metadata diff and ChooseCustom textarea
+            let html404 :: Text
+                html404 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st404 (viewClient jaMessages st404)))
+            html404 `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionOpenConflictMerge)
+
+            (sCustomSelected, _) <- runUpdateStep envMerge (DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "編集テスト"))) sMergeOpen
+            let htmlMerge :: Text
+                htmlMerge = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCustomSelected (viewClient jaMessages sCustomSelected)))
+            htmlMerge `shouldSatisfy` Txt.isInfixOf jaMessages.mergeMetadataHeading
+            htmlMerge `shouldSatisfy` Txt.isInfixOf "tt-merge-custom-input"
+
+        it "paginates documents via LoadMoreDocuments with deduplication and switches sort order online and offline" $ do
+            docA <- mkSampleDocument "doc-pg-a" "Beta"
+            docB <- mkSampleDocument "doc-pg-b" "Alpha"
+            docC <- mkSampleDocument "doc-pg-c" "Gamma"
+            let sA = toDocumentSummary docA
+                sB = toDocumentSummary docB
+                sC = toDocumentSummary docC
+            reqUrlsRef <- newIORef []
+            (envPg, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
+                case req.url of
+                    "/api/documents?offset=2" ->
+                        -- Include duplicate sB to verify deduplication on append
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sB, sC] 3))))
+                    "/api/documents?sort=title_asc" ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sB, sA, sC] 3))))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            authBase <- mkAuthenticatedState
+            let page1State :: ClientState
+                page1State = authBase
+                    { documentSummaries = [sA, sB]
+                    , totalDocuments    = 3
+                    , serverListOffset  = 2
+                    }
+            -- View renders Load More button when loaded < total
+            let htmlPage1 :: Text
+                htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () page1State (viewClient jaMessages page1State)))
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
+
+            -- LoadMoreDocuments requests offset=2 and appends deduplicated docC
+            (sPage2, _) <- runActionQueue envPg [LoadMoreDocuments] page1State
+            map (.id) sPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
+            sPage2.totalDocuments `shouldBe` 3
+            sPage2.isLoadingMoreDocuments `shouldBe` False
+
+            -- SelectSortOrder triggers sorted API fetch
+            (sSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleAsc] sPage2
+            sSorted.filterState.sortOrder `shouldBe` SortTitleAsc
+            map (.id) sSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
+            urls <- readIORef reqUrlsRef
+            urls `shouldBe` ["/api/documents?offset=2", "/api/documents?sort=title_asc"]
+
+            -- Offline SelectSortOrder re-sorts cachedDocuments locally without HTTP
+            uid <- mkSampleUserId "user-alice"
+            let offlineSt :: ClientState
+                offlineSt = authBase
+                    { networkStatus   = NetworkOffline
+                    , cachedDocuments = Map.fromList
+                        [ (docA.id, CachedDocument uid docA sampleUtcTime)
+                        , (docB.id, CachedDocument uid docB sampleUtcTime)
+                        , (docC.id, CachedDocument uid docC sampleUtcTime)
+                        ]
+                    }
+            (sOffSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleDesc] offlineSt
+            map (.id) sOffSorted.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+
+            -- ClearFilters preserves selected sortOrder, and offline applyLocalCachedList invalidates stale in-flight MoreDocumentsLoaded
+            let staleSeq :: Int
+                staleSeq = sOffSorted.listRequestSeq - 1
+            (sIgnoredStale, _) <- runUpdateStep envPg
+                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1)))
+                sOffSorted
+            map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+            (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
+            sCleared.filterState.sortOrder `shouldBe` SortTitleDesc
+            sCleared.filterState.searchInput `shouldBe` ""
+
+
+    describe "M53 Phase 2: Diff before Save Modal, Inline Diff UI, Side-by-Side Fallback & Context Switching" $ do
+        it "enforces narrow/compact Side-by-Side fallback, flushes pending editor body, renders inline highlights, and supports online/offline direct save" $ do
+            baseAuth <- mkAuthenticatedState
+            docOrig <- mkSampleDocument "doc-m53-main" "元の題名"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            let docLong :: Document
+                docLong = withDocBody (DocumentBody "導入1\n導入2\n導入3\n導入4\n吾輩は猫である。名前はまだ無い。\n結び1\n結び2\n結び3\n結び4\n") docOrig
+                savedDoc :: Document
+                savedDoc = withDocRevision rev2 (withDocBody (DocumentBody "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n") docOrig)
+
+            putUrlsRef <- newIORef ([] :: [Text])
+            (envBase, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' putUrlsRef (<> [req.url])
+                if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m53-main" req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                    else pure (Left ("unexpected request: " <> req.url))
+
+            -- 1. Effective diff display mode respects wide screen and auto-falls back on narrow (<900px) and compact density
+            let stWide :: ClientState
+                stWide = baseAuth
+                    { selectedDocument = Just docLong
+                    , draft            = withDraftBody (DocumentBody "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n") (withDraftTitle "改訂題名" (draftFromDocument docLong))
+                    , draftBodyDirty   = True
+                    , draftMetaDirty   = True
+                    , diffViewMode     = DiffModeSideBySide
+                    , isNarrowViewport = False
+                    , displaySettings  = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    }
+            canUseSideBySideDiff stWide `shouldBe` True
+            effectiveDiffDisplayMode stWide `shouldBe` DiffModeSideBySide
+            canUseSideBySideDiff (stWide { isNarrowViewport = True }) `shouldBe` False
+            effectiveDiffDisplayMode (stWide { isNarrowViewport = True }) `shouldBe` DiffModeUnified
+            canUseSideBySideDiff (stWide { displaySettings = defaultDisplaySettings { layoutDensity = DensityCompact } }) `shouldBe` False
+            effectiveDiffDisplayMode (stWide { displaySettings = defaultDisplaySettings { layoutDensity = DensityCompact } }) `shouldBe` DiffModeUnified
+
+            -- 2. Pending CodeMirror body is flushed before computing Diff-before-Save modal
+            let renderClientHtml :: ClientState -> Text
+                renderClientHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                pendingBody :: Text
+                pendingBody = "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n"
+                envWithPending :: ClientEnv
+                envWithPending = envBase
+                    { consumePendingBody = pure (Just (PendingEditorBody pendingBody (computeTextStats pendingBody) (Just (toText docLong.id)) (Just stWide.editorSyncVersion)))
+                    }
+                stWithPending :: ClientState
+                stWithPending = stWide
+                    { draft                = withDraftTitle "改訂題名" (draftFromDocument docLong)
+                    , hasPendingEditorBody = True
+                    }
+            (stModal, _) <- runActionQueue envWithPending [ExecutePaletteAppCommand AppCmdOpenDiffBeforeSave] stWithPending
+            stModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            diffBeforeSaveHasChanges stModal.diffBeforeSave `shouldBe` True
+            stModal.diffBeforeSave.saveDiffAddedCount `shouldBe` 1
+            stModal.diffBeforeSave.saveDiffRemovedCount `shouldBe` 1
+            stModal.diffBeforeSave.saveDiffTitleChange `shouldBe` Just ("元の題名", "改訂題名")
+
+            -- 3. Side-by-Side HTML renders column headers, line-number gutters, metadata diff, and Japanese inline <mark> highlights
+            let sbsHtml :: Text
+                sbsHtml = renderClientHtml stModal
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-save-diff-modal"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-view-sbs"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-gutter"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-inline-del"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-inline-add"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "tt-save-diff-meta"
+            sbsHtml `shouldSatisfy` Txt.isInfixOf "この内容で保存"
+
+            -- Narrow viewport while Side-by-Side is chosen falls back to Unified HTML and renders fallback status note
+            let narrowHtml :: Text
+                narrowHtml = renderClientHtml (stModal { isNarrowViewport = True })
+            narrowHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-view-unified"
+            narrowHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-diff-view-sbs")
+            narrowHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-fallback-note"
+
+            -- 4. Context-lines selector dynamically updates Diff-before-Save hunks (0 vs 3 vs Full)
+            (stCtx0, _) <- runActionQueue envWithPending [RevisionDiffAct (SetDiffBeforeSaveContext (SaveDiffContextLines 0))] stModal
+            (stCtxFull, _) <- runActionQueue envWithPending [RevisionDiffAct (SetDiffBeforeSaveContext SaveDiffContextFull)] stModal
+            case (stCtx0.diffBeforeSave.saveDiffParsed.hunks, stCtxFull.diffBeforeSave.saveDiffParsed.hunks) of
+                ([h0], [hFull]) -> do
+                    length h0.lines `shouldBe` 2
+                    length hFull.lines `shouldBe` 10
+                other -> expectationFailure ("Expected 1 hunk for ctx 0 and full, got: " <> show other)
+
+            -- 5. Direct online SaveFromDiffBeforeSave closes modal and executes PUT /api/documents/{id}
+            (stAfterOnlineSave, _) <- runActionQueue envWithPending [RevisionDiffAct SaveFromDiffBeforeSave] stCtx0
+            stAfterOnlineSave.diffBeforeSave.diffModalOpen `shouldBe` False
+            fmap (.revision) stAfterOnlineSave.selectedDocument `shouldBe` Just rev2
+            calledUrls <- readIORef putUrlsRef
+            calledUrls `shouldSatisfy` any (Txt.isSuffixOf "/api/documents/doc-m53-main")
+
+            -- 6. Direct offline SaveFromDiffBeforeSave works offline and queues PendingSyncSave
+            pendingSavedRef <- newIORef (0 :: Int)
+            let envOffline :: ClientEnv
+                envOffline = envWithPending
+                    { offlineStore = noopOfflineStore
+                        { putCachedDocument = \ _ -> pure (Right ())
+                        , putPendingSave    = \ _ -> modifyIORef' pendingSavedRef (+ 1) >> pure (Right ())
+                        }
+                    }
+                stOffModal :: ClientState
+                stOffModal = stModal { networkStatus = NetworkOffline }
+            let offHtml :: Text
+                offHtml = renderClientHtml stOffModal
+            offHtml `shouldSatisfy` Txt.isInfixOf "この内容でオフライン保存"
+            (stAfterOffSave, _) <- runActionQueue envOffline [RevisionDiffAct SaveFromDiffBeforeSave] stOffModal
+            stAfterOffSave.diffBeforeSave.diffModalOpen `shouldBe` False
+            offSaves <- readIORef pendingSavedRef
+            offSaves `shouldBe` 1
+
+            -- 7. Invalid draft shows validation error inside modal and blocks direct save
+            let stBadDraft :: ClientState
+                stBadDraft = stWide { draft = withDraftTitle "不正\nタイトル" stWide.draft }
+            (stBadModal, _) <- runActionQueue envBase [RevisionDiffAct OpenDiffBeforeSaveModal] stBadDraft
+            stBadModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            stBadModal.diffBeforeSave.saveDiffValidation `shouldBe` Just TitleContainsControlChar
+            (stStillOpen, _) <- runActionQueue envBase [RevisionDiffAct SaveFromDiffBeforeSave] stBadModal
+            stStillOpen.diffBeforeSave.diffModalOpen `shouldBe` True
+
+        it "sends context query on 2-revision compare, renders Revision History gutters/inline diff, and highlights 3-way merge conflicts" $ do
+            baseAuth <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m53-rev" "履歴文書"
+            rev1 <- expectRight (mkRevisionNumber 1)
+            rev2 <- expectRight (mkRevisionNumber 2)
+            revId1 <- expectRight (mkRevisionId "rev-m53-1")
+            revId2 <- expectRight (mkRevisionId "rev-m53-2")
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            hash2 <- expectRight (mkContentHash (Txt.replicate 64 "b"))
+            let sum1 :: RevisionSummary
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                sampleDiff :: UnifiedDiff
+                sampleDiff = generateUnifiedDiff "段落A\n吾輩は猫である。\n段落B\n" "段落A\n吾輩は犬である。\n段落B\n"
+                cmpResp :: RevisionCompareResponse
+                cmpResp = RevisionCompareResponse doc.id sum1 sum2 False False sampleDiff
+                revDet :: RevisionDetail
+                revDet = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "段落A\n吾輩は犬である。\n段落B\n") FormatMarkdown sampleDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
+
+            cmpUrlsRef <- newIORef ([] :: [Text])
+            (env, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' cmpUrlsRef (<> [req.url])
+                if req.method == MethodGet && Txt.isInfixOf "/revisions/compare?" req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
+                    else pure (Left ("unexpected request: " <> req.url))
+
+            let stHistory :: ClientState
+                stHistory = baseAuth
+                    { selectedDocument = Just doc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen    = True
+                        , documentId       = Just doc.id
+                        , revisions        = [sum2, sum1]
+                        , totalRevisions   = 2
+                        , selectedRevision = Just rev2
+                        , revisionDetail   = Just revDet
+                        , activeTab        = RevTabDiff
+                        , compareFromRev   = Just rev1
+                        , compareToRev     = Just rev2
+                        , compareResult    = Just cmpResp
+                        }
+                    }
+
+            -- Single-revision RevTabDiff renders gutters and Japanese inline highlight
+            ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId baseAuth)
+            let renderClientHtml2 :: ClientState -> Text
+                renderClientHtml2 st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                revDiffHtml :: Text
+                revDiffHtml = renderClientHtml2 stHistory
+            revDiffHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-gutter-old"
+            revDiffHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-gutter-new"
+            revDiffHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-inline-del"
+            revDiffHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-inline-add"
+
+            -- Changing compare context lines clamps to [0, 50] and reloads compare API with &context=
+            (stCtx0, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 0)] stHistory
+            stCtx0.revisionHistory.compareContextLines `shouldBe` 0
+            (stCtxClamp, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 999)] stCtx0
+            stCtxClamp.revisionHistory.compareContextLines `shouldBe` 50
+            (stCtxDef, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 3)] stCtxClamp
+            stCtxDef.revisionHistory.compareContextLines `shouldBe` 3
+            cmpUrls <- readIORef cmpUrlsRef
+            cmpUrls `shouldBe`
+                [ "/api/documents/doc-m53-rev/revisions/compare?from=1&to=2&context=0"
+                , "/api/documents/doc-m53-rev/revisions/compare?from=1&to=2&context=50"
+                , "/api/documents/doc-m53-rev/revisions/compare?from=1&to=2"
+                ]
+
+            -- 3-way merge conflict modal highlights differing Japanese tokens inside ours/theirs panes
+            let mergeOutcome :: MergeOutcome
+                mergeOutcome = mergeThreeWay "吾輩は猫である。\n" "吾輩は黒猫である。\n" "吾輩は白猫である。\n"
+                localSave :: PendingSyncSave
+                localSave = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = ownerUid
+                    , title         = doc.title
+                    , body          = DocumentBody "吾輩は黒猫である。\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = rev1
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                mergeSess :: MergeSession
+                mergeSess = MergeSession
+                    { docId                 = doc.id
+                    , baseRevision          = rev1
+                    , baseTitle             = doc.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = withDocRevision rev2 (withDocBody (DocumentBody "吾輩は白猫である。\n") doc)
+                    , localSave             = localSave
+                    , baseBody              = DocumentBody "吾輩は猫である。\n"
+                    , mergeOutcome          = mergeOutcome
+                    , choices               = Map.empty
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
+                    }
+                stMerge :: ClientState
+                stMerge = baseAuth
+                    { selectedDocument = Just doc
+                    , conflictMerge    = Just (MergeReady mergeSess)
+                    }
+                mergeHtml :: Text
+                mergeHtml = renderClientHtml2 stMerge
+            mergeHtml `shouldSatisfy` Txt.isInfixOf "tt-merge-inline-ours"
+            mergeHtml `shouldSatisfy` Txt.isInfixOf "tt-merge-inline-theirs"
+
+        it "covers auto-close invariants, metadata-only/no-change states, expand/mode/context guards, RevTabCompare HTML, merge fallback, and modal mutual exclusion" $ do
+            baseAuth <- mkAuthenticatedState
+            ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId baseAuth)
+            doc1 <- mkSampleDocument "doc-m53-edge-1" "エッジ検証"
+            doc2 <- mkSampleDocument "doc-m53-edge-2" "別文書"
+            rev1 <- expectRight (mkRevisionNumber 1)
+            rev2 <- expectRight (mkRevisionNumber 2)
+            revId1 <- expectRight (mkRevisionId "rev-m53-e1")
+            revId2 <- expectRight (mkRevisionId "rev-m53-e2")
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "c"))
+            hash2 <- expectRight (mkContentHash (Txt.replicate 64 "d"))
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+            cmpCallsRef <- newIORef (0 :: Int)
+            (env, _, _) <- mkMockClientEnv $ \ req -> do
+                when (Txt.isInfixOf "/revisions/compare?" req.url) (modifyIORef' cmpCallsRef (+ 1))
+                pure (Left ("unexpected request: " <> req.url))
+
+            -- 1. Metadata-only change shows saveDiffBodyUnchanged, format/folder/tags rows, and enabled direct save
+            let metaOnlyDraft :: EditorDraft
+                metaOnlyDraft = EditorDraft
+                    { titleInput  = toText doc1.title
+                    , body        = doc1.body
+                    , format      = FormatPlainText
+                    , folderInput = "小説/第一章"
+                    , tagsInput   = "短編, 推敲"
+                    }
+                stMetaDirty :: ClientState
+                stMetaDirty = baseAuth
+                    { selectedDocument = Just doc1
+                    , draft            = metaOnlyDraft
+                    , draftMetaDirty   = True
+                    }
+            (stMetaModal, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stMetaDirty
+            stMetaModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            diffBeforeSaveHasChanges stMetaModal.diffBeforeSave `shouldBe` True
+            let metaHtml :: Text
+                metaHtml = renderHtml stMetaModal
+            metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.saveDiffBodyUnchanged
+            metaHtml `shouldSatisfy` Txt.isInfixOf "小説/第一章"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "推敲, 短編"
+            metaHtml `shouldSatisfy` Txt.isInfixOf (formatDocumentFormat jaMessages FormatPlainText)
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-save-diff-submit-btn"
+
+            -- 2. Clean (no-change) modal shows saveDiffNoChanges and disables submit button
+            let stClean :: ClientState
+                stClean = baseAuth
+                    { selectedDocument = Just doc1
+                    , draft            = draftFromDocument doc1
+                    }
+            (stCleanModal, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stClean
+            stCleanModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            diffBeforeSaveHasChanges stCleanModal.diffBeforeSave `shouldBe` False
+            let cleanHtml :: Text
+                cleanHtml = renderHtml stCleanModal
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.saveDiffNoChanges
+
+            -- 3. SetDiffBeforeSaveContext normalizes negative context, SetDiffDisplayMode switches mode, and ExpandDiffBeforeSave expands incrementally & to maxBound
+            (stExpanded, _) <- runActionQueue env
+                [ RevisionDiffAct (SetDiffBeforeSaveContext (SaveDiffContextLines (-5)))
+                , RevisionDiffAct (SetDiffDisplayMode DiffModeSideBySide)
+                , RevisionDiffAct (ExpandDiffBeforeSave False)
+                ]
+                stMetaModal
+            stExpanded.diffBeforeSave.saveDiffLineLimit `shouldBe` defaultDiffLineLimit * 2
+            stExpanded.diffViewMode `shouldBe` DiffModeSideBySide
+            stExpanded.diffBeforeSave.saveDiffContext `shouldBe` SaveDiffContextLines 0
+            (stExpandAll, _) <- runActionQueue env [RevisionDiffAct (ExpandDiffBeforeSave True)] stExpanded
+            stExpandAll.diffBeforeSave.saveDiffLineLimit `shouldBe` maxBound
+
+            -- 4. Modal mutual exclusion via hasBlockingModalOpen
+            let stOtherModal :: ClientState
+                stOtherModal = stMetaDirty { versionInfo = stMetaDirty.versionInfo { modalOpen = True } }
+            (stBlockedOpen, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stOtherModal
+            stBlockedOpen.diffBeforeSave.diffModalOpen `shouldBe` False
+            (stBlockedBackup, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stMetaModal
+            stBlockedBackup.backupZip.backupModalOpen `shouldBe` False
+
+            -- 5. Auto-close invariants across doc switch, trash, background sync rev bump, offline rollback, draft restore/discard, logout
+            let stAfterDocSwitch :: ClientState
+                stAfterDocSwitch = applyDocumentLoaded jaMessages doc2.id (Right doc2) (stMetaModal { openingDocumentId = Just doc2.id })
+            stAfterDocSwitch.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            let stAfterTrash :: ClientState
+                stAfterTrash = applyDocumentSoftDeleted jaMessages doc1.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc1)) stMetaModal
+            stAfterTrash.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            (stAfterSyncRev, _) <- runActionQueue env
+                [SelectedDocumentRefreshed stCleanModal.authSessionSeq stCleanModal.selectedRefreshSeq doc1.id (Right (withDocRevision rev2 doc1))]
+                stCleanModal
+            stAfterSyncRev.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            let stWithRollback :: ClientState
+                stWithRollback = stMetaModal
+                    { pendingSaveRollbacks = Map.singleton doc1.id (doc1, Nothing)
+                    , pendingOfflineWrites = 1
+                    }
+            (stAfterRollback, _) <- runActionQueue env
+                [PendingSavePersisted stMetaModal.authSessionSeq doc1.id sampleLaterUtcTime (Left "quota") (Right ())]
+                stWithRollback
+            stAfterRollback.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            let staleSd :: StoredDraft
+                staleSd = StoredDraft
+                    { docId         = doc1.id
+                    , ownerId       = Just ownerUid
+                    , titleInput    = "退避タイトル"
+                    , body          = DocumentBody "退避本文"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (stAfterStaleApply, _) <- runActionQueue env [ApplyStaleDraft] (stMetaModal { staleDraftPrompt = Just staleSd })
+            stAfterStaleApply.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            (stAfterDiscard, _) <- runActionQueue env [DiscardCurrentDraft] stMetaModal
+            stAfterDiscard.diffBeforeSave.diffModalOpen `shouldBe` False
+
+            let stAfterLogout :: ClientState
+                stAfterLogout = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stMetaModal
+            stAfterLogout.diffBeforeSave.diffModalOpen `shouldBe` False
+            stAfterLogout.diffViewMode `shouldBe` DiffModeUnified
+
+            -- 6. RevTabCompare HTML, same-value context no-op, offline context guard, and stale compareRequestSeq guard
+            let sum1 :: RevisionSummary
+                sum1 = RevisionSummary revId1 doc1.id rev1 Nothing doc1.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary revId2 doc1.id rev2 (Just revId1) doc1.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                cmpDiff :: UnifiedDiff
+                cmpDiff = generateUnifiedDiff "古い文章\n" "新しい文章\n"
+                cmpResp :: RevisionCompareResponse
+                cmpResp = RevisionCompareResponse doc1.id sum1 sum2 False False cmpDiff
+                revDet2 :: RevisionDetail
+                revDet2 = RevisionDetail revId2 doc1.id rev2 (Just revId1) doc1.title (DocumentBody "新しい文章\n") FormatMarkdown cmpDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                stCmp :: ClientState
+                stCmp = baseAuth
+                    { selectedDocument = Just doc1
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen     = True
+                        , documentId        = Just doc1.id
+                        , revisions         = [sum2, sum1]
+                        , totalRevisions    = 2
+                        , selectedRevision  = Just rev2
+                        , revisionDetail    = Just revDet2
+                        , activeTab         = RevTabCompare
+                        , compareFromRev    = Just rev1
+                        , compareToRev      = Just rev2
+                        , compareRequestSeq = 5
+                        , compareResult     = Just cmpResp
+                        }
+                    }
+                cmpHtml :: Text
+                cmpHtml = renderHtml stCmp
+            cmpHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-context-select"
+            cmpHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-mode-switch"
+            cmpHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-gutter-old"
+
+            -- Same-value context (3 -> 3) triggers 0 API calls; offline context change (3 -> 10) triggers 0 API calls
+            (_stSameCtx, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 3)] stCmp
+            (stOffCtx, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 10)] (stCmp { networkStatus = NetworkOffline })
+            stOffCtx.revisionHistory.compareContextLines `shouldBe` 10
+            cmpCalls <- readIORef cmpCallsRef
+            cmpCalls `shouldBe` 0
+
+            -- Stale compareRequestSeq response is ignored
+            let staleResp :: RevisionCompareResponse
+                staleResp = RevisionCompareResponse doc1.id sum1 sum2 True True emptyUnifiedDiff
+            (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.authSessionSeq 4 doc1.id (Right staleResp))] stCmp
+            stAfterStaleCmp.revisionHistory.compareResult `shouldBe` Just cmpResp
+
+            -- 7. 3-way merge conflict rendering: empty side shows mergeEmptyBlockHint and fallback renders no <mark>
+            let emptyAndFallbackOutcome :: MergeOutcome
+                emptyAndFallbackOutcome = MergeOutcome
+                    { regions       =
+                        [ MergeConflict (ConflictBlock 0 ["元の行\n"] [] ["サーバ追加\n"])
+                        , MergeConflict (ConflictBlock 1 ["元\n"] ["ABCDEFGH\n"] ["12345678\n"])
+                        ]
+                    , conflictCount = 2
+                    , hasConflicts  = True
+                    }
+                fallbackLocal :: PendingSyncSave
+                fallbackLocal = PendingSyncSave
+                    { docId         = doc1.id
+                    , ownerId       = ownerUid
+                    , title         = doc1.title
+                    , body          = DocumentBody "ABCDEFGH\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = rev1
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                fallbackSess :: MergeSession
+                fallbackSess = MergeSession
+                    { docId                 = doc1.id
+                    , baseRevision          = rev1
+                    , baseTitle             = doc1.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = withDocRevision rev2 doc1
+                    , localSave             = fallbackLocal
+                    , baseBody              = DocumentBody "元\n"
+                    , mergeOutcome          = emptyAndFallbackOutcome
+                    , choices               = Map.empty
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
+                    }
+                fallbackMergeHtml :: Text
+                fallbackMergeHtml = renderHtml (baseAuth { selectedDocument = Just doc1, conflictMerge = Just (MergeReady fallbackSess) })
+            fallbackMergeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.mergeEmptyBlockHint
+            fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-ours")
+            fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-theirs")
+
+
+    describe "M68 Phase 1: Revision notes, snapshot labels, history filter/search, draft diff, custom context, fork, copy/export" $ do
+        it "builds filtered revision list, single-revision context, and metadata update HTTP requests" $ do
+            docId <- expectRight (mkDocumentId "doc-m68-api")
+            rev2  <- expectRight (mkRevisionNumber 2)
+            csrf  <- mkSampleCsrfToken
+            noteV <- expectRight (mkRevisionNote "初稿メモ")
+            lblV  <- expectRight (mkSnapshotLabel "v1.0")
+
+            let reqList :: HttpRequest
+                reqList = buildListRevisionsRequestWithFilter defaultApiBaseUrl docId True (Just "初稿") Nothing Nothing
+            reqList.url `shouldSatisfy` Txt.isInfixOf "named_only=true"
+            reqList.url `shouldSatisfy` Txt.isInfixOf "q="
+
+            let reqDefaultCtx :: HttpRequest
+                reqDefaultCtx = buildGetRevisionRequestWithContext defaultApiBaseUrl docId rev2 Nothing
+                reqCustomCtx :: HttpRequest
+                reqCustomCtx = buildGetRevisionRequestWithContext defaultApiBaseUrl docId rev2 (Just 10)
+            reqDefaultCtx.url `shouldBe` "/api/documents/doc-m68-api/revisions/2"
+            reqCustomCtx.url `shouldBe` "/api/documents/doc-m68-api/revisions/2?context=10"
+
+            let reqMeta :: HttpRequest
+                reqMeta = buildUpdateRevisionMetadataRequest defaultApiBaseUrl csrf docId rev2 UpdateRevisionMetadataRequest
+                    { note          = Just noteV
+                    , snapshotLabel = Just lblV
+                    }
+            reqMeta.method `shouldBe` MethodPut
+            reqMeta.url `shouldBe` "/api/documents/doc-m68-api/revisions/2/metadata"
+            lookup csrfHeaderName reqMeta.headers `shouldBe` Just (toText csrf)
+
+        it "preserves revisionNote and snapshotLabel across Diff-before-Save online/offline save and PendingSyncSave coalescing" $ do
+            doc0 <- mkSampleDocument "doc-m68-save" "本文タイトル"
+            authBase <- mkAuthenticatedState
+            let stDirty :: ClientState
+                stDirty = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftBody (DocumentBody "# 見出し\n本文\n加筆行") (draftFromDocument doc0)
+                    , draftBodyDirty   = True
+                    }
+            (envOnline, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-save" req.url
+                    then do
+                        let savedDoc :: Document
+                            savedDoc = withDocRevision (nextRevisionNumber doc0.revision) (withDocBody (DocumentBody "# 見出し\n本文\n加筆行") doc0)
+                        pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            -- Open Diff-before-Save -> reject control char in note -> fix note & label -> context switch preserves both -> save forwards them
+            (stModal, _) <- runActionQueue envOnline
+                [ RevisionDiffAct OpenDiffBeforeSaveModal
+                , RevisionDiffAct (SetDiffBeforeSaveNote "bad\nnote")
+                ]
+                stDirty
+            stModal.diffBeforeSave.diffModalOpen `shouldBe` True
+            stModal.diffBeforeSave.saveDiffContentChanged `shouldBe` True
+            stModal.diffBeforeSave.saveDiffValidation `shouldBe` Just RevisionNoteContainsControlChar
+
+            (stReady, _) <- runActionQueue envOnline
+                [ RevisionDiffAct (SetDiffBeforeSaveNote "章末を加筆")
+                , RevisionDiffAct (SetDiffBeforeSaveLabel "第二稿")
+                , RevisionDiffAct (SetDiffBeforeSaveContext (SaveDiffContextLines 5))
+                ]
+                stModal
+            stReady.diffBeforeSave.saveDiffNoteInput `shouldBe` "章末を加筆"
+            stReady.diffBeforeSave.saveDiffLabelInput `shouldBe` "第二稿"
+            stReady.diffBeforeSave.saveDiffValidation `shouldBe` Nothing
+
+            (stSaved, _) <- runActionQueue envOnline [RevisionDiffAct SaveFromDiffBeforeSave] stReady
+            stSaved.diffBeforeSave.diffModalOpen `shouldBe` False
+            reqs <- readIORef reqRef
+            let putBodies :: [UpdateDocumentRequest]
+                putBodies =
+                    [ uReq
+                    | r <- reqs
+                    , r.method == MethodPut
+                    , Just rawB <- [r.body]
+                    , Just uReq <- [Aeson.decodeStrict' rawB]
+                    ]
+            case putBodies of
+                [uReq] -> do
+                    fmap toText uReq.revisionNote `shouldBe` Just "章末を加筆"
+                    fmap toText uReq.snapshotLabel `shouldBe` Just "第二稿"
+                _ -> expectationFailure ("Expected 1 PUT UpdateDocumentRequest, got: " <> show (length putBodies))
+
+            -- Offline save from Diff-before-Save stores revisionNote & snapshotLabel on PendingSyncSave
+            let stOffline :: ClientState
+                stOffline = stDirty { networkStatus = NetworkOffline }
+            (stOffSaved, _) <- runActionQueue envOnline
+                [ RevisionDiffAct OpenDiffBeforeSaveModal
+                , RevisionDiffAct (SetDiffBeforeSaveNote "オフラインメモ")
+                , RevisionDiffAct (SetDiffBeforeSaveLabel "移動中版")
+                , RevisionDiffAct SaveFromDiffBeforeSave
+                ]
+                stOffline
+            case Map.lookup doc0.id stOffSaved.pendingSaves of
+                Nothing -> expectationFailure "Expected offline save to enqueue PendingSyncSave"
+                Just ps -> do
+                    fmap toText ps.revisionNote `shouldBe` Just "オフラインメモ"
+                    fmap toText ps.snapshotLabel `shouldBe` Just "移動中版"
+                    let syncReq :: UpdateDocumentRequest
+                        syncReq = buildSyncUpdateRequest ps
+                    fmap toText syncReq.revisionNote `shouldBe` Just "オフラインメモ"
+                    fmap toText syncReq.snapshotLabel `shouldBe` Just "移動中版"
+
+                    -- PendingSyncSave coalescing preserves existing note/label when follow-up save omits them, and overrides when provided
+                    let followNoMeta :: PendingSyncSave
+                        followNoMeta = PendingSyncSave
+                            { docId         = ps.docId
+                            , ownerId       = ps.ownerId
+                            , title         = ps.title
+                            , body          = DocumentBody "# 見出し\n本文\n加筆行2"
+                            , format        = ps.format
+                            , folder        = ps.folder
+                            , tags          = ps.tags
+                            , isPinned      = ps.isPinned
+                            , baseRevision  = ps.baseRevision
+                            , baseUpdatedAt = ps.baseUpdatedAt
+                            , baseMetadata  = ps.baseMetadata
+                            , isLocalCreate = ps.isLocalCreate
+                            , queuedAt      = ps.queuedAt
+                            , revisionNote  = Nothing
+                            , snapshotLabel = Nothing
+                            }
+                        coalescedKeep :: Map.Map DocumentId PendingSyncSave
+                        coalescedKeep = enqueuePendingSave followNoMeta stOffSaved.pendingSaves
+                    fmap (.revisionNote) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.revisionNote
+                    fmap (.snapshotLabel) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.snapshotLabel
+
+                    newNoteV <- expectRight (mkRevisionNote "上書きメモ")
+                    newLblV  <- expectRight (mkSnapshotLabel "改訂版")
+                    let followWithMeta :: PendingSyncSave
+                        followWithMeta = PendingSyncSave
+                            { docId         = ps.docId
+                            , ownerId       = ps.ownerId
+                            , title         = ps.title
+                            , body          = DocumentBody "# 見出し\n本文\n加筆行3"
+                            , format        = ps.format
+                            , folder        = ps.folder
+                            , tags          = ps.tags
+                            , isPinned      = ps.isPinned
+                            , baseRevision  = ps.baseRevision
+                            , baseUpdatedAt = ps.baseUpdatedAt
+                            , baseMetadata  = ps.baseMetadata
+                            , isLocalCreate = ps.isLocalCreate
+                            , queuedAt      = ps.queuedAt
+                            , revisionNote  = Just newNoteV
+                            , snapshotLabel = Just newLblV
+                            }
+                        coalescedOverride :: Map.Map DocumentId PendingSyncSave
+                        coalescedOverride = enqueuePendingSave followWithMeta coalescedKeep
+                    fmap (.revisionNote) (Map.lookup doc0.id coalescedOverride) `shouldBe` Just (Just newNoteV)
+                    fmap (.snapshotLabel) (Map.lookup doc0.id coalescedOverride) `shouldBe` Just (Just newLblV)
+
+            -- Online Diff-before-Save preserves revisionNote & snapshotLabel on network error (queued offline) and 409 Conflict (stashed conflict)
+            (envNetFail, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline network"))
+            (stNetQueued, _) <- runActionQueue envNetFail
+                [ RevisionDiffAct OpenDiffBeforeSaveModal
+                , RevisionDiffAct (SetDiffBeforeSaveNote "通信失敗メモ")
+                , RevisionDiffAct (SetDiffBeforeSaveLabel "退避版")
+                , RevisionDiffAct SaveFromDiffBeforeSave
+                ]
+                stDirty
+            case Map.lookup doc0.id stNetQueued.pendingSaves of
+                Nothing -> expectationFailure "Expected network failure during online Diff-before-Save to queue PendingSyncSave"
+                Just psNet -> do
+                    fmap toText psNet.revisionNote `shouldBe` Just "通信失敗メモ"
+                    fmap toText psNet.snapshotLabel `shouldBe` Just "退避版"
+
+            (envConflict, _, _) <- mkMockClientEnv (\ req ->
+                if req.method == MethodPut
+                    then pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"stale\"}"))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse))))
+            (stConflicted, _) <- runActionQueue envConflict
+                [ RevisionDiffAct OpenDiffBeforeSaveModal
+                , RevisionDiffAct (SetDiffBeforeSaveNote "競合メモ")
+                , RevisionDiffAct (SetDiffBeforeSaveLabel "競合版")
+                , RevisionDiffAct SaveFromDiffBeforeSave
+                ]
+                stDirty
+            case Map.lookup doc0.id stConflicted.syncConflicts of
+                Nothing -> expectationFailure "Expected 409 conflict during online Diff-before-Save to stash SyncConflict"
+                Just sc -> do
+                    fmap toText sc.localSave.revisionNote `shouldBe` Just "競合メモ"
+                    fmap toText sc.localSave.snapshotLabel `shouldBe` Just "競合版"
+
+            -- Metadata-only change sets saveDiffContentChanged = False and ignores note/label validation
+            let stMetaOnly :: ClientState
+                stMetaOnly = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftFolder "novel/ch1" (draftFromDocument doc0)
+                    , draftMetaDirty   = True
+                    }
+            (stMetaModal, _) <- runActionQueue envOnline [RevisionDiffAct OpenDiffBeforeSaveModal] stMetaOnly
+            stMetaModal.diffBeforeSave.saveDiffContentChanged `shouldBe` False
+            validateRevisionMetaInputs " メモ " " ラベル " `shouldSatisfy` (not . isLeftEither)
+
+        it "handles revision history filtering, search, custom detail context, draft diff, inline metadata edit, fork, and copy/export" $ do
+            docBase <- mkSampleDocument "doc-m68-hist" "物語本編"
+            rev2    <- expectRight (mkRevisionNumber 2)
+            let doc0 :: Document
+                doc0 = withDocRevision rev2 (withDocBody (DocumentBody "line1\nline2-v2\nline3\n") docBase)
+            revId1  <- expectRight (mkRevisionId "rev-m68-1")
+            revId2  <- expectRight (mkRevisionId "rev-m68-2")
+            hashVal <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            note1   <- expectRight (mkRevisionNote "初版メモ")
+            lbl1    <- expectRight (mkSnapshotLabel "初稿")
+            let sum1 :: RevisionSummary
+                sum1 = RevisionSummary
+                    { id               = revId1
+                    , documentId       = doc0.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc0.title
+                    , format           = FormatMarkdown
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Just note1
+                    , snapshotLabel    = Just lbl1
+                    , addedLines       = 3
+                    , removedLines     = 0
+                    }
+                sum2 :: RevisionSummary
+                sum2 = RevisionSummary
+                    { id               = revId2
+                    , documentId       = doc0.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc0.title
+                    , format           = FormatMarkdown
+                    , contentHash      = hashVal
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 1
+                    , removedLines     = 1
+                    }
+                det1 :: RevisionDetail
+                det1 = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc0.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc0.title
+                    , body             = DocumentBody "line1\nline2-v1\nline3\n"
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "" "line1\nline2-v1\nline3\n"
+                    , contentHash      = hashVal
+                    , createdAt        = sampleUtcTime
+                    , note             = Just note1
+                    , snapshotLabel    = Just lbl1
+                    , addedLines       = 3
+                    , removedLines     = 0
+                    }
+                det2 :: RevisionDetail
+                det2 = RevisionDetail
+                    { id               = revId2
+                    , documentId       = doc0.id
+                    , revision         = rev2
+                    , parentRevisionId = Just revId1
+                    , title            = doc0.title
+                    , body             = doc0.body
+                    , format           = FormatMarkdown
+                    , diff             = generateUnifiedDiff "line1\nline2-v1\nline3\n" "line1\nline2-v2\nline3\n"
+                    , contentHash      = hashVal
+                    , createdAt        = sampleLaterUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 1
+                    , removedLines     = 1
+                    }
+            forkedDoc <- mkSampleDocument "doc-m68-forked" "物語本編 (r1 から複製)"
+            (envFull, reqRef, _, _, _, exportsRef) <- mkFullMockClientEnv
+                (\ req ->
+                    if req.method == MethodGet && Txt.isInfixOf "/revisions/1" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict det1)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/revisions/2" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict det2)))
+                    else if req.method == MethodGet && Txt.isInfixOf "/revisions" req.url
+                        then do
+                            let revs = if Txt.isInfixOf "named_only=true" req.url then [sum1] else [sum2, sum1]
+                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (length revs)))))
+                    else if req.method == MethodPut && Txt.isSuffixOf "/revisions/1/metadata" req.url
+                        then do
+                            let updatedSum1 :: RevisionSummary
+                                updatedSum1 = RevisionSummary
+                                    { id               = sum1.id
+                                    , documentId       = sum1.documentId
+                                    , revision         = sum1.revision
+                                    , parentRevisionId = sum1.parentRevisionId
+                                    , title            = sum1.title
+                                    , format           = sum1.format
+                                    , contentHash      = sum1.contentHash
+                                    , createdAt        = sum1.createdAt
+                                    , note             = Nothing
+                                    , snapshotLabel    = Nothing
+                                    , addedLines       = sum1.addedLines
+                                    , removedLines     = sum1.removedLines
+                                    }
+                            pure (Right (mkHttpResponse 200 (encodeStrict updatedSum1)))
+                    else if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                        then pure (Right (mkHttpResponse 201 (encodeStrict forkedDoc)))
+                    else if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (withDocRevision (nextRevisionNumber doc0.revision) (withDocBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") doc0)))))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            authBase <- mkAuthenticatedState
+            let stOpen :: ClientState
+                stOpen = authBase
+                    { selectedDocument = Just doc0
+                    , draft            = withDraftBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") (draftFromDocument doc0)
+                    , draftBodyDirty   = True
+                    }
+
+            -- 1. Open history -> Toggle named_only -> Search -> Clear
+            (stHist, _) <- runActionQueue envFull [RevisionDiffAct ToggleRevisionHistory] stOpen
+            length stHist.revisionHistory.revisions `shouldBe` 2
+
+            (stNamed, _) <- runActionQueue envFull [RevisionDiffAct ToggleRevisionNamedOnly] stHist
+            stNamed.revisionHistory.namedOnly `shouldBe` True
+            map (.revision) stNamed.revisionHistory.revisions `shouldBe` [initialRevisionNumber]
+
+            (stSearched, _) <- runActionQueue envFull
+                [ RevisionDiffAct (SetRevisionSearchInput "初稿")
+                , RevisionDiffAct SubmitRevisionSearch
+                ]
+                stNamed
+            stSearched.revisionHistory.appliedSearchQuery `shouldBe` "初稿"
+
+            -- 2. Custom context on single revision detail omits ?context= at 3 and sends ?context=10 at 10
+            writeIORef reqRef []
+            (stCtx10, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDetailContextLines 10)] stSearched
+            stCtx10.revisionHistory.detailContextLines `shouldBe` 10
+            ctxReqs <- readIORef reqRef
+            any (\ r -> Txt.isInfixOf "/revisions/1?context=10" r.url) ctxReqs `shouldBe` True
+
+            -- 3. Draft diff tab computes diff directly against unsaved editor draft without extra API call
+            let (directParsed, directAdd, directRem) = computeRevisionDraftDiff (SaveDiffContextLines 3) det1.body stCtx10.draft
+            directAdd `shouldBe` 2
+            directRem `shouldBe` 1
+            null directParsed.hunks `shouldBe` False
+
+            (stDraftTab, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDetailTab RevTabDraftDiff)] stCtx10
+            stDraftTab.revisionHistory.activeTab `shouldBe` RevTabDraftDiff
+            stDraftTab.revisionHistory.draftDiffAdded `shouldBe` 2
+            stDraftTab.revisionHistory.draftDiffRemoved `shouldBe` 1
+
+            (stDraftFull, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDraftDiffContext SaveDiffContextFull), RevisionDiffAct RefreshRevisionDraftDiff] stDraftTab
+            stDraftFull.revisionHistory.draftDiffContext `shouldBe` SaveDiffContextFull
+
+            -- 4. Copy & Export revision body
+            (stCopied, _) <- runActionQueue envFull [RevisionDiffAct CopyRevisionBody, RevisionDiffAct ExportRevisionBody] stDraftFull
+            statusNoticeMessage stCopied `shouldSatisfy` isJust
+            exportedSpecs <- readIORef exportsRef
+            any (\ sp -> Txt.isInfixOf "_r1.md" sp.fileName) exportedSpecs `shouldBe` True
+
+            -- 5. Inline edit revision metadata: clearing label while namedOnly=True drops item from filtered list
+            (stMetaCleared, _) <- runActionQueue envFull
+                [ RevisionDiffAct (StartEditRevisionMeta initialRevisionNumber)
+                , RevisionDiffAct (SetEditRevisionNoteInput "")
+                , RevisionDiffAct (SetEditRevisionLabelInput "")
+                , RevisionDiffAct SaveRevisionMeta
+                ]
+                stCopied
+            stMetaCleared.revisionHistory.editingMetaRev `shouldBe` Nothing
+            stMetaCleared.revisionHistory.revisions `shouldBe` []
+            stMetaCleared.revisionHistory.totalRevisions `shouldBe` 0
+            fmap (.snapshotLabel) stMetaCleared.revisionHistory.revisionDetail `shouldBe` Just Nothing
+
+            -- 6. Clear filter restores full list; Fork guards unsaved edits via NavForkFromRevision (both Discard and Save flows)
+            (stCleared, _) <- runActionQueue envFull [RevisionDiffAct ClearRevisionSearch, RevisionDiffAct (SelectRevision initialRevisionNumber)] stMetaCleared
+            stCleared.revisionHistory.namedOnly `shouldBe` False
+            stCleared.revisionHistory.appliedSearchQuery `shouldBe` ""
+
+            forkReq <- expectRight (buildForkDocumentRequest "無題" " (r" " から複製)" " から複製" doc0 det1)
+            toText forkReq.title `shouldBe` "物語本編 (r1 から複製)"
+            fmap toText forkReq.revisionNote `shouldBe` Just "r1 から複製"
+
+            -- Dirty editor triggers NavForkFromRevision confirmation modal without issuing POST
+            writeIORef reqRef []
+            (stForkGuarded, _) <- runActionQueue envFull [RevisionDiffAct (ForkFromRevision initialRevisionNumber)] stCleared
+            stForkGuarded.pendingNavigation `shouldBe` Just (NavForkFromRevision doc0.id det1)
+            guardedReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) guardedReqs `shouldBe` False
+
+            -- ConfirmDiscardNavigation proceeds to fork and opens new document
+            (stForkedDiscard, _) <- runActionQueue envFull [ConfirmDiscardNavigation] stForkGuarded
+            fmap (.id) stForkedDiscard.selectedDocument `shouldBe` Just forkedDoc.id
+            stForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
+            statusNoticeMessage stForkedDiscard `shouldBe` Just jaMessages.diffUi.noticeRevisionForked
+
+            -- ConfirmSaveAndNavigate saves dirty doc first (PUT), then forks (POST)
+            writeIORef reqRef []
+            (stForkedSave, _) <- runActionQueue envFull [ConfirmSaveAndNavigate] stForkGuarded
+            fmap (.id) stForkedSave.selectedDocument `shouldBe` Just forkedDoc.id
+            saveForkReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) saveForkReqs `shouldBe` True
+

@@ -1,0 +1,4342 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+-- | 認証・CSRF・マルチユーザー分離・アカウント管理・公開共有テスト。
+module AuthAccountSpec
+    ( spec
+    ) where
+
+import           Control.Monad                        (foldM)
+import qualified Data.Aeson                           as Aeson
+import qualified Data.ByteString                      as BS
+import qualified Data.ByteString.Lazy                 as LazyBS
+import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict                      as Map
+import           Data.Maybe                           (fromMaybe, isJust)
+import qualified Data.Set                             as Set
+import           Data.Text                            (Text)
+import qualified Data.Text                            as Txt
+import qualified Data.Text.Encoding                   as TxtEnc
+import           Data.Time.Calendar                   (fromGregorian)
+import           Data.Time.Clock                      (UTCTime(..), addUTCTime, secondsToDiffTime)
+import           Miso.Html.Render                     (toHtmlWith)
+import           TamaTsuzura.Client.Api
+    ( ApiClient(..)
+    , ApiClientError(..)
+    , AppBasePath
+    , HttpMethod(..)
+    , HttpRequest(..)
+    , HttpResponse(..)
+    , HttpTransport(..)
+    , buildDeleteAccountRequest
+    , buildListActiveSessionsRequest
+    , buildRevokeOtherSessionsRequest
+    , buildRevokeSessionByIdRequest
+    , buildGetDocumentShareRequest
+    , buildGetPublicSharedDocumentRequest
+    , buildUpsertDocumentShareRequest
+    , buildDeleteDocumentShareRequest
+    , buildUnlockPublicSharedDocumentRequest
+    , buildGetStorageUsageRequest
+    , buildUpdateTrashRetentionRequest
+    , csrfHeaderName
+    , defaultApiBaseUrl
+    , defaultAppBasePath
+    , deriveAppBaseFromPathname
+    , getDocument
+    , isAuthMismatchError
+    , mkHttpResponse
+    , resolveAppBasePath
+    , withExpectedUserId
+    )
+import           TamaTsuzura.Client.App
+    ( AccountSettingsState(..)
+    , AuthFormMode(..)
+    , AuthFormState(..)
+    , AuthState(..)
+    , DocumentShareModalState(..)
+    , PublicShareViewState(..)
+    , ShareAction(..)
+    , ShareExpiryPreset(..)
+    , ClientAction(..)
+    , ClientEnv(..)
+    , ClientState(..)
+    , ConflictMergeState(..)
+    , ConnectionStatus(..)
+    , EditorDraft(..)
+    , EditorViewMode(..)
+    , FilterState(..)
+    , MergeSession(..)
+    , MetadataChoice(..)
+    , MetadataField(..)
+    , MobilePane(..)
+    , PendingNavigation(..)
+    , RevisionHistoryState(..)
+    , applyAuthSessionChecked
+    , applyAuthSubmitted
+    , applyDocumentCreated
+    , applyDocumentSaved
+    , applyDocumentsResult
+    , applyEditorEvent
+    , applyHealthResult
+    , applySessionExpired
+    , computeBrowserTitle
+    , computeQuotaPercent
+    , computeTrashRemainingDays
+    , currentAuthSession
+    , currentUserId
+    , defaultFilterState
+    , VersionInfoModalState(..)
+    , statusNoticeMessage
+    , draftFromDocument
+    , editorDraftFromStored
+    , emptyAccountSettingsState
+    , emptyAuthFormState
+    , emptyEditorDraft
+    , formatTagsInput
+    , initialClientState
+    , initialMergeMetadataChoices
+    , isCurrentDocumentDirty
+    , shouldGuardUnload
+    , parseDisplayNameInput
+    , resetWorkspaceForOfflineCached
+    , resetWorkspaceForUnauthenticated
+    , toStoredDraft
+    , validateLoginForm
+    , validateRegisterForm
+    , BulkExportState(..)
+    , PreviewCacheState(..)
+    , BridgeSyncState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
+    , VersionInfoAction(..)
+    , AccountSettingsAction(..)
+    , BackupZipAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
+    )
+import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredDraft(..))
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorEvent(..)
+    , EditorStats(..)
+    , EditorSyncPayload(..)
+    , PendingEditorBody(..)
+    , computeTextStats
+    , decodeEditorEventJson
+    , decodePendingBodyJson
+    , emptyEditorStats
+    , encodeEditorCommandJson
+    )
+import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
+import           TamaTsuzura.Client.Ffi               (RawFetchResult(..), decodeFetchEnvelope, defaultFetchTimeoutMs, encodeFetchMetaJson)
+import           TamaTsuzura.Client.FileTransfer
+    ( FilePickResult(..)
+    , FileTransferClient(..)
+    , ImportedFile(..)
+    , prepareImportedDocumentRequest
+    )
+import           TamaTsuzura.Client.I18n
+    ( AccountStorageUiMessages(..)
+    , ShareUiMessages(..)
+    , UiMessages(..)
+    , formatLoginApiError
+    , formatOtherSessionsRevokedNotice
+    , formatRegisterApiError
+    , formatStorageBytes
+    , formatStorageDocsRatio
+    , formatTrashRemainingBadge
+    , jaMessages
+    )
+import           TamaTsuzura.Client.I18n.En           (enMessages)
+import           TamaTsuzura.Client.OfflineSync
+    ( BaseMetadataSnapshot(..)
+    , CachedAuthProfile(..)
+    , CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , ConflictKind(..)
+    , DocumentCursorPosition(..)
+    , LocalCacheUsage(..)
+    , NetworkStatus(..)
+    , OfflineBodySearchResult(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
+    , SyncConflict(..)
+    , TabDeleteKind(..)
+    , TabSyncEvent(..)
+    , cachedAuthEffectiveExpiry
+    , decodeCachedAuthProfileJson
+    , decodeCachedDocumentMaybeJson
+    , decodeCachedDocumentSummaryListJson
+    , decodeLocalCacheUsageJson
+    , decodeTabSyncEventJson
+    , defaultMaxOfflineAuthTtlSeconds
+    , encodeTabSyncEventJson
+    , filterCachedSummariesSorted
+    , insertCachedDocumentLru
+    , isCachedAuthProfileExpired
+    , isLocalDocumentId
+    , isMergeableConflict
+    , mkLocalDocumentId
+    , noopOfflineStore
+    , toCachedDocumentSummary
+    )
+import           TamaTsuzura.Client.Markdown          (parseMarkdownLocated, renderMarkdownView)
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , RouteParseResult(..)
+    , buildShareAbsoluteUrl
+    , formatAppRoute
+    , parseAppRoute
+    )
+import           TamaTsuzura.Client.View              (displayUserLabel, viewClient)
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , CreateDocumentRequest(..)
+    , DocumentSortOrder(..)
+    , DocumentStatusFilter(..)
+    , HealthStatus(..)
+    , UpdateDocumentRequest(..)
+    , emptyFolderListResponse
+    , emptyTagListResponse
+    , healthOk
+    , mkDocumentListResponse
+    )
+import           TamaTsuzura.Common.Auth
+    ( ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
+    , DeleteAccountRequest(..)
+    , LoginRequest(..)
+    , StorageUsageResponse(..)
+    , UpdateTrashRetentionRequest(..)
+    , RegisterRequest(..)
+    , RevokeSessionsResponse(..)
+    , UserId
+    , UserProfile(..)
+    , mkCsrfToken
+    , mkDisplayName
+    , mkPassword
+    , mkSessionId
+    , mkUserId
+    )
+import           TamaTsuzura.Common.Diff              (UnifiedDiff(..))
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , emptyTagSet
+    , initialRevisionNumber
+    , mkDocumentBody
+    , mkDocumentId
+    , mkDocumentTitle
+    , mkFolderPath
+    , mkTag
+    , mkTagSetFromTexts
+    , nextRevisionNumber
+    , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareInfo(..)
+    , DocumentShareStatusResponse(..)
+    , PublicSharedDocument(..)
+    , PublicSharedDocumentResponse(..)
+    , UnlockSharedDocumentRequest(..)
+    , UpsertDocumentShareRequest(..)
+    , mkSharePasscode
+    , mkShareToken
+    )
+import           TamaTsuzura.Common.Merge             (ConflictChoice(..), MergeOutcome(..))
+import           TamaTsuzura.Common.Revision          (RevisionDetail(..), mkContentHash, mkRevisionId)
+import           TamaTsuzura.Common.Text              (ToText(..))
+import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionId(..))
+import           Test.Hspec
+    ( Spec
+    , describe
+    , expectationFailure
+    , it
+    , shouldBe
+    , shouldReturn
+    , shouldSatisfy
+    )
+import           TestHelpers
+    ( encodeStrict
+    , sampleUtcTime
+    , sampleLaterUtcTime
+    , mkSampleDocument
+    , expectRight
+    , isLeftEither
+    , withDocBody
+    , withDocDeletedAt
+    , withDocUpdatedAt
+    , expectPureTagSet
+    , withDraftBody
+    , withDraftTags
+    , withFilterStatus
+    , mkMockClientEnv
+    , mkFullMockClientEnv
+    , runUpdateStep
+    , runActionQueue
+    , mkSampleUserId
+    , mkSampleCsrfToken
+    , mkSampleAuthSession
+    , mkAuthenticatedState
+    , mkAuthenticatedStateFor
+    )
+
+-- | 認証・CSRF・マルチユーザー分離・アカウント管理・公開共有テスト。
+spec :: Spec
+spec = do
+    describe "TamaTsuzura.Client M3 authentication UI, CSRF, 401 handling, and multi-user isolation" $ do
+        it "validates login/register forms, formats auth errors, and builds user display labels" $ do
+            parseDisplayNameInput "   " `shouldBe` Right Nothing
+            dn <- expectRight (mkDisplayName "アリス")
+            parseDisplayNameInput " アリス " `shouldBe` Right (Just dn)
+            parseDisplayNameInput "bad\nname" `shouldBe` Left DisplayNameContainsControlChar
+
+            let validLogin :: AuthFormState
+                validLogin = emptyAuthFormState
+                    { usernameInput = "  Alice_01 "
+                    , passwordInput = "password123"
+                    }
+            loginReq <- expectRight (validateLoginForm jaMessages validLogin)
+            toText loginReq.username `shouldBe` "alice_01"
+
+            validateLoginForm jaMessages emptyAuthFormState `shouldSatisfy` isLeftEither
+            validateLoginForm jaMessages (validLogin { passwordInput = "" })
+                `shouldSatisfy` either (Txt.isInfixOf jaMessages.valEmptyPassword) (const False)
+
+            let baseRegister :: AuthFormState
+                baseRegister = emptyAuthFormState
+                    { mode                 = AuthModeRegister
+                    , usernameInput        = "bob-99"
+                    , displayNameInput     = "ボブ"
+                    , passwordInput        = "strong-pass-123"
+                    , passwordConfirmInput = "strong-pass-123"
+                    }
+            regReq <- expectRight (validateRegisterForm jaMessages baseRegister)
+            toText regReq.username `shouldBe` "bob-99"
+            fmap toText regReq.displayName `shouldBe` Just "ボブ"
+
+            validateRegisterForm jaMessages (baseRegister { passwordInput = "short", passwordConfirmInput = "short" })
+                `shouldSatisfy` either (Txt.isInfixOf jaMessages.valPasswordTooShort) (const False)
+            validateRegisterForm jaMessages (baseRegister { passwordConfirmInput = "different-pass" })
+                `shouldSatisfy` either (Txt.isInfixOf jaMessages.valPasswordMismatch) (const False)
+
+            formatLoginApiError jaMessages (ClientApiError 401 (ApiError ErrUnauthorized "invalid" Nothing))
+                `shouldBe` jaMessages.errInvalidCredentials
+            formatRegisterApiError jaMessages (ClientApiError 409 (ApiError ErrConflict "dup" Nothing))
+                `shouldBe` jaMessages.errUsernameAlreadyExists
+            formatRegisterApiError jaMessages (ClientApiError 403 (ApiError ErrForbidden "closed" Nothing))
+                `shouldBe` jaMessages.errRegistrationDisabled
+
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-bob" "bob" Nothing
+            displayUserLabel aliceSession.user `shouldBe` "アリス"
+            displayUserLabel bobSession.user `shouldBe` "@bob"
+
+        it "bootstraps with /api/health and /api/auth/me, handles 401 login gate, register, and CSRF-authenticated workspace" $ do
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            aliceDoc <- mkSampleDocument "doc-alice-1" "アリスのメモ"
+            (env, reqRef, _cmdRef, _savedRef, _delRef, _exportsRef) <-
+                mkFullMockClientEnv
+                    (\ req -> case (req.method, req.url) of
+                        (MethodGet, "/api/health") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                        (MethodGet, "/api/auth/me") ->
+                            pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
+                        (MethodPost, "/api/auth/register") ->
+                            pure (Right (mkHttpResponse 201 (encodeStrict aliceSession)))
+                        (MethodGet, "/api/documents") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary aliceDoc] 1))))
+                        (MethodGet, "/api/tags") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        (MethodGet, "/api/folders") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        (MethodPost, "/api/documents") ->
+                            pure (Right (mkHttpResponse 201 (encodeStrict aliceDoc)))
+                        _ ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict aliceDoc)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+
+            -- Initialize only calls /api/health and /api/auth/me (no document/draft fetches before auth)
+            (sBoot, bootActs) <- runUpdateStep env Initialize (initialClientState bundledExtensions)
+            sBoot.authState `shouldBe` AuthChecking
+            bootReqs <- readIORef reqRef
+            map (\ r -> (r.method, r.url)) bootReqs
+                `shouldBe` [(MethodGet, "/api/health"), (MethodGet, "/api/auth/me")]
+
+            -- Receiving 401 from /api/auth/me transitions cleanly to login screen without error banner
+            (sAfterBoot, _) <- runActionQueue env bootActs sBoot
+            case sAfterBoot.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.formError `shouldBe` Nothing
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+            sAfterBoot.lastError `shouldBe` Nothing
+            sAfterBoot.connectionStatus `shouldBe` ConnOnline
+
+            -- Switch to register tab, fill valid fields, submit -> authenticated & workspace loaded
+            writeIORef reqRef []
+            (sReg1, _) <- runUpdateStep env (SwitchAuthMode AuthModeRegister) sAfterBoot
+            (sReg2, _) <- runUpdateStep env (UpdateAuthUsername "Alice") sReg1
+            (sReg3, _) <- runUpdateStep env (UpdateAuthDisplayName "アリス") sReg2
+            (sReg4, _) <- runUpdateStep env (UpdateAuthPassword "alice-secret-123") sReg3
+            (sReg5, _) <- runUpdateStep env (UpdateAuthPasswordConfirm "alice-secret-123") sReg4
+            (sSubmitting, submitActs) <- runUpdateStep env SubmitAuthForm sReg5
+            (sAuthed, _) <- runActionQueue env submitActs sSubmitting
+            currentAuthSession sAuthed `shouldBe` Just aliceSession
+            statusNoticeMessage sAuthed `shouldBe` Just jaMessages.noticeRegistered
+            sAuthed.totalDocuments `shouldBe` 1
+
+            -- Creating a document attaches session's X-CSRF-Token header
+            writeIORef reqRef []
+            (sCreating, createActs) <- runUpdateStep env RequestCreateDocument sAuthed
+            createReqs <- readIORef reqRef
+            case createReqs of
+                [postReq] -> do
+                    postReq.method `shouldBe` MethodPost
+                    postReq.url `shouldBe` "/api/documents"
+                    lookup csrfHeaderName postReq.headers `shouldBe` Just (toText aliceSession.csrfToken)
+                other -> expectationFailure ("Expected single POST /api/documents, got: " <> show other)
+            (sCreated, _) <- runActionQueue env createActs sCreating
+            sCreated.selectedDocument `shouldBe` Just aliceDoc
+
+        it "expires session to login screen on 401 while preserving IndexedDB drafts and protecting active login input" $ do
+            doc <- mkSampleDocument "doc-401" "作業中メモ"
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            let localSd :: StoredDraft
+                localSd = toStoredDraft uid doc (withDraftBody (DocumentBody "未保存の重要本文") (draftFromDocument doc)) sampleLaterUtcTime
+
+                dirtyState :: ClientState
+                dirtyState = authBase
+                    { documentSummaries = [toDocumentSummary doc]
+                    , totalDocuments    = 1
+                    , selectedDocument  = Just doc
+                    , draft             = editorDraftFromStored localSd
+                    , storedDrafts      = Map.singleton doc.id localSd
+                    , mobilePane        = PaneEditor
+                    }
+            (env, _reqRef, cmdRef, _savedRef, deletedIdsRef, _exportsRef) <-
+                mkFullMockClientEnv
+                    (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Session expired" Nothing)))))
+                    (pure (Right [localSd]))
+                    (pure FilePickCancelled)
+
+            -- Saving triggers 401 -> clears workspace, resets CodeMirror, shows session expired error, keeps IndexedDB draft
+            (sSaving, saveActs) <- runUpdateStep env SaveCurrentDocument dirtyState
+            (sExpired, _) <- runActionQueue env saveActs sSaving
+            case sExpired.authState of
+                AuthUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected AuthUnauthenticated after 401, got: " <> show other)
+            sExpired.lastError `shouldBe` Just jaMessages.errSessionExpired
+            sExpired.documentSummaries `shouldBe` []
+            sExpired.selectedDocument `shouldBe` Nothing
+            sExpired.storedDrafts `shouldBe` Map.empty
+            sExpired.mobilePane `shouldBe` PaneList
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+
+            -- Late 401 response from previous session must not wipe user's active login form input
+            (sTyping, _) <- runUpdateStep env (UpdateAuthUsername "alice") sExpired
+            (sAfterLate401, _) <- runUpdateStep env
+                (TagsLoaded authBase.authSessionSeq StatusActive (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                sTyping
+            case sAfterLate401.authState of
+                AuthUnauthenticated form -> form.usernameInput `shouldBe` "alice"
+                other -> expectationFailure ("Expected login form preserved, got: " <> show other)
+
+        it "guards dirty document on logout, sends CSRF token to /api/auth/logout, and isolates IndexedDB drafts per user" $ do
+            docAlice <- mkSampleDocument "doc-alice-iso" "アリス文書"
+            docBob   <- mkSampleDocument "doc-bob-iso" "ボブ文書"
+            docLeg   <- mkSampleDocument "doc-legacy-iso" "旧形式文書"
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-bob" "bob" (Just "ボブ")
+
+            let sdAlice :: StoredDraft
+                sdAlice = toStoredDraft aliceSession.user.id docAlice
+                    (withDraftBody (DocumentBody "アリス未保存") (draftFromDocument docAlice))
+                    sampleLaterUtcTime
+
+                sdBob :: StoredDraft
+                sdBob = toStoredDraft bobSession.user.id docBob
+                    (withDraftBody (DocumentBody "ボブ未保存") (draftFromDocument docBob))
+                    sampleUtcTime
+
+                sdLegacy :: StoredDraft
+                sdLegacy =
+                    let base :: StoredDraft
+                        base = toStoredDraft aliceSession.user.id docLeg
+                            (withDraftBody (DocumentBody "旧未保存") (draftFromDocument docLeg))
+                            sampleLaterUtcTime
+                    in  StoredDraft
+                            { docId         = base.docId
+                            , ownerId       = Nothing
+                            , titleInput    = base.titleInput
+                            , body          = base.body
+                            , format        = base.format
+                            , folderInput   = base.folderInput
+                            , tagsInput     = base.tagsInput
+                            , baseUpdatedAt = base.baseUpdatedAt
+                            , savedAt       = base.savedAt
+                            }
+
+            (env, reqRef, cmdRef, _savedRef, deletedIdsRef, _exportsRef) <-
+                mkFullMockClientEnv
+                    (\ req -> case (req.method, req.url) of
+                        (MethodPost, "/api/auth/logout") ->
+                            pure (Right (mkHttpResponse 204 ""))
+                        (MethodGet, "/api/documents/doc-bob-iso") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict docBob)))
+                        _ ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                    )
+                    (pure (Right [sdAlice, sdBob, sdLegacy]))
+                    (pure FilePickCancelled)
+
+            -- Dirty doc triggers NavLogout guard before sending POST /api/auth/logout
+            let aliceDirty :: ClientState
+                aliceDirty = (mkAuthenticatedStateFor aliceSession)
+                    { selectedDocument = Just docAlice
+                    , draft            = editorDraftFromStored sdAlice
+                    , draftBodyDirty   = True
+                    , storedDrafts     = Map.singleton docAlice.id sdAlice
+                    }
+            (sLogoutGuard, actsGuard) <- runUpdateStep env RequestLogout aliceDirty
+            sLogoutGuard.pendingNavigation `shouldBe` Just NavLogout
+            actsGuard `shouldBe` []
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- Confirming discard deletes Alice's discarded draft, calls POST /api/auth/logout with CSRF, and resets editor
+            (sLoggingOut, logoutActs) <- runUpdateStep env ConfirmDiscardNavigation sLogoutGuard
+            readIORef deletedIdsRef >>= (`shouldBe` [docAlice.id])
+            logoutReqs <- readIORef reqRef
+            case logoutReqs of
+                [logoutReq] -> do
+                    logoutReq.method `shouldBe` MethodPost
+                    logoutReq.url `shouldBe` "/api/auth/logout"
+                    lookup csrfHeaderName logoutReq.headers `shouldBe` Just (toText aliceSession.csrfToken)
+                other -> expectationFailure ("Expected POST /api/auth/logout, got: " <> show other)
+            (sLoggedOut, _) <- runActionQueue env logoutActs sLoggingOut
+            case sLoggedOut.authState of
+                AuthUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected AuthUnauthenticated after logout, got: " <> show other)
+            statusNoticeMessage sLoggedOut `shouldBe` Just jaMessages.noticeLoggedOut
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- When Bob logs in, DraftsLoaded filters strictly by Bob's userId (Alice's newer draft and legacy Nothing ownerId are hidden)
+            let bobState :: ClientState
+                bobState = mkAuthenticatedStateFor bobSession
+            (sBobDrafts, bobActs) <- runUpdateStep env
+                (DraftsLoaded bobState.authSessionSeq (Right [sdAlice, sdBob, sdLegacy]))
+                bobState
+            Map.keys sBobDrafts.storedDrafts `shouldBe` [docBob.id]
+            sBobDrafts.autoOpeningDraftId `shouldBe` Just docBob.id
+            (sBobRestored, _) <- runActionQueue env bobActs sBobDrafts
+            sBobRestored.selectedDocument `shouldBe` Just docBob
+            sBobRestored.draft.body `shouldBe` DocumentBody "ボブ未保存"
+
+        it "handles login 401 failure, ignores RefreshAll/duplicate submit while submitting, and handles logout 401/network errors" $ do
+            (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/auth/login") ->
+                    pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Invalid credentials" Nothing))))
+                (MethodPost, "/api/auth/logout") ->
+                    pure (Left "network-offline")
+                _ ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+
+            let loginFormState :: ClientState
+                loginFormState = resetWorkspaceForUnauthenticated
+                    (emptyAuthFormState { usernameInput = "alice", passwordInput = "wrong-pass" })
+                    Nothing
+                    Nothing
+                    (initialClientState bundledExtensions)
+
+            -- Submit enters isSubmitting=True; duplicate submit and RefreshAll are ignored while in flight
+            (sSubmitting, submitActs) <- runUpdateStep env SubmitAuthForm loginFormState
+            writeIORef reqRef []
+            (sDupSubmit, dupActs) <- runUpdateStep env SubmitAuthForm sSubmitting
+            dupActs `shouldBe` []
+            sDupSubmit `shouldBe` sSubmitting
+            (sDuringRefresh, refActs) <- runUpdateStep env RefreshAll sSubmitting
+            refActs `shouldBe` []
+            sDuringRefresh `shouldBe` sSubmitting
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- Receiving 401 login failure clears isSubmitting and shows invalid credentials error
+            (sLoginFailed, _) <- runActionQueue env submitActs sSubmitting
+            case sLoginFailed.authState of
+                AuthUnauthenticated form -> do
+                    form.isSubmitting `shouldBe` False
+                    form.formError `shouldBe` Just jaMessages.errInvalidCredentials
+                other -> expectationFailure ("Expected AuthUnauthenticated with error, got: " <> show other)
+
+            -- Logout network failure keeps user authenticated and resets isLoggingOut
+            authBase <- mkAuthenticatedState
+            (sLogoutStart, logoutNetActs) <- runUpdateStep env RequestLogout authBase
+            sLogoutStart.isLoggingOut `shouldBe` True
+            -- RefreshAll while logging out is ignored
+            writeIORef reqRef []
+            (sRefreshWhileLogout, _) <- runUpdateStep env RefreshAll sLogoutStart
+            sRefreshWhileLogout `shouldBe` sLogoutStart
+            readIORef reqRef >>= (`shouldBe` [])
+            (sLogoutNetErr, _) <- runActionQueue env logoutNetActs sLogoutStart
+            sLogoutNetErr.isLoggingOut `shouldBe` False
+            currentAuthSession sLogoutNetErr `shouldSatisfy` (/= Nothing)
+            sLogoutNetErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.errNetworkPrefix)
+
+            -- Logout returning 401 (already expired server-side) still transitions cleanly to unauthenticated
+            writeIORef cmdRef []
+            (sLogout401, _) <- runUpdateStep env
+                (LoggedOut authBase.authSessionSeq (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                sLogoutStart
+            case sLogout401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected AuthUnauthenticated on logout 401, got: " <> show other)
+            statusNoticeMessage sLogout401 `shouldBe` Just jaMessages.noticeLoggedOut
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "renders auth checking, login/register screens, authenticated user badge, logout button, and logout confirm modal" $ do
+            let checkingState :: ClientState
+                checkingState = initialClientState bundledExtensions
+
+                checkingHtml :: Text
+                checkingHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () checkingState (viewClient jaMessages checkingState)))
+
+                loginState :: ClientState
+                loginState = resetWorkspaceForUnauthenticated
+                    (emptyAuthFormState { formError = Just jaMessages.errInvalidCredentials })
+                    (Just jaMessages.errSessionExpired)
+                    Nothing
+                    checkingState
+
+                loginHtml :: Text
+                loginHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () loginState (viewClient jaMessages loginState)))
+
+                registerState :: ClientState
+                registerState = resetWorkspaceForUnauthenticated
+                    (emptyAuthFormState { mode = AuthModeRegister })
+                    Nothing
+                    Nothing
+                    checkingState
+
+                registerHtml :: Text
+                registerHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () registerState (viewClient jaMessages registerState)))
+
+            authStateSample <- mkAuthenticatedState
+            let logoutModalState :: ClientState
+                logoutModalState = authStateSample
+                    { pendingNavigation = Just NavLogout
+                    , draftBodyDirty    = True
+                    }
+
+                authedHtml :: Text
+                authedHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () logoutModalState (viewClient jaMessages logoutModalState)))
+
+            checkingHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authCheckingMessage
+            checkingHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionLogout)
+
+            loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authLoginHeading
+            loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errInvalidCredentials
+            loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errSessionExpired
+            loginHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.authPasswordConfirmLabel)
+
+            registerHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authRegisterHeading
+            registerHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authDisplayNameLabel
+            registerHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authPasswordConfirmLabel
+            registerHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRegister
+
+            authedHtml `shouldSatisfy` Txt.isInfixOf "アリス"
+            authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionLogout
+            authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutBody
+            authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionDiscardAndLogout
+
+        it "handles pure auth state transitions (applyAuthSessionChecked, applyAuthSubmitted, applySessionExpired, currentUserId)" $ do
+            session <- mkSampleAuthSession "user-pure" "pureuser" Nothing
+            let s0 :: ClientState
+                s0 = initialClientState bundledExtensions
+
+                sAuthed :: ClientState
+                sAuthed = applyAuthSessionChecked jaMessages 0 (Right session) s0
+
+                sExpired :: ClientState
+                sExpired = applySessionExpired jaMessages sAuthed
+
+                sSubmitted :: ClientState
+                sSubmitted = applyAuthSubmitted jaMessages sExpired.authSessionSeq AuthModeLogin (Right session) sExpired
+            currentUserId s0 `shouldBe` Nothing
+            currentUserId sAuthed `shouldBe` Just session.user.id
+            currentUserId sExpired `shouldBe` Nothing
+            sExpired.lastError `shouldBe` Just jaMessages.errSessionExpired
+            currentUserId sSubmitted `shouldBe` Just session.user.id
+            statusNoticeMessage sSubmitted `shouldBe` Just jaMessages.noticeLoggedIn
+
+
+    describe "M13 closed registration health sync" $ do
+        it "forces AuthModeLogin, blocks SwitchAuthMode AuthModeRegister, and hides register tab when registration_enabled is false" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            let baseState :: ClientState
+                baseState = (initialClientState bundledExtensions)
+                    { authState = AuthUnauthenticated (emptyAuthFormState { mode = AuthModeRegister })
+                    }
+
+                closedHealth :: HealthStatus
+                closedHealth = HealthStatus
+                    { status              = "ok"
+                    , registrationEnabled = False
+                    }
+            (sClosed, _) <- runUpdateStep env (HealthChecked (Right closedHealth)) baseState
+            sClosed.registrationEnabled `shouldBe` False
+            case sClosed.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeLogin
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (sStillLogin, _) <- runUpdateStep env (SwitchAuthMode AuthModeRegister) sClosed
+            case sStillLogin.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeLogin
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            let htmlClosed :: Text
+                htmlClosed = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sStillLogin (viewClient jaMessages sStillLogin)))
+            htmlClosed `shouldSatisfy` (not . Txt.isInfixOf "role=\"tablist\"")
+
+            let htmlOpen :: Text
+                htmlOpen = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () baseState (viewClient jaMessages baseState)))
+            htmlOpen `shouldSatisfy` Txt.isInfixOf "role=\"tablist\""
+
+            -- HealthChecked (Left ...) preserves registrationEnabled (both True and False)
+            (sErrFromTrue, _) <- runUpdateStep env (HealthChecked (Left (ClientNetworkError "offline"))) baseState
+            sErrFromTrue.registrationEnabled `shouldBe` True
+            (sErrFromFalse, _) <- runUpdateStep env (HealthChecked (Left (ClientNetworkError "offline"))) sStillLogin
+            sErrFromFalse.registrationEnabled `shouldBe` False
+
+            -- registrationEnabled = False survives AuthSessionChecked (Left 401) and LoggedOut
+            let unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauth" Nothing)
+            (sAfter401, _) <- runUpdateStep env (AuthSessionChecked sStillLogin.authSessionSeq (Left unauthErr)) sStillLogin
+            sAfter401.registrationEnabled `shouldBe` False
+            (sAfterLogout, _) <- runUpdateStep env (LoggedOut sStillLogin.authSessionSeq (Right ())) sStillLogin
+            sAfterLogout.registrationEnabled `shouldBe` False
+
+            -- HealthChecked (Right healthOk) re-enables register tab
+            (sReopened, _) <- runUpdateStep env (HealthChecked (Right healthOk)) sAfterLogout
+            sReopened.registrationEnabled `shouldBe` True
+            (sCanSwitchReg, _) <- runUpdateStep env (SwitchAuthMode AuthModeRegister) sReopened
+            case sCanSwitchReg.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeRegister
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+
+    describe "M13 account settings modal (profile, password, revoke-all)" $ do
+        it "updates display name, handles password change (including wrong current_password without logout), and revokes all sessions" $ do
+            authBase <- mkAuthenticatedState
+            rotatedSession <- mkSampleAuthSession "user-alice" "alice" (Just "新アリス")
+            newCsrf <- expectRight (mkCsrfToken "99DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuZZ")
+            let rotatedWithNewCsrf :: AuthSessionResponse
+                rotatedWithNewCsrf = rotatedSession { csrfToken = newCsrf }
+            (env, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodPut, "/api/auth/profile") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict rotatedSession.user)))
+                    (MethodPut, "/api/auth/password") ->
+                        case req.body of
+                            Just b | BS.isInfixOf "wrong-cur" b ->
+                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password")))))
+                            _ ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
+                    (MethodPost, "/api/auth/sessions/revoke-all") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 2))))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+
+            -- 1. Open modal and verify HTML renders account settings dialog
+            (sOpen, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) authBase
+            sOpen.accountSettings.accountModalOpen `shouldBe` True
+            sOpen.accountSettings.accountDisplayNameInput `shouldBe` "アリス"
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOpen (viewClient jaMessages sOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-account-modal"
+
+            -- 2. Update display name
+            (sProf, _) <- runActionQueue env [AccountSettingsAct (InputAccountDisplayName "新アリス"), AccountSettingsAct SubmitAccountProfile] sOpen
+            fmap (fmap toText . (.user.displayName)) (currentAuthSession sProf) `shouldBe` Just (Just "新アリス")
+            statusNoticeMessage sProf `shouldBe` Just jaMessages.noticeProfileUpdated
+
+            -- 3. Wrong current password returns 401 field="current_password" and does NOT log out
+            (sBadPw, _) <- runActionQueue env
+                [ AccountSettingsAct (InputCurrentPassword "wrong-cur")
+                , AccountSettingsAct (InputNewPassword "new-secret-pass-1")
+                , AccountSettingsAct (InputNewPasswordConfirm "new-secret-pass-1")
+                , AccountSettingsAct SubmitChangePassword
+                ]
+                sProf
+            currentAuthSession sBadPw `shouldSatisfy` isJust
+            sBadPw.accountSettings.panelError `shouldBe` Just jaMessages.errCurrentPasswordIncorrect
+
+            -- 4. Valid password change updates csrfToken and clears password inputs
+            (sGoodPw, _) <- runActionQueue env
+                [ AccountSettingsAct (InputCurrentPassword "correct-cur")
+                , AccountSettingsAct (InputNewPassword "new-secret-pass-1")
+                , AccountSettingsAct (InputNewPasswordConfirm "new-secret-pass-1")
+                , AccountSettingsAct SubmitChangePassword
+                ]
+                sBadPw
+            fmap (.csrfToken) (currentAuthSession sGoodPw) `shouldBe` Just newCsrf
+            sGoodPw.accountSettings.currentPasswordInput `shouldBe` ""
+            sGoodPw.accountSettings.newPasswordInput `shouldBe` ""
+            statusNoticeMessage sGoodPw `shouldBe` Just jaMessages.noticePasswordChanged
+
+            -- 5. ConfirmRevokeAllSessions logs out to AuthUnauthenticated
+            (sRevoked, _) <- runActionQueue env [AccountSettingsAct RequestRevokeAllSessions, AccountSettingsAct ConfirmRevokeAllSessions] sGoodPw
+            case sRevoked.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+            statusNoticeMessage sRevoked `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+
+        it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
+            authBase <- mkAuthenticatedState
+            let mockStorage200 :: StorageUsageResponse
+                mockStorage200 = StorageUsageResponse
+                    { activeDocuments             = 0
+                    , trashedDocuments            = 0
+                    , maxDocumentsPerUser         = 2000
+                    , activeBytes                 = 0
+                    , trashedBytes                = 0
+                    , preferencesBytes            = 0
+                    , totalBytes                  = 0
+                    , maxTotalStorageBytesPerUser = 104857600
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+            (env, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/auth/storage-usage") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict mockStorage200)))
+                    (MethodGet, "/api/auth/sessions") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse []))))
+                    _ ->
+                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing))))
+
+            -- Show redacts password inputs
+            (sTyped, _) <- runActionQueue env
+                [ AccountSettingsAct ToggleAccountSettings
+                , AccountSettingsAct (InputCurrentPassword "super-secret-cur")
+                , AccountSettingsAct (InputNewPassword "super-secret-new")
+                , AccountSettingsAct (InputNewPasswordConfirm "different-new")
+                ]
+                authBase
+            let shownAcc :: Text
+                shownAcc = Txt.pack (show sTyped.accountSettings)
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "super-secret-cur")
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "super-secret-new")
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "different-new")
+
+            -- Client-side validation: password mismatch, short password, control-char display name
+            (sMismatch, _) <- runUpdateStep env (AccountSettingsAct SubmitChangePassword) sTyped
+            sMismatch.accountSettings.panelError `shouldBe` Just jaMessages.valPasswordMismatch
+
+            (sShortPw, _) <- runActionQueue env [AccountSettingsAct (InputNewPassword "short77"), AccountSettingsAct (InputNewPasswordConfirm "short77"), AccountSettingsAct SubmitChangePassword] sTyped
+            sShortPw.accountSettings.panelError `shouldSatisfy` isJust
+
+            (sBadDisp, _) <- runActionQueue env [AccountSettingsAct (InputAccountDisplayName "bad\nname"), AccountSettingsAct SubmitAccountProfile] sTyped
+            sBadDisp.accountSettings.panelError `shouldSatisfy` isJust
+
+            -- Closing modal clears passwords, but closing while busy is blocked
+            let sBusy :: ClientState
+                sBusy = sTyped { accountSettings = sTyped.accountSettings { isSavingProfile = True } }
+            (sStillOpen, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sBusy
+            sStillOpen.accountSettings.accountModalOpen `shouldBe` True
+
+            (sClosed, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sTyped
+            sClosed.accountSettings.accountModalOpen `shouldBe` False
+            sClosed.accountSettings.currentPasswordInput `shouldBe` ""
+
+            -- True session-expired 401 (field = Nothing) on PUT /api/auth/password logs out
+            (sExpired, _) <- runActionQueue env
+                [ AccountSettingsAct ToggleAccountSettings
+                , AccountSettingsAct (InputCurrentPassword "valid-cur")
+                , AccountSettingsAct (InputNewPassword "valid-new-123")
+                , AccountSettingsAct (InputNewPasswordConfirm "valid-new-123")
+                , AccountSettingsAct SubmitChangePassword
+                ]
+                authBase
+            case sExpired.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on session-expired 401, got: " <> show other)
+
+            -- M71 Phase 2: AuthOfflineCached renders clickable tt-user-pill-btn so users can open Account Settings in read-only mode
+            let offlineAuthSt :: ClientState
+                offlineAuthSt = authBase
+                    { authState = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    }
+                offlineHtml :: Text
+                offlineHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () offlineAuthSt (viewClient jaMessages offlineAuthSt)))
+            offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill"
+            offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill-btn"
+
+        it "supports M14 Phase 1: bodyDirty debounce flush, incremental dirty flags, and debounced ModeSplit preview" $ do
+            -- 1. EditorBridge decodes bodyDirty and pending body payloads with docId/syncVersion
+            let dirtyJson :: Text
+                dirtyJson = "{\"type\":\"bodyDirty\",\"stats\":{\"lineCount\":2,\"charCount\":9,\"cursorLine\":2,\"cursorCol\":4},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
+            decodeEditorEventJson dirtyJson
+                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0 9 0 1) (Just "doc-m14-p1") (Just 1))
+            decodePendingBodyJson "" `shouldBe` Nothing
+            decodePendingBodyJson "{\"body\":\"最新の本文\",\"stats\":{\"lineCount\":1,\"charCount\":5,\"cursorLine\":1,\"cursorCol\":6},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
+                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0 5 0 1) (Just "doc-m14-p1") (Just 1))
+
+            -- 2. EvtBodyDirty marks document dirty immediately and flushes pending body before SaveCurrentDocument
+            doc <- mkSampleDocument "doc-m14-p1" "M14P1"
+            authBase <- mkAuthenticatedState
+            guardLogRef <- newIORef ([] :: [Bool])
+            savedBodyRef <- newIORef ("" :: Text)
+            let sOpen :: ClientState
+                sOpen = applyDocumentCreated jaMessages (Right doc) authBase
+            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0 9 0 1) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, _) -> do
+                    case req.body >>= Aeson.decodeStrict' of
+                        Just (Aeson.Object obj) -> case Aeson.fromJSON (Aeson.Object obj) :: Aeson.Result UpdateDocumentRequest of
+                            Aeson.Success upd -> writeIORef savedBodyRef (toText upd.body)
+                            Aeson.Error _     -> pure ()
+                        _ -> pure ()
+                    let savedDoc :: Document
+                        savedDoc = withDocBody (DocumentBody "デバウンス中の本文") doc
+                    pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                _ -> pure (Right (mkHttpResponse 200 "{}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { consumePendingBody = do
+                        mVal <- readIORef pendingRef
+                        writeIORef pendingRef Nothing
+                        pure mVal
+                    , offlineStore = baseEnv.offlineStore
+                        { setBeforeUnloadGuard = \ enabled -> modifyIORef' guardLogRef (\ xs -> xs <> [enabled])
+                        }
+                    }
+
+            -- Stale docId / syncVersion events are ignored so delayed callbacks never corrupt another document
+            let staleDocEvt :: ClientState
+                staleDocEvt = applyEditorEvent (EvtBodyChanged "別文書" emptyEditorStats (Just "other-doc") (Just sOpen.editorSyncVersion)) sOpen
+                staleVerEvt :: ClientState
+                staleVerEvt = applyEditorEvent (EvtBodyChanged "旧バージョン" emptyEditorStats (Just (toText doc.id)) (Just (sOpen.editorSyncVersion + 99))) sOpen
+            staleDocEvt.draft.body `shouldBe` doc.body
+            staleVerEvt.draft.body `shouldBe` doc.body
+
+            -- Trashed document ignores EvtBodyDirty
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
+                sTrashed :: ClientState
+                sTrashed = applyDocumentCreated jaMessages (Right trashedDoc) authBase
+            (applyEditorEvent (EvtBodyDirty emptyEditorStats Nothing Nothing) sTrashed).hasPendingEditorBody `shouldBe` False
+
+            -- First keystroke emits lightweight EvtBodyDirty -> dirty & beforeunload guard immediately True
+            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0 9 0 1) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
+            sDirty.hasPendingEditorBody `shouldBe` True
+            isCurrentDocumentDirty sDirty `shouldBe` True
+            sDirty.bridgeSync.lastBeforeUnloadGuard `shouldBe` True
+            readIORef guardLogRef `shouldReturn` [True]
+
+            -- Clicking Save while body sync is still debounced pulls latest body before PUT
+            (sSaved, _) <- runActionQueue env [SaveCurrentDocument] sDirty
+            readIORef savedBodyRef `shouldReturn` "デバウンス中の本文"
+            sSaved.hasPendingEditorBody `shouldBe` False
+            isCurrentDocumentDirty sSaved `shouldBe` False
+            sSaved.bridgeSync.lastBeforeUnloadGuard `shouldBe` False
+
+            -- Saving while a new debounced edit is pending preserves hasPendingEditorBody
+            let sInFlightWithPending :: ClientState
+                sInFlightWithPending = sSaved
+                    { savingDocument       = Just (doc.id, sSaved.draft)
+                    , hasPendingEditorBody = True
+                    }
+                sSavedKeepPending :: ClientState
+                sSavedKeepPending = applyDocumentSaved jaMessages doc.id (Right (withDocBody (DocumentBody "デバウンス中の本文") doc)) sInFlightWithPending
+            sSavedKeepPending.hasPendingEditorBody `shouldBe` True
+            isCurrentDocumentDirty sSavedKeepPending `shouldBe` True
+
+            -- PendingBodySynced Nothing clears hasPendingEditorBody and proceeds with next action
+            (sPendingNothing, _) <- runUpdateStep env (PendingBodySynced (SetEditorViewMode ModePreview) Nothing) sDirty
+            sPendingNothing.hasPendingEditorBody `shouldBe` False
+            sPendingNothing.editorViewMode `shouldBe` ModePreview
+
+            -- 3. Incremental dirty flags track metadata separately from body
+            (sTitleChanged, _) <- runUpdateStep env (UpdateDraftTitle "別タイトル") sSaved
+            sTitleChanged.draftMetaDirty `shouldBe` True
+            sTitleChanged.draftBodyDirty `shouldBe` False
+            isCurrentDocumentDirty sTitleChanged `shouldBe` True
+            (sTitleReverted, _) <- runUpdateStep env (UpdateDraftTitle (toText doc.title)) sTitleChanged
+            sTitleReverted.draftMetaDirty `shouldBe` False
+            isCurrentDocumentDirty sTitleReverted `shouldBe` False
+
+            -- 4. ModeSplit debounces Markdown preview re-parsing via FlushSplitPreview sequence numbers
+            (sSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sTitleReverted
+            sSplit.previewCache.hasCachedPreview `shouldBe` True
+            sSplit.previewCache.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0 5 0 1) Nothing Nothing)) sSplit
+            -- Preview cache is NOT synchronously re-parsed in ModeSplit, and View renders cached AST
+            sTyped1.previewCache.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+            let splitHtmlBeforeFlush :: Text
+                splitHtmlBeforeFlush = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () sTyped1 (viewClient jaMessages sTyped1)))
+            splitHtmlBeforeFlush `shouldSatisfy` Txt.isInfixOf "デバウンス中の本文"
+            splitHtmlBeforeFlush `shouldSatisfy` (not . Txt.isInfixOf "<h1>1回目</h1>")
+
+            let seq1 :: Int
+                seq1 = sTyped1.previewCache.previewDebounceSeq
+            emitted1 `shouldSatisfy` elem (FlushSplitPreview seq1)
+
+            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0 5 0 1) Nothing Nothing)) sTyped1
+            let seq2 :: Int
+                seq2 = sTyped2.previewCache.previewDebounceSeq
+            seq2 `shouldBe` seq1 + 1
+            emitted2 `shouldSatisfy` elem (FlushSplitPreview seq2)
+
+            -- Stale FlushSplitPreview is ignored
+            (sAfterStaleFlush, _) <- runUpdateStep env (FlushSplitPreview seq1) sTyped2
+            sAfterStaleFlush.previewCache.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+
+            -- Latest FlushSplitPreview updates cachedPreviewSource & cachedPreviewBlocks
+            (sAfterLatestFlush, _) <- runUpdateStep env (FlushSplitPreview seq2) sAfterStaleFlush
+            sAfterLatestFlush.previewCache.cachedPreviewSource `shouldBe` "# 2回目"
+            sAfterLatestFlush.previewCache.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# 2回目"
+
+        it "supports M14 Phase 2: fetch envelope without double-JSON, timeout meta, on-demand cached_docs, and LRU eviction" $ do
+            -- 1. Ffi fetch meta + lightweight envelope (no double-JSON escaping of large bodies)
+            let metaJson :: Text
+                metaJson = encodeFetchMetaJson "PUT" [("Content-Type", "application/json")] defaultFetchTimeoutMs
+            metaJson `shouldSatisfy` Txt.isInfixOf "\"method\":\"PUT\""
+            metaJson `shouldSatisfy` Txt.isInfixOf ("\"timeoutMs\":" <> Txt.pack (show defaultFetchTimeoutMs))
+            metaJson `shouldSatisfy` (not . Txt.isInfixOf "\"body\"")
+            decodeFetchEnvelope "OK\n200\n{\"line1\":\"a\\nb\"}\nsecond"
+                `shouldBe` RawFetchOk 200 Nothing (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
+            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 Nothing ""
+            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 Nothing "\nbody"
+            decodeFetchEnvelope "ERR\nRequest timed out after 30000ms"
+                `shouldBe` RawFetchFailed "Request timed out after 30000ms"
+            decodeFetchEnvelope "ERR\n" `shouldBe` RawFetchFailed "Network request failed"
+            decodeFetchEnvelope "OK\nabc\nbody" `shouldBe` RawFetchFailed "Malformed JSFFI fetch status envelope"
+            decodeFetchEnvelope "BAD"
+                `shouldBe` RawFetchFailed "Malformed JSFFI fetch envelope"
+
+            -- 2. In-memory LRU eviction tracks access order, protects pinned IDs, and handles boundaries
+            uid <- expectRight (mkUserId "user-m14-lru")
+            bobUid <- expectRight (mkUserId "user-m14-bob")
+            doc1 <- mkSampleDocument "doc-lru-1" "LRU 1"
+            doc2 <- mkSampleDocument "doc-lru-2" "LRU 2"
+            doc3 <- mkSampleDocument "doc-lru-3" "LRU 3"
+            let t1 :: UTCTime
+                t1 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 100)
+                t2 :: UTCTime
+                t2 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 200)
+                t3 :: UTCTime
+                t3 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 300)
+                c1 :: CachedDocument
+                c1 = CachedDocument uid doc1 t1
+                c2 :: CachedDocument
+                c2 = CachedDocument uid doc2 t2
+                c3 :: CachedDocument
+                c3 = CachedDocument uid doc3 t3
+                -- Access order: c1 at tick 1, c2 at tick 2, then re-touch c1 at tick 5 -> inserting c3 with limit 2 evicts c2
+                (m1, o1) = insertCachedDocumentLru 2 Set.empty Map.empty 1 c1 Map.empty
+                (m2, o2) = insertCachedDocumentLru 2 Set.empty o1 2 c2 m1
+                (m2t, o2t) = insertCachedDocumentLru 2 Set.empty o2 5 c1 m2
+                (m3, o3) = insertCachedDocumentLru 2 Set.empty o2t 6 c3 m2t
+                -- Protect all existing keys: no eviction occurs even if over limit
+                (mProtected, _) = insertCachedDocumentLru 1 (Set.fromList [doc1.id, doc2.id]) o2 3 c3 m2
+                -- maxEntries <= 0 clamps to 1
+                (mClamped, _) = insertCachedDocumentLru 0 Set.empty o2 3 c3 m2
+            Map.keysSet m3 `shouldBe` Set.fromList [doc1.id, doc3.id]
+            Map.keysSet o3 `shouldBe` Set.fromList [doc1.id, doc3.id]
+            Map.keysSet mProtected `shouldBe` Set.fromList [doc1.id, doc2.id, doc3.id]
+            Map.keysSet mClamped `shouldBe` Set.singleton doc3.id
+
+            -- 3. Decode cached summary list and single item JSON payloads (including error JSON and owner filtering)
+            let cs1 :: CachedDocumentSummary
+                cs1 = CachedDocumentSummary uid (toDocumentSummary doc1) t1
+                sumJson :: Text
+                sumJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "ok"    Aeson..= True
+                    , "items" Aeson..=
+                        [ Aeson.object
+                            [ "ownerId"  Aeson..= cs1.ownerId
+                            , "cachedAt" Aeson..= cs1.cachedAt
+                            , "summary"  Aeson..= cs1.summary
+                            ]
+                        ]
+                    ]
+            decodeCachedDocumentSummaryListJson sumJson `shouldBe` Right [cs1]
+            decodeCachedDocumentSummaryListJson "{\"ok\":false,\"error\":\"idb err\"}" `shouldBe` Left "idb err"
+            map (.id) (filterCachedSummariesSorted uid StatusActive "LRU" Nothing Nothing True SortUpdatedDesc [cs1, toCachedDocumentSummary c2, CachedDocumentSummary bobUid (toDocumentSummary doc3) t3])
+                `shouldBe` [doc1.id, doc2.id]
+            let itemJson :: Text
+                itemJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "ok"   Aeson..= True
+                    , "item" Aeson..= c1
+                    ]
+            decodeCachedDocumentMaybeJson itemJson `shouldBe` Right (Just c1)
+            decodeCachedDocumentMaybeJson "{\"ok\":true,\"item\":null}" `shouldBe` Right Nothing
+            decodeCachedDocumentMaybeJson "{\"ok\":false,\"error\":\"read failed\"}" `shouldBe` Left "read failed"
+
+            -- 4. OfflineSummariesLoaded keeps full cachedDocuments empty and opens documents on-demand via getCachedDocument
+            authBase <- mkAuthenticatedState
+            let authUid :: UserId
+                authUid = fromMaybe uid (currentUserId authBase)
+                cAuth1 :: CachedDocument
+                cAuth1 = CachedDocument authUid (withDocBody (DocumentBody "オンデマンド取得本文") doc1) t1
+                cBob1 :: CachedDocument
+                cBob1 = CachedDocument bobUid (withDocBody (DocumentBody "他ユーザー本文") doc1) t1
+            fetchedIdsRef <- newIORef ([] :: [DocumentId])
+            (baseEnv, _, _, _, _, exportsRef) <- mkFullMockClientEnv (\ _ -> pure (Left "offline")) (pure (Right [])) (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { listCachedDocumentSummaries = \ _ -> pure (Right [toCachedDocumentSummary cAuth1])
+                        , listCachedDocuments = \ _ -> pure (Right [cAuth1, CachedDocument authUid (withDocDeletedAt (Just sampleUtcTime) doc2) t2])
+                        , getCachedDocument = \ _ did -> do
+                            modifyIORef' fetchedIdsRef (\ xs -> xs <> [did])
+                            pure (Right (if did == doc1.id then Just cAuth1 else Nothing))
+                        }
+                    }
+                sOffline :: ClientState
+                sOffline = authBase
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    }
+            (sLoadedSum, _) <- runActionQueue env
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary cAuth1]) (Right []) (Right [])]
+                sOffline
+            Map.size sLoadedSum.cachedDocSummaries `shouldBe` 1
+            Map.size sLoadedSum.cachedDocuments `shouldBe` 0
+            map (.id) sLoadedSum.documentSummaries `shouldBe` [doc1.id]
+
+            -- Opening document offline fetches full body on demand via getCachedDocument
+            (sOpened, _) <- runActionQueue env [RequestOpenDocument doc1.id] sLoadedSum
+            readIORef fetchedIdsRef `shouldReturn` [doc1.id]
+            fmap (.body) sOpened.selectedDocument `shouldBe` Just (DocumentBody "オンデマンド取得本文")
+            Map.member doc1.id sOpened.cachedDocuments `shouldBe` True
+
+            -- CachedDocumentLoaded guards: wrong owner, stale openingDocumentId, stale authSessionSeq, missing item
+            (sWrongOwner, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Right (Just cBob1)))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sWrongOwner.selectedDocument `shouldBe` Nothing
+            sWrongOwner.lastError `shouldBe` Just jaMessages.errNotFoundMessage
+
+            (sStaleOpen, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Right (Just cAuth1)))
+                (sLoadedSum { openingDocumentId = Just doc2.id })
+            sStaleOpen.selectedDocument `shouldBe` Nothing
+
+            (sStaleSeq, _) <- runUpdateStep env
+                (CachedDocumentLoaded (authBase.authSessionSeq + 99) doc1.id False Nothing (Right (Just cAuth1)))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sStaleSeq.selectedDocument `shouldBe` Nothing
+
+            (sDbErr, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Left "disk io error"))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sDbErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "disk io error")
+
+            -- DraftsLoaded arriving before OfflineSummariesLoaded still auto-restores via getCachedDocument
+            let storedDraft :: StoredDraft
+                storedDraft = StoredDraft
+                    { docId         = doc1.id
+                    , ownerId       = Just authUid
+                    , titleInput    = "復元ドラフト"
+                    , body          = DocumentBody "未保存ドラフト内容"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = doc1.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (sDraftFirst, _) <- runActionQueue env
+                [ DraftsLoaded authBase.authSessionSeq (Right [storedDraft])
+                , OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary cAuth1]) (Right []) (Right [])
+                ]
+                sOffline
+            fmap (.id) sDraftFirst.selectedDocument `shouldBe` Just doc1.id
+            sDraftFirst.draft.body `shouldBe` DocumentBody "未保存ドラフト内容"
+
+            -- Offline RequestBulkExport loads active docs on demand and propagates IndexedDB errors
+            (sBulkOk, _) <- runActionQueue env [BackupZipAct RequestBulkExport] sLoadedSum
+            sBulkOk.lastError `shouldBe` Nothing
+            bulkExports <- readIORef exportsRef
+            length bulkExports `shouldBe` 1
+
+            let envBulkFail :: ClientEnv
+                envBulkFail = env
+                    { offlineStore = env.offlineStore { listCachedDocumentSummaries = \ _ -> pure (Left "idb unavailable") }
+                    }
+            (sBulkErr, _) <- runActionQueue envBulkFail [BackupZipAct RequestBulkExport] sLoadedSum
+            sBulkErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "idb unavailable")
+
+            -- Online GET network error falls back on-demand to IndexedDB when summary is known
+            writeIORef fetchedIdsRef []
+            let sOnlineWithSummary :: ClientState
+                sOnlineWithSummary = sLoadedSum
+                    { networkStatus         = NetworkOnline
+                    , isServingOfflineCache = False
+                    }
+            (sFallback, _) <- runActionQueue env [RequestOpenDocument doc1.id] sOnlineWithSummary
+            readIORef fetchedIdsRef `shouldReturn` [doc1.id]
+            fmap (.body) sFallback.selectedDocument `shouldBe` Just (DocumentBody "オンデマンド取得本文")
+            statusNoticeMessage sFallback `shouldBe` Just jaMessages.noticeOpenedFromCache
+
+            -- Opening > maxInMemoryCachedDocs documents keeps in-memory cachedDocuments bounded while preserving all summaries
+            manyDocs <- mapM (\ i -> mkSampleDocument ("doc-many-" <> Txt.pack (show i)) ("Many " <> Txt.pack (show i))) ([1 .. 10] :: [Int])
+            let manyCachedMap :: Map.Map DocumentId CachedDocument
+                manyCachedMap = Map.fromList [ (d.id, CachedDocument authUid d t1) | d <- manyDocs ]
+                manySummaries :: [CachedDocumentSummary]
+                manySummaries = map toCachedDocumentSummary (Map.elems manyCachedMap)
+                envMany :: ClientEnv
+                envMany = env
+                    { offlineStore = env.offlineStore
+                        { getCachedDocument = \ _ did -> pure (Right (Map.lookup did manyCachedMap))
+                        }
+                    }
+            (sManyInit, _) <- runActionQueue envMany
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right manySummaries) (Right []) (Right [])]
+                sOffline
+            sManyFinal <- foldM (\ acc d -> fst <$> runActionQueue envMany [RequestOpenDocument d.id] acc) sManyInit manyDocs
+            Map.size sManyFinal.cachedDocSummaries `shouldBe` 10
+            Map.size sManyFinal.cachedDocuments `shouldSatisfy` (<= 8)
+
+        it "supports M15 Phase 1: pendingSaves protection on online open, startup barrier sync, CmdRenameDocumentId, and unified queuedAt" $ do
+            -- 1. EditorBridge encodes CmdRenameDocumentId
+            let renameJson :: Text
+                renameJson = encodeEditorCommandJson (CmdRenameDocumentId "local-1-1" "doc-server-1")
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"renameDocumentId\""
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"oldDocId\":\"local-1-1\""
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"newDocId\":\"doc-server-1\""
+
+            -- 2. Opening a document with pendingSaves online prefers local unsynced copy and never overwrites with stale server body
+            doc <- mkSampleDocument "doc-m15-pend" "M15 Pending"
+            authBase <- mkAuthenticatedState
+            uid <- case currentUserId authBase of
+                Just u  -> pure u
+                Nothing -> expectRight (mkUserId "user-m15-fallback")
+            let pending :: PendingSyncSave
+                pending = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "未同期ローカル最新版"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+            getCalledRef <- newIORef False
+            (envOnline, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, _) -> do
+                    writeIORef getCalledRef True
+                    pure (Right (mkHttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ旧版") doc))))
+                _ -> pure (Right (mkHttpResponse 200 "{}"))
+            let sWithPending :: ClientState
+                sWithPending = authBase
+                    { networkStatus = NetworkOnline
+                    , pendingSaves  = Map.singleton doc.id pending
+                    }
+            (sOpenedPending, _) <- runActionQueue envOnline [RequestOpenDocument doc.id] sWithPending
+            readIORef getCalledRef `shouldReturn` False
+            fmap (.body) sOpenedPending.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+
+            -- Even if an in-flight GET response arrives while pendingSaves exists, DocumentLoaded protects local unsynced body
+            (sDocLoadedWithPending, _) <- runUpdateStep envOnline
+                (DocumentLoaded authBase.authSessionSeq doc.id (Right (withDocBody (DocumentBody "サーバ旧版") doc)))
+                (sWithPending { openingDocumentId = Just doc.id })
+            fmap (.body) sDocLoadedWithPending.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+
+            -- 3. Startup race barrier: OfflineSummariesLoaded waits for DraftsLoaded during bootstrap so local-create drafts are not orphaned
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 1)
+            let localDoc :: Document
+                localDoc = Document
+                    { id        = localId
+                    , title     = doc.title
+                    , body      = DocumentBody "オフライン作成本文"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "オフライン作成本文"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                localDraft :: StoredDraft
+                localDraft = StoredDraft
+                    { docId         = localId
+                    , ownerId       = Just uid
+                    , titleInput    = toText doc.title
+                    , body          = DocumentBody "オフライン作成後の追記ドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                promotedDoc :: Document
+                promotedDoc = Document
+                    { id        = doc.id
+                    , title     = localDoc.title
+                    , body      = localDoc.body
+                    , format    = localDoc.format
+                    , folder    = localDoc.folder
+                    , tags      = localDoc.tags
+                    , isPinned  = localDoc.isPinned
+                    , revision  = localDoc.revision
+                    , createdAt = localDoc.createdAt
+                    , updatedAt = localDoc.updatedAt
+                    , deletedAt = localDoc.deletedAt
+                    }
+            (envPromoBase, _, cmdRefPromo) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
+                (MethodGet, url)
+                    | url == "/api/documents/" <> toText doc.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ確定最新版") promotedDoc))))
+                    | otherwise ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+            let envPromo :: ClientEnv
+                envPromo = envPromoBase
+                    { offlineStore = envPromoBase.offlineStore
+                        { getCachedDocument = \ _ did -> pure (Right (if did == localId then Just (CachedDocument uid localDoc sampleUtcTime) else Nothing))
+                        }
+                    }
+                sBooting :: ClientState
+                sBooting = authBase
+                    { offlineStoreLoading = True
+                    , draftsLoading       = True
+                    }
+            -- OfflineSummariesLoaded arrives first: must NOT start POST sync before DraftsLoaded arrives
+            -- (even if HealthChecked arrives in between!)
+            (sMid0, midActs) <- runUpdateStep envPromo
+                (OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary (CachedDocument uid localDoc sampleUtcTime)]) (Right [localPending]) (Right []))
+                sBooting
+            sMid0.offlineStoreLoading `shouldBe` False
+            sMid0.syncingDocId `shouldBe` Nothing
+            midActs `shouldBe` []
+            (sMid, healthActs) <- runUpdateStep envPromo (HealthChecked (Right healthOk)) sMid0
+            sMid.syncingDocId `shouldBe` Nothing
+            healthActs `shouldBe` []
+
+            -- Once DraftsLoaded arrives, draft is restored and ID promotion sends CmdRenameDocumentId preserving Undo history
+            (sPromoted, _) <- runActionQueue envPromo [DraftsLoaded authBase.authSessionSeq (Right [localDraft])] sMid
+            fmap (.id) sPromoted.selectedDocument `shouldBe` Just doc.id
+            sPromoted.draft.body `shouldBe` DocumentBody "オフライン作成後の追記ドラフト"
+            promoCmds <- readIORef cmdRefPromo
+            promoCmds `shouldSatisfy` elem (CmdRenameDocumentId (toText localId) (toText doc.id))
+
+            -- Post-promotion EvtBodyChanged with new docId and current editorSyncVersion passes matchesEditorOrigin
+            (sEditedAfterPromo, _) <- runUpdateStep envPromo
+                (EditorEventReceived (EvtBodyChanged "昇格後の追加入力" emptyEditorStats (Just (toText doc.id)) (Just sPromoted.editorSyncVersion)))
+                sPromoted
+            sEditedAfterPromo.draft.body `shouldBe` DocumentBody "昇格後の追加入力"
+
+            -- Reverse startup order (DraftsLoaded before OfflineSummariesLoaded) and error non-deadlock
+            (sRev1, revActs1) <- runUpdateStep envPromo (DraftsLoaded authBase.authSessionSeq (Right [localDraft])) sBooting
+            sRev1.draftsLoading `shouldBe` False
+            revActs1 `shouldBe` []
+            (sRev2, _) <- runActionQueue envPromo
+                [OfflineSummariesLoaded authBase.authSessionSeq (Left "idb err") (Right []) (Right [])]
+                sRev1
+            sRev2.offlineStoreLoading `shouldBe` False
+
+            -- After pendingSaves clears, online RequestOpenDocument fetches fresh server version normally
+            (sReopened, _) <- runActionQueue envPromo [RequestOpenDocument doc.id] (sPromoted { selectedDocument = Nothing, draft = emptyEditorDraft, draftBodyDirty = False, draftMetaDirty = False })
+            fmap (.body) sReopened.selectedDocument `shouldBe` Just (DocumentBody "サーバ確定最新版")
+
+            -- Manual SaveCurrentDocument on local-created doc sends CmdRenameDocumentId
+            writeIORef cmdRefPromo []
+            let sLocalSelected :: ClientState
+                sLocalSelected = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { pendingSaves = Map.singleton localId localPending
+                    }
+            (sManualPromoted, _) <- runActionQueue envPromo [SaveCurrentDocument] sLocalSelected
+            fmap (.id) sManualPromoted.selectedDocument `shouldBe` Just doc.id
+            manualCmds <- readIORef cmdRefPromo
+            manualCmds `shouldSatisfy` elem (CmdRenameDocumentId (toText localId) (toText doc.id))
+
+            -- applyPendingSaveToDocument preserves cached revision while overriding body
+            let cachedOlder :: CachedDocument
+                cachedOlder = CachedDocument uid (withDocBody (DocumentBody "キャッシュ旧版") doc) sampleUtcTime
+                sWithCacheAndPending :: ClientState
+                sWithCacheAndPending = sWithPending
+                    { cachedDocuments = Map.singleton doc.id cachedOlder
+                    }
+            (sMergedOpen, _) <- runActionQueue envOnline [RequestOpenDocument doc.id] sWithCacheAndPending
+            fmap (.body) sMergedOpen.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+            fmap (.revision) sMergedOpen.selectedDocument `shouldBe` Just doc.revision
+
+            -- 4. Offline save unifies in-memory pendingSaves.queuedAt with getCurrentUtcTime (sampleLaterUtcTime)
+            writeIORef cmdRef []
+            let sCleanOffline :: ClientState
+                sCleanOffline = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { networkStatus = NetworkOffline
+                    }
+            (sQueued, _) <- runActionQueue envOnline
+                [ EditorEventReceived (EvtBodyChanged "オフライン保存で時刻統一" emptyEditorStats Nothing Nothing)
+                , SaveCurrentDocument
+                ]
+                sCleanOffline
+            fmap (.queuedAt) (Map.lookup doc.id sQueued.pendingSaves) `shouldBe` Just sampleLaterUtcTime
+
+            -- PendingSavePersisted reports write error and ignores stale authSessionSeq
+            (sPersistErr, _) <- runUpdateStep envOnline
+                (PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Left "quota exceeded") (Right ()))
+                sQueued
+            sPersistErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "quota exceeded")
+            (sPersistStale, _) <- runUpdateStep envOnline
+                (PendingSavePersisted (authBase.authSessionSeq + 99) doc.id sampleUtcTime (Left "ignored") (Right ()))
+                sQueued
+            sPersistStale.lastError `shouldBe` Nothing
+
+        it "supports M15 Phase 2: IndexedDB failure beforeunload protection, putCachedDocument error handling, and AuthOfflineCached modal/UI safety" $ do
+            -- 1. Offline save keeps beforeunload guard active while IndexedDB write is in flight and rolls back cleanly on QuotaExceededError
+            doc <- mkSampleDocument "doc-m15-p2" "M15 P2"
+            authBase <- mkAuthenticatedState
+            guardLogRef <- newIORef ([] :: [Bool])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let envFail :: ClientEnv
+                envFail = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putPendingSave       = \ _ -> pure (Left "QuotaExceededError")
+                        , putCachedDocument    = \ _ -> pure (Left "QuotaExceededError")
+                        , setBeforeUnloadGuard = \ enabled -> modifyIORef' guardLogRef (\ xs -> xs <> [enabled])
+                        }
+                    }
+                sEditedOffline :: ClientState
+                sEditedOffline =
+                    let opened :: ClientState
+                        opened = (applyDocumentCreated jaMessages (Right doc) authBase) { networkStatus = NetworkOffline }
+                    in  applyEditorEvent (EvtBodyChanged "重要データ" emptyEditorStats Nothing Nothing) opened
+
+            -- Step 1: SaveCurrentDocument increments pendingOfflineWrites so beforeunload guard stays True before IndexedDB finishes
+            (sSavingIdb, actsIdb) <- runUpdateStep envFail SaveCurrentDocument sEditedOffline
+            sSavingIdb.pendingOfflineWrites `shouldBe` 1
+            shouldGuardUnload sSavingIdb `shouldBe` True
+            sSavingIdb.bridgeSync.lastBeforeUnloadGuard `shouldBe` True
+            readIORef guardLogRef `shouldReturn` [True]
+
+            -- Step 2: QuotaExceededError rolls back selectedDocument & pendingSaves, keeps dirty even after subsequent editor event, and preserves beforeunload guard
+            (sAfterFail, _) <- runActionQueue envFail actsIdb sSavingIdb
+            sAfterFail.pendingOfflineWrites `shouldBe` 0
+            Set.member doc.id sAfterFail.failedOfflineWriteDocIds `shouldBe` True
+            fmap (.body) sAfterFail.selectedDocument `shouldBe` Just doc.body
+            isCurrentDocumentDirty sAfterFail `shouldBe` True
+            shouldGuardUnload sAfterFail `shouldBe` True
+            Map.member doc.id sAfterFail.pendingSaves `shouldBe` False
+            sAfterFail.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "QuotaExceededError")
+            (sStillDirtyAfterEvt, _) <- runUpdateStep envFail
+                (EditorEventReceived (EvtBodyChanged "重要データ" emptyEditorStats Nothing Nothing))
+                sAfterFail
+            isCurrentDocumentDirty sStillDirtyAfterEvt `shouldBe` True
+
+            -- Step 3: Subsequent successful save clears failedOfflineWriteDocIds and releases beforeunload guard
+            let envOk :: ClientEnv
+                envOk = envFail
+                    { offlineStore = envFail.offlineStore
+                        { putPendingSave    = \ _ -> pure (Right ())
+                        , putCachedDocument = \ _ -> pure (Right ())
+                        }
+                    }
+            (sRecoveredOk, _) <- runActionQueue envOk [SaveCurrentDocument] sStillDirtyAfterEvt
+            Set.member doc.id sRecoveredOk.failedOfflineWriteDocIds `shouldBe` False
+            shouldGuardUnload sRecoveredOk `shouldBe` False
+            readIORef guardLogRef `shouldReturn` [True, False]
+
+            -- Step 4: putCachedDocument failure is surfaced via CachedDocWriteChecked (and ignores stale authSessionSeq)
+            (sCacheErr, _) <- runUpdateStep envFail (CachedDocWriteChecked authBase.authSessionSeq (Left "cache quota")) authBase
+            sCacheErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "cache quota")
+            (sCacheStale, _) <- runUpdateStep envFail (CachedDocWriteChecked (authBase.authSessionSeq + 99) (Left "ignored")) authBase
+            sCacheStale.lastError `shouldBe` Nothing
+
+            -- 2. AuthOfflineCached blocks opening online-only modals, never sticks Confirm*, and still allows discarding local- docs
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 7)
+            let offlineAuth :: ClientState
+                offlineAuth = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { authState = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    }
+            (sNoPermModal, _) <- runUpdateStep envFail (RequestPermanentDelete doc.id) offlineAuth
+            sNoPermModal.confirmPermanentDelete `shouldBe` Nothing
+            (sNoRevModal, _) <- runUpdateStep envFail (RevisionDiffAct (RequestRestoreRevision (nextRevisionNumber doc.revision))) offlineAuth
+            sNoRevModal.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            -- Local-created doc discard remains permitted in AuthOfflineCached
+            (sLocalPermModal, _) <- runUpdateStep envFail (RequestPermanentDelete localId) offlineAuth
+            sLocalPermModal.confirmPermanentDelete `shouldBe` Just localId
+            (sLocalDiscarded, _) <- runUpdateStep envFail (ConfirmPermanentDelete localId) sLocalPermModal
+            sLocalDiscarded.confirmPermanentDelete `shouldBe` Nothing
+
+            -- Even if confirm modal was already open before session degraded, confirming closes modal cleanly without sticking
+            let stuckPerm :: ClientState
+                stuckPerm = offlineAuth { confirmPermanentDelete = Just doc.id }
+                stuckRev :: ClientState
+                stuckRev = offlineAuth { revisionHistory = offlineAuth.revisionHistory { confirmRestoreRev = Just doc.revision } }
+            (sUnstuckPerm, _) <- runUpdateStep envFail (ConfirmPermanentDelete doc.id) stuckPerm
+            sUnstuckPerm.confirmPermanentDelete `shouldBe` Nothing
+            (sUnstuckRev, _) <- runUpdateStep envFail (RevisionDiffAct (ConfirmRestoreRevision doc.revision)) stuckRev
+            sUnstuckRev.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            -- View disables online-only history & move-to-trash buttons for server docs in AuthOfflineCached
+            let offlineToolbarHtml :: Text
+                offlineToolbarHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () offlineAuth (viewClient jaMessages offlineAuth)))
+            offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionHistoryToggle)
+            offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionMoveToTrash)
+
+        it "enforces M15 Phase 3 multi-tab coordination, idempotency key, 3-way metadata auto-resolution, trash 409, and multi-404 orphan rescue" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            doc <- mkSampleDocument "doc-m15p3" "元タイトル"
+            folderBase <- expectRight (mkFolderPath "notes/base")
+            folderServer <- expectRight (mkFolderPath "notes/server")
+            tagsBase <- expectRight (mkTagSetFromTexts ["base"])
+            tagsServer <- expectRight (mkTagSetFromTexts ["base", "server-tag"])
+            titleServer <- expectRight (mkDocumentTitle "サーバ新タイトル")
+            revId1 <- expectRight (mkRevisionId "rev-m15-1")
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+
+            -- 1. initialMergeMetadataChoices preserves server-only metadata changes across title/format/folder/tags
+            let baseDetail :: RevisionDetail
+                baseDetail = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc.id
+                    , revision         = doc.revision
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = FormatMarkdown
+                    , diff             = UnifiedDiff ""
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+                localUnchangedMeta :: PendingSyncSave
+                localUnchangedMeta = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "ローカル本文変更"
+                    , format        = FormatMarkdown
+                    , folder        = Just folderBase
+                    , tags          = tagsBase
+                    , isPinned      = Nothing
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Just (BaseMetadataSnapshot (Just folderBase) tagsBase Nothing)
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                serverChangedMeta :: Document
+                serverChangedMeta = Document
+                    { id        = doc.id
+                    , title     = titleServer
+                    , body      = DocumentBody "サーバ本文"
+                    , format    = FormatPlainText
+                    , folder    = Just folderServer
+                    , tags      = tagsServer
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                autoChoices :: Map.Map MetadataField MetadataChoice
+                autoChoices = initialMergeMetadataChoices baseDetail localUnchangedMeta serverChangedMeta
+            Map.lookup MetaFieldTitle autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldFormat autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldFolder autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldTags autoChoices `shouldBe` Just MetaChooseTheirs
+
+            -- 2. DocumentInTrash 409 is classified as ConflictInTrash (non-mergeable) with dedicated guidance
+            let trash409Resp :: HttpResponse
+                trash409Resp = mkHttpResponse 409 $ LazyBS.toStrict $ Aeson.encode ApiError
+                    { code    = ErrConflict
+                    , message = "Document is in trash and must be restored before editing"
+                    , field   = Just "deleted_at"
+                    }
+            reqLogRef <- newIORef ([] :: [HttpRequest])
+            lockAllowedRef <- newIORef True
+            broadcastLogRef <- newIORef ([] :: [TabSyncEvent])
+            (envBase, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    modifyIORef' reqLogRef (\ xs -> xs <> [req])
+                    case (req.method, req.url) of
+                        (MethodPost, u) | Txt.isInfixOf "/api/documents" u ->
+                            pure (Right (mkHttpResponse 201 (LazyBS.toStrict (Aeson.encode doc))))
+                        (MethodPut, _) ->
+                            pure (Right trash409Resp)
+                        (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-m15p3" u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode serverChangedMeta))))
+                        _ ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [toDocumentSummary doc] 1)))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = envBase
+                    { offlineStore = envBase.offlineStore
+                        { acquireSyncLock   = \ _ -> readIORef lockAllowedRef
+                        , releaseSyncLock   = pure ()
+                        , broadcastTabEvent = \ ev -> modifyIORef' broadcastLogRef (\ xs -> xs <> [ev])
+                        }
+                    }
+                dirtyDocState :: ClientState
+                dirtyDocState = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { draft          = withDraftBody (DocumentBody "ゴミ箱衝突編集") (draftFromDocument doc)
+                    , draftBodyDirty = True
+                    }
+            (sTrashConflict, _) <- runActionQueue env [SaveCurrentDocument] dirtyDocState
+            case Map.lookup doc.id sTrashConflict.syncConflicts of
+                Nothing -> expectationFailure "Expected ConflictInTrash to be stashed"
+                Just sc -> do
+                    sc.kind `shouldBe` ConflictInTrash
+                    isMergeableConflict sc `shouldBe` False
+                    sc.reason `shouldBe` jaMessages.errSyncInTrashReason
+
+            -- 3. Local-create sync sends Idempotency-Key header and respects cross-tab sync lock
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 42)
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = doc.body
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                withLocalPending :: ClientState
+                withLocalPending = authBase { pendingSaves = Map.singleton localId localPending }
+
+            -- When another tab holds the sync lock, no POST is sent
+            writeIORef lockAllowedRef False
+            writeIORef reqLogRef []
+            (sLockDenied, _) <- runActionQueue env [TriggerSyncQueue] withLocalPending
+            sLockDenied.syncLockHeld `shouldBe` False
+            readIORef reqLogRef `shouldReturn` []
+
+            -- When lock is granted, POST includes Idempotency-Key == localId and broadcasts TabDocSaved
+            writeIORef lockAllowedRef True
+            writeIORef reqLogRef []
+            writeIORef broadcastLogRef []
+            (sSynced, _) <- runActionQueue env [TriggerSyncQueue] withLocalPending
+            Map.null sSynced.pendingSaves `shouldBe` True
+            reqs <- readIORef reqLogRef
+            let postHeaders :: [(Text, Text)]
+                postHeaders = concatMap (.headers) (filter (\ r -> r.method == MethodPost) reqs)
+            lookup "Idempotency-Key" postHeaders `shouldBe` Just (toText localId)
+            bcasts <- readIORef broadcastLogRef
+            let isPromotedBroadcast :: TabSyncEvent -> Bool
+                isPromotedBroadcast (TabDocSaved evUid (Just oldId) newId _) =
+                    evUid == uid && oldId == localId && newId == doc.id
+                isPromotedBroadcast _ = False
+            bcasts `shouldSatisfy` any isPromotedBroadcast
+
+            -- 4. TabEventReceived warns dirty editor without overwriting, reloads clean editor, and clears synced pendingSaves
+            let dirtyOtherTab :: ClientState
+                dirtyOtherTab = dirtyDocState { pendingSaves = Map.singleton doc.id localUnchangedMeta }
+            (sDirtyNotified, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid Nothing doc.id (nextRevisionNumber doc.revision))) dirtyOtherTab
+            statusNoticeMessage sDirtyNotified `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            sDirtyNotified.draft.body `shouldBe` DocumentBody "ゴミ箱衝突編集"
+            Map.member doc.id sDirtyNotified.pendingSaves `shouldBe` False
+
+            let cleanOtherTab :: ClientState
+                cleanOtherTab = applyDocumentCreated jaMessages (Right doc) authBase
+            (sCleanReloaded, _) <- runActionQueue env [TabEventReceived (TabDocSaved uid Nothing doc.id (nextRevisionNumber doc.revision))] cleanOtherTab
+            fmap (.title) sCleanReloaded.selectedDocument `shouldBe` Just titleServer
+
+            -- 5. Multiple HTTP 404 orphaned drafts are rescued independently, and 404 conflict disables ApplyConflictLocalCopy
+            orphanId1 <- expectRight (mkDocumentId "orphan-404-1")
+            orphanId2 <- expectRight (mkDocumentId "orphan-404-2")
+            let sd1 = StoredDraft orphanId1 (Just uid) "孤立1" (DocumentBody "b1") FormatMarkdown "" "" sampleUtcTime sampleUtcTime
+                sd2 = StoredDraft orphanId2 (Just uid) "孤立2" (DocumentBody "b2") FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+                withTwoDrafts = authBase { storedDrafts = Map.fromList [(orphanId1, sd1), (orphanId2, sd2)] }
+            (sOrph1, _) <- runUpdateStep env (DocumentLoaded authBase.authSessionSeq orphanId1 (Left (ClientHttpError 404 "Not Found"))) (withTwoDrafts { openingDocumentId = Just orphanId1 })
+            (sOrph2, _) <- runUpdateStep env (DocumentLoaded authBase.authSessionSeq orphanId2 (Left (ClientHttpError 404 "Not Found"))) (sOrph1 { openingDocumentId = Just orphanId2 })
+            Map.keys sOrph2.orphanedDrafts `shouldBe` [orphanId1, orphanId2]
+
+            let conflict404 = SyncConflict orphanId1 uid localUnchangedMeta sampleUtcTime jaMessages.errSyncNotFoundReason ConflictServerNotFound
+                state404 = authBase { syncConflicts = Map.singleton orphanId1 conflict404 }
+            (sNoApply404, acts404) <- runUpdateStep env (ApplyConflictLocalCopy orphanId1) state404
+            acts404 `shouldBe` []
+            sNoApply404.pendingNavigation `shouldBe` Nothing
+            let html404 :: Text
+                html404 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () state404 (viewClient jaMessages state404)))
+            html404 `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionApplyConflictLocal)
+            html404 `shouldSatisfy` Txt.isInfixOf jaMessages.actionRecoverConflictAsNew
+
+            -- 6. ConflictInTrash hides both 3-way merge and apply buttons; DiscardOrphanedDraft removes only target orphan
+            let htmlTrashConflict :: Text
+                htmlTrashConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sTrashConflict (viewClient jaMessages sTrashConflict)))
+            htmlTrashConflict `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionOpenConflictMerge)
+            htmlTrashConflict `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionApplyConflictLocal)
+            (sOrphDiscardOne, _) <- runUpdateStep env (DiscardOrphanedDraft orphanId1) sOrph2
+            Map.keys sOrphDiscardOne.orphanedDrafts `shouldBe` [orphanId2]
+
+            -- 7. Cross-tab local-* promotion while dirty promotes selectedDocument.id without losing dirty edits
+            let localDocDirty :: Document
+                localDocDirty = Document localId doc.title (DocumentBody "v1") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                dirtyLocalState :: ClientState
+                dirtyLocalState = (applyDocumentCreated jaMessages (Right localDocDirty) authBase)
+                    { draft          = withDraftBody (DocumentBody "v2-dirty-in-tab-b") (draftFromDocument localDocDirty)
+                    , draftBodyDirty = True
+                    }
+            (sPromotedDirty, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid (Just localId) doc.id initialRevisionNumber)) dirtyLocalState
+            fmap (.id) sPromotedDirty.selectedDocument `shouldBe` Just doc.id
+            sPromotedDirty.draft.body `shouldBe` DocumentBody "v2-dirty-in-tab-b"
+            statusNoticeMessage sPromotedDirty `shouldBe` Just jaMessages.noticeOtherTabUpdated
+
+            -- 8. Stale SyncLockAcquired releases the lock; TabSyncLockReleased triggers retry on waiting tab
+            releasedCountRef <- newIORef (0 :: Int)
+            let envLockTrack :: ClientEnv
+                envLockTrack = env
+                    { offlineStore = env.offlineStore
+                        { releaseSyncLock = modifyIORef' releasedCountRef (+ 1)
+                        }
+                    }
+            _ <- runUpdateStep envLockTrack (SyncLockAcquired (authBase.authSessionSeq + 99) True) authBase
+            readIORef releasedCountRef `shouldReturn` 1
+            writeIORef lockAllowedRef True
+            writeIORef reqLogRef []
+            (sWokenSync, _) <- runActionQueue envLockTrack [TabEventReceived (TabSyncLockReleased uid)] sLockDenied
+            Map.null sWokenSync.pendingSaves `shouldBe` True
+
+        it "supports M16 Phase 1 mobile overflow menus, ModeSplit narrow fallback, and data-keep-editor-focus markers" $ do
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m16p1" "モバイル執筆"
+            let baseState :: ClientState
+                baseState = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorViewMode = ModeSplit
+                    }
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [] 0))))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Narrow viewport falls back ModeSplit -> ModeEdit and blocks re-entering ModeSplit while narrow
+            (sNarrow, _) <- runUpdateStep env (ViewportNarrowChanged True) baseState
+            sNarrow.isNarrowViewport `shouldBe` True
+            sNarrow.editorViewMode `shouldBe` ModeEdit
+            (sBlockedSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sNarrow
+            sBlockedSplit.editorViewMode `shouldBe` ModeEdit
+
+            -- 2. Header and toolbar overflow menus toggle mutually exclusively and close on CloseOverflowMenus
+            (sHeaderOpen, _) <- runUpdateStep env ToggleHeaderMenu sNarrow
+            sHeaderOpen.headerMenuOpen `shouldBe` True
+            sHeaderOpen.toolbarMenuOpen `shouldBe` False
+            (sToolbarOpen, _) <- runUpdateStep env ToggleToolbarMenu sHeaderOpen
+            sToolbarOpen.headerMenuOpen `shouldBe` False
+            sToolbarOpen.toolbarMenuOpen `shouldBe` True
+            (sClosed, _) <- runUpdateStep env CloseOverflowMenus sToolbarOpen
+            sClosed.headerMenuOpen `shouldBe` False
+            sClosed.toolbarMenuOpen `shouldBe` False
+
+            -- 3. Rendered HTML contains overflow menu buttons and data-keep-editor-focus on Undo/Redo/MD helper buttons
+            let html :: Text
+                html = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sToolbarOpen (viewClient jaMessages sToolbarOpen)))
+            html `shouldSatisfy` Txt.isInfixOf jaMessages.actionHeaderMenu
+            html `shouldSatisfy` Txt.isInfixOf jaMessages.actionToolbarMore
+            html `shouldSatisfy` Txt.isInfixOf "tt-overflow-panel tt-overflow-open"
+            html `shouldSatisfy` Txt.isInfixOf "tt-overflow-backdrop"
+            html `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+
+            -- 4. PendingBodySynced closes overflow menu and ViewportNarrowChanged False closes open mobile menu
+            let pendingOpenState :: ClientState
+                pendingOpenState = sToolbarOpen { hasPendingEditorBody = True }
+            (sAfterPending, _) <- runActionQueue env [ReturnToList] pendingOpenState
+            sAfterPending.toolbarMenuOpen `shouldBe` False
+            (sWideAgain, _) <- runUpdateStep env (ViewportNarrowChanged False) sToolbarOpen
+            sWideAgain.toolbarMenuOpen `shouldBe` False
+
+        it "supports M16 Phase 2 clean-save guard, Save-and-Navigate, search-clear reload, 2nd+ tag autocomplete, sort preservation, and cancellable bulk export" $ do
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-m16p2-a" "Alpha"
+            docB <- mkSampleDocument "doc-m16p2-b" "Gamma"
+            docMid <- mkSampleDocument "doc-m16p2-m" "Beta"
+            reqLogRef <- newIORef ([] :: [HttpRequest])
+            exportFailRef <- newIORef False
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    modifyIORef' reqLogRef (\ xs -> xs <> [req])
+                    shouldFail <- readIORef exportFailRef
+                    case (req.method, req.url) of
+                        (MethodPut, _) ->
+                            if shouldFail
+                                then pure (Right (mkHttpResponse 500 (LazyBS.toStrict (Aeson.encode (ApiError ErrInternalServer "boom" Nothing)))))
+                                else pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (withDocUpdatedAt sampleLaterUtcTime docA)))))
+                        (MethodGet, u) | "/api/documents/doc-m16p2-a" `Txt.isInfixOf` u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docA))))
+                        (MethodGet, u) | "/api/documents/doc-m16p2-b" `Txt.isInfixOf` u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docB))))
+                        (MethodGet, u) | "/api/documents" `Txt.isInfixOf` u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
+                        (MethodGet, "/api/tags") ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyTagListResponse))))
+                        (MethodGet, "/api/folders") ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyFolderListResponse))))
+                        _ ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [] 0)))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Ctrl+S / SaveCurrentDocument is a no-op when document is clean
+            let cleanDocState :: ClientState
+                cleanDocState = applyDocumentCreated jaMessages (Right docA) authBase
+            writeIORef reqLogRef []
+            (sNoSave, actsNoSave) <- runUpdateStep env SaveCurrentDocument cleanDocState
+            actsNoSave `shouldBe` []
+            sNoSave.savingDocument `shouldBe` Nothing
+            readIORef reqLogRef `shouldReturn` []
+
+            -- 2. Unsaved modal "Save and move" saves first then executes pending navigation; keeps draft on failure
+            let dirtyNavState :: ClientState
+                dirtyNavState = cleanDocState
+                    { draft             = withDraftBody (DocumentBody "保存して移動する本文") (draftFromDocument docA)
+                    , draftBodyDirty    = True
+                    , pendingNavigation = Just NavReturnToList
+                    }
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () dirtyNavState (viewClient jaMessages dirtyNavState)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionSaveAndContinue
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-modal-scrim"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+
+            writeIORef exportFailRef False
+            (sSavedAndMoved, _) <- runActionQueue env [ConfirmSaveAndNavigate] dirtyNavState
+            sSavedAndMoved.pendingNavigation `shouldBe` Nothing
+            sSavedAndMoved.pendingNavAfterSave `shouldBe` Nothing
+            sSavedAndMoved.mobilePane `shouldBe` PaneList
+
+            writeIORef exportFailRef True
+            (sSaveFailedStay, _) <- runActionQueue env [ConfirmSaveAndNavigate] dirtyNavState
+            sSaveFailedStay.pendingNavAfterSave `shouldBe` Nothing
+            sSaveFailedStay.mobilePane `shouldBe` PaneEditor
+            sSaveFailedStay.draft.body `shouldBe` DocumentBody "保存して移動する本文"
+
+            -- 3. Clearing search input triggers automatic list reload
+            writeIORef reqLogRef []
+            let searchingState :: ClientState
+                searchingState = authBase { filterState = authBase.filterState { searchInput = "Alpha" } }
+            (_, searchActs) <- runUpdateStep env (UpdateListSearchInput "") searchingState
+            length searchActs `shouldSatisfy` (> 0)
+
+            -- 4. applyDocumentCreated preserves SortTitleAsc order
+            let sortedBase :: ClientState
+                sortedBase = authBase
+                    { filterState       = authBase.filterState { sortOrder = SortTitleAsc }
+                    , documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
+                    , totalDocuments    = 2
+                    }
+                afterCreate :: ClientState
+                afterCreate = applyDocumentCreated jaMessages (Right docMid) sortedBase
+            map (.id) afterCreate.documentSummaries `shouldBe` [docA.id, docMid.id, docB.id]
+
+            -- 5. 2nd+ tag inline suggestions highlight selected tags and filter partial 2nd+ input (ASCII/fullwidth)
+            t1 <- expectRight (mkTag "work")
+            t2 <- expectRight (mkTag "haskell")
+            let tagState :: ClientState
+                tagState = cleanDocState
+                    { metadataPanelOpen = True
+                    , availableTags     = [t1, t2]
+                    , draft             = withDraftTags "work, " (draftFromDocument docA)
+                    }
+                tagHtml :: Text
+                tagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () tagState (viewClient jaMessages tagState)))
+            tagHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-suggestions"
+            tagHtml `shouldSatisfy` Txt.isInfixOf "#work"
+            tagHtml `shouldSatisfy` Txt.isInfixOf "#haskell"
+            let fullwidthTagState :: ClientState
+                fullwidthTagState = tagState { draft = withDraftTags "work、" (draftFromDocument docA) }
+                fullwidthTagHtml :: Text
+                fullwidthTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () fullwidthTagState (viewClient jaMessages fullwidthTagState)))
+            fullwidthTagHtml `shouldSatisfy` Txt.isInfixOf "#haskell"
+            let spacelessTagState :: ClientState
+                spacelessTagState = tagState { draft = withDraftTags "work,ha" (draftFromDocument docA) }
+                spacelessTagHtml :: Text
+                spacelessTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () spacelessTagState (viewClient jaMessages spacelessTagState)))
+                spacelessTagGroupHtml :: Text
+                spacelessTagGroupHtml = fst (Txt.breakOn "</div>" (snd (Txt.breakOn "tt-tag-suggestions" spacelessTagHtml)))
+            spacelessTagGroupHtml `shouldSatisfy` Txt.isInfixOf ">#haskell<"
+            spacelessTagGroupHtml `shouldSatisfy` (not . Txt.isInfixOf ">#work<")
+
+            -- 6. Incremental bulk export reports progress, cancels cleanly, and discards stale responses
+            (sExpStart, expPageActs) <- runUpdateStep env (BackupZipAct RequestBulkExport) authBase
+            sExpStart.bulkExport.isBulkExporting `shouldBe` True
+            sExpStart.bulkExport.bulkExportProgress `shouldBe` Just (0, 0)
+            (sExpStep1, expDocActs) <- case expPageActs of
+                (act : _) -> runUpdateStep env act sExpStart
+                []        -> expectationFailure "Expected BulkExportPageLoaded" >> pure (sExpStart, [])
+            sExpStep1.bulkExport.bulkExportProgress `shouldBe` Just (0, 2)
+            (sExpCancelled, _) <- runUpdateStep env (BackupZipAct CancelBulkExport) sExpStep1
+            sExpCancelled.bulkExport.isBulkExporting `shouldBe` False
+            sExpCancelled.bulkExport.bulkExportProgress `shouldBe` Nothing
+            statusNoticeMessage sExpCancelled `shouldBe` Just jaMessages.noticeBulkExportCancelled
+            -- Stale doc response after cancel is discarded
+            (sAfterStale, staleNextActs) <- case expDocActs of
+                (act : _) -> runUpdateStep env act sExpCancelled
+                []        -> pure (sExpCancelled, [])
+            staleNextActs `shouldBe` []
+            sAfterStale.bulkExport.isBulkExporting `shouldBe` False
+            statusNoticeMessage sAfterStale `shouldBe` Just jaMessages.noticeBulkExportCancelled
+
+            -- 7. Offline ConfirmSaveAndNavigate navigates only after PendingSavePersisted succeeds
+            uid <- expectRight (mkUserId "user-alice")
+            let offlineDirty :: ClientState
+                offlineDirty = authBase
+                    { networkStatus    = NetworkOffline
+                    , selectedDocument = Just docA
+                    , draft            = withDraftBody (DocumentBody "オフライン保存して移動") (draftFromDocument docA)
+                    , draftBodyDirty   = True
+                    , cachedDocuments  = Map.singleton docB.id (CachedDocument uid docB sampleUtcTime)
+                    }
+            (sOffModal, _) <- runUpdateStep env (RequestOpenDocument docB.id) offlineDirty
+            sOffModal.pendingNavigation `shouldBe` Just (NavOpenDocument docB.id)
+            (sOffDone, _) <- runActionQueue env [ConfirmSaveAndNavigate] sOffModal
+            fmap (.id) sOffDone.selectedDocument `shouldBe` Just docB.id
+            sOffDone.pendingNavAfterSave `shouldBe` Nothing
+
+        it "supports M16 Phase 3 Markdown preview enhancements, selection-scoped extensions, params UI, and command palette" $ do
+            -- 1. Markdown hides <!-- TOC --> comments, assigns unique heading id anchors, parses 1-hyphen tables, nested emphasis, and autolinks
+            let mdSample :: Text
+                mdSample = Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [見出し](#tt-md-h-見出し)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 見出し"
+                    , ""
+                    , "## 見出し"
+                    , ""
+                    , "## 見出し 1"
+                    , ""
+                    , "| A | B |"
+                    , "| - | -: |"
+                    , "| 1 | 2 |"
+                    , ""
+                    , "**bold *italic* and `*` code and \\*escaped\\***"
+                    , ""
+                    , "**bold *italic*** and *italic **bold*** and *a **b** c* and **2 * 3**"
+                    , ""
+                    , "Visit <https://example.com/a> and <MAILTO:user@example.com> and https://example.org/b."
+                    ]
+                mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView mdSample)))
+            mdHtml `shouldSatisfy` (not . Txt.isInfixOf "<!-- TOC -->")
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し-1-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<table"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>italic</em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<strong>bold <em>italic</em></strong>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>italic <strong>bold</strong></em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>a <strong>b</strong> c</em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<strong>2 * 3</strong>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<code class=\"tt-md-inline-code\">*</code>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.com/a\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf ">user@example.com</a>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.org/b\""
+
+            -- 2. Extension parameters, selection-scoped execution, and Command Palette modal
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m16p3" "拡張実用テスト"
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let sOpen :: ClientState
+                sOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { draft             = withDraftBody (DocumentBody "top\nc\na\nb\nbottom") (draftFromDocument doc)
+                    , editorStats       = (computeTextStats "top\nc\na\nb\nbottom") { selectionStart = 4, selectionEnd = 9 }
+                    , extRuntime = (applyDocumentCreated jaMessages (Right doc) authBase).extRuntime { enabledExtensions = Set.insert (ExtensionId "text-transform") authBase.extRuntime.enabledExtensions }
+                    }
+            -- Update parameter (order = desc) and open command palette (auto-focuses input)
+            writeIORef cmdRef []
+            (sParam, _) <- runUpdateStep env (UpdateExtensionParam (ExtensionId "text-transform") (CommandId "sort-lines") "order" "desc") sOpen
+            (sPalette, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) sParam
+            sPalette.quickPalette.commandPaletteOpen `shouldBe` True
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdFocusCommandPaletteInput)
+            (sFiltered, _) <- runUpdateStep env (UpdateCommandPaletteQuery "ソート") sPalette
+            let paletteHtml :: Text
+                paletteHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sFiltered (viewClient jaMessages sFiltered)))
+            paletteHtml `shouldSatisfy` Txt.isInfixOf jaMessages.commandPaletteTitle
+            paletteHtml `shouldSatisfy` Txt.isInfixOf "行をソート"
+            -- Running command from palette transforms only selected lines in descending order, closes palette, and sends selection in CmdSyncDocument
+            writeIORef cmdRef []
+            (sRan, _) <- runActionQueue env [RunExtensionCommand (ExtensionId "text-transform") (CommandId "sort-lines")] sFiltered
+            sRan.quickPalette.commandPaletteOpen `shouldBe` False
+            sRan.draft.body `shouldBe` DocumentBody "top\nc\nb\na\nbottom"
+            cmdsAfter <- readIORef cmdRef
+            let hasSelSync :: EditorCommand -> Bool
+                hasSelSync (CmdSyncDocument p) = p.selection == Just (4, 9)
+                hasSelSync _                   = False
+            cmdsAfter `shouldSatisfy` any hasSelSync
+
+        it "M18 Phase 1: preserves draft/undo on cancelled unsaved import, blocks offline logout, warns on pending logout, handles 404/LRU save failures, and protects 180ms input on 401" $ do
+            -- 1. Unsaved import modal -> discard -> cancel file picker preserves draft, storedDrafts, and undo state
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-m18p1-a" "編集中文書"
+            docImported <- mkSampleDocument "doc-m18p1-imp" "取り込み文書"
+            pickRef <- newIORef FilePickCancelled
+            (env0, _, cmdRef, savedDraftsRef, deletedIdsRef, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                            then pure (Right (mkHttpResponse 201 (encodeStrict docImported)))
+                            else if req.method == MethodPut
+                                then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                                else pure (Right (mkHttpResponse 200 "[]"))
+                    )
+                    (pure (Right []))
+                    (readIORef pickRef)
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            let editedDraft :: EditorDraft
+                editedDraft = withDraftBody (DocumentBody "未保存の大切な文章") (draftFromDocument docA)
+
+                existingStored :: StoredDraft
+                existingStored = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just uid
+                    , titleInput    = editedDraft.titleInput
+                    , body          = editedDraft.body
+                    , format        = editedDraft.format
+                    , folderInput   = editedDraft.folderInput
+                    , tagsInput     = editedDraft.tagsInput
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+
+                sDirty :: ClientState
+                sDirty = (applyDocumentCreated jaMessages (Right docA) authBase)
+                    { draft          = editedDraft
+                    , draftBodyDirty = True
+                    , canUndo        = True
+                    , storedDrafts   = Map.singleton docA.id existingStored
+                    }
+            -- Request import -> opens unsaved modal
+            (sImpModal, _) <- runActionQueue env0 [RequestImportDocument] sDirty
+            sImpModal.pendingNavigation `shouldBe` Just NavImportDocument
+            -- Confirm discard -> file picker cancels -> draft, storedDrafts, and canUndo remain intact
+            writeIORef deletedIdsRef []
+            (sImpCancelled, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sImpModal
+            sImpCancelled.draft.body `shouldBe` DocumentBody "未保存の大切な文章"
+            sImpCancelled.canUndo `shouldBe` True
+            Map.member docA.id sImpCancelled.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+            sImpCancelled.pendingImportDiscardDocId `shouldBe` Nothing
+            -- Now pick an actual file -> import succeeds -> old draft is deleted
+            writeIORef pickRef (FilePickSelected (ImportedFile "imported.md" "hello"))
+            (sImpModal2, _) <- runActionQueue env0 [RequestImportDocument] sImpCancelled
+            (sImpDone, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sImpModal2
+            fmap (.id) sImpDone.selectedDocument `shouldBe` Just docImported.id
+            Map.member docA.id sImpDone.storedDrafts `shouldBe` False
+            readIORef deletedIdsRef >>= (`shouldSatisfy` elem docA.id)
+
+            -- 2. Save-and-import notifies user to retry click instead of calling async pickImportFile
+            pickCalledRef <- newIORef (0 :: Int)
+            let envCountPick :: ClientEnv
+                envCountPick = env0
+                    { fileTransfer = env0.fileTransfer
+                        { pickImportFile = do
+                            modifyIORef' pickCalledRef (+ 1)
+                            pure FilePickCancelled
+                        }
+                    }
+            (sSaveImpModal, _) <- runActionQueue envCountPick [RequestImportDocument] sDirty
+            (sSaveImpDone, _) <- runActionQueue envCountPick [ConfirmSaveAndNavigate] sSaveImpModal
+            readIORef pickCalledRef >>= (`shouldBe` 0)
+            statusNoticeMessage sSaveImpDone `shouldBe` Just jaMessages.noticeSavedRetryImport
+
+            -- 3. Offline logout is blocked; online logout with pendingSaves opens confirmation modal
+            let sOfflineAuth :: ClientState
+                sOfflineAuth = case authBase.authState of
+                    AuthAuthenticated sess -> resetWorkspaceForOfflineCached sess.user Nothing authBase
+                    _                      -> authBase
+            (sOffLogout, _) <- runActionQueue env0 [RequestLogout] sOfflineAuth
+            case sOffLogout.authState of
+                AuthOfflineCached{} -> pure ()
+                other               -> expectationFailure ("Expected AuthOfflineCached while awaiting confirmation, got: " <> show other)
+            sOffLogout.pendingNavigation `shouldBe` Just NavLogout
+
+            let sOnlineOfflineNet :: ClientState
+                sOnlineOfflineNet = authBase { networkStatus = NetworkOffline }
+            (sNetOffLogout, _) <- runActionQueue env0 [RequestLogout] sOnlineOfflineNet
+            sNetOffLogout.pendingNavigation `shouldBe` Just NavLogout
+            sNetOffLogout.isLoggingOut `shouldBe` False
+
+            let samplePending :: PendingSyncSave
+                samplePending = PendingSyncSave
+                    { docId         = docA.id
+                    , ownerId       = uid
+                    , title         = docA.title
+                    , body          = docA.body
+                    , format        = docA.format
+                    , folder        = docA.folder
+                    , tags          = docA.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = docA.revision
+                    , baseUpdatedAt = Just docA.updatedAt
+                    , baseMetadata  = Just (BaseMetadataSnapshot docA.folder docA.tags (Just docA.isPinned))
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                sCleanWithPending :: ClientState
+                sCleanWithPending = authBase
+                    { pendingSaves = Map.singleton docA.id samplePending
+                    }
+            (sWarnLogout, _) <- runActionQueue env0 [RequestLogout] sCleanWithPending
+            sWarnLogout.pendingNavigation `shouldBe` Just NavLogout
+            let warnModalHtml :: Text
+                warnModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sWarnLogout (viewClient jaMessages sWarnLogout)))
+            warnModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
+
+            -- 4. Explicit save (DocumentSaved) 404 -> stashed as ConflictServerNotFound
+            docB <- mkSampleDocument "doc-m18p1-b" "他端末削除文書"
+            let notFoundErr :: ApiClientError
+                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+
+                sSaving404 :: ClientState
+                sSaving404 = (applyDocumentCreated jaMessages (Right docB) authBase)
+                    { savingDocument     = Just (docB.id, withDraftBody (DocumentBody "404保存内容") (draftFromDocument docB))
+                    , savingBaseDocument = Just docB
+                    }
+            (sAfter404, _) <- runActionQueue env0 [DocumentSaved sSaving404.authSessionSeq docB.id (Left notFoundErr)] sSaving404
+            case Map.lookup docB.id sAfter404.syncConflicts of
+                Just c -> do
+                    c.kind `shouldBe` ConflictServerNotFound
+                    c.localSave.body `shouldBe` DocumentBody "404保存内容"
+                Nothing -> expectationFailure "Expected ConflictServerNotFound to be stashed on 404 save"
+
+            -- 5. Save failure after LRU eviction (doc not in selectedDocument or cachedDocuments) still preserves sentDraft
+            docOther <- mkSampleDocument "doc-m18p1-other" "移動先文書"
+            let sEvictedSaving :: ClientState
+                sEvictedSaving = (applyDocumentCreated jaMessages (Right docOther) authBase)
+                    { cachedDocuments    = Map.empty
+                    , savingDocument     = Just (docB.id, withDraftBody (DocumentBody "LRU追い出し後保存内容") (draftFromDocument docB))
+                    , savingBaseDocument = Just docB
+                    }
+            (sAfterEvictedNetErr, _) <- runActionQueue env0
+                [DocumentSaved sEvictedSaving.authSessionSeq docB.id (Left (ClientNetworkError "timeout"))]
+                sEvictedSaving
+            case Map.lookup docB.id sAfterEvictedNetErr.pendingSaves of
+                Just ps -> ps.body `shouldBe` DocumentBody "LRU追い出し後保存内容"
+                Nothing -> expectationFailure "Expected sentDraft to be queued even after LRU eviction"
+
+            -- 6. Background API 401 recovers unsent 180ms editor body via consumePendingBody and saves draft immediately
+            writeIORef savedDraftsRef []
+            writeIORef cmdRef []
+            let pending180 :: PendingEditorBody
+                pending180 = PendingEditorBody
+                    { body        = "直近180ms以内の未送信テキスト"
+                    , stats       = computeTextStats "直近180ms以内の未送信テキスト"
+                    , docId       = Just (toText docA.id)
+                    , syncVersion = Just sDirty.editorSyncVersion
+                    }
+                envWithPending :: ClientEnv
+                envWithPending = env0 { consumePendingBody = pure (Just pending180) }
+                sWith180 :: ClientState
+                sWith180 = sDirty { hasPendingEditorBody = True }
+                unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+            (sAfter401, _) <- runActionQueue envWithPending [TagsLoaded sWith180.authSessionSeq StatusActive (Left unauthErr)] sWith180
+            case sAfter401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after 401, got: " <> show other)
+            savedAfter401 <- readIORef savedDraftsRef
+            savedAfter401 `shouldSatisfy` any (\ sd -> sd.docId == docA.id && sd.body == DocumentBody "直近180ms以内の未送信テキスト")
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- 7. Additional edge cases: import failure clears pendingImportDiscardDocId without discarding draft,
+            --    offline transition while NavLogout modal is open protects draft/undo on ConfirmDiscardNavigation,
+            --    LRU protects savingDocument across 9+ docs, View renders disabled offline logout & dirty+pending modal,
+            --    and setActiveDraftContext syncs only on metadata/doc/auth changes (not body-only edits).
+            -- (a) MultiImportFinished with 0 successes & prepareImportedDocumentRequest failure keep draft and clear pendingImportDiscardDocId
+            (sImpFailModal, _) <- runActionQueue env0 [RequestImportDocument] sDirty
+            writeIORef deletedIdsRef []
+            let sPendingImp :: ClientState
+                sPendingImp = sImpFailModal { pendingNavigation = Nothing, pendingImportDiscardDocId = Just docA.id }
+            (sMultiZero, _) <- runActionQueue env0 [MultiImportFinished sPendingImp.authSessionSeq (Right ([], 1, Just "bad"))] sPendingImp
+            sMultiZero.pendingImportDiscardDocId `shouldBe` Nothing
+            Map.member docA.id sMultiZero.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+            (sPrepFail, _) <- runActionQueue env0 [ImportFilePicked (FilePickSelected (ImportedFile "too-big.md" (Txt.replicate (maxDocumentBodyBytes + 1) "a")))] sPendingImp
+            sPrepFail.pendingImportDiscardDocId `shouldBe` Nothing
+            sPrepFail.lastError `shouldSatisfy` isJust
+            Map.member docA.id sPrepFail.storedDrafts `shouldBe` True
+
+            -- (b) NavLogout modal open -> network drops to offline -> ConfirmDiscardNavigation executes offline local logout
+            let sLogoutModalOffline :: ClientState
+                sLogoutModalOffline = sDirty
+                    { pendingNavigation = Just NavLogout
+                    , networkStatus     = NetworkOffline
+                    }
+            clearedOfflineRef <- newIORef ([] :: [UserId])
+            let envOffDiscard :: ClientEnv
+                envOffDiscard = env0
+                    { offlineStore = env0.offlineStore
+                        { clearUserOfflineData = \ targetUid -> modifyIORef' clearedOfflineRef (<> [targetUid])
+                        }
+                    }
+            (sAfterOffDiscard, _) <- runActionQueue envOffDiscard [ConfirmDiscardNavigation] sLogoutModalOffline
+            sAfterOffDiscard.pendingNavigation `shouldBe` Nothing
+            statusNoticeMessage sAfterOffDiscard `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
+            case sAfterOffDiscard.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout, got: " <> show other)
+            readIORef clearedOfflineRef `shouldReturn` [uid]
+
+            -- (c) View renders enabled offline local logout + tooltip when offline, and dirty+pending logout modal text
+            let offBtnHtml :: Text
+                offBtnHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOnlineOfflineNet (viewClient jaMessages sOnlineOfflineNet)))
+            offBtnHtml `shouldSatisfy` Txt.isInfixOf jaMessages.tooltipLogoutOfflineLocal
+            let sDirtyAndPendingLogout :: ClientState
+                sDirtyAndPendingLogout = sDirty
+                    { pendingSaves      = Map.singleton docA.id samplePending
+                    , pendingNavigation = Just NavLogout
+                    }
+                dirtyPendingHtml :: Text
+                dirtyPendingHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sDirtyAndPendingLogout (viewClient jaMessages sDirtyAndPendingLogout)))
+            dirtyPendingHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutPendingBody
+
+            -- (d) insertCachedDocWithLru protects savingDocument even when 10 other docs are cached
+            let sWithSaving :: ClientState
+                sWithSaving = authBase
+                    { savingDocument     = Just (docA.id, draftFromDocument docA)
+                    , savingBaseDocument = Just docA
+                    , cachedDocuments    = Map.singleton docA.id (CachedDocument uid docA sampleUtcTime)
+                    , cacheAccessSeq     = 1
+                    , cacheAccessOrder   = Map.singleton docA.id 1
+                    }
+            extraDocs <- mapM (\ idx -> mkSampleDocument ("doc-lru-extra-" <> Txt.pack (show (idx :: Int))) ("文書" <> Txt.pack (show idx))) [1 .. 10]
+            sAfterManyCache <- foldM
+                (\ acc d -> do
+                    let accOpening = acc { openingDocumentId = Just d.id }
+                    (nextAcc, _) <- runActionQueue env0 [DocumentLoaded acc.authSessionSeq d.id (Right d)] accOpening
+                    pure nextAcc
+                )
+                sWithSaving
+                extraDocs
+            Map.member docA.id sAfterManyCache.cachedDocuments `shouldBe` True
+
+            -- (e) setActiveDraftContext tracks doc/metadata/auth transitions without firing on body-only edits
+            ctxLogRef <- newIORef ([] :: [Maybe StoredDraft])
+            let envTrackCtx :: ClientEnv
+                envTrackCtx = env0
+                    { draftStorage = env0.draftStorage
+                        { setActiveDraftContext = \ mSd -> modifyIORef' ctxLogRef (\ xs -> xs <> [mSd])
+                        }
+                    }
+            (sCtx1, _) <- runActionQueue envTrackCtx [UpdateDraftTitle "新しいタイトル"] sDirty
+            ctx1 <- readIORef ctxLogRef
+            length ctx1 `shouldBe` 1
+            fmap (.titleInput) (case ctx1 of { [x] -> x; _ -> Nothing }) `shouldBe` Just "新しいタイトル"
+            -- Body-only edit must not re-sync activeDraftContext
+            writeIORef ctxLogRef []
+            let bodyEvt :: EditorEvent
+                bodyEvt = EvtBodyChanged "本文だけ更新" (computeTextStats "本文だけ更新") (Just (toText docA.id)) (Just sCtx1.editorSyncVersion)
+            (sCtx2, _) <- runActionQueue envTrackCtx [EditorEventReceived bodyEvt] sCtx1
+            readIORef ctxLogRef >>= (`shouldBe` [])
+            -- Session expiry clears activeDraftContext with Nothing
+            (_, _) <- runActionQueue envTrackCtx [TagsLoaded sCtx2.authSessionSeq StatusActive (Left unauthErr)] sCtx2
+            ctx3 <- readIORef ctxLogRef
+            ctx3 `shouldSatisfy` elem Nothing
+
+        it "M18 Phase 2: enforces offline UI/import fallback, cached tags/folders & >8-doc search, multi-orphan probing, local-* online retention, and multi-tab/conflict rollback" $ do
+            authBase <- mkAuthenticatedState
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            doc1 <- mkSampleDocument "doc-m18p2-1" "キャッシュ文書1"
+            doc2 <- mkSampleDocument "doc-m18p2-2" "キャッシュ文書2"
+            tagA <- expectRight (mkTag "work")
+            folderA <- expectRight (mkFolderPath "notes/dev")
+            let doc1Tagged :: Document
+                doc1Tagged = Document
+                    { id        = doc1.id
+                    , title     = doc1.title
+                    , body      = DocumentBody "秘密の本文キーワード"
+                    , format    = doc1.format
+                    , folder    = Just folderA
+                    , tags      = expectPureTagSet tagA
+                    , isPinned  = doc1.isPinned
+                    , revision  = doc1.revision
+                    , createdAt = doc1.createdAt
+                    , updatedAt = doc1.updatedAt
+                    , deletedAt = Nothing
+                    }
+            -- 1. AuthAuthenticated + NetworkOffline: online-only actions blocked, offline import creates local-* doc
+            (env0, reqRef, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                    (pure (Right []))
+                    (pure (FilePickSelected (ImportedFile "offline-memo.md" "# オフライン取り込み\n本文")))
+            let sAuthOffline :: ClientState
+                sAuthOffline = (applyDocumentCreated jaMessages (Right doc1Tagged) authBase)
+                    { networkStatus = NetworkOffline
+                    }
+            -- M71 Phase 2: ToggleAccountSettings opens in offline read-only mode without issuing HTTP requests;
+            -- ToggleRevisionHistory and SoftDeleteDocument (non-local) remain blocked while NetworkOffline
+            writeIORef reqRef []
+            (sOffAcc, _) <- runActionQueue env0 [AccountSettingsAct ToggleAccountSettings] sAuthOffline
+            sOffAcc.accountSettings.accountModalOpen `shouldBe` True
+            readIORef reqRef >>= (`shouldBe` [])
+            (sNoHist, _) <- runActionQueue env0 [RevisionDiffAct ToggleRevisionHistory] sAuthOffline
+            sNoHist.revisionHistory.isHistoryOpen `shouldBe` False
+            writeIORef reqRef []
+            (_, _) <- runActionQueue env0 [SoftDeleteDocument doc1Tagged.id] sAuthOffline
+            readIORef reqRef >>= (`shouldBe` [])
+            -- Offline import succeeds via local-* fallback without HTTP POST
+            (sOffImported, _) <- runActionQueue env0 [RequestImportDocument] sAuthOffline
+            readIORef reqRef >>= (`shouldBe` [])
+            case sOffImported.selectedDocument of
+                Just impDoc -> do
+                    isLocalDocumentId impDoc.id `shouldBe` True
+                    Map.member impDoc.id sOffImported.pendingSaves `shouldBe` True
+                    Map.member impDoc.id sOffImported.cachedDocSummaries `shouldBe` True
+                Nothing -> expectationFailure "Expected offline import to create and select a local-* document"
+
+            -- 2. Offline startup aggregates availableTags/availableFolders and >8-doc body search merges IndexedDB hits
+            let cs1 :: CachedDocumentSummary
+                cs1 = toCachedDocumentSummary (CachedDocument uid doc1Tagged sampleUtcTime)
+                cs2 :: CachedDocumentSummary
+                cs2 = toCachedDocumentSummary (CachedDocument uid doc2 sampleLaterUtcTime)
+            (sOffSummary, _) <- runActionQueue env0
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right [cs1, cs2]) (Right []) (Right [])]
+                (authBase { networkStatus = NetworkOffline, isServingOfflineCache = True, offlineStoreLoading = True, draftsLoading = True })
+            sOffSummary.availableTags `shouldBe` [tagA]
+            sOffSummary.availableFolders `shouldBe` [folderA]
+            let envSearch :: ClientEnv
+                envSearch = env0
+                    { offlineStore = env0.offlineStore
+                        { searchCachedDocumentsWithMatches = \ _ q ->
+                            if Txt.isInfixOf "秘密" q
+                                then pure (Right (OfflineBodySearchResult [doc1Tagged.id] Map.empty))
+                                else pure (Right (OfflineBodySearchResult [] Map.empty))
+                        }
+                    }
+                sSearchInit :: ClientState
+                sSearchInit = sOffSummary
+                    { cachedDocuments = Map.empty -- doc1Tagged is evicted from 8-doc in-memory LRU
+                    , filterState     = sOffSummary.filterState { searchInput = "秘密" }
+                    }
+            (sSearched, _) <- runActionQueue envSearch [SubmitListSearch] sSearchInit
+            map (.id) sSearched.documentSummaries `shouldBe` [doc1Tagged.id]
+
+            -- 3. Multi-orphan draft probing discovers 404 drafts beyond the single latestStoredDraft
+            docOrph1 <- mkSampleDocument "doc-orph-1" "孤立1"
+            docOrph2 <- mkSampleDocument "doc-orph-2" "孤立2"
+            let sdOrph1 :: StoredDraft
+                sdOrph1 = StoredDraft docOrph1.id (Just uid) "孤立1" (DocumentBody "b1") FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+                sdOrph2 :: StoredDraft
+                sdOrph2 = StoredDraft docOrph2.id (Just uid) "孤立2" (DocumentBody "b2") FormatMarkdown "" "" sampleUtcTime sampleUtcTime
+            (envProbe, _, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ _ -> pure (Right (mkHttpResponse 404 "{\"error\":\"not_found\",\"message\":\"not found\"}")))
+                    (pure (Right [sdOrph1, sdOrph2]))
+                    (pure FilePickCancelled)
+            let sBootDrafts :: ClientState
+                sBootDrafts = authBase { draftsLoading = True, offlineStoreLoading = False }
+            (sProbed, _) <- runActionQueue envProbe [DraftsLoaded sBootDrafts.authSessionSeq (Right [sdOrph1, sdOrph2])] sBootDrafts
+            Map.member docOrph1.id sProbed.orphanedDrafts `shouldBe` True
+            Map.member docOrph2.id sProbed.orphanedDrafts `shouldBe` True
+
+            -- 4. Unsynced local-* documents remain visible in online list responses (applyDocumentsResult)
+            localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 42)
+            localTitle <- expectRight (mkDocumentTitle "未同期ローカル文書")
+            let localDoc :: Document
+                localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime Nothing Nothing
+                sWithLocalPending :: ClientState
+                sWithLocalPending = authBase
+                    { listRequestSeq     = 1
+                    , cachedDocSummaries = Map.singleton localId (toCachedDocumentSummary (CachedDocument uid localDoc sampleLaterUtcTime))
+                    , pendingSaves       = Map.singleton localId localPs
+                    }
+                sOnlineListed :: ClientState
+                sOnlineListed = applyDocumentsResult jaMessages 1 (Right (mkDocumentListResponse [toDocumentSummary doc2] 1)) sWithLocalPending
+            map (.id) sOnlineListed.documentSummaries `shouldSatisfy` elem localId
+            sOnlineListed.totalDocuments `shouldBe` 2
+
+            -- 5. Multi-tab: TabSyncLockReleased during lock request triggers retry, TabPendingReloaded merges summaries,
+            --    conflict write failure rolls back pendingSaves & syncConflicts, and SyncConflictDetected+pending shows sync button
+            lockCallRef <- newIORef (0 :: Int)
+            let envLockRetry :: ClientEnv
+                envLockRetry = env0
+                    { offlineStore = env0.offlineStore
+                        { acquireSyncLock = \ _ -> do
+                            n <- readIORef lockCallRef
+                            writeIORef lockCallRef (n + 1)
+                            pure (n > 0)
+                        }
+                    }
+                sLockReq :: ClientState
+                sLockReq = sWithLocalPending { syncLockRequesting = True }
+            (sAfterRel, _) <- runUpdateStep envLockRetry (TabEventReceived (TabSyncLockReleased uid)) sLockReq
+            sAfterRel.retrySyncAfterLockFail `shouldBe` True
+            (sAfterFail, retryActs) <- runUpdateStep envLockRetry (SyncLockAcquired sAfterRel.authSessionSeq False) sAfterRel
+            sAfterFail.retrySyncAfterLockFail `shouldBe` False
+            sAfterFail.syncLockRequesting `shouldBe` True
+            length retryActs `shouldBe` 1
+
+            -- TabPendingReloaded updates cachedDocSummaries & offline list
+            let sOffTab :: ClientState
+                sOffTab = authBase { isServingOfflineCache = True, networkStatus = NetworkOffline }
+            (sTabMerged, _) <- runActionQueue env0
+                [TabPendingReloaded sOffTab.authSessionSeq (Right [cs1]) (Right [localPs]) (Right [])]
+                sOffTab
+            Map.member doc1Tagged.id sTabMerged.cachedDocSummaries `shouldBe` True
+            sTabMerged.availableTags `shouldBe` [tagA]
+
+            -- Conflict write failure rolls back pendingSaves and syncConflicts
+            let envFailConflict :: ClientEnv
+                envFailConflict = env0
+                    { offlineStore = env0.offlineStore
+                        { putSyncConflict = \ _ -> pure (Left "QuotaExceededError")
+                        }
+                    }
+                conflictErr :: ApiClientError
+                conflictErr = ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)
+                sConflictSave :: ClientState
+                sConflictSave = (applyDocumentCreated jaMessages (Right doc2) authBase)
+                    { savingDocument     = Just (doc2.id, withDraftBody (DocumentBody "競合本文") (draftFromDocument doc2))
+                    , savingBaseDocument = Just doc2
+                    , pendingSaves       = Map.singleton doc2.id (localPs { docId = doc2.id, isLocalCreate = False })
+                    }
+            (sRolledConflict, _) <- runActionQueue envFailConflict [DocumentSaved sConflictSave.authSessionSeq doc2.id (Left conflictErr)] sConflictSave
+            Map.member doc2.id sRolledConflict.syncConflicts `shouldBe` False
+            Map.member doc2.id sRolledConflict.pendingSaves `shouldBe` True
+            Set.member doc2.id sRolledConflict.failedOfflineWriteDocIds `shouldBe` True
+
+            -- View shows TriggerSyncQueue button even when both syncConflicts and pendingSaves exist
+            let sc :: SyncConflict
+                sc = SyncConflict doc2.id uid (localPs { docId = doc2.id, isLocalCreate = False }) sampleLaterUtcTime "conflict" ConflictRevisionMismatch
+                sBothConflictAndPending :: ClientState
+                sBothConflictAndPending = authBase
+                    { pendingSaves  = Map.singleton localId localPs
+                    , syncConflicts = Map.singleton doc2.id sc
+                    }
+                syncBarHtml :: Text
+                syncBarHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sBothConflictAndPending (viewClient jaMessages sBothConflictAndPending)))
+            syncBarHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionSyncNow
+
+            -- 6. LoadMoreDocuments excludes local-* count from server offset and applyMoreDocumentsResult preserves local count in totalDocuments
+            writeIORef reqRef []
+            let sPaged :: ClientState
+                sPaged = sOnlineListed { totalDocuments = 5 }
+            (_, _) <- runUpdateStep env0 LoadMoreDocuments sPaged
+            pageReqs <- readIORef reqRef
+            case pageReqs of
+                (r : _) -> r.url `shouldSatisfy` Txt.isInfixOf "offset=1"
+                []      -> expectationFailure "Expected LoadMoreDocuments HTTP request"
+            (sMore, _) <- runActionQueue env0
+                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq 1 (Right (mkDocumentListResponse [toDocumentSummary doc1Tagged] 4))]
+                sPaged
+            sMore.totalDocuments `shouldBe` 5
+
+            -- 7. TabDocDeleted updates offline documentSummaries and clears clean selected local doc;
+            --    TabPendingReloaded evicts stale in-memory cachedDocuments so updated summaries are not shadowed;
+            --    DismissSyncConflict clears conflictWriteRollbacks so late failure cannot resurrect dismissed conflict.
+            let sOffSelectedLocal :: ClientState
+                sOffSelectedLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    , cachedDocuments       = Map.singleton localId (CachedDocument uid localDoc sampleLaterUtcTime)
+                    , cachedDocSummaries    = Map.singleton localId (toCachedDocumentSummary (CachedDocument uid localDoc sampleLaterUtcTime))
+                    , documentSummaries     = [toDocumentSummary localDoc]
+                    , totalDocuments        = 1
+                    }
+            (sAfterTabDel, _) <- runActionQueue env0 [TabEventReceived (TabDocDeleted uid localId TabPermanentDelete)] sOffSelectedLocal
+            sAfterTabDel.selectedDocument `shouldBe` Nothing
+            sAfterTabDel.documentSummaries `shouldBe` []
+
+            let sStaleCacheTab :: ClientState
+                sStaleCacheTab = authBase
+                    { isServingOfflineCache = True
+                    , networkStatus         = NetworkOffline
+                    , cachedDocuments       = Map.singleton doc1Tagged.id (CachedDocument uid doc1 sampleUtcTime)
+                    , cachedDocSummaries    = Map.singleton doc1Tagged.id (toCachedDocumentSummary (CachedDocument uid doc1 sampleUtcTime))
+                    }
+            (sRefreshedTab, _) <- runActionQueue env0 [TabPendingReloaded sStaleCacheTab.authSessionSeq (Right [cs1]) (Right []) (Right [])] sStaleCacheTab
+            Map.member doc1Tagged.id sRefreshedTab.cachedDocuments `shouldBe` False
+            sRefreshedTab.availableTags `shouldBe` [tagA]
+
+            let sWithRollback :: ClientState
+                sWithRollback = authBase
+                    { syncConflicts          = Map.singleton doc2.id sc
+                    , conflictWriteRollbacks = Map.singleton doc2.id (Just (localPs { docId = doc2.id, isLocalCreate = False }), Nothing)
+                    , pendingOfflineWrites   = 1
+                    }
+            (sDismissed, _) <- runActionQueue env0 [DismissSyncConflict doc2.id, SyncConflictPersisted sWithRollback.authSessionSeq doc2.id (Left "late-err")] sWithRollback
+            Map.member doc2.id sDismissed.syncConflicts `shouldBe` False
+            Map.member doc2.id sDismissed.pendingSaves `shouldBe` False
+
+        it "M18 Phase 3: normalizes CRLF on import, reloads on consecutive 409 preserving edits, sync-deletes draft on dismiss, skips redundant confirm on recover, blocks trashed conflict merge/apply, and shows BASE + protects unmodified metadata" $ do
+            -- 1. CRLF / CR normalization on import prevents full-file 3-way merge conflicts
+            impReq <- expectRight (prepareImportedDocumentRequest (ImportedFile "win.md" "\xFEFFline1\r\nline2\rline3\r\n") Nothing emptyTagSet)
+            impReq.body `shouldBe` DocumentBody "line1\nline2\nline3\n"
+
+            -- 2. DismissSyncConflict deletes storedDrafts & calls deleteStoredDraft when not dirty-selected
+            authBase <- mkAuthenticatedState
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            docBase <- mkSampleDocument "doc-m18p3" "元タイトル"
+            tagBase <- expectRight (mkTag "base-tag")
+            tagSrv  <- expectRight (mkTag "srv-tag")
+            folderSrv <- expectRight (mkFolderPath "server-folder")
+            revId1 <- expectRight (mkRevisionId "rev-m18p3-1")
+            revHash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            srvTitle <- expectRight (mkDocumentTitle "サーバ変更タイトル")
+            let baseRevDetail :: RevisionDetail
+                baseRevDetail = RevisionDetail
+                    { id               = revId1
+                    , documentId       = docBase.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = docBase.title
+                    , body             = DocumentBody "header\noriginal\nfooter\n"
+                    , format           = FormatMarkdown
+                    , diff             = UnifiedDiff ""
+                    , contentHash      = revHash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+                serverDoc1 :: Document
+                serverDoc1 = Document
+                    { id        = docBase.id
+                    , title     = srvTitle
+                    , body      = DocumentBody "header\nserver-v2\nfooter\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just folderSrv
+                    , tags      = expectPureTagSet tagSrv
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                serverDoc2 :: Document
+                serverDoc2 = Document
+                    { id        = docBase.id
+                    , title     = srvTitle
+                    , body      = DocumentBody "header\nserver-v2\nfooter\nserver-v3-tail\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just folderSrv
+                    , tags      = expectPureTagSet tagSrv
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber serverDoc1.revision
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = uid
+                    , title         = docBase.title -- unmodified locally vs base!
+                    , body          = DocumentBody "header\nlocal-v2\nfooter\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing -- unmodified locally vs base!
+                    , tags          = expectPureTagSet tagBase -- unmodified locally vs base!
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Just (BaseMetadataSnapshot Nothing (expectPureTagSet tagBase) Nothing)
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                sc :: SyncConflict
+                sc = SyncConflict docBase.id uid localPs sampleLaterUtcTime "conflict" ConflictRevisionMismatch
+                sd :: StoredDraft
+                sd = StoredDraft docBase.id (Just uid) "元タイトル" localPs.body FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+
+            serverStepRef <- newIORef (0 :: Int)
+            (envM, _, _, _, deletedIdsRef, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict baseRevDetail)))
+                            else if req.method == MethodGet
+                                then do
+                                    step <- readIORef serverStepRef
+                                    if step == 0
+                                        then pure (Right (mkHttpResponse 200 (encodeStrict serverDoc1)))
+                                        else pure (Right (mkHttpResponse 200 (encodeStrict serverDoc2)))
+                                else if req.method == MethodPut
+                                    then do
+                                        step <- readIORef serverStepRef
+                                        writeIORef serverStepRef (step + 1)
+                                        if step == 0
+                                            then pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"Revision mismatch\"}"))
+                                            else pure (Right (mkHttpResponse 200 (encodeStrict serverDoc2)))
+                                    else pure (Right (mkHttpResponse 201 (encodeStrict docBase)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+
+            let sWithConflict :: ClientState
+                sWithConflict = authBase
+                    { syncConflicts = Map.singleton docBase.id sc
+                    , storedDrafts  = Map.singleton docBase.id sd
+                    }
+            -- DismissSyncConflict clears storedDrafts + calls deleteStoredDraft
+            writeIORef deletedIdsRef []
+            (sDismissed, _) <- runActionQueue envM [DismissSyncConflict docBase.id] sWithConflict
+            Map.member docBase.id sDismissed.storedDrafts `shouldBe` False
+            readIORef deletedIdsRef >>= (`shouldSatisfy` elem docBase.id)
+
+            -- 3. RecoverConflictAsNewDocument on currently selected same doc skips confirm ONLY when draft matches conflict.localSave;
+            --    if user edited further after conflict, unsaved confirmation modal is still shown to prevent data loss.
+            let sDirtySameMatches :: ClientState
+                sDirtySameMatches = (applyDocumentCreated jaMessages (Right docBase) sWithConflict)
+                    { draft = EditorDraft
+                        { titleInput  = toText localPs.title
+                        , body        = localPs.body
+                        , format      = localPs.format
+                        , folderInput = ""
+                        , tagsInput   = formatTagsInput localPs.tags
+                        }
+                    , draftBodyDirty = True
+                    }
+            (sRecovered, _) <- runActionQueue envM [RecoverConflictAsNewDocument docBase.id] sDirtySameMatches
+            sRecovered.pendingNavigation `shouldBe` Nothing
+            Map.member docBase.id sRecovered.syncConflicts `shouldBe` False
+
+            let sDirtySameExtraEdit :: ClientState
+                sDirtySameExtraEdit = sDirtySameMatches
+                    { draft = withDraftBody (DocumentBody "さらに追記した未保存内容") sDirtySameMatches.draft
+                    }
+            (sMustConfirm, _) <- runActionQueue envM [RecoverConflictAsNewDocument docBase.id] sDirtySameExtraEdit
+            sMustConfirm.pendingNavigation `shouldBe` Just (NavRecoverConflictAsNew docBase.id)
+
+            -- DismissSyncConflict preserves storedDraft when doc is currently dirty-selected
+            writeIORef deletedIdsRef []
+            (sDismissDirty, _) <- runActionQueue envM [DismissSyncConflict docBase.id] sDirtySameExtraEdit
+            Map.member docBase.id sDismissDirty.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+
+            -- 4. OpenConflictMerge -> BASE displayed in metadata UI, SelectAllMergeChoices ChooseOurs preserves unmodified server metadata,
+            --    and consecutive 409 advances BASE to prevMs.serverDocument so already-resolved conflict does not resurface and re-save succeeds cleanly!
+            (sMergeOpen, _) <- runActionQueue envM [DraftCenterMergeAct (OpenConflictMerge docBase.id)] sWithConflict
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sMergeOpen (viewClient jaMessages sMergeOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf (jaMessages.mergeLabelBase <> ": 元タイトル")
+            -- SelectAllMergeChoices ChooseOurs must keep MetaChooseTheirs for title/folder/tags that were unmodified locally
+            (sAllOurs, _) <- runActionQueue envM [DraftCenterMergeAct (SelectAllMergeChoices ChooseOurs)] sMergeOpen
+            case sAllOurs.conflictMerge of
+                Just (MergeReady ms) -> do
+                    Map.lookup MetaFieldTitle ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFolder ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldTags ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+            -- Edit conflict with ChooseCustom (without trailing newline!) and save -> hits 409 -> reloads serverDoc2 with BASE=serverDoc1 (r2),
+            -- resulting in 0 conflicts (auto-merged with server-v3-tail!) and allowing immediate SaveResolvedMerge to succeed!
+            (sCustomChosen, _) <- runActionQueue envM [DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "hand-edited-line"))] sAllOurs
+            (sAfter409Reload, _) <- runActionQueue envM [DraftCenterMergeAct SaveResolvedMerge] sCustomChosen
+            sAfter409Reload.lastError `shouldBe` Nothing
+            statusNoticeMessage sAfter409Reload `shouldBe` Just jaMessages.noticeMergeReloaded
+            case sAfter409Reload.conflictMerge of
+                Just (MergeReady reloadedMs) -> do
+                    reloadedMs.baseRevision `shouldBe` serverDoc1.revision
+                    reloadedMs.serverDocument.revision `shouldBe` serverDoc2.revision
+                    reloadedMs.localSave.body `shouldBe` DocumentBody "header\nhand-edited-line\nfooter\n"
+                    reloadedMs.mergeOutcome.hasConflicts `shouldBe` False
+                    reloadedMs.isSavingMerge `shouldBe` False
+                other -> expectationFailure ("Expected MergeReady after consecutive 409 reload, got: " <> show other)
+            (sFinalMerged, _) <- runActionQueue envM [DraftCenterMergeAct SaveResolvedMerge] sAfter409Reload
+            sFinalMerged.conflictMerge `shouldBe` Nothing
+            statusNoticeMessage sFinalMerged `shouldBe` Just jaMessages.noticeMergeSaved
+
+            -- 5. Trashed document blocks ConflictMergeLoaded and ConflictLocalApplyLoaded, upgrading conflict to ConflictInTrash
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) serverDoc1
+            (envTrashed, _, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict baseRevDetail)))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+            (sMergeTrashed, _) <- runActionQueue envTrashed [DraftCenterMergeAct (OpenConflictMerge docBase.id)] sWithConflict
+            sMergeTrashed.conflictMerge `shouldBe` Nothing
+            fmap (.kind) (Map.lookup docBase.id sMergeTrashed.syncConflicts) `shouldBe` Just ConflictInTrash
+            (sApplyTrashed, _) <- runActionQueue envTrashed [ApplyConflictLocalCopy docBase.id] sWithConflict
+            sApplyTrashed.selectedDocument `shouldBe` Nothing
+            fmap (.kind) (Map.lookup docBase.id sApplyTrashed.syncConflicts) `shouldBe` Just ConflictInTrash
+
+
+    describe "M33 Phase 1: IndexedDB composite keys, logout/401 erasure, offline auth expiry, and offline local logout" $ do
+        it "computes effective offline auth expiry using min(sessionExpiresAt, cachedAt + 7d) and decodes legacy JSON" $ do
+            session <- mkSampleAuthSession "user-exp-1" "expuser" (Just "期限テスト")
+            let t0 :: UTCTime
+                t0 = sampleUtcTime
+                twoHoursLater :: UTCTime
+                twoHoursLater = addUTCTime (2 * 3600) t0
+                tenDaysLater :: UTCTime
+                tenDaysLater = addUTCTime (10 * 24 * 3600) t0
+                sevenDaysLater :: UTCTime
+                sevenDaysLater = addUTCTime defaultMaxOfflineAuthTtlSeconds t0
+
+                capWithShortServerExp :: CachedAuthProfile
+                capWithShortServerExp = CachedAuthProfile session.user t0 (Just twoHoursLater)
+
+                capWithLongServerExp :: CachedAuthProfile
+                capWithLongServerExp = CachedAuthProfile session.user t0 (Just tenDaysLater)
+
+                capLegacy :: CachedAuthProfile
+                capLegacy = CachedAuthProfile session.user t0 Nothing
+
+            cachedAuthEffectiveExpiry capWithShortServerExp `shouldBe` twoHoursLater
+            cachedAuthEffectiveExpiry capWithLongServerExp `shouldBe` sevenDaysLater
+            cachedAuthEffectiveExpiry capLegacy `shouldBe` sevenDaysLater
+
+            isCachedAuthProfileExpired (addUTCTime 3600 t0) capWithShortServerExp `shouldBe` False
+            isCachedAuthProfileExpired twoHoursLater capWithShortServerExp `shouldBe` True
+            isCachedAuthProfileExpired (addUTCTime (6 * 24 * 3600) t0) capLegacy `shouldBe` False
+            isCachedAuthProfileExpired sevenDaysLater capLegacy `shouldBe` True
+
+            -- Legacy JSON without sessionExpiresAt decodes cleanly as Nothing
+            let legacyJson :: Text
+                legacyJson = "{\"ok\":true,\"profile\":{\"user\":"
+                    <> TxtEnc.decodeUtf8Lenient (encodeStrict session.user)
+                    <> ",\"cachedAt\":\"2026-11-20T09:30:00Z\"}}"
+            decodeCachedAuthProfileJson legacyJson `shouldBe` Right (Just capLegacy)
+
+        it "erases all user offline data without flushing cursor on LoggedOut and AllSessionsRevoked" $ do
+            session <- mkSampleAuthSession "user-wipe-1" "wiper" (Just "消去ユーザー")
+            doc <- mkSampleDocument "doc-wipe-1" "機密文書"
+            clearedUsersRef <- newIORef ([] :: [UserId])
+            flushedCursorsRef <- newIORef ([] :: [DocumentCursorPosition])
+            activeDraftCtxRef <- newIORef ([] :: [Maybe StoredDraft])
+            activeCursorCtxRef <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPost, "/api/auth/logout")       -> pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/sessions/revoke-all") -> pure (Right (mkHttpResponse 200 "{\"revoked_count\":2}"))
+                    _                                      -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { draftStorage = baseEnv.draftStorage
+                        { setActiveDraftContext = \ mSd -> modifyIORef' activeDraftCtxRef (<> [mSd])
+                        }
+                    , offlineStore = baseEnv.offlineStore
+                        { clearUserOfflineData   = \ uid -> modifyIORef' clearedUsersRef (<> [uid])
+                        , flushCursorPosition    = \ cp -> modifyIORef' flushedCursorsRef (<> [cp])
+                        , setActiveCursorContext = \ mCtx -> modifyIORef' activeCursorCtxRef (<> [mCtx])
+                        }
+                    }
+
+                stAuth :: ClientState
+                stAuth = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    }
+
+            -- 1. Online logout wipes all offline data, clears contexts, resets editor, and does NOT flush cursor
+            (sOut, _) <- runActionQueue env [RequestLogout] stAuth
+            case sOut.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after logout, got: " <> show other)
+            readIORef clearedUsersRef `shouldReturn` [session.user.id]
+            readIORef flushedCursorsRef `shouldReturn` []
+            readIORef activeDraftCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef activeCursorCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- 2. AllSessionsRevoked wipes all offline data without flushing cursor
+            writeIORef clearedUsersRef []
+            writeIORef flushedCursorsRef []
+            writeIORef activeDraftCtxRef []
+            writeIORef activeCursorCtxRef []
+            writeIORef cmdRef []
+            (sRevoked, _) <- runActionQueue env [AccountSettingsAct ConfirmRevokeAllSessions] stAuth
+            case sRevoked.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after revoke-all, got: " <> show other)
+            statusNoticeMessage sRevoked `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+            readIORef clearedUsersRef `shouldReturn` [session.user.id]
+            readIORef flushedCursorsRef `shouldReturn` []
+            readIORef activeDraftCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef activeCursorCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "clears cached_docs on 401 session expiry while preserving dirty unsaved draft" $ do
+            session <- mkSampleAuthSession "user-401-wipe" "u401" (Just "失効ユーザー")
+            doc <- mkSampleDocument "doc-401-wipe" "編集中文書"
+            clearedCacheUsersRef <- newIORef ([] :: [UserId])
+            authDeletedRef <- newIORef False
+
+            (baseEnv, _, cmdRef, savedDraftsRef, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "unexpected"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { deleteCachedAuthProfile = writeIORef authDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedCacheUsersRef (<> [uid])
+                        }
+                    }
+
+                stDirty :: ClientState
+                stDirty = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "401直前の未保存編集") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+
+                unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+
+            (sExp, _) <- runActionQueue env [TagsLoaded stDirty.authSessionSeq StatusActive (Left unauthErr)] stDirty
+            case sExp.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on 401, got: " <> show other)
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+            readIORef savedDraftsRef >>= (`shouldSatisfy` any (\ sd -> sd.docId == doc.id && sd.body == DocumentBody "401直前の未保存編集"))
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "rejects expired offline CachedAuthProfile on boot and wipes auth_profile and cached_docs" $ do
+            session <- mkSampleAuthSession "user-off-exp" "offexp" (Just "期限切れユーザー")
+            let expiredCap :: CachedAuthProfile
+                expiredCap = CachedAuthProfile
+                    { user             = session.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime 60 sampleUtcTime)
+                    }
+                nowAfterExpiry :: UTCTime
+                nowAfterExpiry = addUTCTime 120 sampleUtcTime
+
+            authDeletedRef <- newIORef False
+            clearedCacheUsersRef <- newIORef ([] :: [UserId])
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { getCurrentUtcTime = pure nowAfterExpiry
+                    , offlineStore      = baseEnv.offlineStore
+                        { isBrowserOnline         = pure False
+                        , loadCachedAuthProfile   = pure (Right (Just expiredCap))
+                        , deleteCachedAuthProfile = writeIORef authDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedCacheUsersRef (<> [uid])
+                        }
+                    }
+
+            (sBoot, _) <- runActionQueue env [Initialize] (initialClientState [])
+            case sBoot.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when offline auth is expired, got: " <> show other)
+            sBoot.lastError `shouldBe` Just jaMessages.errOfflineAuthExpired
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- Legacy profile without sessionExpiresAt also expires after 7 days
+            writeIORef authDeletedRef False
+            writeIORef clearedCacheUsersRef []
+            let legacyExpiredCap :: CachedAuthProfile
+                legacyExpiredCap = CachedAuthProfile session.user sampleUtcTime Nothing
+                envLegacy :: ClientEnv
+                envLegacy = env
+                    { getCurrentUtcTime = pure (addUTCTime defaultMaxOfflineAuthTtlSeconds sampleUtcTime)
+                    , offlineStore      = env.offlineStore
+                        { loadCachedAuthProfile = pure (Right (Just legacyExpiredCap))
+                        }
+                    }
+            (sBootLegacy, _) <- runActionQueue envLegacy [Initialize] (initialClientState [])
+            case sBootLegacy.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when legacy 7d TTL expired, got: " <> show other)
+            sBootLegacy.lastError `shouldBe` Just jaMessages.errOfflineAuthExpired
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+
+        it "ignores foreign-owned CachedDocument during OfflineBulkExportDocLoaded" $ do
+            aliceSession <- mkSampleAuthSession "user-export-alice" "expalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-export-bob"   "expbob"   (Just "ボブ")
+            foreignDoc   <- mkSampleDocument "doc-foreign-export" "ボブの秘密文書"
+            appendedRef  <- newIORef ([] :: [DocumentId])
+            finishedRef  <- newIORef False
+
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { appendBulkExportDoc = \ _ d -> do
+                            modifyIORef' appendedRef (<> [d.id])
+                            pure (Right ())
+                        , appendBulkExportDocWithRevisions = \ _ d _ -> do
+                            modifyIORef' appendedRef (<> [d.id])
+                            pure (Right ())
+                        , finishBulkExport = \ _ _ -> do
+                            writeIORef finishedRef True
+                            pure (Right ())
+                        }
+                    }
+
+                stExporting :: ClientState
+                stExporting = (resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState []))
+                    { bulkExport = (resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState [])).bulkExport
+                        { isBulkExporting  = True
+                        , bulkExportSeq    = 1
+                        , bulkExportHandle = Just 1
+                        }
+                    }
+
+                bobCachedDoc :: CachedDocument
+                bobCachedDoc = CachedDocument bobSession.user.id foreignDoc sampleUtcTime
+
+            (sAfter, _) <- runActionQueue env
+                [BackupZipAct (OfflineBulkExportDocLoaded stExporting.authSessionSeq 1 1 0 1 foreignDoc.id [] [] (Right (Just bobCachedDoc)))]
+                stExporting
+            sAfter.bulkExport.isBulkExporting `shouldBe` False
+            readIORef appendedRef `shouldReturn` []
+            readIORef finishedRef `shouldReturn` True
+
+        it "renders distinct offline local logout modal copy for clean vs unsynced states and blocks ConfirmSaveAndNavigate" $ do
+            session <- mkSampleAuthSession "user-offmodal" "offmodal" (Just "オフライン")
+            doc <- mkSampleDocument "doc-offmodal-1" "作業中"
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let stCleanOffline :: ClientState
+                stCleanOffline = resetWorkspaceForOfflineCached session.user Nothing (initialClientState [])
+
+                stDirtyOffline :: ClientState
+                stDirtyOffline = stCleanOffline
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "未保存変更") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+
+            (sCleanModal, _) <- runActionQueue baseEnv [RequestLogout] stCleanOffline
+            sCleanModal.pendingNavigation `shouldBe` Just NavLogout
+            let cleanHtml :: Text
+                cleanHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCleanModal (viewClient jaMessages sCleanModal)))
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutTitle
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutBody
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionOfflineLocalLogout
+
+            (sDirtyModal, _) <- runActionQueue baseEnv [RequestLogout] stDirtyOffline
+            sDirtyModal.pendingNavigation `shouldBe` Just NavLogout
+            let dirtyHtml :: Text
+                dirtyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sDirtyModal (viewClient jaMessages sDirtyModal)))
+            dirtyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutUnsyncedBody
+
+            -- ConfirmSaveAndNavigate must be a no-op for offline NavLogout
+            (sIgnoredSave, _) <- runActionQueue baseEnv [ConfirmSaveAndNavigate] sDirtyModal
+            sIgnoredSave.pendingNavigation `shouldBe` Just NavLogout
+            sIgnoredSave.pendingNavAfterSave `shouldBe` Nothing
+
+            -- Reconnecting online while clean NavLogout modal is open renders clean confirmation (NOT bogus unsaved modal)
+            let sReconnectedClean :: ClientState
+                sReconnectedClean = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { pendingNavigation = Just NavLogout
+                    , networkStatus     = NetworkOnline
+                    }
+                reconnectedHtml :: Text
+                reconnectedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sReconnectedClean (viewClient jaMessages sReconnectedClean)))
+            reconnectedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutCleanBody
+            reconnectedHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.confirmUnsavedTitle)
+
+        it "prompts logout confirmation when unrecovered storedDrafts or orphanedDrafts exist, and clears cached_docs on boot 401" $ do
+            session <- mkSampleAuthSession "user-draftguard" "draftguard" (Just "下書き保護")
+            otherDoc <- mkSampleDocument "doc-other-draft" "別文書の未回収ドラフト"
+            let otherDraft :: StoredDraft
+                otherDraft = StoredDraft
+                    { docId         = otherDoc.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = "未回収タイトル"
+                    , body          = DocumentBody "消えてはいけないドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            clearedBootCacheRef <- newIORef ([] :: [UserId])
+            authBootDeletedRef <- newIORef False
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    _                           -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let stWithOtherDraft :: ClientState
+                stWithOtherDraft = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { storedDrafts = Map.singleton otherDoc.id otherDraft
+                    }
+            (sBlocked, _) <- runActionQueue baseEnv [RequestLogout] stWithOtherDraft
+            sBlocked.pendingNavigation `shouldBe` Just NavLogout
+            sBlocked.isLoggingOut `shouldBe` False
+            let blockedHtml :: Text
+                blockedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sBlocked (viewClient jaMessages sBlocked)))
+            blockedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
+
+            -- Online dirty doc with its own autosaved storedDraft (and no pendingSaves/syncConflicts) uses confirmUnsavedLogoutBody
+            let stDirtyWithOwnDraft :: ClientState
+                stDirtyWithOwnDraft = stWithOtherDraft
+                    { selectedDocument  = Just otherDoc
+                    , draftBodyDirty    = True
+                    , pendingNavigation = Just NavLogout
+                    }
+                dirtyOwnDraftHtml :: Text
+                dirtyOwnDraftHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDirtyWithOwnDraft (viewClient jaMessages stDirtyWithOwnDraft)))
+            dirtyOwnDraftHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutBody
+            dirtyOwnDraftHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.confirmUnsavedLogoutPendingBody)
+
+            -- Offline local logout with unrecovered other-document draft shows unsynced warning copy
+            let stOfflineWithOrphan :: ClientState
+                stOfflineWithOrphan = (resetWorkspaceForOfflineCached session.user Nothing (initialClientState []))
+                    { orphanedDrafts = Map.singleton otherDoc.id otherDraft
+                    }
+            (sOffOrphanModal, _) <- runActionQueue baseEnv [RequestLogout] stOfflineWithOrphan
+            let offOrphanHtml :: Text
+                offOrphanHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOffOrphanModal (viewClient jaMessages sOffOrphanModal)))
+            offOrphanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutUnsyncedBody
+
+            -- Boot-time 401 deletes auth_profile AND clears cached_docs for the previously cached user
+            let envBoot401 :: ClientEnv
+                envBoot401 = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { loadCachedAuthProfile   = pure (Right (Just (CachedAuthProfile session.user sampleUtcTime Nothing)))
+                        , deleteCachedAuthProfile = writeIORef authBootDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedBootCacheRef (<> [uid])
+                        }
+                    }
+            (sBoot401, _) <- runActionQueue envBoot401 [Initialize] (initialClientState [])
+            case sBoot401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on boot 401, got: " <> show other)
+            readIORef authBootDeletedRef `shouldReturn` True
+            readIORef clearedBootCacheRef `shouldReturn` [session.user.id]
+
+
+    describe "M33 Phase 2: Multi-tab auth sync, X-TamaTsuzura-User-Id verification, and visibility auth check" $ do
+        it "decodes OK2 fetch envelopes with optional X-TamaTsuzura-User-Id and rejects mismatched response owners" $ do
+            decodeFetchEnvelope "OK2\n200\nuser-alice\n{\"ok\":true}"
+                `shouldBe` RawFetchOk 200 (Just "user-alice") "{\"ok\":true}"
+            decodeFetchEnvelope "OK2\n204\n\n"
+                `shouldBe` RawFetchOk 204 Nothing ""
+            decodeFetchEnvelope "OK\n200\nlegacy"
+                `shouldBe` RawFetchOk 200 Nothing "legacy"
+            decodeFetchEnvelope "ERR\ntimeout"
+                `shouldBe` RawFetchFailed "timeout"
+
+            aliceUid <- expectRight (mkUserId "user-alice")
+            doc <- mkSampleDocument "doc-owner-check" "文書"
+            let mkAuthClient :: Maybe Text -> ApiClient
+                mkAuthClient mHeaderUid = withExpectedUserId (Just aliceUid) ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Right (HttpResponse 200 (encodeStrict doc) mHeaderUid)))
+                    , expectedUserId = Nothing
+                    }
+            getDocument (mkAuthClient (Just "user-alice")) doc.id `shouldReturn` Right doc
+            getDocument (mkAuthClient Nothing) doc.id `shouldReturn` Right doc
+            eMismatch <- getDocument (mkAuthClient (Just "user-bob")) doc.id
+            eMismatch `shouldBe` Left (ClientAuthMismatch "user-bob")
+            isAuthMismatchError (ClientAuthMismatch "user-bob") `shouldBe` True
+
+        it "round-trips TabAuthStateChanged JSON and resets workspace without IndexedDB writes on cross-tab auth change" $ do
+            aliceSession <- mkSampleAuthSession "user-tab-alice" "tabalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-tab-bob"   "tabbob"   (Just "ボブ")
+            doc <- mkSampleDocument "doc-tab-auth" "作業文書"
+
+            decodeTabSyncEventJson (encodeTabSyncEventJson (TabAuthStateChanged Nothing))
+                `shouldBe` Just (TabAuthStateChanged Nothing)
+            decodeTabSyncEventJson (encodeTabSyncEventJson (TabAuthStateChanged (Just aliceSession.user.id)))
+                `shouldBe` Just (TabAuthStateChanged (Just aliceSession.user.id))
+
+            broadcastRef <- newIORef ([] :: [TabSyncEvent])
+            cancelledUsersRef <- newIORef ([] :: [UserId])
+            cachedWritesRef <- newIORef ([] :: [CachedDocument])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPost, "/api/auth/logout") -> pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/login")  -> pure (Right (mkHttpResponse 200 (encodeStrict bobSession)))
+                    _                                -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { broadcastTabEvent        = \ ev -> modifyIORef' broadcastRef (<> [ev])
+                        , cancelPendingLocalWrites = \ uid -> modifyIORef' cancelledUsersRef (<> [uid])
+                        , putCachedDocument        = \ cd -> modifyIORef' cachedWritesRef (<> [cd]) >> pure (Right ())
+                        }
+                    }
+
+                stAlice :: ClientState
+                stAlice = (applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    }
+
+            -- 1. Logout broadcasts TabAuthStateChanged Nothing
+            (_, _) <- runActionQueue env [RequestLogout] stAlice
+            readIORef broadcastRef >>= (`shouldSatisfy` elem (TabAuthStateChanged Nothing))
+
+            -- 2. Same-user TabAuthStateChanged is a no-op
+            writeIORef cancelledUsersRef []
+            writeIORef cmdRef []
+            (sSameTab, _) <- runActionQueue env [TabEventReceived (TabAuthStateChanged (Just aliceSession.user.id))] stAlice
+            sSameTab.authState `shouldBe` AuthAuthenticated aliceSession
+            readIORef cancelledUsersRef `shouldReturn` []
+
+            -- 3. Different-user or logout TabAuthStateChanged resets workspace, cancels pending writes, emits CmdResetEditor
+            (sOtherTab, _) <- runActionQueue env [TabEventReceived (TabAuthStateChanged (Just bobSession.user.id))] stAlice
+            case sOtherTab.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on cross-tab switch, got: " <> show other)
+            sOtherTab.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            sOtherTab.selectedDocument `shouldBe` Nothing
+            readIORef cancelledUsersRef `shouldReturn` [aliceSession.user.id]
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+            readIORef cachedWritesRef `shouldReturn` []
+
+        it "resets workspace and blocks IndexedDB caching when X-TamaTsuzura-User-Id header mismatches current user" $ do
+            aliceSession <- mkSampleAuthSession "user-hdr-alice" "hdralice" (Just "アリス")
+            bobDoc <- mkSampleDocument "doc-bob-secret" "ボブの秘密"
+            cancelledUsersRef <- newIORef ([] :: [UserId])
+            cachedWritesRef <- newIORef ([] :: [CachedDocument])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict bobDoc) (Just "user-hdr-bob"))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { cancelPendingLocalWrites = \ uid -> modifyIORef' cancelledUsersRef (<> [uid])
+                        , putCachedDocument        = \ cd -> modifyIORef' cachedWritesRef (<> [cd]) >> pure (Right ())
+                        }
+                    }
+
+                stAlice :: ClientState
+                stAlice = applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState [])
+
+            (sAfterMismatch, _) <- runActionQueue env [RequestOpenDocument bobDoc.id] stAlice
+            case sAfterMismatch.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on X-TamaTsuzura-User-Id mismatch, got: " <> show other)
+            sAfterMismatch.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            sAfterMismatch.selectedDocument `shouldBe` Nothing
+            readIORef cancelledUsersRef `shouldReturn` [aliceSession.user.id]
+            readIORef cachedWritesRef `shouldReturn` []
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "performs lightweight /api/auth/me check on TabBecameVisible and resets on user switch or 401" $ do
+            aliceSession <- mkSampleAuthSession "user-vis-alice" "visalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-vis-bob"   "visbob"   (Just "ボブ")
+            meRespRef    <- newIORef (Right (mkHttpResponse 200 (encodeStrict aliceSession)) :: Either Text HttpResponse)
+            clearedCacheRef <- newIORef ([] :: [UserId])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") -> readIORef meRespRef
+                    _                           -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { clearUserCachedDocs = \ uid -> modifyIORef' clearedCacheRef (<> [uid])
+                        }
+                    }
+                stAlice :: ClientState
+                stAlice = applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState [])
+
+            -- Same user on visibility resume -> remains authenticated
+            (sSameVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            sSameVis.authState `shouldBe` AuthAuthenticated aliceSession
+            sSameVis.isCheckingVisibilityAuth `shouldBe` False
+
+            -- Different user on visibility resume -> resets workspace (both via body and X-TamaTsuzura-User-Id mismatch)
+            writeIORef meRespRef (Right (mkHttpResponse 200 (encodeStrict bobSession)))
+            (sSwitchVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sSwitchVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when visibility check detects user switch, got: " <> show other)
+            sSwitchVis.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            writeIORef meRespRef (Right (HttpResponse 200 (encodeStrict aliceSession) (Just (toText bobSession.user.id))))
+            (sHeaderSwitchVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sHeaderSwitchVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on visibility X-TamaTsuzura-User-Id mismatch, got: " <> show other)
+            sHeaderSwitchVis.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+
+            -- Stale VisibilityAuthChecked from an older authSessionSeq must not clear current isCheckingVisibilityAuth
+            let stChecking :: ClientState
+                stChecking = stAlice { isCheckingVisibilityAuth = True }
+            (sStaleVis, _) <- runUpdateStep env (VisibilityAuthChecked (stAlice.authSessionSeq - 1) (Right aliceSession)) stChecking
+            sStaleVis.isCheckingVisibilityAuth `shouldBe` True
+
+            -- resetWorkspaceForOfflineCached resets isCheckingVisibilityAuth
+            (resetWorkspaceForOfflineCached aliceSession.user Nothing stChecking).isCheckingVisibilityAuth `shouldBe` False
+
+            -- 401 on visibility resume -> handleSessionExpired wipes cached_docs
+            writeIORef meRespRef (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+            (sExpVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sExpVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when visibility check gets 401, got: " <> show other)
+            readIORef clearedCacheRef `shouldReturn` [aliceSession.user.id]
+
+            -- Offline cached User A revalidating online as User B clears active draft/cursor contexts
+            draftCtxLogRef  <- newIORef ([] :: [Maybe StoredDraft])
+            cursorCtxLogRef <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+            let envCtx :: ClientEnv
+                envCtx = env
+                    { draftStorage = env.draftStorage
+                        { setActiveDraftContext = \ ctx -> modifyIORef' draftCtxLogRef (<> [ctx])
+                        }
+                    , offlineStore = env.offlineStore
+                        { setActiveCursorContext = \ ctx -> modifyIORef' cursorCtxLogRef (<> [ctx])
+                        }
+                    }
+                stOfflineAlice :: ClientState
+                stOfflineAlice = resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState [])
+            (sRevalSwitch, _) <- runUpdateStep envCtx (AuthSessionRevalidated stOfflineAlice.authSessionSeq False (Right bobSession)) stOfflineAlice
+            sRevalSwitch.authState `shouldBe` AuthAuthenticated bobSession
+            readIORef draftCtxLogRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cursorCtxLogRef >>= (`shouldSatisfy` elem Nothing)
+
+
+    describe "M44 password visibility toggles" $ do
+        it "toggles auth form password fields independently, redacts AuthFormState Show, and auto-resets on mode switch and submit" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad credentials" Nothing)))))
+            let unauthBase :: ClientState
+                unauthBase =
+                    (initialClientState bundledExtensions)
+                        { connectionStatus    = ConnOnline
+                        , registrationEnabled = True
+                        , authState           = AuthUnauthenticated emptyAuthFormState
+                        }
+
+            -- 1. AuthFormState Show redacts raw password and confirmation inputs
+            (stTyped, _) <- runActionQueue env
+                [ SwitchAuthMode AuthModeRegister
+                , UpdateAuthUsername "alice_m44"
+                , UpdateAuthPassword "secret-auth-pw-123"
+                , UpdateAuthPasswordConfirm "secret-confirm-pw-456"
+                ]
+                unauthBase
+            let shownAuth :: Text
+                shownAuth = Txt.pack (show stTyped.authState)
+            shownAuth `shouldSatisfy` (not . Txt.isInfixOf "secret-auth-pw-123")
+            shownAuth `shouldSatisfy` (not . Txt.isInfixOf "secret-confirm-pw-456")
+            shownAuth `shouldSatisfy` Txt.isInfixOf "<redacted>"
+
+            -- 2. Register mode toggles password and confirmation independently; mode switch resets both
+            (stRegToggled, _) <- runActionQueue env
+                [ ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stTyped
+            case stRegToggled.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` True
+                    form.showPasswordConfirm `shouldBe` True
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stRegOneOff, _) <- runUpdateStep env ToggleAuthPasswordVisibility stRegToggled
+            case stRegOneOff.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` True
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stSwitchedLogin, _) <- runUpdateStep env (SwitchAuthMode AuthModeLogin) stRegToggled
+            case stSwitchedLogin.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 3. In login mode, confirm toggle is ignored; password toggle works and SwitchAuthMode resets it
+            (stLoginToggled, _) <- runActionQueue env
+                [ ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stSwitchedLogin
+            case stLoginToggled.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` True
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 4. Submitting login resets showPassword immediately and blocks toggles while isSubmitting
+            (stSubmitting, _) <- runUpdateStep env SubmitAuthForm stLoginToggled
+            case stSubmitting.authState of
+                AuthUnauthenticated form -> do
+                    form.isSubmitting `shouldBe` True
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stBlockedToggle, _) <- runUpdateStep env ToggleAuthPasswordVisibility stSubmitting
+            case stBlockedToggle.authState of
+                AuthUnauthenticated form -> form.showPassword `shouldBe` False
+                other                    -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 5. applyAuthSubmitted error keeps visibility flags False even if set before call
+            let stManualShow :: ClientState
+                stManualShow = unauthBase
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                        { showPassword        = True
+                        , showPasswordConfirm = True
+                        }
+                    }
+                stAfterErr :: ClientState
+                stAfterErr = applyAuthSubmitted jaMessages 0 AuthModeLogin (Left (ClientNetworkError "offline")) stManualShow
+            case stAfterErr.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 6. applyHealthResult with registrationEnabled=False forces login mode and resets both visibility flags
+            let closedHealth :: HealthStatus
+                closedHealth = HealthStatus
+                    { status              = "ok"
+                    , registrationEnabled = False
+                    }
+                stHealthDisabled :: ClientState
+                stHealthDisabled = applyHealthResult jaMessages (Right closedHealth) stRegToggled
+            case stHealthDisabled.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.passwordConfirmInput `shouldBe` ""
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 7. SubmitAuthForm in register mode resets both flags (both normal submit and registration-disabled fallback)
+            (stRegValid, _) <- runActionQueue env
+                [ UpdateAuthPassword "secret-auth-pw-123"
+                , UpdateAuthPasswordConfirm "secret-auth-pw-123"
+                , ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stTyped
+            (stRegSubmitting, _) <- runUpdateStep env SubmitAuthForm stRegValid
+            case stRegSubmitting.authState of
+                AuthUnauthenticated form -> do
+                    form.isSubmitting `shouldBe` True
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stRegFallback, _) <- runUpdateStep env SubmitAuthForm
+                (stRegValid { connectionStatus = stRegValid.connectionStatus, registrationEnabled = False })
+            case stRegFallback.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+        it "toggles all three account settings password fields independently and resets on close, submit, and response" $ do
+            authBase <- mkAuthenticatedState
+            newSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            (envOk, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict newSession))))
+            (envBadCur, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password"))))))
+
+            -- 1. Toggles ignored while modal is closed
+            (stClosedToggle, _) <- runActionQueue envOk
+                [ AccountSettingsAct ToggleCurrentPasswordVisibility
+                , AccountSettingsAct ToggleNewPasswordVisibility
+                , AccountSettingsAct ToggleNewPasswordConfirmVisibility
+                ]
+                authBase
+            stClosedToggle.accountSettings.showCurrentPassword `shouldBe` False
+            stClosedToggle.accountSettings.showNewPassword `shouldBe` False
+            stClosedToggle.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 2. Independent toggling when open
+            (stOpen, _) <- runActionQueue envOk
+                [ AccountSettingsAct ToggleAccountSettings
+                , AccountSettingsAct (InputCurrentPassword "cur-pass-123")
+                , AccountSettingsAct (InputNewPassword "new-pass-456")
+                , AccountSettingsAct (InputNewPasswordConfirm "new-pass-456")
+                , AccountSettingsAct ToggleCurrentPasswordVisibility
+                , AccountSettingsAct ToggleNewPasswordConfirmVisibility
+                ]
+                authBase
+            stOpen.accountSettings.showCurrentPassword `shouldBe` True
+            stOpen.accountSettings.showNewPassword `shouldBe` False
+            stOpen.accountSettings.showNewPasswordConfirm `shouldBe` True
+
+            -- 3. Blocked while busy
+            let stBusy :: ClientState
+                stBusy = stOpen { accountSettings = stOpen.accountSettings { isSavingProfile = True } }
+            (stBusyAfter, _) <- runUpdateStep envOk (AccountSettingsAct ToggleNewPasswordVisibility) stBusy
+            stBusyAfter.accountSettings.showNewPassword `shouldBe` False
+
+            -- 4. Closing modal resets all visibility flags
+            (stClosed, _) <- runUpdateStep envOk (AccountSettingsAct ToggleAccountSettings) stOpen
+            stClosed.accountSettings.showCurrentPassword `shouldBe` False
+            stClosed.accountSettings.showNewPassword `shouldBe` False
+            stClosed.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 5. SubmitChangePassword resets all flags immediately and PasswordChanged (401 current_password and 200) keeps them False
+            (stSubmittingPw, _) <- runUpdateStep envBadCur (AccountSettingsAct SubmitChangePassword) stOpen
+            stSubmittingPw.accountSettings.isChangingPassword `shouldBe` True
+            stSubmittingPw.accountSettings.showCurrentPassword `shouldBe` False
+            stSubmittingPw.accountSettings.showNewPassword `shouldBe` False
+            stSubmittingPw.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            (stBadCurDone, _) <- runActionQueue envBadCur [AccountSettingsAct SubmitChangePassword] stOpen
+            stBadCurDone.accountSettings.showCurrentPassword `shouldBe` False
+            stBadCurDone.accountSettings.showNewPassword `shouldBe` False
+            stBadCurDone.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            (stGoodDone, _) <- runActionQueue envOk [AccountSettingsAct SubmitChangePassword] stOpen
+            stGoodDone.accountSettings.showCurrentPassword `shouldBe` False
+            stGoodDone.accountSettings.showNewPassword `shouldBe` False
+            stGoodDone.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 6. Session expiration resets account settings modal and all visibility flags
+            let stSessionExpired :: ClientState
+                stSessionExpired = applySessionExpired jaMessages stOpen
+            stSessionExpired.accountSettings.accountModalOpen `shouldBe` False
+            stSessionExpired.accountSettings.showCurrentPassword `shouldBe` False
+            stSessionExpired.accountSettings.showNewPassword `shouldBe` False
+            stSessionExpired.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+        it "renders accessible per-field password toggles with safe attributes across auth screen and account modal" $ do
+            authBase <- mkAuthenticatedState
+            let renderStateHtml :: ClientState -> Text
+                renderStateHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                regDefault :: ClientState
+                regDefault =
+                    (initialClientState bundledExtensions)
+                        { connectionStatus    = ConnOnline
+                        , registrationEnabled = True
+                        , authState           = AuthUnauthenticated emptyAuthFormState { mode = AuthModeRegister }
+                        }
+
+                regPwShown :: ClientState
+                regPwShown =
+                    regDefault
+                        { authState = AuthUnauthenticated emptyAuthFormState
+                            { mode         = AuthModeRegister
+                            , showPassword = True
+                            }
+                        }
+
+                htmlRegDefault :: Text
+                htmlRegDefault = renderStateHtml regDefault
+
+                htmlRegPwShown :: Text
+                htmlRegPwShown = renderStateHtml regPwShown
+
+            -- Auth screen default: both fields masked, label for/id linked, safe attrs present
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "for=\"tt-auth-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "id=\"tt-auth-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "for=\"tt-auth-password-confirm\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "id=\"tt-auth-password-confirm\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "autocapitalize=\"none\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "autocomplete=\"new-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワードを表示\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワード（確認）を表示\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+            htmlRegDefault `shouldSatisfy` (not . Txt.isInfixOf "tt-password-toggle-btn-active")
+
+            -- Auth screen with main password shown: main switches to text/active while confirm stays masked
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワードを隠す\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "tt-password-toggle-btn-active"
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワード（確認）を表示\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "type=\"text\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "type=\"password\""
+
+            -- Account settings modal: 3 independent fields with distinct ids, labels, and aria-labels
+            let accShown :: ClientState
+                accShown = authBase
+                    { accountSettings = emptyAccountSettingsState
+                        { accountModalOpen = True
+                        , showNewPassword  = True
+                        }
+                    }
+                htmlAcc :: Text
+                htmlAcc = renderStateHtml accShown
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-new-password-confirm\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-new-password-confirm\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "autocomplete=\"current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "autocomplete=\"new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"現在のパスワードを表示\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"新しいパスワードを隠す\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"新しいパスワード（確認）を表示\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "tt-password-toggle-btn-active"
+
+            -- Submitting state disables the toggle button itself as well as inputs (both auth screen and account modal)
+            let assertToggleDisabled :: Text -> Text -> IO ()
+                assertToggleDisabled ariaLbl htmlText =
+                    case Txt.breakOn ("aria-label=\"" <> ariaLbl <> "\"") htmlText of
+                        (_, rest)
+                            | Txt.null rest ->
+                                expectationFailure ("Expected toggle button with aria-label: " <> Txt.unpack ariaLbl)
+                            | otherwise ->
+                                let buttonTag :: Text
+                                    buttonTag = Txt.takeWhile (/= '>') rest
+                                in  buttonTag `shouldSatisfy` Txt.isInfixOf "disabled"
+
+                submittingAuth :: ClientState
+                submittingAuth = regDefault
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                        { mode         = AuthModeLogin
+                        , isSubmitting = True
+                        }
+                    }
+                htmlSubmitting :: Text
+                htmlSubmitting = renderStateHtml submittingAuth
+
+                busyAcc :: ClientState
+                busyAcc = authBase
+                    { accountSettings = emptyAccountSettingsState
+                        { accountModalOpen   = True
+                        , isChangingPassword = True
+                        }
+                    }
+                htmlBusyAcc :: Text
+                htmlBusyAcc = renderStateHtml busyAcc
+            assertToggleDisabled "パスワードを表示" htmlSubmitting
+            assertToggleDisabled "現在のパスワードを表示" htmlBusyAcc
+            assertToggleDisabled "新しいパスワードを表示" htmlBusyAcc
+            assertToggleDisabled "新しいパスワード（確認）を表示" htmlBusyAcc
+
+
+    describe "M71 Phase 1 (Storage Usage, Local Cache Clear, Trash Auto-Expiration)" $ do
+        it "builds storage-usage and trash-retention requests, decodes LocalCacheUsage, and formats JA/EN helpers" $ do
+            csrf <- mkSampleCsrfToken
+            let reqUsage :: HttpRequest
+                reqUsage = buildGetStorageUsageRequest defaultApiBaseUrl
+            reqUsage.method `shouldBe` MethodGet
+            reqUsage.url `shouldBe` "/api/auth/storage-usage"
+
+            reqRet <- expectRight (buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 30)))
+            reqRet.method `shouldBe` MethodPut
+            reqRet.url `shouldBe` "/api/auth/trash-retention"
+            lookup csrfHeaderName reqRet.headers `shouldBe` Just (toText csrf)
+            buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 0)) `shouldSatisfy` isLeftEither
+            buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 3651)) `shouldSatisfy` isLeftEither
+
+            let rawLocalJson :: Text
+                rawLocalJson = "{\"ok\":true,\"cachedDocCount\":4,\"cachedBytes\":4096,\"draftCount\":2,\"pendingSaveCount\":1,\"conflictCount\":0,\"browserUsageBytes\":20480,\"browserQuotaBytes\":10485760}"
+            decodedLocal <- expectRight (decodeLocalCacheUsageJson rawLocalJson)
+            decodedLocal.cachedDocCount `shouldBe` 4
+            decodedLocal.cachedBytes `shouldBe` 4096
+            decodedLocal.draftCount `shouldBe` 2
+            decodedLocal.pendingSaveCount `shouldBe` 1
+            decodedLocal.browserUsageBytes `shouldBe` Just 20480
+            decodedLocal.browserQuotaBytes `shouldBe` Just 10485760
+            decodeLocalCacheUsageJson "{\"ok\":false,\"error\":\"idb failed\"}" `shouldSatisfy` isLeftEither
+
+            computeQuotaPercent 0 100 `shouldBe` 0
+            computeQuotaPercent 79 100 `shouldBe` 79
+            computeQuotaPercent 80 100 `shouldBe` 80
+            computeQuotaPercent 95 100 `shouldBe` 95
+            computeQuotaPercent 150 100 `shouldBe` 100
+
+            let tDel :: UTCTime
+                tDel = sampleUtcTime
+                tDay3 :: UTCTime
+                tDay3 = addUTCTime (3 * 86400) tDel
+                tDay6Half :: UTCTime
+                tDay6Half = addUTCTime (6 * 86400 + 43200) tDel
+                tExpired :: UTCTime
+                tExpired = addUTCTime (7 * 86400) tDel
+            computeTrashRemainingDays tDel 7 tDel `shouldBe` 7
+            -- Clock skew (nowUtc slightly earlier than deletedAt) is clamped to retentionDays
+            computeTrashRemainingDays tDel 7 (addUTCTime (-3600) tDel) `shouldBe` 7
+            computeTrashRemainingDays tDel 7 tDay3 `shouldBe` 4
+            computeTrashRemainingDays tDel 7 tDay6Half `shouldBe` 1
+            computeTrashRemainingDays tDel 7 tExpired `shouldBe` 0
+
+            formatStorageBytes 512 `shouldBe` "512 B"
+            formatStorageBytes 2048 `shouldBe` "2.0 KiB"
+            formatStorageBytes (3 * 1024 * 1024) `shouldBe` "3.0 MiB"
+            formatStorageDocsRatio jaMessages 12 3 2000 `shouldBe` "15 / 2000 件（稼働中 12・ゴミ箱 3）"
+            formatStorageDocsRatio enMessages 12 3 2000 `shouldBe` "15 / 2000 docs (12 active, 3 in Trash)"
+            formatTrashRemainingBadge jaMessages 5 `shouldBe` "あと5日で削除"
+            formatTrashRemainingBadge enMessages 5 `shouldBe` "5 days left"
+            formatTrashRemainingBadge enMessages 1 `shouldBe` "1 day left"
+            formatTrashRemainingBadge jaMessages 0 `shouldBe` "本日中に期限切れ"
+            formatTrashRemainingBadge enMessages 0 `shouldBe` "Expires today"
+
+        it "fetches storage usage and local cache on Account modal open, warns at >=80%, clears local cache while preserving drafts/pending, and updates trash retention with list badges" $ do
+            authBase <- mkAuthenticatedState
+            docActive <- mkSampleDocument "doc-m71-act" "Active Doc"
+            docTrashed <- withDocDeletedAt (Just sampleUtcTime) <$> mkSampleDocument "doc-m71-trash" "Trashed Doc"
+            let nowTwoDaysLater :: UTCTime
+                nowTwoDaysLater = addUTCTime (5 * 86400) sampleUtcTime
+                usage85 :: StorageUsageResponse
+                usage85 = StorageUsageResponse
+                    { activeDocuments             = 80
+                    , trashedDocuments            = 5
+                    , maxDocumentsPerUser         = 100
+                    , activeBytes                 = 800000
+                    , trashedBytes                = 50000
+                    , preferencesBytes            = 2000
+                    , totalBytes                  = 852000
+                    , maxTotalStorageBytesPerUser = 1000000
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+                usageSaved7 :: StorageUsageResponse
+                usageSaved7 = StorageUsageResponse
+                    { activeDocuments             = usage85.activeDocuments
+                    , trashedDocuments            = usage85.trashedDocuments
+                    , maxDocumentsPerUser         = usage85.maxDocumentsPerUser
+                    , activeBytes                 = usage85.activeBytes
+                    , trashedBytes                = usage85.trashedBytes
+                    , preferencesBytes            = usage85.preferencesBytes
+                    , totalBytes                  = usage85.totalBytes
+                    , maxTotalStorageBytesPerUser = usage85.maxTotalStorageBytesPerUser
+                    , maxRevisionsPerDocument     = usage85.maxRevisionsPerDocument
+                    , trashRetentionDays          = Just 7
+                    }
+                mockLocalUsage :: LocalCacheUsage
+                mockLocalUsage = LocalCacheUsage
+                    { cachedDocCount    = 3
+                    , cachedBytes       = 12288
+                    , draftCount        = 1
+                    , pendingSaveCount  = 1
+                    , conflictCount     = 0
+                    , browserUsageBytes = Just 65536
+                    , browserQuotaBytes = Just 104857600
+                    }
+
+            clearedRef <- newIORef (0 :: Int)
+            let routerHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                routerHandler req
+                    | req.method == MethodGet && req.url == "/api/auth/storage-usage" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict usage85)))
+                    | req.method == MethodPut && req.url == "/api/auth/trash-retention" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict usageSaved7)))
+                    | otherwise =
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docTrashed] 1))))
+
+            (baseEnv, reqRef, _) <- mkMockClientEnv routerHandler
+            let env :: ClientEnv
+                env = baseEnv
+                    { getCurrentUtcTime = pure nowTwoDaysLater
+                    , offlineStore = noopOfflineStore
+                        { readLocalCacheUsage = \ _ -> do
+                            cnt <- readIORef clearedRef
+                            pure $ Right $
+                                if cnt > 0
+                                    then mockLocalUsage { cachedDocCount = 0, cachedBytes = 0 }
+                                    else mockLocalUsage
+                        , clearUserCachedDocsChecked = \ _ -> do
+                            modifyIORef' clearedRef (+ 1)
+                            pure (Right ())
+                        }
+                    }
+
+            aliceUid <- mkSampleUserId "user-alice"
+            let sampleDraft :: StoredDraft
+                sampleDraft = StoredDraft
+                    { docId         = docActive.id
+                    , ownerId       = Just aliceUid
+                    , titleInput    = "Unsent Draft"
+                    , body          = DocumentBody "Protected unsent draft body"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docActive.updatedAt
+                    , savedAt       = sampleUtcTime
+                    }
+                samplePending :: PendingSyncSave
+                samplePending = PendingSyncSave
+                    { docId         = docActive.id
+                    , ownerId       = aliceUid
+                    , title         = docActive.title
+                    , body          = docActive.body
+                    , format        = docActive.format
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = docActive.revision
+                    , baseUpdatedAt = Just docActive.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                seededState :: ClientState
+                seededState = authBase
+                    { selectedDocument   = Just docActive
+                    , cachedDocuments    = Map.singleton docActive.id (CachedDocument aliceUid docActive sampleUtcTime)
+                    , cachedDocSummaries = Map.singleton docActive.id (toCachedDocumentSummary (CachedDocument aliceUid docActive sampleUtcTime))
+                    , storedDrafts       = Map.singleton docActive.id sampleDraft
+                    , pendingSaves       = Map.singleton docActive.id samplePending
+                    , documentSummaries  = [toDocumentSummary docTrashed]
+                    , filterState        = withFilterStatus StatusTrashed defaultFilterState
+                    }
+
+            -- 1. Opening Account Settings fetches storage usage + local cache usage and renders 80% warning + revision limit
+            (stOpened, _) <- runActionQueue env [AccountSettingsAct ToggleAccountSettings] seededState
+            stOpened.accountSettings.accountModalOpen `shouldBe` True
+            stOpened.accountSettings.storageUsage `shouldBe` Just usage85
+            stOpened.accountSettings.localCacheUsage `shouldBe` Just mockLocalUsage
+            let modalHtmlJa :: Text
+                modalHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpened (viewClient jaMessages stOpened)))
+                modalHtmlEn :: Text
+                modalHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpened (viewClient enMessages stOpened)))
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "tt-storage-quota-warning"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "85 / 100 件（稼働中 80・ゴミ箱 5）"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "最大 1000 件 / 文書"
+            modalHtmlJa `shouldSatisfy` Txt.isInfixOf "キャッシュ済み: 3 件"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "Storage Usage & Quotas"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "85 / 100 docs (80 active, 5 in Trash)"
+            modalHtmlEn `shouldSatisfy` Txt.isInfixOf "Up to 1000 revisions / doc"
+
+            -- 2. Confirming local cache clear wipes cachedDocuments/cachedDocSummaries while preserving storedDrafts, pendingSaves & selectedDocument
+            (stCleared, _) <- runActionQueue env [AccountSettingsAct RequestClearLocalCache, AccountSettingsAct ConfirmClearLocalCache] stOpened
+            clearedCount <- readIORef clearedRef
+            clearedCount `shouldBe` 1
+            Map.null stCleared.cachedDocuments `shouldBe` True
+            Map.null stCleared.cachedDocSummaries `shouldBe` True
+            Map.member docActive.id stCleared.storedDrafts `shouldBe` True
+            Map.member docActive.id stCleared.pendingSaves `shouldBe` True
+            stCleared.selectedDocument `shouldBe` Just docActive
+            fmap (.cachedDocCount) stCleared.accountSettings.localCacheUsage `shouldBe` Just 0
+
+            -- 3. Selecting 7-day trash retention and saving updates state and renders remaining-days badge (2 days left -> soon warning!)
+            (stSavedRet, _) <- runActionQueue env [AccountSettingsAct (SelectTrashRetentionDays (Just 7)), AccountSettingsAct SubmitTrashRetention] stCleared
+            stSavedRet.trashRetentionDays `shouldBe` Just 7
+            stSavedRet.accountSettings.trashRetentionDraft `shouldBe` Just 7
+            reqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/trash-retention") reqs `shouldBe` True
+            let listHtmlJa :: Text
+                listHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSavedRet (viewClient jaMessages stSavedRet)))
+                listHtmlEn :: Text
+                listHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSavedRet (viewClient enMessages stSavedRet)))
+            listHtmlJa `shouldSatisfy` Txt.isInfixOf "tt-doc-trash-expiry-soon"
+            listHtmlJa `shouldSatisfy` Txt.isInfixOf "あと2日で削除"
+            listHtmlEn `shouldSatisfy` Txt.isInfixOf "2 days left"
+
+        it "M71 Phase 2: manages active sessions, supports offline read-only Account Settings, and handles self-service account deletion" $ do
+            authBase <- mkAuthenticatedState
+            csrf <- mkSampleCsrfToken
+            sidCur <- expectRight (mkSessionId "sess-current-1")
+            sidPhone <- expectRight (mkSessionId "sess-phone-2")
+            sidTablet <- expectRight (mkSessionId "sess-tablet-3")
+            delPw <- expectRight (mkPassword "valid-delete-pass-1")
+
+            -- 1. Pure request builders for sessions and account deletion
+            let reqList = buildListActiveSessionsRequest defaultApiBaseUrl
+                reqDelOne = buildRevokeSessionByIdRequest defaultApiBaseUrl csrf sidPhone
+                reqRevokeOthers = buildRevokeOtherSessionsRequest defaultApiBaseUrl csrf
+                reqDelAccount = buildDeleteAccountRequest defaultApiBaseUrl csrf (DeleteAccountRequest delPw)
+            (reqList.method, reqList.url) `shouldBe` (MethodGet, "/api/auth/sessions")
+            (reqDelOne.method, reqDelOne.url) `shouldBe` (MethodDelete, "/api/auth/sessions/sess-phone-2")
+            (reqRevokeOthers.method, reqRevokeOthers.url) `shouldBe` (MethodPost, "/api/auth/sessions/revoke-others")
+            (reqDelAccount.method, reqDelAccount.url) `shouldBe` (MethodDelete, "/api/auth/account")
+
+            let sessCur :: ActiveSessionInfo
+                sessCur = ActiveSessionInfo
+                    { sessionId        = sidCur
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleLaterUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleLaterUtcTime
+                    , userAgentSummary = Just "Chrome on macOS"
+                    , createdIp        = Just "203.0.113.10"
+                    , lastSeenIp       = Just "203.0.113.10"
+                    , isCurrent        = True
+                    }
+                sessPhone :: ActiveSessionInfo
+                sessPhone = ActiveSessionInfo
+                    { sessionId        = sidPhone
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleUtcTime
+                    , userAgentSummary = Just "Safari on iPhone"
+                    , createdIp        = Just "198.51.100.5"
+                    , lastSeenIp       = Just "198.51.100.6"
+                    , isCurrent        = False
+                    }
+                sessTablet :: ActiveSessionInfo
+                sessTablet = ActiveSessionInfo
+                    { sessionId        = sidTablet
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleUtcTime
+                    , userAgentSummary = Just "Firefox on Linux"
+                    , createdIp        = Nothing
+                    , lastSeenIp       = Nothing
+                    , isCurrent        = False
+                    }
+                usageOk :: StorageUsageResponse
+                usageOk = StorageUsageResponse
+                    { activeDocuments             = 2
+                    , trashedDocuments            = 0
+                    , maxDocumentsPerUser         = 2000
+                    , activeBytes                 = 1024
+                    , trashedBytes                = 0
+                    , preferencesBytes            = 64
+                    , totalBytes                  = 1088
+                    , maxTotalStorageBytesPerUser = 104857600
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+
+            clearedOfflineRef <- newIORef (0 :: Int)
+            (env0, reqRef, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/auth/storage-usage") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict usageOk)))
+                    (MethodGet, "/api/auth/sessions") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse [sessCur, sessPhone, sessTablet]))))
+                    (MethodDelete, "/api/auth/sessions/sess-phone-2") ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/sessions/revoke-others") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 1))))
+                    (MethodDelete, "/api/auth/account") ->
+                        case req.body of
+                            Just b | BS.isInfixOf "wrong-delete-pw" b ->
+                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad pw" (Just "current_password")))))
+                            _ ->
+                                pure (Right (mkHttpResponse 204 ""))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            let mockLocal :: LocalCacheUsage
+                mockLocal = LocalCacheUsage
+                    { cachedDocCount    = 2
+                    , cachedBytes       = 4096
+                    , draftCount        = 1
+                    , pendingSaveCount  = 0
+                    , conflictCount     = 0
+                    , browserUsageBytes = Nothing
+                    , browserQuotaBytes = Nothing
+                    }
+                env :: ClientEnv
+                env = env0
+                    { offlineStore = env0.offlineStore
+                        { readLocalCacheUsage  = \ _ -> pure (Right mockLocal)
+                        , clearUserOfflineData = \ _ -> modifyIORef' clearedOfflineRef (+ 1)
+                        }
+                    }
+
+            -- 2. Opening Account Settings fetches active sessions and renders JA & EN device cards
+            (stOpen, _) <- runActionQueue env [AccountSettingsAct ToggleAccountSettings] authBase
+            stOpen.accountSettings.sessionsLoaded `shouldBe` True
+            length stOpen.accountSettings.activeSessions `shouldBe` 3
+            let openHtmlJa :: Text
+                openHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
+                openHtmlEn :: Text
+                openHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient enMessages stOpen)))
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "Chrome on macOS"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "Safari on iPhone"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "現在の端末"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "現在の端末以外をすべてサインアウト"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "アカウントの削除（退会）"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "This device"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "Sign out all other devices"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "Delete Account"
+
+            -- 3. Single session revoke removes only sessPhone, keeping sessCur & sessTablet; stale ActiveSessionsLoaded is ignored!
+            let staleFetchSeq :: Int
+                staleFetchSeq = stOpen.accountSettings.sessionsFetchSeq
+            (stAfterOne, _) <- runActionQueue env [AccountSettingsAct (RevokeActiveSession sidPhone)] stOpen
+            map (.sessionId) stAfterOne.accountSettings.activeSessions `shouldBe` [sidCur, sidTablet]
+            statusNoticeMessage stAfterOne `shouldBe` Just jaMessages.accountStorageUi.noticeSessionRevoked
+            (stAfterStale, _) <- runActionQueue env
+                [AccountSettingsAct (ActiveSessionsLoaded stAfterOne.authSessionSeq staleFetchSeq (Right (ActiveSessionListResponse [sessCur, sessPhone, sessTablet])))]
+                stAfterOne
+            map (.sessionId) stAfterStale.accountSettings.activeSessions `shouldBe` [sidCur, sidTablet]
+
+            -- 4. Revoke other sessions keeps current device signed in, enforces mutual exclusion of confirm prompts, and clears remaining other sessions
+            (stRevokeOthersPrompt, _) <- runActionQueue env [AccountSettingsAct RequestRevokeAllSessions, AccountSettingsAct RequestRevokeOtherSessions] stAfterStale
+            stRevokeOthersPrompt.accountSettings.confirmRevokeOthers `shouldBe` True
+            stRevokeOthersPrompt.accountSettings.confirmRevokeAll `shouldBe` False
+            (stAfterOthers, _) <- runActionQueue env [AccountSettingsAct ConfirmRevokeOtherSessions] stRevokeOthersPrompt
+            map (.sessionId) stAfterOthers.accountSettings.activeSessions `shouldBe` [sidCur]
+            currentAuthSession stAfterOthers `shouldSatisfy` isJust
+            statusNoticeMessage stAfterOthers `shouldBe` Just (formatOtherSessionsRevokedNotice jaMessages 1)
+
+            -- 5. Offline cached user can open Account Settings in read-only mode (0 HTTP calls, reads local cache, blocks mutations);
+            -- isLoggingOut blocks opening Account Settings
+            (stBlockedLogout, _) <- runActionQueue env [AccountSettingsAct ToggleAccountSettings] (authBase { isLoggingOut = True })
+            stBlockedLogout.accountSettings.accountModalOpen `shouldBe` False
+            writeIORef reqRef []
+            let offlineCachedSt :: ClientState
+                offlineCachedSt = authBase
+                    { authState     = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    , networkStatus = NetworkOffline
+                    }
+            (stOfflineOpen, _) <- runActionQueue env
+                [ AccountSettingsAct ToggleAccountSettings
+                , AccountSettingsAct (InputAccountDisplayName "OfflineEdit")
+                , AccountSettingsAct SubmitAccountProfile
+                , AccountSettingsAct RequestRevokeOtherSessions
+                , AccountSettingsAct RequestRevokeAllSessions
+                , AccountSettingsAct (InputDeleteAccountPassword "valid-delete-pass-1")
+                , AccountSettingsAct RequestDeleteAccount
+                ]
+                offlineCachedSt
+            stOfflineOpen.accountSettings.accountModalOpen `shouldBe` True
+            stOfflineOpen.accountSettings.localCacheUsage `shouldBe` Just mockLocal
+            stOfflineOpen.accountSettings.confirmRevokeOthers `shouldBe` False
+            stOfflineOpen.accountSettings.confirmRevokeAll `shouldBe` False
+            stOfflineOpen.accountSettings.confirmDeleteAccount `shouldBe` False
+            readIORef reqRef >>= (`shouldBe` [])
+            let offlineModalJa :: Text
+                offlineModalJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineOpen (viewClient jaMessages stOfflineOpen)))
+                offlineModalEn :: Text
+                offlineModalEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineOpen (viewClient enMessages stOfflineOpen)))
+            offlineModalJa `shouldSatisfy` Txt.isInfixOf "tt-account-offline-banner"
+            offlineModalJa `shouldSatisfy` Txt.isInfixOf "キャッシュ済み: 2 件"
+            offlineModalEn `shouldSatisfy` Txt.isInfixOf "Viewing in offline mode."
+
+            -- 6. Self-service account deletion: Show redacts password, empty password rejected inline, wrong password 401 renders inline error & keeps session, valid 204 wipes offline store & logs out
+            (stDelEmpty, _) <- runActionQueue env [AccountSettingsAct RequestDeleteAccount] stAfterOthers
+            stDelEmpty.accountSettings.confirmDeleteAccount `shouldBe` False
+            stDelEmpty.accountSettings.deleteAccountError `shouldSatisfy` isJust
+
+            (stDelTyped, _) <- runActionQueue env
+                [ AccountSettingsAct (InputDeleteAccountPassword "wrong-delete-pw")
+                , AccountSettingsAct ToggleDeleteAccountPasswordVisibility
+                ]
+                stAfterOthers
+            stDelTyped.accountSettings.showDeleteAccountPassword `shouldBe` True
+            Txt.pack (show stDelTyped.accountSettings) `shouldSatisfy` (not . Txt.isInfixOf "wrong-delete-pw")
+
+            (stDelWrong, _) <- runActionQueue env [AccountSettingsAct RequestDeleteAccount, AccountSettingsAct ConfirmDeleteAccount] stDelTyped
+            currentAuthSession stDelWrong `shouldSatisfy` isJust
+            stDelWrong.accountSettings.deleteAccountPasswordInput `shouldBe` ""
+            stDelWrong.accountSettings.showDeleteAccountPassword `shouldBe` False
+            stDelWrong.accountSettings.deleteAccountError `shouldBe` Just jaMessages.errCurrentPasswordIncorrect
+            let delErrHtml :: Text
+                delErrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDelWrong (viewClient jaMessages stDelWrong)))
+            delErrHtml `shouldSatisfy` Txt.isInfixOf "tt-account-delete-error"
+            delErrHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errCurrentPasswordIncorrect
+
+            (stDeleted, _) <- runActionQueue env
+                [ AccountSettingsAct (InputDeleteAccountPassword "valid-delete-pass-1")
+                , AccountSettingsAct RequestDeleteAccount
+                , AccountSettingsAct ConfirmDeleteAccount
+                ]
+                stDelWrong
+            case stDeleted.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after account delete, got: " <> show other)
+            readIORef clearedOfflineRef >>= (`shouldBe` 1)
+            statusNoticeMessage stDeleted `shouldBe` Just jaMessages.accountStorageUi.noticeAccountDeleted
+
+
+    describe "M71 Phase 3 read-only public share link management and public viewer" $ do
+        it "parses/formats /shared/<token> routes, derives subdirectory AppBasePath, and builds share API requests" $ do
+            tok <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
+            docId <- expectRight (mkDocumentId "doc-share-api-1")
+            csrf <- mkSampleCsrfToken
+            pc <- expectRight (mkSharePasscode "pass-2026")
+            let subBase :: AppBasePath
+                subBase = resolveAppBasePath "/editor" "" "/editor/"
+
+            deriveAppBaseFromPathname ("/shared/" <> toText tok) `shouldBe` defaultAppBasePath
+            deriveAppBaseFromPathname ("/editor/shared/" <> toText tok) `shouldBe` subBase
+            parseAppRoute defaultAppBasePath ("/shared/" <> toText tok) `shouldBe` ParsedRoute (RouteShared tok)
+            parseAppRoute subBase ("/editor/shared/" <> toText tok) `shouldBe` ParsedRoute (RouteShared tok)
+            parseAppRoute defaultAppBasePath "/shared/too-short" `shouldBe` InvalidSharedRoute "too-short"
+            formatAppRoute defaultAppBasePath (RouteShared tok) `shouldBe` ("/shared/" <> toText tok)
+            formatAppRoute subBase (RouteShared tok) `shouldBe` ("/editor/shared/" <> toText tok)
+            buildShareAbsoluteUrl "https://example.com/" subBase tok
+                `shouldBe` ("https://example.com/editor/shared/" <> toText tok)
+
+            let rGet :: HttpRequest
+                rGet = buildGetDocumentShareRequest defaultApiBaseUrl docId
+                rUpsert :: HttpRequest
+                rUpsert = buildUpsertDocumentShareRequest defaultApiBaseUrl csrf docId
+                    UpsertDocumentShareRequest
+                        { expiresAt     = Just sampleLaterUtcTime
+                        , passcode      = Just pc
+                        , clearPasscode = False
+                        , rotateToken   = True
+                        }
+                rDel :: HttpRequest
+                rDel = buildDeleteDocumentShareRequest defaultApiBaseUrl csrf docId
+                rPub :: HttpRequest
+                rPub = buildGetPublicSharedDocumentRequest defaultApiBaseUrl tok
+                rUnlock :: HttpRequest
+                rUnlock = buildUnlockPublicSharedDocumentRequest defaultApiBaseUrl tok (UnlockSharedDocumentRequest pc)
+            rGet.method `shouldBe` MethodGet
+            rGet.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            rUpsert.method `shouldBe` MethodPost
+            rUpsert.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            lookup csrfHeaderName rUpsert.headers `shouldBe` Just (toText csrf)
+            rDel.method `shouldBe` MethodDelete
+            rDel.url `shouldBe` "/api/documents/doc-share-api-1/share"
+            lookup csrfHeaderName rDel.headers `shouldBe` Just (toText csrf)
+            rPub.method `shouldBe` MethodGet
+            rPub.url `shouldBe` ("/api/public/shared/" <> toText tok)
+            rUnlock.method `shouldBe` MethodPost
+            rUnlock.url `shouldBe` ("/api/public/shared/" <> toText tok <> "/unlock")
+
+        it "manages document share modal lifecycle (guards, create/passcode/rotate/stop, copy, Show redaction, JA/EN views)" $ do
+            doc <- mkSampleDocument "doc-share-ui-1" "共有リンク文書"
+            tok1 <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-1111")
+            tok2 <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-2222")
+            copiedRef <- newIORef ([] :: [Text])
+            let share1 :: DocumentShareInfo
+                share1 = DocumentShareInfo
+                    { token       = tok1
+                    , expiresAt   = Just (addUTCTime (7 * 86400) sampleLaterUtcTime)
+                    , hasPasscode = True
+                    , isExpired   = False
+                    , createdAt   = sampleLaterUtcTime
+                    , updatedAt   = sampleLaterUtcTime
+                    }
+                share2 :: DocumentShareInfo
+                share2 = share1 { token = tok2 }
+                statusNone :: DocumentShareStatusResponse
+                statusNone = DocumentShareStatusResponse { shared = False, share = Nothing }
+                status1 :: DocumentShareStatusResponse
+                status1 = DocumentShareStatusResponse { shared = True, share = Just share1 }
+                status2 :: DocumentShareStatusResponse
+                status2 = DocumentShareStatusResponse { shared = True, share = Just share2 }
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-share-ui-1/share") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict statusNone)))
+                    (MethodPost, "/api/documents/doc-share-ui-1/share") ->
+                        case Aeson.decodeStrict' =<< req.body :: Maybe UpsertDocumentShareRequest of
+                            Just bodyReq | bodyReq.rotateToken ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict status2)))
+                            _ ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict status1)))
+                    (MethodDelete, "/api/documents/doc-share-ui-1/share") ->
+                        pure (Right (mkHttpResponse 204 BS.empty))
+                    _ ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ txt -> modifyIORef' copiedRef (\ xs -> xs <> [txt]) >> pure (Right ())
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            let stDoc :: ClientState
+                stDoc = applyDocumentCreated jaMessages (Right doc) authBase
+
+            -- Offline and trashed guards prevent opening share modal
+            (stOfflineErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] (stDoc { networkStatus = NetworkOffline })
+            stOfflineErr.shareModal.shareModalOpen `shouldBe` False
+            stOfflineErr.lastError `shouldBe` Just jaMessages.shareUi.errShareRequiresOnline
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
+                stTrashed :: ClientState
+                stTrashed = applyDocumentCreated jaMessages (Right trashedDoc) authBase
+            (stTrashedErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] stTrashed
+            stTrashedErr.shareModal.shareModalOpen `shouldBe` False
+            stTrashedErr.lastError `shouldBe` Just jaMessages.shareUi.errShareTrashedDocument
+
+            -- Open share modal online -> loads unshared status
+            (stOpen, _) <- runActionQueue env [ShareAct ShareActOpenModal] stDoc
+            stOpen.shareModal.shareModalOpen `shouldBe` True
+            stOpen.shareModal.shareLoading `shouldBe` False
+            stOpen.shareModal.shareStatus `shouldBe` Just statusNone
+
+            -- Short passcode rejected inline without HTTP request; Show redacts passcode input and ShareAction
+            writeIORef reqRef []
+            (stShortPc, _) <- runActionQueue env
+                [ ShareAct (ShareActInputPasscode "abc")
+                , ShareAct ShareActSubmit
+                ]
+                stOpen
+            stShortPc.shareModal.shareModalError `shouldSatisfy` isJust
+            readIORef reqRef >>= (`shouldBe` [])
+            Txt.pack (show stShortPc.shareModal) `shouldSatisfy` (not . Txt.isInfixOf "abc")
+            Txt.pack (show (ShareAct (ShareActInputPasscode "secret-share-pw")))
+                `shouldSatisfy` (not . Txt.isInfixOf "secret-share-pw")
+
+            -- Valid passcode + 7d expiry creates share, clears passcode input, renders JA & EN modal views
+            (stCreated, _) <- runActionQueue env
+                [ ShareAct (ShareActSelectExpiry ShareExpiry7d)
+                , ShareAct (ShareActInputPasscode "share-secret-2026")
+                , ShareAct ShareActSubmit
+                ]
+                stShortPc
+            stCreated.shareModal.shareStatus `shouldBe` Just status1
+            stCreated.shareModal.sharePasscodeInput `shouldBe` ""
+            statusNoticeMessage stCreated `shouldBe` Just jaMessages.shareUi.noticeShareCreated
+            let modalJa :: Text
+                modalJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCreated (viewClient jaMessages stCreated)))
+                modalEn :: Text
+                modalEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCreated (viewClient enMessages stCreated)))
+            modalJa `shouldSatisfy` Txt.isInfixOf "tt-share-modal"
+            modalJa `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+            modalJa `shouldSatisfy` Txt.isInfixOf (toText tok1)
+            modalJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.statusActive
+            modalEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.statusActive
+
+            -- Copy URL calls clipboard with formatted route
+            (stCopied, _) <- runActionQueue env [ShareAct ShareActCopyUrl] stCreated
+            stCopied.shareModal.shareCopiedNotice `shouldBe` True
+            readIORef copiedRef >>= (`shouldBe` ["/shared/" <> toText tok1])
+
+            -- Rotate & stop confirmations are mutually exclusive; rotate updates token; stop clears share
+            (stRotPrompt, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActRequestRotate] stCopied
+            stRotPrompt.shareModal.shareConfirmRotate `shouldBe` True
+            stRotPrompt.shareModal.shareConfirmStop `shouldBe` False
+            (stRotated, _) <- runActionQueue env [ShareAct ShareActConfirmRotate] stRotPrompt
+            fmap (.token) (stRotated.shareModal.shareStatus >>= (.share)) `shouldBe` Just tok2
+            statusNoticeMessage stRotated `shouldBe` Just jaMessages.shareUi.noticeShareRotated
+
+            (stStopped, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActConfirmStop] stRotated
+            stStopped.shareModal.shareStatus `shouldBe` Just statusNone
+            statusNoticeMessage stStopped `shouldBe` Just jaMessages.shareUi.noticeShareStopped
+
+        it "boots directly into unauthenticated read-only public viewer on /shared/<token>, unlocks passcode, toggles writing direction, and exits cleanly" $ do
+            tok <- expectRight (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-pub1")
+            pubTitle <- expectRight (mkDocumentTitle "公開小説の冒頭")
+            pubBody <- expectRight (mkDocumentBody "# 第一章\n\nこれは｜漢字《かんじ》の本文です。")
+            let pubDoc :: PublicSharedDocument
+                pubDoc = PublicSharedDocument
+                    { title     = pubTitle
+                    , body      = pubBody
+                    , format    = FormatMarkdown
+                    , updatedAt = sampleLaterUtcTime
+                    , expiresAt = Nothing
+                    }
+                lockedResp :: PublicSharedDocumentResponse
+                lockedResp = PublicSharedDocumentResponse { passcodeRequired = True, expiresAt = Nothing, document = Nothing }
+                unlockedResp :: PublicSharedDocumentResponse
+                unlockedResp = PublicSharedDocumentResponse { passcodeRequired = False, expiresAt = Nothing, document = Just pubDoc }
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, u) | u == "/api/public/shared/" <> toText tok ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict lockedResp)))
+                    (MethodPost, u) | u == "/api/public/shared/" <> toText tok <> "/unlock" ->
+                        case Aeson.decodeStrict' =<< req.body :: Maybe UnlockSharedDocumentRequest of
+                            Just (UnlockSharedDocumentRequest pc) -> do
+                                expectedPc <- expectRight (mkSharePasscode "open-2026")
+                                if pc == expectedPc
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict unlockedResp)))
+                                    else pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "wrong passcode" (Just "passcode")))))
+                            Nothing ->
+                                pure (Right (mkHttpResponse 400 (encodeStrict (ApiError ErrValidation "bad json" Nothing))))
+                    (MethodGet, "/api/health") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauthenticated" Nothing))))
+                    _ ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Boot on /shared/<tok> opens passcode gate without loading private workspace
+            let stInit :: ClientState
+                stInit = initialClientState bundledExtensions
+            (stBoot, _) <- runActionQueue baseEnv [InitialRouteLoaded ("/shared/" <> toText tok)] stInit
+            case stBoot.publicShareView of
+                Nothing -> expectationFailure "Expected publicShareView to be Just after /shared/<token>"
+                Just pv -> do
+                    pv.pubShareToken `shouldBe` Just tok
+                    pv.pubSharePasscodeRequired `shouldBe` True
+                    pv.pubShareDocument `shouldBe` Nothing
+            -- OfflineAuthProfileLoaded must NOT leak into authenticated workspace while viewing public share
+            offlineSess <- mkSampleAuthSession "user-pub-iso" "pubiso" Nothing
+            let cachedProf :: CachedAuthProfile
+                cachedProf = CachedAuthProfile
+                    { user             = offlineSess.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Nothing
+                    }
+            (stAfterOfflineEvt, _) <- runActionQueue baseEnv
+                [OfflineAuthProfileLoaded stBoot.authSessionSeq sampleLaterUtcTime (Right (Just cachedProf))]
+                stBoot
+            stAfterOfflineEvt.publicShareView `shouldSatisfy` isJust
+            let gateJa :: Text
+                gateJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterOfflineEvt (viewClient jaMessages stAfterOfflineEvt)))
+                gateEn :: Text
+                gateEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterOfflineEvt (viewClient enMessages stAfterOfflineEvt)))
+            gateJa `shouldSatisfy` Txt.isInfixOf "tt-public-passcode-card"
+            gateJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.publicPasscodeTitle
+            gateEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicPasscodeTitle
+
+            -- 2. Wrong passcode returns 401 -> inline error, input cleared, Show redacts passcode
+            (stWrongPc, _) <- runActionQueue baseEnv
+                [ ShareAct (ShareActPublicInputPasscode "wrong-pc")
+                , ShareAct ShareActPublicTogglePasscodeVisibility
+                ]
+                stAfterOfflineEvt
+            Txt.pack (show stWrongPc.publicShareView) `shouldSatisfy` (not . Txt.isInfixOf "wrong-pc")
+            (stWrongResp, _) <- runActionQueue baseEnv [ShareAct ShareActPublicSubmitUnlock] stWrongPc
+            fmap (.pubShareUnlockError) stWrongResp.publicShareView `shouldBe` Just (Just jaMessages.shareUi.publicInvalidPasscode)
+            fmap (.pubSharePasscodeInput) stWrongResp.publicShareView `shouldBe` Just ""
+
+            -- 3. Correct passcode unlocks read-only view, updates browser title, toggles vertical writing
+            (stUnlocked, _) <- runActionQueue baseEnv
+                [ ShareAct (ShareActPublicInputPasscode "open-2026")
+                , ShareAct ShareActPublicSubmitUnlock
+                ]
+                stWrongResp
+            fmap (.pubSharePasscodeRequired) stUnlocked.publicShareView `shouldBe` Just False
+            fmap (.pubShareDocument) stUnlocked.publicShareView `shouldBe` Just (Just pubDoc)
+            computeBrowserTitle jaMessages stUnlocked `shouldBe` "公開小説の冒頭 - TamaTsuzura"
+            let docHtml :: Text
+                docHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stUnlocked (viewClient jaMessages stUnlocked)))
+            docHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-article"
+            docHtml `shouldSatisfy` Txt.isInfixOf "公開小説の冒頭"
+            docHtml `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">漢字<rp>（</rp><rt>かんじ</rt><rp>）</rp></ruby>"
+            docHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-pane")
+            docHtml `shouldSatisfy` (not . Txt.isInfixOf "<textarea")
+
+            (stVert, _) <- runActionQueue baseEnv [ShareAct ShareActPublicToggleWritingDirection] stUnlocked
+            fmap (.pubShareWritingDirection) stVert.publicShareView `shouldBe` Just WritingVertical
+            let vertHtml :: Text
+                vertHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stVert (viewClient jaMessages stVert)))
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-article-vertical"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-preview-vertical"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+
+            -- 3b. Public display settings bar shows reader-only settings (no version-info / auth sync buttons) and blocks OpenVersionInfoModal
+            (stPubDisp, _) <- runActionQueue baseEnv [ToggleDisplaySettings, VersionInfoAct OpenVersionInfoModal] stVert
+            stPubDisp.versionInfo.modalOpen `shouldBe` False
+            let pubDispHtml :: Text
+                pubDispHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPubDisp (viewClient jaMessages stPubDisp)))
+            pubDispHtml `shouldSatisfy` Txt.isInfixOf "tt-public-display-settings-bar"
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-version-trigger-btn")
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-display-sync-group")
+
+            -- 3c. PopState from an authenticated dirty document to /shared/<invalid> prompts confirmation instead of entering immediately,
+            --     and entering /shared/<tok> clears selectedDocument and blocks workspace shortcuts/palette
+            authDoc <- mkSampleDocument "doc-pop-dirty" "未保存文書"
+            authBase <- mkAuthenticatedState
+            (stDirtyAuthed, _) <- runActionQueue baseEnv
+                [UpdateDraftTitle "編集中タイトル"]
+                (applyDocumentCreated jaMessages (Right authDoc) authBase)
+            (stPromptBad, _) <- runActionQueue baseEnv [BrowserPopState "/shared/bad"] stDirtyAuthed
+            stPromptBad.publicShareView `shouldBe` Nothing
+            stPromptBad.pendingNavigation `shouldBe` Just (NavPopStateInvalidShared "/shared/bad")
+            (stEnteredFromClean, _) <- runActionQueue baseEnv [BrowserPopState ("/shared/" <> toText tok), ToggleCommandPalette] (applyDocumentCreated jaMessages (Right authDoc) authBase)
+            stEnteredFromClean.publicShareView `shouldSatisfy` isJust
+            stEnteredFromClean.selectedDocument `shouldBe` Nothing
+            stEnteredFromClean.quickPalette.commandPaletteOpen `shouldBe` False
+
+            -- 4. Invalid /shared/<short> renders not-found view (JA & EN) without API call
+            writeIORef reqRef []
+            (stNotFound, _) <- runActionQueue baseEnv [InitialRouteLoaded "/shared/bad"] stInit
+            fmap (.pubShareNotFound) stNotFound.publicShareView `shouldBe` Just True
+            readIORef reqRef >>= (`shouldBe` [])
+            let nfJa :: Text
+                nfJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNotFound (viewClient jaMessages stNotFound)))
+                nfEn :: Text
+                nfEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNotFound (viewClient enMessages stNotFound)))
+            nfJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.publicNotFoundTitle
+            nfEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicNotFoundTitle
+
+            -- 5. Exit public share view returns to normal app auth flow
+            (stExited, _) <- runActionQueue baseEnv [ShareAct ShareActPublicExit] stVert
+            stExited.publicShareView `shouldBe` Nothing
+            case stExited.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after public share exit, got: " <> show other)
+

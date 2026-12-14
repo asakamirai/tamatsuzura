@@ -43,6 +43,12 @@ import           TamaTsuzura.Client.App
     , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
+    , DraftCenterState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
+    , VersionInfoAction(..)
+    , AccountSettingsAction(..)
+    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.I18n
@@ -381,7 +387,7 @@ viewDisplaySettingsBar msgs state =
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn"
-                    , HE.onClick OpenVersionInfoModal
+                    , HE.onClick (VersionInfoAct OpenVersionInfoModal)
                     ]
                     [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
                 ]
@@ -982,15 +988,15 @@ viewHeaderMenuItems msgs state =
             btnClass :: Text
             btnClass =
                 "tt-btn tt-btn-secondary tt-btn-compact tt-header-draft-center-btn"
-                    <> (if state.draftCenterOpen then " tt-btn-active" else "")
+                    <> (if state.draftCenter.draftCenterOpen then " tt-btn-active" else "")
                     <> (if itemCount > 0 then " tt-draft-center-has-items" else "")
         in  H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ (ms btnClass)
                   , HP.aria_ "label" (ms msgs.diffUi.actionOpenDraftCenterAria)
                   , HP.title_ (ms msgs.diffUi.actionOpenDraftCenterAria)
-                  , HP.aria_ "expanded" (if state.draftCenterOpen then "true" else "false")
-                  , HE.onClick OpenDraftCenter
+                  , HP.aria_ "expanded" (if state.draftCenter.draftCenterOpen then "true" else "false")
+                  , HE.onClick (DraftCenterMergeAct OpenDraftCenter)
                   ] <> disabledAttr state.isLoggingOut
                 )
                 [ H.span_ [] [ text (ms msgs.diffUi.actionOpenDraftCenter) ]
@@ -1006,33 +1012,33 @@ viewHeaderMenuItems msgs state =
               , HP.class_ "tt-user-pill tt-user-pill-btn"
               , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
               , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
-              , HE.onClick ToggleAccountSettings
+              , HE.onClick (AccountSettingsAct ToggleAccountSettings)
               ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache)
             )
             [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             [ HP.type_ "button"
             , HP.class_
-                ( if state.commandPaletteOpen && state.paletteMode == PaletteModeQuickSwitcher
+                ( if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeQuickSwitcher
                     then "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn tt-btn-active"
                     else "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn"
                 )
             , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
-            , HP.aria_ "expanded" (if state.commandPaletteOpen && state.paletteMode == PaletteModeQuickSwitcher then "true" else "false")
+            , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeQuickSwitcher then "true" else "false")
             , HE.onClick OpenQuickSwitcher
             ]
             [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
         , H.button_
             [ HP.type_ "button"
             , HP.class_
-                ( if state.commandPaletteOpen && state.paletteMode == PaletteModeCommands
+                ( if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeCommands
                     then "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn tt-btn-active"
                     else "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn"
                 )
             , HP.aria_ "label" (ms msgs.paletteUi.actionOpenCommandPaletteAria)
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
-            , HP.aria_ "expanded" (if state.commandPaletteOpen && state.paletteMode == PaletteModeCommands then "true" else "false")
+            , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeCommands then "true" else "false")
             , HE.onClick ToggleCommandPalette
             ]
             [ text (ms msgs.actionCommandPalette) ]
@@ -1040,8 +1046,8 @@ viewHeaderMenuItems msgs state =
         , draftCenterButton
         , H.button_
             [ HP.type_ "button"
-            , HP.class_ (if state.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
-            , HP.aria_ "expanded" (if state.extensionsPanelOpen then "true" else "false")
+            , HP.class_ (if state.extRuntime.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
+            , HP.aria_ "expanded" (if state.extRuntime.extensionsPanelOpen then "true" else "false")
             , HE.onClick ToggleExtensionsPanel
             ]
             [ text (ms msgs.actionExtensionsToggle) ]
@@ -1251,7 +1257,7 @@ viewSyncConflictBanner msgs state conflict =
             ( [ H.button_
                   ( [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                    , HE.onClick (OpenConflictMerge conflict.docId)
+                    , HE.onClick (DraftCenterMergeAct (OpenConflictMerge conflict.docId))
                     ] <> disabledAttr (state.networkStatus == NetworkOffline || isJust state.conflictMerge)
                   )
                   [ text (ms msgs.actionOpenConflictMerge) ]

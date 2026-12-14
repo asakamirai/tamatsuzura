@@ -48,6 +48,15 @@ import           TamaTsuzura.Client.App
     , effectiveQuickBarCommands
     , isMobileBottomToolbarActive
     , resolveWikiLinkTitleInState
+    , PreviewCacheState(..)
+    , OutlineState(..)
+    , BulkTrashState(..)
+    , WritingStatsState(..)
+    , RoutingState(..)
+    , ExtensionRuntimeState(..)
+    , ExportModalAction(..)
+    , MacroAction(..)
+    , RevisionDiffAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge
@@ -158,7 +167,7 @@ viewEditorPane msgs state =
                 | isJust state.openingDocumentId ->
                     H.div_ [ HP.class_ "tt-editor-empty" ]
                         [ H.p_ [] [ text (ms msgs.loadingDocumentBody) ] ]
-                | state.extensionsPanelOpen ->
+                | state.extRuntime.extensionsPanelOpen ->
                     viewExtensionsPanel msgs state True
                 | otherwise ->
                     H.div_ [ HP.class_ "tt-editor-empty" ]
@@ -206,7 +215,7 @@ canShowMarkdownHelper state readOnly =
         && state.draft.format == FormatMarkdown
         && state.editorViewMode /= ModePreview
         && not state.revisionHistory.isHistoryOpen
-        && not state.extensionsPanelOpen
+        && not state.extRuntime.extensionsPanelOpen
 
 -- | 下部固定ドックをソフトキーボード展開時の 1 行アクセサリバーへ集約できる編集コンテキストか判定する。
 canUseKeyboardAccessoryBar :: ClientState -> Bool -> Bool
@@ -215,7 +224,7 @@ canUseKeyboardAccessoryBar state readOnly =
         && not readOnly
         && state.editorViewMode /= ModePreview
         && not state.revisionHistory.isHistoryOpen
-        && not state.extensionsPanelOpen
+        && not state.extRuntime.extensionsPanelOpen
 
 viewActiveEditor :: UiMessages -> ClientState -> Document -> View () () ClientState ClientAction
 viewActiveEditor msgs state doc
@@ -269,7 +278,7 @@ viewActiveEditor msgs state doc
     shellClass :: Text
     shellClass
         | state.revisionHistory.isHistoryOpen = "tt-editor-shell tt-history-open"
-        | state.extensionsPanelOpen           = "tt-editor-shell tt-extensions-open"
+        | state.extRuntime.extensionsPanelOpen           = "tt-editor-shell tt-extensions-open"
         | otherwise                           = "tt-editor-shell"
 
     bottomSideClass :: Text
@@ -311,7 +320,7 @@ viewActiveEditor msgs state doc
 
     extensionsPanelSlot :: View () () ClientState ClientAction
     extensionsPanelSlot
-        | state.extensionsPanelOpen = viewExtensionsPanel msgs state readOnly
+        | state.extRuntime.extensionsPanelOpen = viewExtensionsPanel msgs state readOnly
         | otherwise                 = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
     kbAccessoryButtons :: [View () () ClientState ClientAction]
@@ -359,9 +368,9 @@ viewActiveEditor msgs state doc
 
     lintPanelSlot :: View () () ClientState ClientAction
     lintPanelSlot
-        | state.lintPanelOpen
+        | state.extRuntime.lintPanelOpen
             && not state.revisionHistory.isHistoryOpen
-            && not state.extensionsPanelOpen =
+            && not state.extRuntime.extensionsPanelOpen =
                 viewLintDiagnosticsPanel msgs state readOnly
         | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
@@ -525,11 +534,11 @@ viewEditorToolbar msgs state doc
                             <> [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ (ms outlineBtnClass)
-                                      , HP.aria_ "expanded" (if state.outlinePanelOpen then "true" else "false")
+                                      , HP.aria_ "expanded" (if state.outline.outlinePanelOpen then "true" else "false")
                                       , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleOutline ScToggleOutline))
                                       , textProp "data-keep-editor-focus" "true"
                                       , HE.onClick ToggleOutlinePanel
-                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen)
+                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extRuntime.extensionsPanelOpen)
                                     )
                                     [ text (ms msgs.editorToolsUi.actionToggleOutline) ]
                                | state.draft.format == FormatMarkdown
@@ -541,7 +550,7 @@ viewEditorToolbar msgs state doc
                                       , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
                                       , textProp "data-keep-editor-focus" "true"
                                       , HE.onClick ToggleZenMode
-                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen)
+                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extRuntime.extensionsPanelOpen)
                                     )
                                     [ text (ms msgs.editorToolsUi.actionToggleZenMode) ]
                                , H.button_
@@ -563,14 +572,14 @@ viewEditorToolbar msgs state doc
                                     ( [ HP.type_ "button"
                                       , HP.class_ (if state.diffBeforeSave.diffModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
                                       , HP.title_ (ms msgs.diffUi.actionOpenDiffBeforeSaveTitle)
-                                      , HE.onClick OpenDiffBeforeSaveModal
+                                      , HE.onClick (RevisionDiffAct OpenDiffBeforeSaveModal)
                                       ] <> disabledAttr (readOnly || isBusy || not isDirty)
                                     )
                                     [ text (ms msgs.diffUi.actionOpenDiffBeforeSave) ]
                                , H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ (ms historyBtnClass)
-                                      , HE.onClick ToggleRevisionHistory
+                                      , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
                                       ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
                                     )
                                     [ text (ms msgs.actionHistoryToggle) ]
@@ -584,7 +593,7 @@ viewEditorToolbar msgs state doc
                             <> ( if state.draft.format == FormatMarkdown
                                      && state.editorViewMode /= ModePreview
                                      && not state.revisionHistory.isHistoryOpen
-                                     && not state.extensionsPanelOpen
+                                     && not state.extRuntime.extensionsPanelOpen
                                      then
                                          [ H.button_
                                              [ HP.type_ "button"
@@ -609,7 +618,7 @@ viewEditorToolbar msgs state doc
                                      && state.draft.format == FormatPlainText
                                      && state.editorViewMode /= ModePreview
                                      && not state.revisionHistory.isHistoryOpen
-                                     && not state.extensionsPanelOpen
+                                     && not state.extRuntime.extensionsPanelOpen
                                      then
                                          [ H.button_
                                              [ HP.type_ "button"
@@ -634,7 +643,7 @@ viewEditorToolbar msgs state doc
                                     ( [ HP.type_ "button"
                                       , HP.class_ (if state.macroUiState.macroRecording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
                                       , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))
-                                      , HE.onClick ToggleMacroRecording
+                                      , HE.onClick (MacroAct ToggleMacroRecording)
                                       ] <> disabledAttr (not state.macroUiState.macroRecording && (readOnly || isBusy || state.editorViewMode == ModePreview))
                                     )
                                     [ text (ms (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord)) ]
@@ -642,7 +651,7 @@ viewEditorToolbar msgs state doc
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                       , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayOnce ScMacroPlayOnce))
-                                      , HE.onClick PlayActiveMacroOnce
+                                      , HE.onClick (MacroAct PlayActiveMacroOnce)
                                       ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview || maybe True (null . (.steps)) (getActiveMacroSlot state.macroStore))
                                     )
                                     [ text (ms msgs.macroUi.actionPlayOnce) ]
@@ -650,7 +659,7 @@ viewEditorToolbar msgs state doc
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                       , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionPlayRepeat ScMacroPlayRepeat))
-                                      , HE.onClick (OpenMacroRepeatModal Nothing)
+                                      , HE.onClick (MacroAct (OpenMacroRepeatModal Nothing))
                                       ] <> disabledAttr (readOnly || isBusy || state.editorViewMode == ModePreview)
                                     )
                                     [ text (ms msgs.macroUi.actionPlayRepeat) ]
@@ -658,7 +667,7 @@ viewEditorToolbar msgs state doc
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                     , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.macroUi.actionOpenManager ScMacroManager))
-                                    , HE.onClick OpenMacroManagerModal
+                                    , HE.onClick (MacroAct OpenMacroManagerModal)
                                     ]
                                     [ text (ms msgs.macroUi.actionOpenManager) ]
                                , overflowDivider
@@ -666,13 +675,13 @@ viewEditorToolbar msgs state doc
                                , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                    , HE.onClick ExportCurrentDocument
+                                    , HE.onClick (ExportModalAct ExportCurrentDocument)
                                     ]
                                     [ text (ms msgs.actionExport) ]
                                , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                    , HE.onClick OpenExportModal
+                                    , HE.onClick (ExportModalAct OpenExportModal)
                                     ]
                                     [ text (ms msgs.actionExportConverted) ]
                                , H.button_
@@ -710,7 +719,7 @@ viewEditorToolbar msgs state doc
                                             pinDisabled =
                                                 isBusy
                                                     || Set.member doc.id state.pinningDocIds
-                                                    || state.isBulkTrashMutating
+                                                    || state.bulkTrash.isBulkTrashMutating
 
                                             dupDisabled :: Bool
                                             dupDisabled =
@@ -718,7 +727,7 @@ viewEditorToolbar msgs state doc
                                                     || state.isCreatingDocument
                                                     || state.isImportingDocument
                                                     || isJust state.duplicatingDocId
-                                                    || state.isBulkTrashMutating
+                                                    || state.bulkTrash.isBulkTrashMutating
 
                                             dupBtnLabel :: Text
                                             dupBtnLabel =
@@ -823,7 +832,7 @@ viewEditorToolbar msgs state doc
     isSaving = isJust state.savingDocument || state.syncingDocId == Just doc.id
 
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || state.bulkOrganize.isMutating || isSaving
+    isBusy = isJust state.mutatingDocumentId || state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSaving
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
@@ -836,7 +845,7 @@ viewEditorToolbar msgs state doc
 
     outlineBtnClass :: Text
     outlineBtnClass =
-        if state.outlinePanelOpen
+        if state.outline.outlinePanelOpen
             then "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn"
 
@@ -860,7 +869,7 @@ viewEditorToolbar msgs state doc
 
     extBtnClass :: Text
     extBtnClass =
-        if state.extensionsPanelOpen
+        if state.extRuntime.extensionsPanelOpen
             then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact"
 
@@ -1334,7 +1343,7 @@ viewExtensionsPanel msgs state readOnly =
             [ H.div_ [ HP.class_ "tt-section-header" ]
                 [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms msgs.extensionsPanelHeading) ]
                 , H.span_ [ HP.class_ "tt-count" ]
-                    [ text (ms (Txt.pack (show enabledCount) <> " / " <> Txt.pack (show (length state.extensionCatalog)) <> msgs.documentsCountUnit)) ]
+                    [ text (ms (Txt.pack (show enabledCount) <> " / " <> Txt.pack (show (length state.extRuntime.extensionCatalog)) <> msgs.documentsCountUnit)) ]
                 ]
             , H.button_
                 [ HP.type_ "button"
@@ -1353,7 +1362,7 @@ viewExtensionsPanel msgs state readOnly =
         , H.div_ [ HP.class_ "tt-ext-panel-body" ]
             [ viewQuickBarConfigSection
             , H.ul_ [ HP.class_ "tt-ext-list" ]
-                (map viewExtensionCard state.extensionCatalog)
+                (map viewExtensionCard state.extRuntime.extensionCatalog)
             ]
         ]
   where
@@ -1361,7 +1370,7 @@ viewExtensionsPanel msgs state readOnly =
     eUi = msgs.editorToolsUi
 
     enabledCount :: Int
-    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId state.enabledExtensions) state.extensionCatalog)
+    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId state.extRuntime.enabledExtensions) state.extRuntime.extensionCatalog)
 
     isBusy :: Bool
     isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
@@ -1373,7 +1382,7 @@ viewExtensionsPanel msgs state readOnly =
     pinnedSet = Set.fromList [ (e.metadata.extensionId, c.commandId) | (e, c) <- effectiveQb ]
 
     isCustomQuickBar :: Bool
-    isCustomQuickBar = isJust state.pinnedQuickCommands
+    isCustomQuickBar = isJust state.extRuntime.pinnedQuickCommands
 
     viewQuickBarConfigSection :: View () () ClientState ClientAction
     viewQuickBarConfigSection =
@@ -1453,7 +1462,7 @@ viewExtensionsPanel msgs state readOnly =
             extId = entry.metadata.extensionId
 
             isEnabled :: Bool
-            isEnabled = Set.member extId state.enabledExtensions
+            isEnabled = Set.member extId state.extRuntime.enabledExtensions
 
             toggleLabel :: Text
             toggleLabel = if isEnabled then msgs.extensionsEnabledLabel else msgs.extensionsDisabledLabel
@@ -1498,7 +1507,7 @@ viewExtensionsPanel msgs state readOnly =
             isDisabled = readOnly || isBusy || formatIncompatible
 
             cmdParamMap :: Map.Map Text Text
-            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) state.extensionParams
+            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) state.extRuntime.extensionParams
 
             renderParamControl :: ExtensionParamSpec -> View () () ClientState ClientAction
             renderParamControl spec =
@@ -1580,7 +1589,7 @@ viewExtensionsPanel msgs state readOnly =
             isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
 
             isSaveHookActive :: Bool
-            isSaveHookActive = (extId, cmd.commandId) `elem` state.saveHookCommands
+            isSaveHookActive = (extId, cmd.commandId) `elem` state.extRuntime.saveHookCommands
 
             pinBtnClass :: Text
             pinBtnClass =
@@ -1654,7 +1663,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
         [ H.div_ [ HP.class_ "tt-lint-head" ]
             [ H.div_ [ HP.class_ "tt-lint-title-group" ]
                 ( [ H.h3_ [ HP.class_ "tt-lint-title" ] [ text (ms eUi.lintPanelTitle) ]
-                  , H.span_ [ HP.class_ "tt-count" ] [ text (ms (Txt.pack (show (length state.lintDiagnostics)) <> msgs.documentsCountUnit)) ]
+                  , H.span_ [ HP.class_ "tt-count" ] [ text (ms (Txt.pack (show (length state.extRuntime.lintDiagnostics)) <> msgs.documentsCountUnit)) ]
                   ]
                     <> [ H.span_ [ HP.class_ "tt-lint-badge tt-lint-badge-error" ]
                             [ text (ms (eUi.lintBadgeError <> " " <> Txt.pack (show errCount))) ]
@@ -1677,7 +1686,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                           ] <> disabledAttr (readOnly || isBusy)
                         )
                         [ text (ms eUi.lintPanelRerunLabel) ]
-                  | isJust state.lastLintCommand
+                  | isJust state.extRuntime.lastLintCommand
                   ]
                     <> [ H.button_
                             ( [ HP.type_ "button"
@@ -1703,10 +1712,10 @@ viewLintDiagnosticsPanel msgs state readOnly =
                        ]
                 )
             ]
-        , if null state.lintDiagnostics
+        , if null state.extRuntime.lintDiagnostics
             then H.p_ [ HP.class_ "tt-lint-empty" ] [ text (ms eUi.lintPanelEmpty) ]
             else H.ul_ [ HP.class_ "tt-lint-list" ]
-                (zipWith viewDiagnosticRow [0 :: Int ..] state.lintDiagnostics)
+                (zipWith viewDiagnosticRow [0 :: Int ..] state.extRuntime.lintDiagnostics)
         ]
   where
     eUi :: EditorToolsMessages
@@ -1716,16 +1725,16 @@ viewLintDiagnosticsPanel msgs state readOnly =
     isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
 
     errCount :: Int
-    errCount = length (filter (\ d -> d.severity == DiagError) state.lintDiagnostics)
+    errCount = length (filter (\ d -> d.severity == DiagError) state.extRuntime.lintDiagnostics)
 
     warnCount :: Int
-    warnCount = length (filter (\ d -> d.severity == DiagWarning) state.lintDiagnostics)
+    warnCount = length (filter (\ d -> d.severity == DiagWarning) state.extRuntime.lintDiagnostics)
 
     infoCount :: Int
-    infoCount = length (filter (\ d -> d.severity == DiagInfo) state.lintDiagnostics)
+    infoCount = length (filter (\ d -> d.severity == DiagInfo) state.extRuntime.lintDiagnostics)
 
     fixableCount :: Int
-    fixableCount = length (filter (\ d -> isJust d.quickFix) state.lintDiagnostics)
+    fixableCount = length (filter (\ d -> isJust d.quickFix) state.extRuntime.lintDiagnostics)
 
     severityInfo :: DiagnosticSeverity -> (Text, Text)
     severityInfo DiagError   = ("tt-lint-badge tt-lint-badge-error", eUi.lintBadgeError)
@@ -1839,10 +1848,10 @@ viewEditorWorkspace msgs state =
   where
     isOutlineVisible :: Bool
     isOutlineVisible =
-        state.outlinePanelOpen
+        state.outline.outlinePanelOpen
             && state.draft.format == FormatMarkdown
             && not state.revisionHistory.isHistoryOpen
-            && not state.extensionsPanelOpen
+            && not state.extRuntime.extensionsPanelOpen
 
     outlinePanelSlot :: View () () ClientState ClientAction
     outlinePanelSlot
@@ -1904,18 +1913,18 @@ viewEditorWorkspace msgs state =
                 -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) や
                 -- フォーマット切替直後のみフォールバックする。
                 ModeSplit
-                    | (not state.hasCachedPreview || state.cachedPreviewFormat /= curFmt)
+                    | (not state.previewCache.hasCachedPreview || state.previewCache.cachedPreviewFormat /= curFmt)
                         && not (Txt.null rawBody) -> parsePreviewForFormat curFmt rawBody
-                    | otherwise                   -> state.cachedPreviewBlocks
+                    | otherwise                   -> state.previewCache.cachedPreviewBlocks
                 _
-                    | state.hasCachedPreview
-                        && state.cachedPreviewFormat == curFmt
-                        && state.cachedPreviewSource == rawBody -> state.cachedPreviewBlocks
+                    | state.previewCache.hasCachedPreview
+                        && state.previewCache.cachedPreviewFormat == curFmt
+                        && state.previewCache.cachedPreviewSource == rawBody -> state.previewCache.cachedPreviewBlocks
                     | otherwise -> parsePreviewForFormat curFmt rawBody
         in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
                 else
-                    let (visibleBlocks, remainingBlocks) = splitAt state.previewRenderLimit blocks
+                    let (visibleBlocks, remainingBlocks) = splitAt state.previewCache.previewRenderLimit blocks
                         isTruncated :: Bool
                         isTruncated = not (null remainingBlocks)
                         codeCopyCfg :: CodeBlockCopyConfig ClientAction
@@ -1947,7 +1956,7 @@ viewEditorWorkspace msgs state =
                                 && isNothing state.mutatingDocumentId
                                 && isNothing state.restoringRevisionDoc
                                 && not state.revisionHistory.isHistoryOpen
-                                && not state.extensionsPanelOpen
+                                && not state.extRuntime.extensionsPanelOpen
                         taskToggleCfg :: TaskToggleConfig ClientAction
                         taskToggleCfg = TaskToggleConfig
                             { toggleTaskAriaLabel = \ isDone ->
@@ -1958,7 +1967,7 @@ viewEditorWorkspace msgs state =
                             }
                         internalLinkCfg :: InternalLinkConfig ClientAction
                         internalLinkCfg = InternalLinkConfig
-                            { appBasePath            = toText state.appBasePath
+                            { appBasePath            = toText state.routing.appBasePath
                             , resolveTitle           = resolveWikiLinkTitleInState state
                             , onOpenDocId            = OpenInternalDocumentLink
                             , onMissingLink          = OpenWikiLinkTitle
@@ -2047,13 +2056,13 @@ viewOutlinePanel msgs state =
 
     headings :: [OutlineHeading]
     headings
-        | state.hasCachedOutline = state.cachedOutlineHeadings
+        | state.outline.hasCachedOutline = state.outline.cachedOutlineHeadings
         | otherwise              = extractOutlineHeadingsFast rawBody
 
     sectionCharCounts :: [Int]
     sectionCharCounts
-        | state.hasCachedOutline && length state.cachedOutlineCharCounts == length headings =
-            state.cachedOutlineCharCounts
+        | state.outline.hasCachedOutline && length state.outline.cachedOutlineCharCounts == length headings =
+            state.outline.cachedOutlineCharCounts
         | otherwise =
             computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
 
@@ -2123,7 +2132,7 @@ viewEditorStatusBar msgs state readOnly =
                         , HP.aria_ "label" (ms statsTriggerAria)
                         , HP.aria_ "haspopup" "dialog"
                         , HP.aria_ "controls" "tt-stats-popover"
-                        , HP.aria_ "expanded" (if state.statsPopoverOpen then "true" else "false")
+                        , HP.aria_ "expanded" (if state.writingStats.statsPopoverOpen then "true" else "false")
                         , HP.title_ (ms statsUi.statsDetailButtonAria)
                         , textProp "data-keep-editor-focus" "true"
                         , HE.onClick ToggleStatsPopover
@@ -2155,12 +2164,12 @@ viewEditorStatusBar msgs state readOnly =
                    ]
                 <> [ H.button_
                         [ HP.type_ "button"
-                        , HP.class_ (if state.lintPanelOpen then "tt-btn tt-btn-secondary tt-btn-xs tt-lint-status-btn tt-btn-active" else "tt-btn tt-btn-ghost tt-btn-xs tt-lint-status-btn")
-                        , HP.aria_ "expanded" (if state.lintPanelOpen then "true" else "false")
+                        , HP.class_ (if state.extRuntime.lintPanelOpen then "tt-btn tt-btn-secondary tt-btn-xs tt-lint-status-btn tt-btn-active" else "tt-btn tt-btn-ghost tt-btn-xs tt-lint-status-btn")
+                        , HP.aria_ "expanded" (if state.extRuntime.lintPanelOpen then "true" else "false")
                         , HE.onClick ToggleLintPanel
                         ]
-                        [ text (ms (msgs.editorToolsUi.lintStatusBarPrefix <> showInt (length state.lintDiagnostics) <> msgs.documentsCountUnit)) ]
-                   | not (null state.lintDiagnostics)
+                        [ text (ms (msgs.editorToolsUi.lintStatusBarPrefix <> showInt (length state.extRuntime.lintDiagnostics) <> msgs.documentsCountUnit)) ]
+                   | not (null state.extRuntime.lintDiagnostics)
                    ]
                 <> draftSyncIndicator
             )
@@ -2178,7 +2187,7 @@ viewEditorStatusBar msgs state readOnly =
 
     statsTriggerClass :: Text
     statsTriggerClass =
-        if state.statsPopoverOpen
+        if state.writingStats.statsPopoverOpen
             then "tt-stats-trigger-btn tt-stats-trigger-open"
             else "tt-stats-trigger-btn"
 
@@ -2193,7 +2202,7 @@ viewEditorStatusBar msgs state readOnly =
         Nothing -> Nothing
         Just goalChars ->
             let pct :: Int
-                pct = computeGoalProgressPercent state.cachedWritingStats.netBodyChars goalChars
+                pct = computeGoalProgressPercent state.writingStats.cachedWritingStats.netBodyChars goalChars
                 achieved :: Bool
                 achieved = pct >= 100
                 pillClass :: Text
@@ -2271,7 +2280,7 @@ viewEditorStatusBar msgs state readOnly =
                         , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-rec-stop-btn"
                         , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts ui.actionStopRecord ScMacroToggleRecord))
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick StopMacroRecording
+                        , HE.onClick (MacroAct StopMacroRecording)
                         ]
                         [ text (ms ui.actionStopRecord) ]
                     ]
@@ -2289,7 +2298,7 @@ viewEditorStatusBar msgs state readOnly =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-replay-cancel-btn"
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick CancelMacroReplay
+                        , HE.onClick (MacroAct CancelMacroReplay)
                         ]
                         [ text (ms ui.actionCancelReplay) ]
                     ]
@@ -2319,7 +2328,7 @@ viewEditorStatusBar msgs state readOnly =
 
 viewWritingStatsPopover :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewWritingStatsPopover msgs state
-    | not state.statsPopoverOpen = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    | not state.writingStats.statsPopoverOpen = H.div_ [ HP.class_ "tt-slot-empty" ] []
     | otherwise =
         H.div_ [ HP.class_ "tt-stats-popover-layer" ]
             [ H.div_
@@ -2384,14 +2393,14 @@ viewWritingStatsPopover msgs state
                                           , textProp "inputmode" "numeric"
                                           , HP.class_ "tt-input tt-stats-goal-input"
                                           , HP.placeholder_ (ms ui.statsGoalPlaceholder)
-                                          , HP.value_ (ms state.goalInput)
+                                          , HP.value_ (ms state.writingStats.goalInput)
                                           , HE.onInput (UpdateWritingGoalInput . fromMisoString)
                                           ]
                                             <> [ HP.aria_ "invalid" "true"
-                                               | isJust state.goalInputError
+                                               | isJust state.writingStats.goalInputError
                                                ]
                                             <> [ HP.aria_ "describedby" "tt-stats-goal-error"
-                                               | isJust state.goalInputError
+                                               | isJust state.writingStats.goalInputError
                                                ]
                                         )
                                   , H.button_
@@ -2418,7 +2427,7 @@ viewWritingStatsPopover msgs state
                                 , HP.role_ "alert"
                                 ]
                                 [ text (ms errTxt) ]
-                           | Just errTxt <- [state.goalInputError]
+                           | Just errTxt <- [state.writingStats.goalInputError]
                            ]
                     )
                 ]
@@ -2431,7 +2440,7 @@ viewWritingStatsPopover msgs state
     stats = state.editorStats
 
     wStats :: WritingStats
-    wStats = state.cachedWritingStats
+    wStats = state.writingStats.cachedWritingStats
 
     speedCpm :: Int
     speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm

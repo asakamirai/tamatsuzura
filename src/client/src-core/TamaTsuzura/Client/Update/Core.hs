@@ -217,6 +217,8 @@ import           TamaTsuzura.ExtensionApi
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applySessionExpired
@@ -257,6 +259,12 @@ import           TamaTsuzura.Client.State
     , notFoundPublicShareViewState
     , resetDocumentShareModalState
     , ClientState(..)
+    , BulkExportState(..)
+    , BulkTrashState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
@@ -463,7 +471,7 @@ executeForkFromRevision env targetDocId detail = do
                 || st.isImportingDocument
                 || isJust st.duplicatingDocId
                 || st.bulkOrganize.isMutating
-                || st.isBulkTrashMutating
+                || st.bulkTrash.isBulkTrashMutating
                 || isJust st.savingDocument
                 || isJust st.mutatingDocumentId
                 || isJust st.restoringRevisionDoc
@@ -493,7 +501,7 @@ executeForkFromRevision env targetDocId detail = do
                                 , lastError       = Nothing
                                 , statusNotice    = Nothing
                                 }
-                            withAuthedApi env (\ api -> RevisionForked st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+                            withAuthedApi env (\ api -> RevisionDiffAct . RevisionForked st.authSessionSeq <$> createDocument api session.csrfToken createReq)
         _ -> pure ()
 
 -- | 解決済み 3-way マージ結果を別名の新規文書として保存する (@POST /api/documents@; M68 Phase 2)。
@@ -525,7 +533,7 @@ executeSaveMergedAsNew env = do
                             , pendingListReloadAfterCreate = fromTrash
                             , lastError                    = Nothing
                             }
-                        withAuthedApi env (\ api -> MergedSavedAsNew st.authSessionSeq ms.docId <$> createDocument api session.csrfToken createReq)
+                        withAuthedApi env (\ api -> DraftCenterMergeAct . MergedSavedAsNew st.authSessionSeq ms.docId <$> createDocument api session.csrfToken createReq)
         _ -> pure ()
 
 -- | 指定文書をオンライン API またはオフラインフォールバックで複製する。
@@ -701,7 +709,7 @@ resetEditorForDocumentLeave env = do
 knownExtensionCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
 knownExtensionCommandKeys stNow = Set.fromList
     [ (entry.metadata.extensionId, cmd.commandId)
-    | entry <- stNow.extensionCatalog
+    | entry <- stNow.extRuntime.extensionCatalog
     , cmd <- entry.commands
     ]
 
@@ -792,7 +800,7 @@ reloadDocumentsForCurrentFilter env = do
                 applyLocalCachedList uid st
             | otherwise -> case buildListQueryFromFilter st.filterState of
                 Left vErr ->
-                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Just (formatValidationError env.messages vErr) })
                 Right listQuery -> do
                     let authSeq :: Int
                         authSeq = st.authSessionSeq
@@ -832,7 +840,7 @@ reloadDocumentsForCurrentFilter env = do
         modify $ \ s -> s
             { listRequestSeq         = nextSeq
             , documentSummaries      = cachedSummaries
-            , listSearchMatches      = cachedMatches
+            , savedSearch = s.savedSearch { listSearchMatches      = cachedMatches }
             , totalDocuments         = length cachedSummaries
             , availableTags          = cachedTags
             , availableTagCounts     = cachedTagCounts
@@ -854,7 +862,7 @@ abortPendingNavHandle env mNav =
 -- | JS 側に保持中のすべてのストリーミング／インポートセッションハンドルを安全に解放する。
 abortAllTransferHandles :: ClientEnv -> ClientState -> Effect () () ClientState ClientAction
 abortAllTransferHandles env st = do
-    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExport.bulkExportHandle
     maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
     maybe (pure ()) (io_ . env.fileTransfer.abortZipImport . (.zipHandle)) st.backupZip.parsedZipArchive
     maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) st.multiImport.multiImportHandle
@@ -867,7 +875,7 @@ handleSessionExpired env = do
     st <- get
     abortAllTransferHandles env st
     releaseSyncLockIfHeld env
-    modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
+    modify (\ s -> (applySessionExpired env.messages s) { routing = (applySessionExpired env.messages s).routing { pendingDeepLinkDocId = Nothing } })
     when (isNothing st.publicShareView) $
         syncBrowserUrl env HistoryReplace RouteHome
     case (currentUserId st, st.selectedDocument) of
@@ -935,7 +943,11 @@ handleAuthUserMismatch env = do
             (Just env.messages.errSessionSwitchedOtherTab)
             Nothing
             s)
-            { pendingDeepLinkDocId = Nothing
+            { routing = (resetWorkspaceForUnauthenticated
+            emptyAuthFormState
+            (Just env.messages.errSessionSwitchedOtherTab)
+            Nothing
+            s).routing { pendingDeepLinkDocId = Nothing }
             }
     io_ $ do
         for_ mPrevUid env.offlineStore.cancelPendingLocalWrites
@@ -1017,7 +1029,11 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
             Nothing
             (Just (persist, noticeMsg))
             s)
-            { pendingDeepLinkDocId = Nothing
+            { routing = (resetWorkspaceForUnauthenticated
+            emptyAuthFormState
+            Nothing
+            (Just (persist, noticeMsg))
+            s).routing { pendingDeepLinkDocId = Nothing }
             }
     io_ $ do
         env.draftStorage.setActiveDraftContext Nothing
@@ -1130,15 +1146,15 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                 && mergeAllowsSave
                 && st.syncingDocId /= Just doc.id -> do
                 let (stHooked0, changedHooks) =
-                        if null st.saveHookCommands
+                        if null st.extRuntime.saveHookCommands
                             then (st, 0)
                             else runSaveHooksBeforeSave env.extensions st
                     hadStaleDiags :: Bool
-                    hadStaleDiags = changedHooks > 0 && not (null stHooked0.lintDiagnostics)
+                    hadStaleDiags = changedHooks > 0 && not (null stHooked0.extRuntime.lintDiagnostics)
                     stAfterHooks :: ClientState
                     stAfterHooks =
                         if hadStaleDiags
-                            then stHooked0 { lintDiagnostics = [] }
+                            then stHooked0 { extRuntime = stHooked0.extRuntime { lintDiagnostics = [] } }
                             else stHooked0
                 when (changedHooks > 0) $ do
                     modify (const stAfterHooks)
@@ -1206,7 +1222,7 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                             _ -> queueOfflineDraftSaveWithRevisionMeta env doc.id (Just doc) stAfterHooks.draft mNote mLabel
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
-            modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+            modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
 
 -- | 取得・保存済み文書を IndexedDB のオフラインキャッシュへ格納し、メモリ内 LRU キャッシュも更新する。
 cacheDocumentLocally :: ClientEnv -> Document -> Effect () () ClientState ClientAction
@@ -1276,9 +1292,11 @@ applyConflictToEditor env baseDoc conflict = do
         in  syncAllDirtyFlags s
                 { openingDocumentId       = Nothing
                 , autoOpeningDraftId      = Nothing
-                , openingHistoryMode      = Nothing
-                , openingFromDeepLink     = False
-                , pendingDeepLinkDocId    = Nothing
+                , routing = s.routing
+                    { openingHistoryMode      = Nothing
+                    , openingFromDeepLink     = False
+                    , pendingDeepLinkDocId    = Nothing
+                    }
                 , selectedDocument        = Just baseDoc
                 , draft                   = localDraft
                 , restoredDraftDocId      = Nothing
@@ -1290,13 +1308,17 @@ applyConflictToEditor env baseDoc conflict = do
                 , canUndo                 = False
                 , canRedo                 = False
                 , revisionHistory         = resetRevisionHistory s.revisionHistory
-                , extensionsPanelOpen     = False
-                , lintDiagnostics         = []
-                , lintPanelOpen           = False
-                , lastLintCommand         = Nothing
-                , extParamPrompt          = Nothing
-                , commandPaletteOpen      = False
-                , commandPaletteQuery     = ""
+                , extRuntime = s.extRuntime
+                    { extensionsPanelOpen     = False
+                    , lintDiagnostics         = []
+                    , lintPanelOpen           = False
+                    , lastLintCommand         = Nothing
+                    , extParamPrompt          = Nothing
+                    }
+                , quickPalette = s.quickPalette
+                    { commandPaletteOpen      = False
+                    , commandPaletteQuery     = ""
+                    }
                 , exportModalOpen         = False
                 , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
                 , mobilePane              = PaneEditor
@@ -1336,7 +1358,7 @@ queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft mNote m
             case validateEditorDraft targetDraft of
                 Left vErr -> do
                     abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
-                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Just (formatValidationError env.messages vErr) })
                 Right validReq -> do
                     let baseRev :: RevisionNumber
                         baseRev = case Map.lookup doc.id st.pendingSaves of
@@ -1467,7 +1489,7 @@ queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft mNote m
                     when stillDirty (syncLocalDraftForCurrentState env)
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
-            modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+            modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
 
 -- | 保存時 409 競合発生時のローカルドラフト内容を 'SyncConflict' として IndexedDB へ退避する。
 stashSaveConflictFromDraft :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
@@ -1726,7 +1748,7 @@ syncEditorForOpen env shouldResetHistory = do
 applyPendingSearchJumpIfMatched :: ClientEnv -> Effect () () ClientState ClientAction
 applyPendingSearchJumpIfMatched env = do
     st <- get
-    case (st.pendingSearchJump, st.selectedDocument) of
+    case (st.savedSearch.pendingSearchJump, st.selectedDocument) of
         (Just psj, Just doc) | psj.psjDocId == doc.id -> do
             let resolvedLine :: Maybe Int
                 resolvedLine = case psj.psjTargetLine of
@@ -1741,7 +1763,7 @@ applyPendingSearchJumpIfMatched env = do
             modify $ \ s ->
                 let withSearch :: ClientState
                     withSearch = s
-                        { pendingSearchJump = Nothing
+                        { savedSearch = s.savedSearch { pendingSearchJump = Nothing }
                         , searchPanel       = s.searchPanel
                             { isOpen        = True
                             , showReplace   = False
@@ -1768,7 +1790,7 @@ applyPendingSearchJumpIfMatched env = do
                         }
                     for_ resolvedLine (\ ln -> io_ (env.sendEditorCmd (CmdScrollToLine ln False)))
         (Just _, Just _) -> do
-            modify (\ s -> s { pendingSearchJump = Nothing })
+            modify (\ s -> s { savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
             syncSearchAfterPlainOpen
         _ ->
             syncSearchAfterPlainOpen
@@ -1860,7 +1882,7 @@ loadRevisionListForDocument env docId isAppend = do
                     , isLoadingMore  = isAppend
                     }
                 }
-            withAuthedApi env (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing mOffset)
+            withAuthedApi env (\ api -> RevisionDiffAct . RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing mOffset)
 
 -- | 指定文書へのバックリンク一覧をサーバ API (@GET /api/documents/{id}/backlinks@) または
 -- オフラインキャッシュから取得／算出する (M67 Phase 3)。
@@ -1910,12 +1932,14 @@ enterPublicShareRoute env token = do
         { publicShareView              = Just (initialPublicShareViewState nextSeq initDir token)
         , openingDocumentId            = Nothing
         , autoOpeningDraftId           = Nothing
-        , openingHistoryMode           = Nothing
-        , openingFromDeepLink          = False
-        , pendingSearchJump            = Nothing
-        , pendingDeepLinkDocId         = Nothing
-        , pendingRouteError            = Nothing
-        , suppressInitialDraftAutoOpen = True
+        , routing = (clearSelectedDocumentState s).routing
+            { openingHistoryMode           = Nothing
+            , openingFromDeepLink          = False
+            , pendingDeepLinkDocId         = Nothing
+            , pendingRouteError            = Nothing
+            , suppressInitialDraftAutoOpen = True
+            }
+        , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump            = Nothing }
         , lastError                    = Nothing
         , headerMenuOpen               = False
         , listBottomMenuOpen           = False
@@ -1923,7 +1947,7 @@ enterPublicShareRoute env token = do
         , openDocRowMenuId             = Nothing
         , displaySettingsOpen          = False
         , shortcutsModalOpen           = False
-        , commandPaletteOpen           = False
+        , quickPalette = (clearSelectedDocumentState s).quickPalette { commandPaletteOpen           = False }
         , exportModalOpen              = False
         , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
         , backupZip                    = closeBackupZipIfIdle s.backupZip
@@ -1944,12 +1968,14 @@ enterInvalidPublicShareRoute = do
         { publicShareView              = Just (notFoundPublicShareViewState nextSeq initDir)
         , openingDocumentId            = Nothing
         , autoOpeningDraftId           = Nothing
-        , openingHistoryMode           = Nothing
-        , openingFromDeepLink          = False
-        , pendingSearchJump            = Nothing
-        , pendingDeepLinkDocId         = Nothing
-        , pendingRouteError            = Nothing
-        , suppressInitialDraftAutoOpen = True
+        , routing = (clearSelectedDocumentState s).routing
+            { openingHistoryMode           = Nothing
+            , openingFromDeepLink          = False
+            , pendingDeepLinkDocId         = Nothing
+            , pendingRouteError            = Nothing
+            , suppressInitialDraftAutoOpen = True
+            }
+        , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump            = Nothing }
         , lastError                    = Nothing
         , headerMenuOpen               = False
         , listBottomMenuOpen           = False
@@ -1957,7 +1983,7 @@ enterInvalidPublicShareRoute = do
         , openDocRowMenuId             = Nothing
         , displaySettingsOpen          = False
         , shortcutsModalOpen           = False
-        , commandPaletteOpen           = False
+        , quickPalette = (clearSelectedDocumentState s).quickPalette { commandPaletteOpen           = False }
         , exportModalOpen              = False
         , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
         , backupZip                    = closeBackupZipIfIdle s.backupZip

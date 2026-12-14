@@ -1,0 +1,4293 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+-- | エディタ連携・カーソル復元・執筆統計・折りたたみ・アウトライン・表示設定・モバイル UX・i18n テスト。
+module EditorDisplaySpec
+    ( spec
+    ) where
+
+import           Control.Monad                        (forM_)
+import qualified Data.ByteString.Lazy                 as LazyBS
+import           Data.IORef
+    ( atomicModifyIORef'
+    , modifyIORef'
+    , newIORef
+    , readIORef
+    , writeIORef
+    )
+import qualified Data.Map.Strict                      as Map
+import qualified Data.Set                             as Set
+import           Data.Text                            (Text)
+import qualified Data.Text                            as Txt
+import qualified Data.Text.Encoding                   as TxtEnc
+import           Data.Time.Clock                      (UTCTime(..), addUTCTime)
+import           Miso.Html.Render                     (toHtmlWith)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError(..)
+    , HttpMethod(..)
+    , HttpRequest(..)
+    , buildListTagsRequestWithStatus
+    , defaultApiBaseUrl
+    , mkHttpResponse
+    )
+import           TamaTsuzura.Client.App
+    ( AccountSettingsState(..)
+    , AuthState(..)
+    , BackupZipModalState(..)
+    , ClientAction(..)
+    , ClientEnv(..)
+    , ClientState(..)
+    , EditorDraft(..)
+    , EditorViewMode(..)
+    , FilterState(..)
+    , MobilePane(..)
+    , NoticePersistence(..)
+    , NoticeTimerClient(..)
+    , RevisionDetailTab(..)
+    , RevisionHistoryState(..)
+    , SearchPanelState(..)
+    , MacroUiState(..)
+    , StatusNotice(..)
+    , applyDocumentCreated
+    , applyDocumentLoaded
+    , applyExtensionCommand
+    , buildEditorSyncPayload
+    , buildEditorSyncPayloadForOpen
+    , defaultFilterState
+    , defaultNoticeAutoDismissMs
+    , dismissNotice
+    , expireNoticeIfMatches
+    , setAutoDismissNotice
+    , setNoticePaused
+    , setStickyNotice
+    , statusNoticeMessage
+    , draftFromDocument
+    , emptyAuthFormState
+    , emptyRevisionHistoryState
+    , emptySearchPanelState
+    , initialClientState
+    , lookupClampedCursorPosition
+    , shouldAutoFocusEditorOnOpen
+    , shouldAutoFocusModalInput
+    , defaultPreviewRenderLimit
+    , resolveDocumentViewMode
+    , mergeLoadedDocViewModes
+    , resolveStateLocale
+    , resolveStateMessages
+    , PreviewCacheState(..)
+    , OutlineState(..)
+    , BulkTrashState(..)
+    , WritingStatsState(..)
+    , setWritingGoals
+    , PrefsSyncState(..)
+    , RoutingState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
+    , ExportModalAction(..)
+    , MacroAction(..)
+    , BackupZipAction(..)
+    , DraftCenterMergeAction(..)
+    )
+import           TamaTsuzura.Client.BackupZip         (BackupEntryError(..), BackupEntryIssue(..))
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorEvent(..)
+    , EditorSearchParams(..)
+    , EditorSearchStatus(..)
+    , EditorStats(..)
+    , EditorSyncPayload(..)
+    , PendingEditorBody(..)
+    , ShortcutSyncPayload(..)
+    , WritingStats(..)
+    , computeGoalProgressPercent
+    , computeTextStats
+    , computeWritingStats
+    , countCodePointsInUtf16Range
+    , decodeEditorEventJson
+    , emptyEditorStats
+    , emptyWritingStats
+    , encodeEditorCommandJson
+    , maxStoredWritingGoals
+    , parseWritingGoalInput
+    )
+import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , ExportSiteWarningKind(..)
+    , ExportSpec(..)
+    , ExportTarget(..)
+    , FileImportError(..)
+    , FilePickResult(..)
+    , FileTransferClient(..)
+    , ImportedFile(..)
+    , buildConvertedExportSpec
+    , decodeFilePickResultJson
+    , defaultExportConversionOptions
+    , unwrapFileImportError
+    , withImportFileName
+    )
+import           TamaTsuzura.Client.FolderTree        (FolderSelection(..))
+import           TamaTsuzura.Client.I18n
+    ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
+    , OrganizeUiMessages(..)
+    , ResolvedLocale(..)
+    , ShortcutUiMessages(..)
+    , UiMessages(..)
+    , WritingStatsMessages(..)
+    , formatBackupEntryIssue
+    , formatBulkSelectedCount
+    , formatCountEn
+    , formatDocumentsCount
+    , formatExportSiteWarning
+    , formatFileImportError
+    , formatFilterActiveAria
+    , formatGoToLineConfirm
+    , formatGoToLinePrompt
+    , formatLintFixAllNotice
+    , formatMacroExtStepLabel
+    , formatMacroRecordStoppedNotice
+    , formatMacroReplayNotice
+    , formatManuscriptPages
+    , formatMergeCleanFolded
+    , formatPaletteMatchesCount
+    , formatParen
+    , formatQuoted
+    , formatReadingTime
+    , formatRecStepsCount
+    , formatRestoreIssuesMore
+    , formatSearchHitCount
+    , isEnglishMessages
+    , jaMessages
+    , localeCode
+    , localizeCommandLabel
+    , localizeExtensionName
+    , localizeExtensionSummary
+    , localizeParamPlaceholder
+    , parseBrowserLocale
+    )
+import           TamaTsuzura.Client.I18n.En           (enMessages, resolveUiMessages)
+import           TamaTsuzura.Client.OfflineSync
+    ( BaseMetadataSnapshot(..)
+    , CachedAuthProfile(..)
+    , CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , ConflictKind(..)
+    , DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , DocumentViewMode(..)
+    , EditorContentWidth(..)
+    , EditorFontFamily(..)
+    , EditorFontSize(..)
+    , EditorLineHeight(..)
+    , MobileToolbarPosition(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , SyncConflict(..)
+    , TabDeleteKind(..)
+    , TabSyncEvent(..)
+    , ThemeMode(..)
+    , UiLocale(..)
+    , UserExtensionPrefs(..)
+    , applySyncedDisplaySettings
+    , clampCursorOffsetToBody
+    , clampCursorPositionToBody
+    , clampSplitRatioPercent
+    , decodeDisplaySettingsJson
+    , decodeDocumentCursorPositionListJson
+    , decodeDocumentViewModeListJson
+    , decodeTabSyncEventJson
+    , decodeUserExtensionPrefsJson
+    , defaultDisplaySettings
+    , defaultSplitRatioPercent
+    , defaultUserExtensionPrefs
+    , encodeDisplaySettingsJson
+    , encodeDocumentCursorPositionJson
+    , encodeDocumentViewModeJson
+    , encodeTabSyncEventJson
+    , encodeUserExtensionPrefsJson
+    , extractSyncedDisplaySettings
+    , filterCursorPositionsForUser
+    , filterDocViewModesForUser
+    , maxStoredCursorPositions
+    , maxStoredDocViewModes
+    , maxSyncRetryAttempts
+    , noopOfflineStore
+    , normalizeScrollTop
+    , renameCursorPositionInMap
+    , renameDocViewModeInMap
+    , renameWritingGoalInMap
+    , resetSyncedDisplayToBaseline
+    , resolveUiLocale
+    , sanitizeWritingGoalsMap
+    , sortDocumentSummaries
+    , syncRetryDelayMs
+    , toCachedDocumentSummary
+    , upsertWritingGoal
+    )
+import qualified TamaTsuzura.Common.Preferences       as Prefs
+import           TamaTsuzura.Client.Macro
+    ( MacroSlot(..)
+    , MacroSlotId(..)
+    , MacroStep(..)
+    , MacroStore(..)
+    , defaultMacroStore
+    , formatMacroStepLocalized
+    )
+import           TamaTsuzura.Client.Markdown
+    ( CodeBlockCopyConfig(..)
+    , HtmlBoutenStyle(..)
+    , LocatedMarkdownBlock(..)
+    , MarkdownBlock(..)
+    , MarkdownInline(..)
+    , OutlineHeading(..)
+    , activeOutlineHeadingIndex
+    , extractOutlineHeadings
+    , extractOutlineHeadingsFast
+    , hasHeadingAnchorInBlocks
+    , parseMarkdown
+    , parseMarkdownLocated
+    , renderLocatedMarkdownBlocks
+    , renderLocatedMarkdownBlocksWithCodeCopy
+    , renderMarkdownView
+    )
+import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..), PaletteMode(..))
+import           TamaTsuzura.Client.Shortcuts
+    ( ShortcutEntry(..)
+    , ShortcutId(..)
+    , ShortcutPlatform(..)
+    , ShortcutSection(..)
+    , ShortcutTarget(..)
+    , defaultKeyChords
+    , encodeKeyChord
+    , encodeShortcutTarget
+    , findConflictingTargets
+    , parseShortcutTarget
+    , shortcutCatalog
+    , shortcutIdFromKey
+    , shortcutIdToKey
+    )
+import           TamaTsuzura.Client.View              (viewClient)
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , DocumentBatchResponse(..)
+    , DocumentSortOrder(..)
+    , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
+    , FolderListResponse(..)
+    , emptyFolderListResponse
+    , emptyTagListResponse
+    , healthOk
+    , mkDocumentListResponse
+    , mkSimpleTagListResponse
+    )
+import           TamaTsuzura.Common.Auth              (AuthSessionResponse(..), UserId, UserProfile(..), mkUserId)
+import           TamaTsuzura.Common.Diff              (emptyUnifiedDiff)
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , DocumentTitle
+    , emptyTagSet
+    , initialRevisionNumber
+    , mkDocumentId
+    , mkFolderPath
+    , mkTag
+    , nextRevisionNumber
+    , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Revision          (RevisionDetail(..), mkContentHash, mkRevisionId, toRevisionSummary)
+import           TamaTsuzura.Common.Text              (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId(..)
+    , CommandName(..)
+    , Extension(..)
+    , ExtensionCategory(..)
+    , ExtensionContext(..)
+    , ExtensionId(..)
+    , ExtensionMetadata(..)
+    , ExtensionName(..)
+    , ExtensionResult(..)
+    , TextSelection(..)
+    , defaultExtensionCommand
+    , defaultExtensionResult
+    , defaultExtensionVersion
+    , toExtensionCommandInfo
+    )
+import           Test.Hspec
+    ( Spec
+    , describe
+    , expectationFailure
+    , it
+    , shouldBe
+    , shouldContain
+    , shouldNotSatisfy
+    , shouldReturn
+    , shouldSatisfy
+    )
+import           Test.QuickCheck
+    ( Gen
+    , elements
+    , forAll
+    , listOf
+    , property
+    , resize
+    )
+import           TestHelpers
+    ( encodeStrict
+    , sampleUtcTime
+    , sampleLaterUtcTime
+    , mkSampleDocument
+    , expectRight
+    , isLeftEither
+    , withDocBody
+    , withDocDeletedAt
+    , withDraftBody
+    , withDraftFormat
+    , mkMockClientEnv
+    , mkFullMockClientEnv
+    , runUpdateStep
+    , runActionQueue
+    , mkSampleUserId
+    , mkSampleAuthSession
+    , mkAuthenticatedState
+    , mkAuthenticatedStateFor
+    )
+
+-- | エディタ連携・カーソル復元・執筆統計・折りたたみ・アウトライン・表示設定・モバイル UX・i18n テスト。
+spec :: Spec
+spec = do
+    describe "TamaTsuzura.Client.EditorBridge pure JSON protocol" $ do
+        it "encodes sync, reset, search, and editing commands to valid JSON" $ do
+            let syncCmd :: EditorCommand
+                syncCmd = CmdSyncDocument EditorSyncPayload
+                    { docId               = "doc-1"
+                    , version             = 3
+                    , body                = "こんにちは\n世界"
+                    , format              = FormatMarkdown
+                    , readOnly            = False
+                    , placeholder         = "入力"
+                    , resetHistory        = True
+                    , selection           = Nothing
+                    , initialCursorOffset = Nothing
+                    , initialScrollTop    = Nothing
+                    , autoFocus           = False
+                    }
+
+                searchCmd :: EditorCommand
+                searchCmd = CmdApplySearch EditorSearchParams
+                    { query         = "世界"
+                    , replacement   = "TamaTsuzura"
+                    , caseSensitive = True
+                    , wholeWord     = True
+                    , useRegex      = False
+                    }
+            encodeEditorCommandJson syncCmd `shouldSatisfy` Txt.isInfixOf "\"syncDocument\""
+            encodeEditorCommandJson syncCmd `shouldSatisfy` Txt.isInfixOf "\"resetHistory\":true"
+            encodeEditorCommandJson syncCmd `shouldSatisfy` Txt.isInfixOf "\"markdown\""
+            encodeEditorCommandJson CmdResetEditor `shouldBe` "{\"type\":\"resetEditor\"}"
+            encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"applySearch\""
+            encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"wholeWord\":true"
+            encodeEditorCommandJson CmdFocusSearchInput `shouldBe` "{\"type\":\"focusSearchInput\"}"
+            encodeEditorCommandJson (CmdInsertMarkdownSnippet "# " "" True)
+                `shouldSatisfy` Txt.isInfixOf "\"insertMarkdownSnippet\""
+            encodeEditorCommandJson CmdIndentMore `shouldBe` "{\"type\":\"indentMore\"}"
+            encodeEditorCommandJson CmdIndentLess `shouldBe` "{\"type\":\"indentLess\"}"
+            encodeEditorCommandJson CmdFindNext `shouldBe` "{\"type\":\"findNext\"}"
+            encodeEditorCommandJson CmdReplaceAll `shouldBe` "{\"type\":\"replaceAll\"}"
+            encodeEditorCommandJson CmdUndo `shouldBe` "{\"type\":\"undo\"}"
+            encodeEditorCommandJson CmdRedo `shouldBe` "{\"type\":\"redo\"}"
+
+        it "decodes all CodeMirror editor events and rejects malformed JSON" $ do
+            decodeEditorEventJson "{\"type\":\"saveShortcut\"}" `shouldBe` Right EvtSaveShortcut
+            decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":true}" `shouldBe` Right (EvtOpenSearch True Nothing)
+            decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":false,\"initialQuery\":\"hello\"}" `shouldBe` Right (EvtOpenSearch False (Just "hello"))
+            decodeEditorEventJson "{\"type\":\"closeSearch\"}" `shouldBe` Right EvtCloseSearch
+            decodeEditorEventJson "{\"type\":\"historyState\",\"canUndo\":true,\"canRedo\":false}"
+                `shouldBe` Right (EvtHistoryState True False)
+            decodeEditorEventJson "{\"type\":\"searchStatus\",\"matchCount\":5,\"activeMatch\":2,\"regexError\":null}"
+                `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 5 2 False Nothing))
+            decodeEditorEventJson "{\"type\":\"searchStatus\",\"matchCount\":1000,\"activeMatch\":1,\"matchCapped\":true,\"regexError\":null}"
+                `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 1000 1 True Nothing))
+            decodeEditorEventJson
+                "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
+                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0 3 0 1) Nothing Nothing)
+            decodeEditorEventJson "{\"type\":\"openCommandPalette\"}" `shouldBe` Right EvtOpenCommandPalette
+            decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
+            decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
+
+        it "computes line and LF-normalized character statistics purely" $ do
+            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0 0 0 1
+            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0 11 0 1
+
+
+    describe "M29 Phase 1: DocumentCursorPosition persistence model" $ do
+        it "round-trips DocumentCursorPosition JSON and sanitizes negative or malformed numeric fields" $ do
+            uidAlice <- expectRight (mkUserId "user-alice-cursor")
+            docId1   <- expectRight (mkDocumentId "doc-cursor-1")
+            let pos :: DocumentCursorPosition
+                pos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 128
+                    , scrollTop    = 420
+                    , updatedAt    = sampleUtcTime
+                    }
+                encoded :: Text
+                encoded = encodeDocumentCursorPositionJson pos
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"items\":[" <> encoded <> "]}"
+            decodeDocumentCursorPositionListJson wrapped `shouldBe` Right [pos]
+
+            let malformedNumbers :: Text
+                malformedNumbers =
+                    "{\"ok\":true,\"items\":[{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":-25,\"scrollTop\":14.6,\"updatedAt\":\"2026-11-20T09:30:00Z\"},{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":\"bad\",\"scrollTop\":999999999999,\"updatedAt\":\"2026-11-20T09:35:00Z\"},{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":null,\"updatedAt\":\"2026-11-20T09:35:00Z\"}]}"
+            decoded <- expectRight (decodeDocumentCursorPositionListJson malformedNumbers)
+            map (\ p -> (p.cursorOffset, p.scrollTop)) decoded `shouldBe` [(0, 15), (0, 100000000), (0, 0)]
+
+            isLeftEither (decodeDocumentCursorPositionListJson "{\"ok\":false,\"error\":\"IDB unavailable\"}") `shouldBe` True
+            maxStoredCursorPositions `shouldSatisfy` (> 0)
+
+        it "satisfies QuickCheck bounds and idempotence for clampCursorOffsetToBody" $
+            property $ \ (rawStr :: String) (rawOffset :: Int) ->
+                let body :: Text
+                    body = Txt.pack rawStr
+                    clamped :: Int
+                    clamped = clampCursorOffsetToBody body rawOffset
+                    normalizedLen :: Int
+                    normalizedLen = (computeTextStats body).charCount
+                in  clamped >= 0
+                        && clamped <= normalizedLen
+                        && clampCursorOffsetToBody body clamped == clamped
+
+        it "clamps UTF-16 cursor offsets safely across CRLF/CR line endings and surrogate pair boundaries" $ do
+            clampCursorOffsetToBody "" 10 `shouldBe` 0
+            clampCursorOffsetToBody "hello" (-3) `shouldBe` 0
+            clampCursorOffsetToBody "hello" 3 `shouldBe` 3
+            clampCursorOffsetToBody "hello" 50 `shouldBe` 5
+
+            -- CodeMirror 6 normalizes CRLF and CR to single LF code units
+            clampCursorOffsetToBody "a\r\nb\rc" 100 `shouldBe` 5
+            clampCursorOffsetToBody "a\r\nb\rc" 2 `shouldBe` 2
+            clampCursorOffsetToBody "a\r\nb\rc" 3 `shouldBe` 3
+
+            -- Supplementary plane emoji (UTF-16 surrogate pair = 2 code units):
+            -- "a" [0,1), "😀" [1,3), "b" [3,4)
+            clampCursorOffsetToBody "a\x1F600\&b" 1 `shouldBe` 1
+            clampCursorOffsetToBody "a\x1F600\&b" 2 `shouldBe` 1
+            clampCursorOffsetToBody "a\x1F600\&b" 3 `shouldBe` 3
+            clampCursorOffsetToBody "a\x1F600\&b" 4 `shouldBe` 4
+            clampCursorOffsetToBody "a\x1F600\&b" 99 `shouldBe` 4
+
+            uidAlice <- expectRight (mkUserId "user-alice-clamp")
+            docId1   <- expectRight (mkDocumentId "doc-clamp-1")
+            let rawPos :: DocumentCursorPosition
+                rawPos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 2
+                    , scrollTop    = -40
+                    , updatedAt    = sampleUtcTime
+                    }
+                clamped :: DocumentCursorPosition
+                clamped = clampCursorPositionToBody "a\x1F600\&b" rawPos
+            clamped.cursorOffset `shouldBe` 1
+            clamped.scrollTop `shouldBe` 0
+            normalizeScrollTop (-12) `shouldBe` 0
+
+        it "isolates cursor positions per owner and migrates local-* IDs on promotion" $ do
+            uidAlice <- expectRight (mkUserId "user-alice-iso")
+            uidBob   <- expectRight (mkUserId "user-bob-iso")
+            localId  <- expectRight (mkDocumentId "local-shared-1")
+            serverId <- expectRight (mkDocumentId "doc-server-99")
+            let aliceOld :: DocumentCursorPosition
+                aliceOld = DocumentCursorPosition uidAlice localId 10 100 sampleUtcTime
+                aliceNew :: DocumentCursorPosition
+                aliceNew = DocumentCursorPosition uidAlice localId 45 250 sampleLaterUtcTime
+                bobSameId :: DocumentCursorPosition
+                bobSameId = DocumentCursorPosition uidBob localId 99 500 sampleLaterUtcTime
+
+                aliceMap :: Map.Map DocumentId DocumentCursorPosition
+                aliceMap = filterCursorPositionsForUser uidAlice [aliceOld, bobSameId, aliceNew]
+                aliceMapReversed :: Map.Map DocumentId DocumentCursorPosition
+                aliceMapReversed = filterCursorPositionsForUser uidAlice [aliceNew, bobSameId, aliceOld]
+            Map.keys aliceMap `shouldBe` [localId]
+            fmap (\ p -> (p.ownerId, p.cursorOffset, p.scrollTop)) (Map.lookup localId aliceMap)
+                `shouldBe` Just (uidAlice, 45, 250)
+            aliceMapReversed `shouldBe` aliceMap
+
+            -- Renaming migrates local-* to serverId for matching owner and drops old key
+            let renamed :: Map.Map DocumentId DocumentCursorPosition
+                renamed = renameCursorPositionInMap uidAlice localId serverId aliceMap
+            Map.lookup localId renamed `shouldBe` Nothing
+            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverId renamed)
+                `shouldBe` Just (serverId, 45, 250)
+
+            -- Renaming with mismatched owner leaves the map untouched
+            renameCursorPositionInMap uidBob localId serverId aliceMap `shouldBe` aliceMap
+            renameCursorPositionInMap uidAlice localId localId aliceMap `shouldBe` aliceMap
+
+
+    describe "M29 Phase 2: EditorBridge and App cursor restoration integration" $ do
+        it "encodes cursor restore fields in CmdSyncDocument and decodes EvtCursorPositionChanged" $ do
+            let syncCmd :: EditorCommand
+                syncCmd = CmdSyncDocument EditorSyncPayload
+                    { docId               = "doc-restore"
+                    , version             = 5
+                    , body                = "line1\nline2"
+                    , format              = FormatMarkdown
+                    , readOnly            = False
+                    , placeholder         = ""
+                    , resetHistory        = False
+                    , selection           = Nothing
+                    , initialCursorOffset = Just 7
+                    , initialScrollTop    = Just 180
+                    , autoFocus           = True
+                    }
+                encoded :: Text
+                encoded = encodeEditorCommandJson syncCmd
+            Txt.isInfixOf "\"initialCursorOffset\":7" encoded `shouldBe` True
+            Txt.isInfixOf "\"initialScrollTop\":180" encoded `shouldBe` True
+            Txt.isInfixOf "\"autoFocus\":true" encoded `shouldBe` True
+
+            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310}"
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 False Nothing)
+            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310,\"immediate\":true,\"updatedAt\":\"2026-11-20T09:30:00Z\"}"
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 True (Just sampleUtcTime))
+
+        it "evaluates shouldAutoFocusEditorOnOpen and buildEditorSyncPayloadForOpen across PC, mobile, read-only, preview, and modal states" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-focus" "alice_focus" Nothing
+            let userAlice = sessionAlice.user
+            uidBob <- expectRight (mkUserId "user-bob-focus")
+            doc    <- mkSampleDocument "doc-focus-1" "Focus Doc"
+            let shortBodyDoc :: Document
+                shortBodyDoc = withDocBody (DocumentBody "a\x1F600\&b") doc
+                posSaved :: DocumentCursorPosition
+                posSaved = DocumentCursorPosition userAlice.id shortBodyDoc.id 2 240 sampleUtcTime
+                posOtherOwner :: DocumentCursorPosition
+                posOtherOwner = DocumentCursorPosition uidBob shortBodyDoc.id 3 999 sampleUtcTime
+                baseState :: ClientState
+                baseState = (initialClientState bundledExtensions)
+                    { authState        = AuthAuthenticated sessionAlice
+                    , selectedDocument = Just shortBodyDoc
+                    , draft            = draftFromDocument shortBodyDoc
+                    , cursorPositions  = Map.singleton shortBodyDoc.id posSaved
+                    }
+            -- Desktop wide non-coarse editable -> autoFocus = True and clamped cursor (2 inside emoji -> 1)
+            shouldAutoFocusEditorOnOpen baseState `shouldBe` True
+            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" baseState `shouldBe` Just (1, 240)
+            case buildEditorSyncPayloadForOpen jaMessages False baseState of
+                Just payload -> do
+                    payload.initialCursorOffset `shouldBe` Just 1
+                    payload.initialScrollTop `shouldBe` Just 240
+                    payload.autoFocus `shouldBe` True
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload"
+
+            -- Non-open buildEditorSyncPayload does not inject restore offset or autoFocus
+            case buildEditorSyncPayload jaMessages False baseState of
+                Just payload -> do
+                    payload.initialCursorOffset `shouldBe` Nothing
+                    payload.initialScrollTop `shouldBe` Nothing
+                    payload.autoFocus `shouldBe` False
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload"
+
+            -- Owner mismatch prevents cursor leakage
+            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" (baseState { cursorPositions = Map.singleton shortBodyDoc.id posOtherOwner })
+                `shouldBe` Nothing
+
+            -- Mobile narrow / coarse pointer / read-only / preview / panels / modals suppress autoFocus
+            shouldAutoFocusEditorOnOpen (baseState { isNarrowViewport = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { hasCoarsePointer = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) shortBodyDoc) }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { editorViewMode = ModePreview }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { extRuntime = baseState.extRuntime { extensionsPanelOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { revisionHistory = baseState.revisionHistory { isHistoryOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { searchPanel = baseState.searchPanel { isOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { quickPalette = baseState.quickPalette { commandPaletteOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { exportModalOpen = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { accountSettings = baseState.accountSettings { accountModalOpen = True } }) `shouldBe` False
+
+        it "waits for CursorPositionsLoaded before opening initial deep-link document and restores saved cursor/scroll" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-boot" "alice_boot" Nothing
+            let userAlice = sessionAlice.user
+            docDeep   <- mkSampleDocument "doc-deep-cursor" "Deep Doc"
+            let longDoc :: Document
+                longDoc = withDocBody (DocumentBody "0123456789\nabcdefghij\nklmnopqrst") docDeep
+                savedPos :: DocumentCursorPosition
+                savedPos = DocumentCursorPosition userAlice.id longDoc.id 15 320 sampleUtcTime
+                cachedRec :: CachedDocument
+                cachedRec = CachedDocument userAlice.id longDoc sampleUtcTime
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict longDoc))))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { isCoarsePointer     = pure True
+                        , listCursorPositions = \ _ -> pure (Right [savedPos])
+                        }
+                    }
+                bootState :: ClientState
+                bootState = (initialClientState bundledExtensions)
+                    { authState              = AuthAuthenticated sessionAlice
+                    , authSessionSeq         = 2
+                    , routing = (initialClientState bundledExtensions).routing
+                        { initialRoutePending    = False
+                        , pendingDeepLinkDocId   = Just longDoc.id
+                        }
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    , cursorPositionsLoading = True
+                    , cachedDocuments        = Map.singleton longDoc.id cachedRec
+                    }
+            -- OfflineSummariesLoaded + DraftsLoaded arrive first -> still waiting on CursorPositionsLoaded
+            (sWaiting, _) <- runActionQueue env
+                [ OfflineSummariesLoaded 2 (Right [toCachedDocumentSummary cachedRec]) (Right []) (Right [])
+                , DraftsLoaded 2 (Right [])
+                ]
+                bootState
+            sWaiting.selectedDocument `shouldBe` Nothing
+            sWaiting.cursorPositionsLoading `shouldBe` True
+
+            -- Now CursorPositionsLoaded arrives -> deep-link doc opens with restored cursor & scroll (autoFocus = True on PC)
+            (sOpened, _) <- runActionQueue env [CursorPositionsLoaded 2 userAlice.id (Right [savedPos])] sWaiting
+            fmap (.id) sOpened.selectedDocument `shouldBe` Just longDoc.id
+            sOpened.cursorPositionsLoading `shouldBe` False
+            cmds <- readIORef cmdRef
+            let restoredSyncs :: [EditorSyncPayload]
+                restoredSyncs = [ p | CmdSyncDocument p <- cmds, p.docId == toText longDoc.id ]
+            case restoredSyncs of
+                (p : _) -> do
+                    p.initialCursorOffset `shouldBe` Just 15
+                    p.initialScrollTop `shouldBe` Just 320
+                    p.autoFocus `shouldBe` True
+                [] -> expectationFailure "Expected CmdSyncDocument with restored cursor/scroll"
+
+            -- Initialize also loads hasCoarsePointer
+            (sInit, _) <- runActionQueue env [Initialize] (initialClientState bundledExtensions)
+            sInit.hasCoarsePointer `shouldBe` True
+
+        it "persists cursor updates, syncs active cursor context, migrates on local-* promotion, and cleans up only on permanent delete" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-life" "alice_life" Nothing
+            let userAlice = sessionAlice.user
+            localDoc  <- mkSampleDocument "local-cursor-1" "Local Doc"
+            serverDoc <- mkSampleDocument "doc-promoted-1" "Local Doc"
+            let docB = localDoc
+            putsRef    <- newIORef ([] :: [DocumentCursorPosition])
+            flushesRef <- newIORef ([] :: [DocumentCursorPosition])
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            ctxRef     <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict serverDoc))))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putCursorPosition      = \ p -> modifyIORef' putsRef (\ xs -> xs <> [p])
+                        , flushCursorPosition    = \ p -> modifyIORef' flushesRef (\ xs -> xs <> [p])
+                        , renameCursorPosition   = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteCursorPosition   = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , setActiveCursorContext = \ m -> modifyIORef' ctxRef (\ xs -> xs <> [m])
+                        }
+                    }
+                startState :: ClientState
+                startState = (initialClientState bundledExtensions)
+                    { authState        = AuthAuthenticated sessionAlice
+                    , authSessionSeq   = 1
+                    , selectedDocument = Just docB
+                    , draft            = draftFromDocument docB
+                    }
+            -- Debounced cursor move persists via putCursorPosition and registers activeCursorContext
+            (sMoved, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False Nothing) ]
+                startState
+            fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id sMoved.cursorPositions)
+                `shouldBe` Just (5, 120)
+            puts <- readIORef putsRef
+            map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) puts `shouldBe` [(docB.id, 5, 120)]
+            ctxs <- readIORef ctxRef
+            ctxs `shouldSatisfy` elem (Just (userAlice.id, docB.id))
+
+            -- Immediate cursor move persists via flushCursorPosition
+            (sFlushed, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 True Nothing) ]
+                sMoved
+            flushes <- readIORef flushesRef
+            map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) flushes `shouldBe` [(docB.id, 6, 140)]
+
+            -- Multi-tab local-* promotion migrates cursorPositions and calls renameCursorPosition
+            (sPromoted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocSaved userAlice.id (Just docB.id) serverDoc.id initialRevisionNumber) ]
+                sFlushed
+            Map.lookup docB.id sPromoted.cursorPositions `shouldBe` Nothing
+            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverDoc.id sPromoted.cursorPositions)
+                `shouldBe` Just (serverDoc.id, 6, 140)
+            renames <- readIORef renamesRef
+            renames `shouldBe` [(userAlice.id, docB.id, serverDoc.id)]
+
+            -- Soft delete in another tab preserves cursor position
+            (sSoftDeleted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted userAlice.id serverDoc.id (TabSoftDelete (Just sampleUtcTime))) ]
+                sPromoted
+            Map.member serverDoc.id sSoftDeleted.cursorPositions `shouldBe` True
+            deletesAfterSoft <- readIORef deletesRef
+            deletesAfterSoft `shouldBe` []
+
+            -- Permanent delete in another tab removes cursor position and calls deleteCursorPosition
+            (sPermDeleted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted userAlice.id serverDoc.id TabPermanentDelete) ]
+                sSoftDeleted
+            Map.member serverDoc.id sPermDeleted.cursorPositions `shouldBe` False
+            deletesAfterPerm <- readIORef deletesRef
+            deletesAfterPerm `shouldBe` [(userAlice.id, serverDoc.id)]
+
+            -- Regression (Critical #1): stray EvtCursorPositionChanged arriving while selectedDocument == Nothing
+            -- (e.g. from unmount after permanent delete or account switch) must not resurrect deleted records
+            let clearedState :: ClientState
+                clearedState = sPermDeleted { selectedDocument = Nothing }
+            (sAfterStray, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True Nothing) ]
+                clearedState
+            Map.member serverDoc.id sAfterStray.cursorPositions `shouldBe` False
+
+        it "preserves cursor across Doc A -> Doc B -> Doc A switches, updates preview on CursorPositionsLoaded open, and handles direct delete/promotion paths" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-flow" "alice_flow" Nothing
+            let userAlice = sessionAlice.user
+            rawDocA <- mkSampleDocument "doc-flow-a" "Doc A"
+            rawDocB <- mkSampleDocument "doc-flow-b" "Doc B"
+            rawLocal <- mkSampleDocument "local-flow-1" "Local Flow"
+            rawPromoted <- mkSampleDocument "doc-flow-promoted" "Local Flow"
+            let docA = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3") rawDocA
+                docB = withDocBody (DocumentBody "# Heading B\nsecond document body") rawDocB
+                docAV2 = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3 updated") docA
+                savedPosA = DocumentCursorPosition userAlice.id docA.id 16 210 sampleUtcTime
+                cachedA = CachedDocument userAlice.id docA sampleUtcTime
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            docARef <- newIORef docA
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodGet && Txt.isSuffixOf (toText docA.id) req.url
+                    then do
+                        d <- readIORef docARef
+                        pure (Right (mkHttpResponse 200 (encodeStrict d)))
+                    else if req.method == MethodGet && Txt.isSuffixOf (toText docB.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                        else if req.method == MethodDelete
+                            then pure (Right (mkHttpResponse 204 ""))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict rawPromoted)))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { renameCursorPosition = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteCursorPosition = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        }
+                    }
+                -- 1. Major #1 regression: CursorPositionsLoaded opening cached doc synchronously in ModeSplit updates preview cache
+                bootSplit :: ClientState
+                bootSplit = (initialClientState bundledExtensions)
+                    { authState              = AuthAuthenticated sessionAlice
+                    , authSessionSeq         = 1
+                    , editorViewMode         = ModeSplit
+                    , docViewModes           = Map.singleton docA.id ModeSplit
+                    , networkStatus          = NetworkOffline
+                    , routing = (initialClientState bundledExtensions).routing
+                        { initialRoutePending    = False
+                        , pendingDeepLinkDocId   = Just docA.id
+                        }
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = True
+                    , cachedDocuments        = Map.singleton docA.id cachedA
+                    }
+            (sSplitOpened, _) <- runActionQueue env [CursorPositionsLoaded 1 userAlice.id (Right [savedPosA])] bootSplit
+            fmap (.id) sSplitOpened.selectedDocument `shouldBe` Just docA.id
+            sSplitOpened.previewCache.hasCachedPreview `shouldBe` True
+            null sSplitOpened.previewCache.cachedPreviewBlocks `shouldBe` False
+
+            -- 2. Move cursor in Doc A -> switch to Doc B -> switch back to Doc A restores Doc A's cursor/scroll
+            let sOnlineA = sSplitOpened { networkStatus = NetworkOnline, editorViewMode = ModeEdit }
+            (sMovedA, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False Nothing) ]
+                sOnlineA
+            (sOpenedB, _) <- runActionQueue env [RequestOpenDocument docB.id] sMovedA
+            fmap (.id) sOpenedB.selectedDocument `shouldBe` Just docB.id
+            writeIORef cmdRef []
+            (sReopenedA, _) <- runActionQueue env [RequestOpenDocument docA.id] sOpenedB
+            fmap (.id) sReopenedA.selectedDocument `shouldBe` Just docA.id
+            cmdsReopen <- readIORef cmdRef
+            case [ p | CmdSyncDocument p <- cmdsReopen, p.docId == toText docA.id ] of
+                (p : _) -> do
+                    p.initialCursorOffset `shouldBe` Just 18
+                    p.initialScrollTop `shouldBe` Just 260
+                    p.autoFocus `shouldBe` True
+                [] -> expectationFailure "Expected CmdSyncDocument when reopening Doc A"
+
+            -- 3. SelectedDocumentRefreshed never sets autoFocus = True
+            writeIORef cmdRef []
+            writeIORef docARef docAV2
+            let nextRefSeq = sReopenedA.selectedRefreshSeq
+            (sRefreshed, _) <- runActionQueue env
+                [ SelectedDocumentRefreshed 1 nextRefSeq docA.id (Right docAV2) ]
+                sReopenedA
+            cmdsRefresh <- readIORef cmdRef
+            null [ p | CmdSyncDocument p <- cmdsRefresh, p.autoFocus ] `shouldBe` True
+            sRefreshed.draft.body `shouldBe` docAV2.body
+
+            -- 4. Direct permanent delete and bulk empty trash remove cursorPositions and call deleteCursorPosition
+            let posLocal = DocumentCursorPosition userAlice.id rawLocal.id 4 50 sampleUtcTime
+                posDocB  = DocumentCursorPosition userAlice.id docB.id 7 90 sampleUtcTime
+                sWithMany = sRefreshed
+                    { cursorPositions = Map.fromList
+                        [ (docA.id, savedPosA)
+                        , (docB.id, posDocB)
+                        , (rawLocal.id, posLocal)
+                        ]
+                    , bulkTrash = sRefreshed.bulkTrash
+                        { isBulkTrashMutating = True
+                        , bulkTrashSeq        = 3
+                        }
+                    }
+            (sAfterPurgeA, _) <- runActionQueue env [DocumentPermanentlyDeleted 1 docA.id (Right ())] sWithMany
+            Map.member docA.id sAfterPurgeA.cursorPositions `shouldBe` False
+            (sAfterBulkB, _) <- runActionQueue env
+                [ BulkTrashStepCompleted 1 3 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docB.id] [])) ]
+                sAfterPurgeA
+            Map.member docB.id sAfterBulkB.cursorPositions `shouldBe` False
+            dels <- readIORef deletesRef
+            dels `shouldSatisfy` elem (userAlice.id, docA.id)
+            dels `shouldSatisfy` elem (userAlice.id, docB.id)
+
+            -- 5. Direct explicit save of local-* document migrates cursor position to server ID
+            let sSavingLocal = sAfterBulkB
+                    { selectedDocument = Just rawLocal
+                    , draft            = draftFromDocument rawLocal
+                    , savingDocument   = Just (rawLocal.id, draftFromDocument rawLocal)
+                    }
+            (sSavedPromoted, _) <- runActionQueue env [DocumentSaved 1 rawLocal.id (Right rawPromoted)] sSavingLocal
+            Map.lookup rawLocal.id sSavedPromoted.cursorPositions `shouldBe` Nothing
+            fmap (.cursorOffset) (Map.lookup rawPromoted.id sSavedPromoted.cursorPositions) `shouldBe` Just 4
+            rens <- readIORef renamesRef
+            rens `shouldSatisfy` elem (userAlice.id, rawLocal.id, rawPromoted.id)
+
+
+    describe "M36 floating toast notifications" $ do
+        it "enforces generation tokens, pause guard, and sticky immunity in pure notice transitions" $ do
+            authBase <- mkAuthenticatedState
+            let s1 :: ClientState
+                s1 = setAutoDismissNotice jaMessages.noticeSaved authBase
+                seq1 :: Int
+                seq1 = s1.noticeSeqCounter
+            statusNoticeMessage s1 `shouldBe` Just jaMessages.noticeSaved
+            fmap (.persistence) s1.statusNotice `shouldBe` Just NoticeAutoDismiss
+            fmap (.noticeSeq) s1.statusNotice `shouldBe` Just seq1
+            -- Stale generation token is ignored
+            expireNoticeIfMatches (seq1 - 1) s1 `shouldBe` s1
+            expireNoticeIfMatches (seq1 + 1) s1 `shouldBe` s1
+            -- Paused auto-dismiss notice is not dismissed by matching timer expiration
+            let sPaused :: ClientState
+                sPaused = setNoticePaused True s1
+            fmap (.isPaused) sPaused.statusNotice `shouldBe` Just True
+            expireNoticeIfMatches seq1 sPaused `shouldBe` sPaused
+            -- Resuming allows matching generation expiration to dismiss
+            let sResumed :: ClientState
+                sResumed = setNoticePaused False sPaused
+            (expireNoticeIfMatches seq1 sResumed).statusNotice `shouldBe` Nothing
+            -- Overwriting with a new notice increments noticeSeq so old timer cannot dismiss new notice
+            let s2 :: ClientState
+                s2 = setAutoDismissNotice jaMessages.noticeMovedToTrash s1
+            s2.noticeSeqCounter `shouldBe` seq1 + 1
+            (expireNoticeIfMatches seq1 s2).statusNotice `shouldBe` s2.statusNotice
+            (expireNoticeIfMatches (seq1 + 1) s2).statusNotice `shouldBe` Nothing
+            -- Sticky notice ignores pause toggle and timer expiration, and only closes on dismissNotice
+            let sSticky :: ClientState
+                sSticky = setStickyNotice jaMessages.noticeOtherTabUpdated s2
+                seqSticky :: Int
+                seqSticky = sSticky.noticeSeqCounter
+            fmap (.persistence) sSticky.statusNotice `shouldBe` Just NoticeSticky
+            setNoticePaused True sSticky `shouldBe` sSticky
+            expireNoticeIfMatches seqSticky sSticky `shouldBe` sSticky
+            (dismissNotice sSticky).statusNotice `shouldBe` Nothing
+
+        it "synchronizes NoticeTimerClient across auto-dismiss start, pause, resume, overwrite, sticky switch, and manual dismiss" $ do
+            doc <- mkSampleDocument "doc-m36-timer" "保存テスト"
+            timerLogRef <- newIORef ([] :: [Text])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict doc))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let recordingTimer :: NoticeTimerClient
+                recordingTimer = NoticeTimerClient
+                    { startTimer  = \ seqNo ms -> modifyIORef' timerLogRef (\ xs -> xs <> ["start:" <> Txt.pack (show seqNo) <> ":" <> Txt.pack (show ms)])
+                    , pauseTimer  = \ seqNo -> modifyIORef' timerLogRef (\ xs -> xs <> ["pause:" <> Txt.pack (show seqNo)])
+                    , resumeTimer = \ seqNo -> modifyIORef' timerLogRef (\ xs -> xs <> ["resume:" <> Txt.pack (show seqNo)])
+                    , cancelTimer = modifyIORef' timerLogRef (\ xs -> xs <> ["cancel"])
+                    }
+                env :: ClientEnv
+                env = baseEnv { noticeTimer = recordingTimer }
+            authBase <- mkAuthenticatedState
+            let stDoc :: ClientState
+                stDoc = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { savingDocument = Just (doc.id, draftFromDocument doc)
+                    }
+            -- 1. Saving document issues auto-dismiss notice and starts timer
+            (sSaved, _) <- runUpdateStep env (DocumentSaved stDoc.authSessionSeq doc.id (Right doc)) stDoc
+            let seq1 :: Int
+                seq1 = sSaved.noticeSeqCounter
+            statusNoticeMessage sSaved `shouldBe` Just jaMessages.noticeSaved
+            fmap (.persistence) sSaved.statusNotice `shouldBe` Just NoticeAutoDismiss
+            readIORef timerLogRef `shouldReturn` ["start:" <> Txt.pack (show seq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)]
+            -- 2. Pause and resume notify timer client
+            (sPaused, _) <- runUpdateStep env PauseNoticeAutoDismiss sSaved
+            (sResumed, _) <- runUpdateStep env ResumeNoticeAutoDismiss sPaused
+            readIORef timerLogRef `shouldReturn`
+                [ "start:" <> Txt.pack (show seq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                , "pause:" <> Txt.pack (show seq1)
+                , "resume:" <> Txt.pack (show seq1)
+                ]
+            -- 3. Typing body clears auto-dismiss notice and cancels timer
+            writeIORef timerLogRef []
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "変更" emptyEditorStats (Just (toText doc.id)) (Just sResumed.editorSyncVersion))) sResumed
+            sEdited.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 4. Other-tab update on dirty doc issues sticky notice without starting timer, and further edits preserve it
+            writeIORef timerLogRef []
+            (sSticky, _) <- runUpdateStep env (TabDocReloaded sEdited.authSessionSeq doc.id False (Right doc)) sEdited
+            statusNoticeMessage sSticky `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            fmap (.persistence) sSticky.statusNotice `shouldBe` Just NoticeSticky
+            readIORef timerLogRef `shouldReturn` []
+            (sEditedSticky, _) <- runUpdateStep env (UpdateDraftTitle "更新中タイトル") sSticky
+            statusNoticeMessage sEditedSticky `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            fmap (.persistence) sEditedSticky.statusNotice `shouldBe` Just NoticeSticky
+            -- 5. Switching from auto-dismiss to sticky cancels the auto-dismiss timer
+            let sAutoAgain :: ClientState
+                sAutoAgain = setAutoDismissNotice jaMessages.noticeSaved sEdited
+            writeIORef timerLogRef []
+            (sSwitchedSticky, _) <- runUpdateStep env (TabDocReloaded sAutoAgain.authSessionSeq doc.id False (Right doc)) sAutoAgain
+            fmap (.persistence) sSwitchedSticky.statusNotice `shouldBe` Just NoticeSticky
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 6. DismissNotice closes sticky toast without redundant cancel
+            writeIORef timerLogRef []
+            (sDismissed, _) <- runUpdateStep env DismissNotice sSwitchedSticky
+            sDismissed.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` []
+            -- 7. Auto -> Auto overwrite restarts timer with incremented seq, and NoticeAutoDismissExpired clears matching seq only
+            writeIORef timerLogRef []
+            let stOverBase :: ClientState
+                stOverBase = sDismissed { savingDocument = Just (doc.id, draftFromDocument doc) }
+            (sAuto1, _) <- runUpdateStep env (DocumentSaved stOverBase.authSessionSeq doc.id (Right doc)) stOverBase
+            let autoSeq1 :: Int
+                autoSeq1 = sAuto1.noticeSeqCounter
+            (sAuto2, _) <- runUpdateStep env (DocumentRestored sAuto1.authSessionSeq doc.id (Right doc)) sAuto1
+            let autoSeq2 :: Int
+                autoSeq2 = sAuto2.noticeSeqCounter
+            autoSeq2 `shouldBe` autoSeq1 + 1
+            readIORef timerLogRef `shouldReturn`
+                [ "start:" <> Txt.pack (show autoSeq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                , "start:" <> Txt.pack (show autoSeq2) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                ]
+            writeIORef timerLogRef []
+            (sAfterStaleExpire, _) <- runUpdateStep env (NoticeAutoDismissExpired autoSeq1) sAuto2
+            statusNoticeMessage sAfterStaleExpire `shouldBe` Just jaMessages.noticeRestored
+            (sAfterMatchExpire, _) <- runUpdateStep env (NoticeAutoDismissExpired autoSeq2) sAfterStaleExpire
+            sAfterMatchExpire.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 8. Sticky notices survive applyDocumentLoaded (e.g. offline boot auto-open) while auto-dismiss notices clear
+            let stWithSticky :: ClientState
+                stWithSticky = (setStickyNotice jaMessages.noticeOfflineAuthRestored authBase)
+                    { openingDocumentId = Just doc.id
+                    }
+                stLoadedSticky :: ClientState
+                stLoadedSticky = applyDocumentLoaded jaMessages doc.id (Right doc) stWithSticky
+            statusNoticeMessage stLoadedSticky `shouldBe` Just jaMessages.noticeOfflineAuthRestored
+            fmap (.persistence) stLoadedSticky.statusNotice `shouldBe` Just NoticeSticky
+            let stWithAuto :: ClientState
+                stWithAuto = (setAutoDismissNotice jaMessages.noticeSaved authBase)
+                    { openingDocumentId = Just doc.id
+                    }
+                stLoadedAuto :: ClientState
+                stLoadedAuto = applyDocumentLoaded jaMessages doc.id (Right doc) stWithAuto
+            stLoadedAuto.statusNotice `shouldBe` Nothing
+
+        it "classifies partial-failure bulk operations and attention notices as sticky while clean operations remain auto-dismiss" $ do
+            doc <- mkSampleDocument "doc-m36-cls" "分類テスト"
+            (env, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "unused")) (pure (Right [])) (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            -- Clean bulk trash restore -> auto-dismiss
+            (sBulkClean, _) <- runUpdateStep env (BulkRestoreAllTrashFinished authBase.authSessionSeq (Right ([doc.id], 0))) authBase
+            fmap (.persistence) sBulkClean.statusNotice `shouldBe` Just NoticeAutoDismiss
+            -- Partial failure bulk trash restore -> sticky
+            (sBulkPartial, _) <- runUpdateStep env (BulkRestoreAllTrashFinished authBase.authSessionSeq (Right ([doc.id], 2))) authBase
+            fmap (.persistence) sBulkPartial.statusNotice `shouldBe` Just NoticeSticky
+            -- Clean multi-import -> auto-dismiss
+            (sImpClean, _) <- runUpdateStep env (MultiImportFinished authBase.authSessionSeq (Right ([doc], 0, Nothing))) authBase
+            fmap (.persistence) sImpClean.statusNotice `shouldBe` Just NoticeAutoDismiss
+            -- Partial failure multi-import -> sticky
+            (sImpPartial, _) <- runUpdateStep env (MultiImportFinished authBase.authSessionSeq (Right ([doc], 1, Just "too large"))) authBase
+            fmap (.persistence) sImpPartial.statusNotice `shouldBe` Just NoticeSticky
+            -- Offline auth restored -> sticky (via OfflineAuthProfileLoaded)
+            offlineSess <- mkSampleAuthSession "user-m36-off" "m36off" Nothing
+            let checkingSt :: ClientState
+                checkingSt = initialClientState []
+                cachedProf :: CachedAuthProfile
+                cachedProf = CachedAuthProfile
+                    { user             = offlineSess.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Nothing
+                    }
+            (sOfflineBoot, _) <- runUpdateStep env (OfflineAuthProfileLoaded checkingSt.authSessionSeq sampleLaterUtcTime (Right (Just cachedProf))) checkingSt
+            statusNoticeMessage sOfflineBoot `shouldBe` Just jaMessages.noticeOfflineAuthRestored
+            fmap (.persistence) sOfflineBoot.statusNotice `shouldBe` Just NoticeSticky
+
+        it "renders layout-neutral floating toast region with ARIA live attributes, sticky distinction, and saved-pill highlight without .tt-banner-notice" $ do
+            doc <- mkSampleDocument "doc-m36-view" "トースト描画"
+            authBase <- mkAuthenticatedState
+            let baseDocSt :: ClientState
+                baseDocSt = applyDocumentCreated jaMessages (Right doc) authBase
+                -- Empty notice still mounts persistent aria-live toast region with no toast card
+                emptyHtml :: Text
+                emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () baseDocSt (viewClient jaMessages baseDocSt)))
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "tt-toast-region"
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "aria-live=\"polite\""
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "aria-atomic=\"true\""
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-toast-auto")
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+            -- Auto-dismiss save notice renders floating auto toast and recent-saved pill class
+            let savedSt :: ClientState
+                savedSt = setAutoDismissNotice jaMessages.noticeSaved baseDocSt
+                savedHtml :: Text
+                savedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () savedSt (viewClient jaMessages savedSt)))
+            savedHtml `shouldSatisfy` Txt.isInfixOf "tt-toast tt-toast-auto"
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-toast-persistence=\"auto\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-toast-close=\"true\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionDismissNotice
+            savedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.noticeSaved
+            savedHtml `shouldSatisfy` Txt.isInfixOf "tt-state-saved-recent"
+            savedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+            -- Sticky notice renders distinct sticky class and persistence attribute
+            let stickySt :: ClientState
+                stickySt = setStickyNotice jaMessages.noticeOtherTabUpdated baseDocSt
+                stickyHtml :: Text
+                stickyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stickySt (viewClient jaMessages stickySt)))
+            stickyHtml `shouldSatisfy` Txt.isInfixOf "tt-toast tt-toast-sticky"
+            stickyHtml `shouldSatisfy` Txt.isInfixOf "data-toast-persistence=\"sticky\""
+            stickyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.noticeOtherTabUpdated
+            stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-state-saved-recent")
+            stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+
+
+    describe "M46 Phase 1: Writing statistics, selection counts, goal persistence, and popover UI" $ do
+        it "computes Unicode code points, whitespace/ruby/bouten-excluded body counts, 20x20 manuscript pages, and reading time" $ do
+            computeWritingStats "" `shouldBe` emptyWritingStats
+            computeWritingStats "  \t\n\x3000" `shouldBe` WritingStats
+                { totalCodePoints      = 5
+                , nonWhitespaceChars   = 0
+                , netBodyChars         = 0
+                , manuscriptLines20    = 0
+                , manuscriptPages400   = 0
+                , readingTimeMinutes   = 0
+                , kanjiChars           = 0
+                , kanjiRatioPercent    = 0
+                , dialogueChars        = 0
+                , dialogueRatioPercent = 0
+                }
+            -- Surrogate pairs (CJK Ext B 𠀋 and emoji 😀) count as 1 code point each
+            computeWritingStats "𠀋😀\r\nあ" `shouldBe` WritingStats
+                { totalCodePoints      = 4
+                , nonWhitespaceChars   = 3
+                , netBodyChars         = 3
+                , manuscriptLines20    = 2
+                , manuscriptPages400   = 1
+                , readingTimeMinutes   = 1
+                , kanjiChars           = 1
+                , kanjiRatioPercent    = 33
+                , dialogueChars        = 0
+                , dialogueRatioPercent = 0
+                }
+            -- Ruby readings & markers and bouten delimiters are excluded while bouten base words remain counted
+            let rubySample :: Text
+                rubySample = "｜東京《とうきょう》の《《秘密》》と{銀河|ぎんが}と漢字《かんじ》　|渋谷《しぶや》"
+                rubyStats :: WritingStats
+                rubyStats = computeWritingStats rubySample
+            -- Net body: "東京の秘密と銀河と漢字渋谷" = 13 chars (fullwidth space excluded)
+            rubyStats.netBodyChars `shouldBe` 13
+            rubyStats.nonWhitespaceChars `shouldSatisfy` (> rubyStats.netBodyChars)
+            rubyStats.manuscriptLines20 `shouldBe` 1
+            rubyStats.manuscriptPages400 `shouldBe` 1
+            rubyStats.readingTimeMinutes `shouldBe` 1
+
+            -- 400-char (20x20) manuscript paper boundaries and 500-chars/min reading time
+            let chars400 :: Text
+                chars400 = Txt.replicate 400 "あ"
+                chars401 :: Text
+                chars401 = Txt.replicate 401 "あ"
+                chars501 :: Text
+                chars501 = Txt.replicate 501 "あ"
+                lines21 :: Text
+                lines21 = Txt.intercalate "\n" (replicate 21 "台詞")
+            (computeWritingStats chars400).manuscriptLines20 `shouldBe` 20
+            (computeWritingStats chars400).manuscriptPages400 `shouldBe` 1
+            (computeWritingStats chars400).readingTimeMinutes `shouldBe` 1
+            (computeWritingStats chars401).manuscriptLines20 `shouldBe` 21
+            (computeWritingStats chars401).manuscriptPages400 `shouldBe` 2
+            (computeWritingStats chars501).readingTimeMinutes `shouldBe` 2
+            (computeWritingStats lines21).manuscriptLines20 `shouldBe` 21
+            (computeWritingStats lines21).manuscriptPages400 `shouldBe` 2
+            -- Trailing newline does not add a phantom blank manuscript line
+            (computeWritingStats "あ\n").manuscriptLines20 `shouldBe` 1
+
+        it "decodes EditorStats Unicode code points/selection and parses writing goals defensively" $ do
+            let jsonExplicit :: Text
+                jsonExplicit = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":1,\"charCount\":4,\"cursorLine\":1,\"cursorCol\":5,\"selectionStart\":0,\"selectionEnd\":4,\"codePointCount\":2,\"selectedCodePoints\":2}}"
+            decodeEditorEventJson jsonExplicit
+                `shouldBe` Right (EvtCursorMoved (EditorStats 1 4 1 5 0 4 2 2 1))
+            parseWritingGoalInput "" `shouldBe` Just Nothing
+            parseWritingGoalInput "   " `shouldBe` Just Nothing
+            parseWritingGoalInput "\x3000\t" `shouldBe` Just Nothing
+            parseWritingGoalInput "," `shouldBe` Nothing
+            parseWritingGoalInput "，" `shouldBe` Nothing
+            parseWritingGoalInput " , " `shouldBe` Nothing
+            parseWritingGoalInput "1" `shouldBe` Just (Just 1)
+            parseWritingGoalInput "10000000" `shouldBe` Just (Just 10000000)
+            parseWritingGoalInput "3,000" `shouldBe` Just (Just 3000)
+            parseWritingGoalInput "００５，０００" `shouldBe` Just (Just 5000)
+            parseWritingGoalInput "0" `shouldBe` Nothing
+            parseWritingGoalInput "-10" `shouldBe` Nothing
+            parseWritingGoalInput "10000001" `shouldBe` Nothing
+            parseWritingGoalInput "abc" `shouldBe` Nothing
+            computeGoalProgressPercent 1500 3000 `shouldBe` 50
+            computeGoalProgressPercent 3300 3000 `shouldBe` 110
+            computeGoalProgressPercent 100 0 `shouldBe` 0
+            computeGoalProgressPercent 30000000 10000000 `shouldBe` 300
+
+            -- countCodePointsInUtf16Range handles surrogate pairs, reversed ranges, mid-surrogate bounds, and CRLF
+            countCodePointsInUtf16Range "a😀b" 0 4 `shouldBe` 3
+            countCodePointsInUtf16Range "a😀b" 1 3 `shouldBe` 1
+            countCodePointsInUtf16Range "a😀b" 4 1 `shouldBe` 2
+            countCodePointsInUtf16Range "a😀b" 1 2 `shouldBe` 1
+            countCodePointsInUtf16Range "a😀b" 2 4 `shouldBe` 2
+            countCodePointsInUtf16Range "a\r\n𠀋" 0 4 `shouldBe` 3
+            countCodePointsInUtf16Range "a😀b" 2 2 `shouldBe` 0
+            countCodePointsInUtf16Range "a😀b" 10 20 `shouldBe` 0
+
+            -- UserExtensionPrefs writingGoals roundtrip, defensive decode, cap upsert, and local-* key migration
+            uidAlice <- mkSampleUserId "user-alice"
+            docIdA <- expectRight (mkDocumentId "doc-goal-a")
+            docIdB <- expectRight (mkDocumentId "doc-goal-b")
+            localDocId <- expectRight (mkDocumentId "local-99999999-m46")
+            let prefsWithGoals :: UserExtensionPrefs
+                prefsWithGoals = defaultUserExtensionPrefs
+                    { enabledIds   = Set.empty
+                    , writingGoals = Map.singleton docIdA 3000
+                    }
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithGoals <> "}"
+            decodeUserExtensionPrefsJson wrapped `shouldBe` Right (Just prefsWithGoals)
+            renameWritingGoalInMap docIdA docIdB prefsWithGoals.writingGoals
+                `shouldBe` Map.singleton docIdB 3000
+            sanitizeWritingGoalsMap (Map.fromList [(docIdA, 3000), (docIdB, 0)])
+                `shouldBe` Map.singleton docIdA 3000
+
+            -- upsertWritingGoal retains newly added local-* doc even when 500 lexicographically smaller UUIDs exist
+            fullUuidIds <- mapM (\ i -> expectRight (mkDocumentId ("00000000-0000-0000-0000-" <> Txt.pack (show (100000000000 + i))))) [1 .. maxStoredWritingGoals]
+            let fullGoalsMap :: Map.Map DocumentId Int
+                fullGoalsMap = Map.fromList [ (did, 1000) | did <- fullUuidIds ]
+                upsertedMap :: Map.Map DocumentId Int
+                upsertedMap = upsertWritingGoal localDocId 4200 fullGoalsMap
+            Map.size upsertedMap `shouldBe` maxStoredWritingGoals
+            Map.lookup localDocId upsertedMap `shouldBe` Just 4200
+
+            let corruptGoals :: Text
+                corruptGoals =
+                    "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[],"
+                        <> "\"writingGoals\":{\"doc-goal-a\":2500,\"bad id!\":1000,\"doc-zero\":0,\"doc-str\":\"3000\",\"doc-huge\":99999999}}}"
+            case decodeUserExtensionPrefsJson corruptGoals of
+                Right (Just decoded) -> decoded.writingGoals `shouldBe` Map.singleton docIdA 2500
+                other -> expectationFailure ("Expected defensive writingGoals decode, got: " <> show other)
+
+        it "lazily computes writing stats on popover/goal, persists goals per doc, cleans up on delete, and renders popover UI" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            doc <- mkSampleDocument "doc-m46-stats" "執筆統計文書"
+            authBase <- mkAuthenticatedState
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let bodyTxt :: Text
+                bodyTxt = "｜東京《とうきょう》の《《夜》》は𠀋静か"
+                fullDoc :: Document
+                fullDoc = withDocBody (DocumentBody bodyTxt) doc
+                env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+                stOpen :: ClientState
+                stOpen = (applyDocumentCreated jaMessages (Right fullDoc) authBase)
+                    { editorStats = (computeTextStats bodyTxt)
+                        { selectionStart     = 0
+                        , selectionEnd       = 4
+                        , selectedCodePoints = 3
+                        }
+                    }
+
+            -- Cursor move must NOT trigger WritingStats recomputation when popover is closed and no goal is set
+            let sentinelStats :: WritingStats
+                sentinelStats = WritingStats 99 99 99 9 9 9 0 0 0 0
+                stWithSentinel :: ClientState
+                stWithSentinel = stOpen
+                    { writingStats = stOpen.writingStats
+                        { cachedWritingStatsSource = "stale-source"
+                        , cachedWritingStats       = sentinelStats
+                        }
+                    }
+            (stAfterCursor, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved stOpen.editorStats)] stWithSentinel
+            stAfterCursor.writingStats.cachedWritingStats `shouldBe` sentinelStats
+
+            -- Opening popover lazily computes WritingStats and renders metrics + selection count
+            (stPopover, _) <- runActionQueue env [ToggleStatsPopover] stAfterCursor
+            stPopover.writingStats.statsPopoverOpen `shouldBe` True
+            stPopover.writingStats.cachedWritingStats `shouldBe` computeWritingStats bodyTxt
+            let popoverHtml :: Text
+                popoverHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPopover (viewClient jaMessages stPopover)))
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-popover"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-stats-popover\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "aria-haspopup=\"dialog\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "aria-controls=\"tt-stats-popover\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "inputmode=\"numeric\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "選択 3"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "400字原稿用紙"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "推定読了時間"
+            -- WCAG 2.5.3: trigger accessible name starts with visible char count metric
+            popoverHtml `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> Txt.pack (show (computeTextStats bodyTxt).codePointCount) <> "文字")
+
+            -- Invalid goal sets validation error with aria-invalid/aria-describedby without persisting
+            (stBadGoal, _) <- runActionQueue env [UpdateWritingGoalInput "0", ApplyWritingGoal] stPopover
+            stBadGoal.writingStats.goalInputError `shouldBe` Just jaMessages.writingStatsUi.statsGoalInvalidError
+            readIORef savedPrefsRef `shouldReturn` []
+            let badGoalHtml :: Text
+                badGoalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBadGoal (viewClient jaMessages stBadGoal)))
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "aria-invalid=\"true\""
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "aria-describedby=\"tt-stats-goal-error\""
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-stats-goal-error\""
+
+            -- Valid goal persists in UserExtensionPrefs and renders progress bar + statusbar pill
+            (stGoalSet, _) <- runActionQueue env [UpdateWritingGoalInput "20", ApplyWritingGoal] stBadGoal
+            stGoalSet.writingStats.goalInputError `shouldBe` Nothing
+            Map.lookup doc.id stGoalSet.writingStats.writingGoals `shouldBe` Just 20
+            saved1 <- readIORef savedPrefsRef
+            fmap (\ (_, p) -> p.writingGoals) saved1 `shouldBe` [Map.singleton doc.id 20]
+            let goalHtml :: Text
+                goalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stGoalSet (viewClient jaMessages stGoalSet)))
+            goalHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-goal-progress"
+            goalHtml `shouldSatisfy` Txt.isInfixOf "aria-valuetext="
+            goalHtml `shouldSatisfy` Txt.isInfixOf "tt-status-goal"
+
+            -- Preset & ClearGoal update and persist cleanly
+            (stPreset, _) <- runActionQueue env [SetWritingGoalPreset 5000] stGoalSet
+            Map.lookup doc.id stPreset.writingStats.writingGoals `shouldBe` Just 5000
+            let presetHtml :: Text
+                presetHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPreset (viewClient jaMessages stPreset)))
+            presetHtml `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            (stCleared, _) <- runActionQueue env [ClearWritingGoal] stPreset
+            Map.lookup doc.id stCleared.writingStats.writingGoals `shouldBe` Nothing
+
+            -- Opening header/toolbar overflow menu automatically closes statsPopoverOpen
+            (stPopoverReopen, _) <- runActionQueue env [ToggleStatsPopover] stCleared
+            stPopoverReopen.writingStats.statsPopoverOpen `shouldBe` False
+            (stPopoverOpenAgain, _) <- runActionQueue env [ToggleStatsPopover] stPopoverReopen
+            stPopoverOpenAgain.writingStats.statsPopoverOpen `shouldBe` True
+            (stMenuOpened, _) <- runActionQueue env [ToggleHeaderMenu] stPopoverOpenAgain
+            stMenuOpened.headerMenuOpen `shouldBe` True
+            stMenuOpened.writingStats.statsPopoverOpen `shouldBe` False
+            (stPopoverAgain2, _) <- runActionQueue env [ToggleStatsPopover] stMenuOpened
+            stPopoverAgain2.writingStats.statsPopoverOpen `shouldBe` True
+            stPopoverAgain2.headerMenuOpen `shouldBe` False
+            (stToolbarMenuOpened, _) <- runActionQueue env [ToggleToolbarMenu] stPopoverAgain2
+            stToolbarMenuOpened.toolbarMenuOpen `shouldBe` True
+            stToolbarMenuOpened.writingStats.statsPopoverOpen `shouldBe` False
+
+            -- EvtBodyDirty does NOT recompute WritingStats even with an active goal, while EvtBodyChanged DOES
+            (stGoalClosed, _) <- runActionQueue env [CloseStatsPopover, SetWritingGoalPreset 200] stToolbarMenuOpened
+            let stGoalWithSentinel :: ClientState
+                stGoalWithSentinel = stGoalClosed
+                    { writingStats = stGoalClosed.writingStats
+                        { cachedWritingStatsSource = "stale-dirty-source"
+                        , cachedWritingStats       = sentinelStats
+                        }
+                    }
+            (stAfterDirty, _) <- runActionQueue env [EditorEventReceived (EvtBodyDirty stGoalClosed.editorStats (Just (toText doc.id)) (Just stGoalClosed.editorSyncVersion))] stGoalWithSentinel
+            stAfterDirty.writingStats.cachedWritingStats `shouldBe` sentinelStats
+            let updatedBodyTxt :: Text
+                updatedBodyTxt = "あいうえおかきくけこ"
+            (stAfterChanged, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged updatedBodyTxt (computeTextStats updatedBodyTxt) (Just (toText doc.id)) (Just stGoalClosed.editorSyncVersion))] stAfterDirty
+            stAfterChanged.writingStats.cachedWritingStats `shouldBe` computeWritingStats updatedBodyTxt
+
+            -- Permanent delete removes stored writing goal and persists updated prefs
+            (stWithGoalAgain, _) <- runActionQueue env [SetWritingGoalPreset 2000] stAfterChanged
+            writeIORef savedPrefsRef []
+            (stDeleted, _) <- runActionQueue env [DocumentPermanentlyDeleted stWithGoalAgain.authSessionSeq doc.id (Right ())] stWithGoalAgain
+            Map.member doc.id stDeleted.writingStats.writingGoals `shouldBe` False
+            savedAfterDel <- readIORef savedPrefsRef
+            fmap (\ (u, p) -> (u, p.writingGoals)) savedAfterDel `shouldBe` [(uidAlice, Map.empty)]
+
+        it "flushes pending editor body on ToggleStatsPopover, updates selectedCodePoints on extensions, increments mutationSeq on local-* promotion, and cleans goals on cross-tab delete" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            localDoc <- mkSampleDocument "local-m46-promo" "ローカル執筆文書"
+            serverDoc <- mkSampleDocument "server-m46-promo" "ローカル執筆文書"
+            authBase <- mkAuthenticatedState
+            let flushedBody :: Text
+                flushedBody = "𠀋新しい本文テスト"
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let envFlush :: ClientEnv
+                envFlush = baseEnv
+                    { consumePendingBody = pure (Just PendingEditorBody
+                        { body        = flushedBody
+                        , stats       = computeTextStats flushedBody
+                        , docId       = Just (toText localDoc.id)
+                        , syncVersion = Just 1
+                        })
+                    }
+                stLocal :: ClientState
+                stLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { hasPendingEditorBody = True
+                    , editorSyncVersion    = 1
+                    , writingStats = setWritingGoals (Map.singleton localDoc.id 3000) (applyDocumentCreated jaMessages (Right localDoc) authBase).writingStats
+                    }
+
+            -- ToggleStatsPopover flushes pending body before computing WritingStats
+            (stFlushedPop, _) <- runActionQueue envFlush [ToggleStatsPopover] stLocal
+            stFlushedPop.writingStats.statsPopoverOpen `shouldBe` True
+            stFlushedPop.draft.body `shouldBe` DocumentBody flushedBody
+            stFlushedPop.writingStats.cachedWritingStats `shouldBe` computeWritingStats flushedBody
+
+            -- DocumentSaved local-* promotion increments userPrefsMutationSeq so stale UserExtensionPrefsLoaded cannot revert migrated goal
+            let preSaveSeq :: Int
+                preSaveSeq = stFlushedPop.prefsSync.userPrefsMutationSeq
+                stSaving :: ClientState
+                stSaving = stFlushedPop { savingDocument = Just (localDoc.id, stFlushedPop.draft) }
+            (stPromoted, _) <- runActionQueue envFlush [DocumentSaved stSaving.authSessionSeq localDoc.id (Right serverDoc)] stSaving
+            Map.lookup serverDoc.id stPromoted.writingStats.writingGoals `shouldBe` Just 3000
+            Map.member localDoc.id stPromoted.writingStats.writingGoals `shouldBe` False
+            stPromoted.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSaveSeq)
+            let stalePrefs :: UserExtensionPrefs
+                stalePrefs = defaultUserExtensionPrefs
+                    { enabledIds   = Set.empty
+                    , writingGoals = Map.singleton localDoc.id 3000
+                    }
+            (stAfterStalePrefs, _) <- runActionQueue envFlush [UserExtensionPrefsLoaded stPromoted.authSessionSeq preSaveSeq uidAlice (Right (Just stalePrefs))] stPromoted
+            Map.lookup serverDoc.id stAfterStalePrefs.writingStats.writingGoals `shouldBe` Just 3000
+
+            -- SyncItemCompleted local-* promotion also increments userPrefsMutationSeq
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localDoc.id
+                    , ownerId       = uidAlice
+                    , title         = localDoc.title
+                    , body          = localDoc.body
+                    , format        = localDoc.format
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                stSyncing :: ClientState
+                stSyncing = stLocal
+                    { pendingSaves = Map.singleton localDoc.id localPending
+                    , syncingDocId = Just localDoc.id
+                    }
+                preSyncSeq :: Int
+                preSyncSeq = stSyncing.prefsSync.userPrefsMutationSeq
+            (stSyncPromoted, _) <- runActionQueue envFlush [SyncItemCompleted stSyncing.authSessionSeq localDoc.id (Right serverDoc)] stSyncing
+            Map.lookup serverDoc.id stSyncPromoted.writingStats.writingGoals `shouldBe` Just 3000
+            stSyncPromoted.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSyncSeq)
+
+            -- Cross-tab permanent delete & TabDocReloaded 404 remove writingGoals
+            (stTabDeleted, _) <- runActionQueue envFlush [TabEventReceived (TabDocDeleted uidAlice serverDoc.id TabPermanentDelete)] stPromoted
+            Map.member serverDoc.id stTabDeleted.writingStats.writingGoals `shouldBe` False
+            let notFoundErr :: ApiClientError
+                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+            (stReload404, _) <- runActionQueue envFlush [TabDocReloaded stPromoted.authSessionSeq serverDoc.id True (Left notFoundErr)] stPromoted
+            Map.member serverDoc.id stReload404.writingStats.writingGoals `shouldBe` False
+
+            -- applyExtensionCommand accurately recomputes selectedCodePoints across body-changed & body-unchanged branches
+            let mkMockExt :: ExtensionId -> CommandId -> (DocumentBody -> ExtensionResult) -> Extension
+                mkMockExt eid cid fn = Extension
+                    { metadata = ExtensionMetadata
+                        { extensionId    = eid
+                        , name           = ExtensionName "mock"
+                        , description    = "mock"
+                        , version        = defaultExtensionVersion
+                        , category       = CategoryTextTransform
+                        , defaultEnabled = True
+                        }
+                    , commands =
+                        [ defaultExtensionCommand
+                            cid
+                            (CommandName "mock")
+                            "mock"
+                            False
+                            []
+                            (\ ctx -> Right (fn ctx.body))
+                        ]
+                    , transformBuffer = id
+                    }
+                extChangeBody :: Extension
+                extChangeBody = mkMockExt (ExtensionId "mock-ext") (CommandId "select-emoji") $
+                    const ((defaultExtensionResult (DocumentBody "a😀𠀋b")) { nextSelection = Just (TextSelection 1 5) })
+                extSameBodyCollapse :: Extension
+                extSameBodyCollapse = mkMockExt (ExtensionId "mock-ext") (CommandId "collapse") (\ b ->
+                    (defaultExtensionResult b) { nextSelection = Just (TextSelection 1 1) })
+                extKeepSelOnNewBody :: Extension
+                extKeepSelOnNewBody = mkMockExt (ExtensionId "mock-ext") (CommandId "replace-keep-sel") (\ _ ->
+                    defaultExtensionResult (DocumentBody "😀𠀋xyz"))
+                stInitExt :: ClientState
+                stInitExt = stLocal { draft = withDraftBody (DocumentBody "a😀𠀋b") stLocal.draft }
+            case applyExtensionCommand [extChangeBody] (ExtensionId "mock-ext") (CommandId "select-emoji") stLocal of
+                Right (stExt1, _, _) -> do
+                    stExt1.editorStats.selectionStart `shouldBe` 1
+                    stExt1.editorStats.selectionEnd `shouldBe` 5
+                    stExt1.editorStats.selectedCodePoints `shouldBe` 2
+                    case applyExtensionCommand [extKeepSelOnNewBody] (ExtensionId "mock-ext") (CommandId "replace-keep-sel") stExt1 of
+                        Right (stExtKeep, _, _) -> do
+                            stExtKeep.editorStats.selectionStart `shouldBe` 1
+                            stExtKeep.editorStats.selectionEnd `shouldBe` 5
+                            -- "😀𠀋xyz" [1, 5): lone low surrogate of 😀 + 𠀋 + 'x' = 3 code points
+                            stExtKeep.editorStats.selectedCodePoints `shouldBe` 3
+                        Left err -> expectationFailure ("Unexpected extension error: " <> show err)
+                    case applyExtensionCommand [extSameBodyCollapse] (ExtensionId "mock-ext") (CommandId "collapse") stExt1 of
+                        Right (stExt2, _, _) -> stExt2.editorStats.selectedCodePoints `shouldBe` 0
+                        Left err             -> expectationFailure ("Unexpected extension error: " <> show err)
+                Left err -> expectationFailure ("Unexpected extension error: " <> show err)
+            case applyExtensionCommand [extChangeBody] (ExtensionId "mock-ext") (CommandId "select-emoji") stInitExt of
+                Right (stExtSame, _, _) -> stExtSame.editorStats.selectedCodePoints `shouldBe` 2
+                Left err                -> expectationFailure ("Unexpected extension error: " <> show err)
+
+        it "satisfies QuickCheck invariants for computeWritingStats" $
+            property $ forAll (listOf (elements ['a', 'あ', ' ', '\x3000', '\n', '｜', '《', '》', '😀', '𠀋'])) $ \ chars ->
+                let body :: Text
+                    body = Txt.pack chars
+                    ws :: WritingStats
+                    ws = computeWritingStats body
+                    wsCrlf :: WritingStats
+                    wsCrlf = computeWritingStats (Txt.replace "\n" "\r\n" body)
+                in  ws.netBodyChars >= 0
+                        && ws.netBodyChars <= ws.nonWhitespaceChars
+                        && ws.nonWhitespaceChars <= ws.totalCodePoints
+                        && ((ws.manuscriptPages400 == 0) == (ws.manuscriptLines20 == 0))
+                        && ((ws.manuscriptLines20 == 0) == (ws.netBodyChars == 0))
+                        && ((ws.readingTimeMinutes == 0) == (ws.netBodyChars == 0))
+                        && wsCrlf == ws
+
+
+    describe "M46 Phase 2: Export conversion modal clipboard copy" $ do
+        it "renders copy button, flushes pending editor body, copies converted output for each target, and reports success/error/session guards" $ do
+            doc <- mkSampleDocument "doc-m46-export-copy" "形式変換コピー検証"
+            authBase <- mkAuthenticatedState
+            copiedRef <- newIORef ([] :: [Text])
+            copyResultRef <- newIORef (Right () :: Either Text ())
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let pendingBody :: Text
+                pendingBody = "# 第一章\n｜東京《とうきょう》の《《秘密》》と{銀河|ぎんが}"
+                env :: ClientEnv
+                env = baseEnv
+                    { consumePendingBody = pure (Just PendingEditorBody
+                        { body        = pendingBody
+                        , stats       = computeTextStats pendingBody
+                        , docId       = Just (toText doc.id)
+                        , syncVersion = Just 1
+                        })
+                    , fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ txt -> do
+                            modifyIORef' copiedRef (<> [txt])
+                            readIORef copyResultRef
+                        }
+                    }
+                stDoc :: ClientState
+                stDoc = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorSyncVersion = 1
+                    , lastError         = Just "stale-error"
+                    }
+
+            -- Opening export modal (default HTML target) renders both Rich HTML copy and HTML source copy buttons (M67 Phase 3)
+            (stModalOpen, _) <- runActionQueue env [ExportModalAct OpenExportModal] stDoc
+            stModalOpen.exportModalOpen `shouldBe` True
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stModalOpen (viewClient jaMessages stModalOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-copy-btn"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionCopyHtmlSource
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-copy-rich-btn"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionCopyRichHtml
+            let modalNarouHtml :: Text
+                modalNarouHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () (stModalOpen { exportOptions = stModalOpen.exportOptions { target = ExportNarou } }) (viewClient jaMessages (stModalOpen { exportOptions = stModalOpen.exportOptions { target = ExportNarou } }))))
+            modalNarouHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionCopyConvertedExport
+
+            -- CopyConvertedExport flushes pending body, converts with selected target (Narou + stripMarkdown), closes modal, clears lastError, and shows toast
+            let stPendingNarou :: ClientState
+                stPendingNarou = stModalOpen
+                    { hasPendingEditorBody = True
+                    , exportOptions        = defaultExportConversionOptions
+                        { target          = ExportNarou
+                        , boutenOption    = ExportBoutenPreset
+                        , htmlBoutenStyle = HtmlBoutenCss
+                        , stripMarkdown   = True
+                        }
+                    }
+            (stCopiedNarou, _) <- runActionQueue env [ExportModalAct CopyConvertedExport] stPendingNarou
+            stCopiedNarou.exportModalOpen `shouldBe` False
+            stCopiedNarou.lastError `shouldBe` Nothing
+            statusNoticeMessage stCopiedNarou `shouldBe` Just jaMessages.noticeConvertedExportCopied
+            copied1 <- readIORef copiedRef
+            let expectedNarou :: ExportSpec
+                expectedNarou = buildConvertedExportSpec stPendingNarou.draft.titleInput (DocumentBody pendingBody) FormatMarkdown stPendingNarou.exportOptions
+            copied1 `shouldBe` [expectedNarou.content]
+            expectedNarou.content `shouldSatisfy` Txt.isInfixOf "秘《・》密《・》"
+            expectedNarou.content `shouldSatisfy` Txt.isInfixOf "銀河《ぎんが》"
+            expectedNarou.content `shouldNotSatisfy` Txt.isInfixOf "# 第一章"
+
+            -- Original, Kakuyomu, Aozora, and PlainNoBouten targets all copy matching converted output
+            forM_ [ExportOriginal, ExportKakuyomu, ExportAozora, ExportPlainNoBouten] $ \ tgt -> do
+                writeIORef copiedRef []
+                (stTgt, _) <- runActionQueue env
+                    [ ExportModalAct OpenExportModal
+                    , ExportModalAct (SetExportTarget tgt)
+                    , ExportModalAct CopyConvertedExport
+                    ] stCopiedNarou
+                stTgt.exportModalOpen `shouldBe` False
+                copiedTgt <- readIORef copiedRef
+                let expectedTgt :: ExportSpec
+                    expectedTgt = buildConvertedExportSpec stTgt.draft.titleInput stTgt.draft.body stTgt.draft.format stTgt.exportOptions
+                copiedTgt `shouldBe` [expectedTgt.content]
+
+            -- Standalone HTML export copy copies full standalone HTML document
+            writeIORef copiedRef []
+            (stCopiedHtml, _) <- runActionQueue env
+                [ ExportModalAct OpenExportModal
+                , ExportModalAct (SetExportTarget ExportHtml)
+                , ExportModalAct CopyConvertedExport
+                ] stCopiedNarou
+            stCopiedHtml.exportModalOpen `shouldBe` False
+            copiedHtml <- readIORef copiedRef
+            case copiedHtml of
+                [htmlOut] -> do
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "<!DOCTYPE html>"
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">"
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "class=\"tt-md-bouten\""
+                other -> expectationFailure ("Expected single HTML copy payload, got: " <> show (length other))
+
+            -- Copy failure closes modal and surfaces errCopyFailedPrefix error
+            writeIORef copyResultRef (Left "Clipboard permission denied")
+            (stCopyErr, _) <- runActionQueue env [ExportModalAct OpenExportModal, ExportModalAct CopyConvertedExport] stCopiedHtml
+            stCopyErr.exportModalOpen `shouldBe` False
+            stCopyErr.lastError `shouldBe` Just (jaMessages.errCopyFailedPrefix <> "Clipboard permission denied")
+
+            -- Stale authSessionSeq ConvertedExportCopied response is ignored
+            (stStaleIgnored, _) <- runActionQueue env [ExportModalAct (ConvertedExportCopied (stCopyErr.authSessionSeq + 99) (Right ()))] stCopyErr
+            stStaleIgnored.lastError `shouldBe` Just (jaMessages.errCopyFailedPrefix <> "Clipboard permission denied")
+
+            -- CopyConvertedExport is a safe no-op when no document is selected
+            writeIORef copiedRef []
+            (stNoDoc, _) <- runActionQueue env [ExportModalAct CopyConvertedExport] authBase
+            stNoDoc.exportModalOpen `shouldBe` False
+            readIORef copiedRef `shouldReturn` []
+
+
+    describe "M47 Phase 1: Code folding commands and invisible whitespace visibility toggle" $ do
+        it "roundtrips showInvisibles in DisplaySettings, encodes fold/invisibles commands, persists toggle, guards fold commands, and renders UI controls" $ do
+            -- 1. DisplaySettings showInvisibles backward-compatible JSON codec
+            decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
+            defaultDisplaySettings.showInvisibles `shouldBe` False
+            let dsInvOn :: DisplaySettings
+                dsInvOn = defaultDisplaySettings { showInvisibles = True }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson dsInvOn) `shouldBe` dsInvOn
+            encodeDisplaySettingsJson dsInvOn `shouldSatisfy` Txt.isInfixOf "\"showInvisibles\":true"
+            decodeDisplaySettingsJson "{\"showInvisibles\":\"not-a-bool\"}" `shouldBe` defaultDisplaySettings
+
+            -- 2. EditorCommand JSON encoding for invisibles & fold commands
+            encodeEditorCommandJson (CmdSetShowInvisibles True)
+                `shouldBe` "{\"enabled\":true,\"type\":\"setShowInvisibles\"}"
+            encodeEditorCommandJson (CmdSetShowInvisibles False)
+                `shouldBe` "{\"enabled\":false,\"type\":\"setShowInvisibles\"}"
+            encodeEditorCommandJson CmdFoldAll `shouldBe` "{\"type\":\"foldAll\"}"
+            encodeEditorCommandJson CmdUnfoldAll `shouldBe` "{\"type\":\"unfoldAll\"}"
+
+            -- 3. App state updates, persistence, editor command dispatch, and format/mode guards
+            mdDoc <- mkSampleDocument "doc-m47-p1-md" "折りたたみ文書"
+            let plainDoc :: Document
+                plainDoc = Document
+                    { id        = mdDoc.id
+                    , title     = mdDoc.title
+                    , body      = mdDoc.body
+                    , format    = FormatPlainText
+                    , folder    = mdDoc.folder
+                    , tags      = mdDoc.tags
+                    , isPinned  = mdDoc.isPinned
+                    , revision  = mdDoc.revision
+                    , createdAt = mdDoc.createdAt
+                    , updatedAt = mdDoc.updatedAt
+                    , deletedAt = mdDoc.deletedAt
+                    }
+            authBase <- mkAuthenticatedState
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+
+            -- ClientPreferencesLoaded syncs showInvisibles and editor options to editor bridge immediately
+            (stLoaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 dsInvOn] authBase
+            stLoaded.displaySettings.showInvisibles `shouldBe` True
+            readIORef cmdsRef `shouldReturn`
+                [ CmdSetShowInvisibles True
+                , CmdSetEditorOptions True True False
+                ]
+
+            -- SetShowInvisibles persists DisplaySettings and dispatches CmdSetShowInvisibles
+            writeIORef cmdsRef []
+            writeIORef savedDsRef []
+            let stMdOpen :: ClientState
+                stMdOpen = (applyDocumentCreated jaMessages (Right mdDoc) stLoaded)
+                    { displaySettingsOpen = True
+                    , toolbarMenuOpen     = True
+                    }
+            (stInvOff, _) <- runActionQueue env [SetShowInvisibles False] stMdOpen
+            stInvOff.displaySettings.showInvisibles `shouldBe` False
+            savedDs1 <- readIORef savedDsRef
+            map (.showInvisibles) savedDs1 `shouldBe` [False]
+            readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles False]
+
+            -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split and close overflow menu
+            writeIORef cmdsRef []
+            (stFolded, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stInvOff
+            stFolded.toolbarMenuOpen `shouldBe` False
+            readIORef cmdsRef `shouldReturn` [CmdFoldAll, CmdUnfoldAll]
+
+            -- Guarded in Preview mode, History/Extensions panels, narrow PaneList, no-doc, and PlainText documents
+            writeIORef cmdsRef []
+            (stPrev, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] (stInvOff { editorViewMode = ModePreview })
+            stPrev.toolbarMenuOpen `shouldBe` False
+            readIORef cmdsRef `shouldReturn` []
+
+            let stHistoryOpen :: ClientState
+                stHistoryOpen = stInvOff { revisionHistory = stInvOff.revisionHistory { isHistoryOpen = True } }
+                stExtOpen :: ClientState
+                stExtOpen = stInvOff { extRuntime = stInvOff.extRuntime { extensionsPanelOpen = True } }
+                stNarrowList :: ClientState
+                stNarrowList = stInvOff { isNarrowViewport = True, mobilePane = PaneList }
+            forM_ [stHistoryOpen, stExtOpen, stNarrowList, authBase] $ \ guardedSt -> do
+                writeIORef cmdsRef []
+                (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] guardedSt
+                readIORef cmdsRef `shouldReturn` []
+
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) stInvOff
+            writeIORef cmdsRef []
+            (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stPlain
+            readIORef cmdsRef `shouldReturn` []
+
+            -- 4. Rendered HTML includes invisible-char toggle in display bar and fold buttons only in Markdown Edit/Split
+            let mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMdOpen (viewClient jaMessages stMdOpen)))
+            mdHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayInvisiblesLabel
+            mdHtml `shouldSatisfy` Txt.isInfixOf "tt-fold-all-btn"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
+            forM_ [stPlain, stPrev, stHistoryOpen, stExtOpen] $ \ hiddenSt -> do
+                let hiddenHtml :: Text
+                    hiddenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () hiddenSt (viewClient jaMessages hiddenSt)))
+                hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-fold-all-btn"
+                hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
+
+
+    describe "M47 Phase 2: Live outline panel, located Markdown AST, jump commands, and outline shortcut" $ do
+        it "tracks exact 1-based line ranges in parseMarkdownLocated across blocks and extracts outline headings matching preview slugs" $ do
+            let sampleMd :: Text
+                sampleMd = Txt.intercalate "\n"
+                    [ "<!--"
+                    , "comment"
+                    , "-->"
+                    , "# 第一章 *導入*"
+                    , ""
+                    , "段落 1"
+                    , "段落 2"
+                    , ""
+                    , "```markdown"
+                    , "# コード内見出し（無視）"
+                    , "```"
+                    , ""
+                    , "> # 引用見出し"
+                    , "> 本文"
+                    , ""
+                    , "## 引用見出し"
+                    , ""
+                    , "| A | B |"
+                    , "| - | - |"
+                    , "| 1 | 2 |"
+                    , ""
+                    , "- 項目 1"
+                    , "  - 子項目"
+                    , ""
+                    , "  - 続き"
+                    , ""
+                    , "### {漢字|かんじ}と《《傍点》》"
+                    , "---"
+                    ]
+                located :: [LocatedMarkdownBlock]
+                located = parseMarkdownLocated sampleMd
+            map (.block) located `shouldBe` parseMarkdown sampleMd
+            map (\ lb -> (lb.startLine, lb.endLine)) located
+                `shouldBe`
+                    [ (4, 4)
+                    , (6, 7)
+                    , (9, 11)
+                    , (13, 14)
+                    , (16, 16)
+                    , (18, 20)
+                    , (22, 25)
+                    , (27, 27)
+                    , (28, 28)
+                    ]
+
+            let headings :: [OutlineHeading]
+                headings = extractOutlineHeadings located
+            headings `shouldBe`
+                [ OutlineHeading 1 "第一章 導入" "tt-md-h-第一章-導入" 4
+                , OutlineHeading 2 "引用見出し" "tt-md-h-引用見出し-1" 16
+                , OutlineHeading 3 "漢字と傍点" "tt-md-h-漢字と傍点" 27
+                ]
+
+            -- Rendered preview HTML contains the exact same anchor IDs (including blockquote slug offset)
+            let previewHtml :: Text
+                previewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView sampleMd)))
+            forM_ headings $ \ h ->
+                previewHtml `shouldSatisfy` Txt.isInfixOf ("id=\"" <> h.anchorId <> "\"")
+
+            -- CRLF line normalization preserves 1-based line numbers
+            let crlfHeadings :: [OutlineHeading]
+                crlfHeadings = extractOutlineHeadings (parseMarkdownLocated "# A\r\n\r\n## B\r\n")
+            map (.sourceLine) crlfHeadings `shouldBe` [1, 3]
+
+            -- activeOutlineHeadingIndex boundary checks
+            activeOutlineHeadingIndex 0 headings `shouldBe` Nothing
+            activeOutlineHeadingIndex 3 headings `shouldBe` Nothing
+            activeOutlineHeadingIndex 4 headings `shouldBe` Just 0
+            activeOutlineHeadingIndex 15 headings `shouldBe` Just 0
+            activeOutlineHeadingIndex 16 headings `shouldBe` Just 1
+            activeOutlineHeadingIndex 26 headings `shouldBe` Just 1
+            activeOutlineHeadingIndex 27 headings `shouldBe` Just 2
+            activeOutlineHeadingIndex 99 headings `shouldBe` Just 2
+            activeOutlineHeadingIndex 5 ([] :: [OutlineHeading]) `shouldBe` Nothing
+
+        it "maintains parseMarkdownLocated block parity, strictly increasing non-overlapping line ranges, and exact heading source lines (QuickCheck)" $
+            property $
+                forAll
+                    (listOf (elements
+                        [ ""
+                        , "# H1"
+                        , "## H2"
+                        , "plain text"
+                        , "```"
+                        , "```hs"
+                        , "# inside"
+                        , "> quote"
+                        , "> # qh"
+                        , "- item"
+                        , "  - nested"
+                        , "  ```"
+                        , "  code"
+                        , "  para"
+                        , "1. ordered"
+                        , "| a | b |"
+                        , "| - | - |"
+                        , "---"
+                        , "<!-- c -->"
+                        , "<!--"
+                        , "-->"
+                        ]))
+                    (\ ls ->
+                        let raw :: Text
+                            raw = Txt.intercalate "\n" ls
+                            totalLines :: Int
+                            totalLines = max 1 (length ls)
+                            located :: [LocatedMarkdownBlock]
+                            located = parseMarkdownLocated raw
+                            headings :: [OutlineHeading]
+                            headings = extractOutlineHeadings located
+                            lineMap :: Map.Map Int Text
+                            lineMap = Map.fromList (zip [1 :: Int ..] ls)
+                            validRange :: LocatedMarkdownBlock -> Bool
+                            validRange lb =
+                                lb.startLine >= 1
+                                    && lb.startLine <= lb.endLine
+                                    && lb.endLine <= totalLines
+                            strictlyOrdered :: [LocatedMarkdownBlock] -> Bool
+                            strictlyOrdered (a : b : rest) =
+                                a.endLine < b.startLine && strictlyOrdered (b : rest)
+                            strictlyOrdered _ = True
+                            headingLineMatches :: OutlineHeading -> Bool
+                            headingLineMatches h = case Map.lookup h.sourceLine lineMap of
+                                Nothing -> False
+                                Just ln ->
+                                    let trimmed :: Text
+                                        trimmed = Txt.dropWhile (== ' ') ln
+                                        (hashes, afterHashes) = Txt.span (== '#') trimmed
+                                    in  Txt.length hashes == h.level
+                                            && (Txt.null afterHashes || Txt.isPrefixOf " " afterHashes || Txt.isPrefixOf "\t" afterHashes)
+                        in  map (.block) located == parseMarkdown raw
+                                && all validRange located
+                                && strictlyOrdered located
+                                && all headingLineMatches headings
+                    )
+
+        it "integrates ScToggleOutline in shortcut catalog and EditorBridge codecs with zero conflicts" $ do
+            shortcutIdToKey ScToggleOutline `shouldBe` "toggle_outline"
+            shortcutIdFromKey "toggle_outline" `shouldBe` Just ScToggleOutline
+            encodeShortcutTarget (TargetBuiltin ScToggleOutline) `shouldBe` "builtin:toggle_outline"
+            parseShortcutTarget "builtin:toggle_outline" `shouldBe` Just (TargetBuiltin ScToggleOutline)
+
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScToggleOutline
+                map encodeKeyChord chords `shouldBe` ["Mod+Alt+O"]
+                forM_ chords $ \ ch ->
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScToggleOutline) ch
+                        `shouldBe` []
+                let allIds :: [ShortcutId]
+                    allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
+                ScToggleOutline `shouldSatisfy` (`elem` allIds)
+
+            let scrollCmdJson = encodeEditorCommandJson (CmdScrollToLine 42 True)
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"scrollToLine\""
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"line\":42"
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"focus\":true"
+
+            let anchorCmdJson = encodeEditorCommandJson (CmdScrollPreviewToAnchor "tt-md-h-intro")
+            anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"scrollPreviewToAnchor\""
+            anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"anchorId\":\"tt-md-h-intro\""
+
+            decodeEditorEventJson "{\"type\":\"toggleOutline\"}" `shouldBe` Right EvtToggleOutline
+
+        it "toggles live outline, jumps across Edit/Split/Preview (including >250-block expansion), respects guards, and renders outline UI" $ do
+            (env, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            docBase <- mkSampleDocument "doc-m47-p2" "Outline Doc"
+            let mdBody :: Text
+                mdBody = "# 第一章\n本文\n\n## 第一節\n詳細\n\n# \n末尾"
+                mdDoc :: Document
+                mdDoc = withDocBody (DocumentBody mdBody) docBase
+                plainDoc :: Document
+                plainDoc = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "# Not markdown"
+                    , format    = FormatPlainText
+                    , folder    = docBase.folder
+                    , tags      = docBase.tags
+                    , isPinned  = docBase.isPinned
+                    , revision  = docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = docBase.updatedAt
+                    , deletedAt = docBase.deletedAt
+                    }
+                stMd :: ClientState
+                stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
+                    { toolbarMenuOpen = True
+                    , headerMenuOpen  = True
+                    }
+
+            -- 1. ToggleOutlinePanel opens panel, closes overflow menus, and caches headings
+            (stOpen, _) <- runActionQueue env [ToggleOutlinePanel] stMd
+            stOpen.outline.outlinePanelOpen `shouldBe` True
+            stOpen.toolbarMenuOpen `shouldBe` False
+            stOpen.headerMenuOpen `shouldBe` False
+            stOpen.outline.hasCachedOutline `shouldBe` True
+            map (.sourceLine) stOpen.outline.cachedOutlineHeadings `shouldBe` [1, 4, 7]
+
+            -- 2. JumpToOutlineHeading in ModeEdit (desktop): updates cursorLine, focuses editor, no preview command
+            writeIORef cmdsRef []
+            (stJumpedEdit, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stOpen
+            stJumpedEdit.editorStats.cursorLine `shouldBe` 4
+            readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 True]
+
+            -- 3. Rendered HTML highlights active heading (L4) and shows untitled fallback for bare '#'
+            let openHtml :: Text
+                openHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stJumpedEdit (viewClient jaMessages stJumpedEdit)))
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-workspace-has-outline"
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-panel"
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-level-2 tt-outline-item-active"
+            openHtml `shouldSatisfy` Txt.isInfixOf "aria-current=\"location\""
+            openHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.outlineUntitledHeading
+
+            -- 4. JumpToOutlineHeading in ModeSplit with >250 blocks keeps 250-block cap for early headings
+            --    and only expands previewRenderLimit to maxBound when targeting a truncated late heading
+            let bigBlocksBody :: Text
+                bigBlocksBody = Txt.intercalate "\n\n"
+                    (["# 冒頭"] <> [ "段落 " <> Txt.pack (show i) | i <- [1 :: Int .. 260] ] <> ["## 最終節"])
+                bigDoc :: Document
+                bigDoc = withDocBody (DocumentBody bigBlocksBody) docBase
+                stBig :: ClientState
+                stBig = applyDocumentCreated jaMessages (Right bigDoc) authBase
+            (stBigSplit, _) <- runActionQueue env [SetEditorViewMode ModeSplit, ToggleOutlinePanel] stBig
+            stBigSplit.previewCache.previewRenderLimit `shouldBe` 250
+            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (map (.block) (take 250 stBigSplit.previewCache.cachedPreviewBlocks)) `shouldBe` True
+            hasHeadingAnchorInBlocks "tt-md-h-最終節" (map (.block) (take 250 stBigSplit.previewCache.cachedPreviewBlocks)) `shouldBe` False
+
+            writeIORef cmdsRef []
+            (stBigEarly, _) <- runActionQueue env [JumpToOutlineHeading 1 "tt-md-h-冒頭"] stBigSplit
+            stBigEarly.previewCache.previewRenderLimit `shouldBe` 250
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 1 True
+                , CmdScrollPreviewToAnchor "tt-md-h-冒頭"
+                ]
+
+            writeIORef cmdsRef []
+            (stBigJumped, _) <- runActionQueue env [JumpToOutlineHeading 523 "tt-md-h-最終節"] stBigEarly
+            stBigJumped.previewCache.previewRenderLimit `shouldBe` maxBound
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 523 True
+                , CmdScrollPreviewToAnchor "tt-md-h-最終節"
+                ]
+
+            -- 5. JumpToOutlineHeading in ModePreview does NOT focus hidden editor, still syncs cursor + preview scroll
+            (stPrev, _) <- runActionQueue env [SetEditorViewMode ModePreview] stOpen
+            writeIORef cmdsRef []
+            (stPrevJumped, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stPrev
+            stPrevJumped.editorStats.cursorLine `shouldBe` 4
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 4 False
+                , CmdScrollPreviewToAnchor "tt-md-h-第一節"
+                ]
+
+            -- 6. Narrow/coarse mobile jump does NOT force focus (avoids unwanted virtual keyboard popup)
+            let stMobile :: ClientState
+                stMobile = stOpen { isNarrowViewport = True, hasCoarsePointer = True, mobilePane = PaneEditor }
+            writeIORef cmdsRef []
+            (_, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stMobile
+            readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 False]
+
+            -- 7. Shortcut EvtToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
+            (stClosedByShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stOpen
+            stClosedByShortcut.outline.outlinePanelOpen `shouldBe` False
+            (stReopened, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stClosedByShortcut
+            stReopened.outline.outlinePanelOpen `shouldBe` True
+            (stClosed, _) <- runActionQueue env [CloseOutlinePanel] stReopened
+            stClosed.outline.outlinePanelOpen `shouldBe` False
+
+            -- 8. Guards block ToggleOutlinePanel and JumpToOutlineHeading for PlainText, History, Extensions, PaneList, unauthenticated
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
+                stHistory :: ClientState
+                stHistory = stMd { revisionHistory = stMd.revisionHistory { isHistoryOpen = True } }
+                stExt :: ClientState
+                stExt = stMd { extRuntime = stMd.extRuntime { extensionsPanelOpen = True } }
+                stNarrowList :: ClientState
+                stNarrowList = stMd { isNarrowViewport = True, mobilePane = PaneList }
+            forM_ [stPlain, stHistory, stExt, stNarrowList, authBase] $ \ guardedSt -> do
+                writeIORef cmdsRef []
+                (stAfterToggle, _) <- runActionQueue env [ToggleOutlinePanel, JumpToOutlineHeading 1 "tt-md-h-x"] guardedSt
+                stAfterToggle.outline.outlinePanelOpen `shouldBe` False
+                readIORef cmdsRef `shouldReturn` []
+
+            -- 9. Empty Markdown document shows outline empty hint when open; PlainText omits outline UI
+            let emptyMdDoc :: Document
+                emptyMdDoc = withDocBody (DocumentBody "見出しなしの本文のみ") docBase
+                stEmptyMd :: ClientState
+                stEmptyMd = applyDocumentCreated jaMessages (Right emptyMdDoc) authBase
+            (stEmptyOpen, _) <- runActionQueue env [ToggleOutlinePanel] stEmptyMd
+            let emptyHtml :: Text
+                emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stEmptyOpen (viewClient jaMessages stEmptyOpen)))
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-empty"
+            emptyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.outlineEmptyHint
+            let plainHtml :: Text
+                plainHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPlain (viewClient jaMessages stPlain)))
+            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-toggle-btn"
+            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-panel"
+
+
+    describe "M48 Phase 1: Writing typography settings, editor options, and Zen mode" $ do
+        it "roundtrips M48 DisplaySettings fields with backward-compatible defaults and integrates ScToggleZenMode with zero conflicts" $ do
+            -- 1. DisplaySettings M48 typography & editor option JSON codecs
+            defaultDisplaySettings.fontFamily `shouldBe` FontFamilyMono
+            defaultDisplaySettings.lineHeight `shouldBe` LineHeightNormal
+            defaultDisplaySettings.contentWidth `shouldBe` ContentWidthFull
+            defaultDisplaySettings.showLineNumbers `shouldBe` True
+            defaultDisplaySettings.lineWrapping `shouldBe` True
+            defaultDisplaySettings.typewriterScroll `shouldBe` False
+
+            let m48Combinations :: [DisplaySettings]
+                m48Combinations =
+                    [ defaultDisplaySettings
+                        { fontFamily       = fam
+                        , lineHeight       = lh
+                        , contentWidth     = cw
+                        , showLineNumbers  = ln
+                        , lineWrapping     = wr
+                        , typewriterScroll = tw
+                        }
+                    | fam <- [minBound .. maxBound]
+                    , lh  <- [minBound .. maxBound]
+                    , cw  <- [minBound .. maxBound]
+                    , ln  <- [False, True]
+                    , wr  <- [False, True]
+                    , tw  <- [False, True]
+                    ]
+            forM_ m48Combinations $ \ ds ->
+                decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds
+
+            -- Invalid/legacy JSON falls back cleanly to safe defaults
+            decodeDisplaySettingsJson "{\"fontFamily\":\"unknown\",\"lineHeight\":\"huge\",\"contentWidth\":\"tiny\"}"
+                `shouldBe` defaultDisplaySettings
+            decodeDisplaySettingsJson "{\"showLineNumbers\":false,\"lineWrapping\":false,\"typewriterScroll\":true}"
+                `shouldBe` defaultDisplaySettings
+                    { showLineNumbers  = False
+                    , lineWrapping     = False
+                    , typewriterScroll = True
+                    }
+
+            -- 2. ScToggleZenMode shortcut catalog, default chord, and EditorBridge codecs
+            shortcutIdToKey ScToggleZenMode `shouldBe` "toggle_zen_mode"
+            shortcutIdFromKey "toggle_zen_mode" `shouldBe` Just ScToggleZenMode
+            encodeShortcutTarget (TargetBuiltin ScToggleZenMode) `shouldBe` "builtin:toggle_zen_mode"
+            parseShortcutTarget "builtin:toggle_zen_mode" `shouldBe` Just (TargetBuiltin ScToggleZenMode)
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScToggleZenMode
+                map encodeKeyChord chords `shouldBe` ["Mod+Alt+Z"]
+                forM_ chords $ \ ch ->
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScToggleZenMode) ch
+                        `shouldBe` []
+                let allIds :: [ShortcutId]
+                    allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
+                ScToggleZenMode `shouldSatisfy` (`elem` allIds)
+
+            let optsJson = encodeEditorCommandJson (CmdSetEditorOptions False False True)
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"setEditorOptions\""
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"showLineNumbers\":false"
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"lineWrapping\":false"
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"typewriterScroll\":true"
+            decodeEditorEventJson "{\"type\":\"toggleZenMode\"}" `shouldBe` Right EvtToggleZenMode
+
+        it "persists M48 display settings, toggles advanced display bar, manages Zen mode on Markdown/PlainText, and enforces auto-exit invariants" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            mdDoc <- mkSampleDocument "doc-m48-p1" "Zen執筆テスト"
+            let plainDoc :: Document
+                plainDoc = Document
+                    { id        = mdDoc.id
+                    , title     = mdDoc.title
+                    , body      = DocumentBody "プレーンテキスト本文"
+                    , format    = FormatPlainText
+                    , folder    = mdDoc.folder
+                    , tags      = mdDoc.tags
+                    , isPinned  = mdDoc.isPinned
+                    , revision  = mdDoc.revision
+                    , createdAt = mdDoc.createdAt
+                    , updatedAt = mdDoc.updatedAt
+                    , deletedAt = mdDoc.deletedAt
+                    }
+                stMd :: ClientState
+                stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
+                    { displaySettingsOpen = True
+                    , metadataPanelOpen   = True
+                    , writingStats = (applyDocumentCreated jaMessages (Right mdDoc) authBase).writingStats { statsPopoverOpen    = True }
+                    , toolbarMenuOpen     = True
+                    }
+
+            -- 1. Advanced display section is collapsed by default, expands via ToggleDisplayAdvancedSettings, and resets on bar close
+            let collapsedHtml :: Text
+                collapsedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMd (viewClient jaMessages stMd)))
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-toggle-btn"
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-display-advanced-section"
+
+            (stAdvOpen, _) <- runActionQueue env [ToggleDisplayAdvancedSettings] stMd
+            stAdvOpen.displayAdvancedOpen `shouldBe` True
+            let expandedHtml :: Text
+                expandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAdvOpen (viewClient jaMessages stAdvOpen)))
+            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-section"
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayFontFamilyLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineHeightLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayContentWidthLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineNumbersLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineWrapLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayTypewriterAria
+
+            (stBarClosed, _) <- runActionQueue env [ToggleDisplaySettings] stAdvOpen
+            stBarClosed.displaySettingsOpen `shouldBe` False
+            stBarClosed.displayAdvancedOpen `shouldBe` False
+
+            -- 2. Typography & editor option setters persist DisplaySettings and dispatch CmdSetEditorOptions
+            writeIORef cmdsRef []
+            writeIORef savedDsRef []
+            (stCustomized, _) <- runActionQueue env
+                [ SetEditorFontFamily FontFamilySerif
+                , SetEditorLineHeight LineHeightRelaxed
+                , SetEditorContentWidth ContentWidthReadable
+                , SetShowLineNumbers False
+                , SetLineWrapping False
+                , SetTypewriterScroll True
+                ]
+                stAdvOpen
+            stCustomized.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stCustomized.displaySettings.lineHeight `shouldBe` LineHeightRelaxed
+            stCustomized.displaySettings.contentWidth `shouldBe` ContentWidthReadable
+            stCustomized.displaySettings.showLineNumbers `shouldBe` False
+            stCustomized.displaySettings.lineWrapping `shouldBe` False
+            stCustomized.displaySettings.typewriterScroll `shouldBe` True
+            savedList <- readIORef savedDsRef
+            length savedList `shouldBe` 6
+            readIORef cmdsRef `shouldReturn`
+                [ CmdSetEditorOptions False True False
+                , CmdSetEditorOptions False False False
+                , CmdSetEditorOptions False False True
+                ]
+
+            -- 3. ToggleZenMode enters Zen mode, closes competing bars/popovers, renders tt-app-zen & exit button
+            (stZen, _) <- runActionQueue env [ToggleZenMode] stCustomized
+            stZen.zenModeActive `shouldBe` True
+            stZen.displaySettingsOpen `shouldBe` False
+            stZen.displayAdvancedOpen `shouldBe` False
+            stZen.metadataPanelOpen `shouldBe` False
+            stZen.writingStats.statsPopoverOpen `shouldBe` False
+            stZen.toolbarMenuOpen `shouldBe` False
+            let zenHtml :: Text
+                zenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stZen (viewClient jaMessages stZen)))
+            zenHtml `shouldSatisfy` Txt.isInfixOf "tt-app-zen"
+            zenHtml `shouldSatisfy` Txt.isInfixOf "data-zen-exit=\"true\""
+
+            -- 4. ExitZenMode and EvtToggleZenMode toggle cleanly; Zen mode also works on PlainText
+            (stExited, _) <- runActionQueue env [ExitZenMode] stZen
+            stExited.zenModeActive `shouldBe` False
+            (stViaShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stExited
+            stViaShortcut.zenModeActive `shouldBe` True
+            (stOffShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stViaShortcut
+            stOffShortcut.zenModeActive `shouldBe` False
+
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
+            (stPlainZen, _) <- runActionQueue env [ToggleZenMode] stPlain
+            stPlainZen.zenModeActive `shouldBe` True
+
+            -- 5. Auto-exit invariant: leaving editor or opening History/Extensions exits Zen mode automatically
+            (stAfterReturn, _) <- runActionQueue env [ReturnToList] (stZen { isNarrowViewport = True, mobilePane = PaneEditor })
+            stAfterReturn.zenModeActive `shouldBe` False
+            (stAfterExt, _) <- runActionQueue env [ToggleExtensionsPanel] stZen
+            stAfterExt.zenModeActive `shouldBe` False
+            (stUnauthBlocked, _) <- runActionQueue env [ToggleZenMode] authBase
+            stUnauthBlocked.zenModeActive `shouldBe` False
+
+
+    describe "M48 Phase 2: Split pane resize, desktop sidebar collapse, AST source-line attributes, and scroll sync" $ do
+        it "roundtrips M48 Phase 2 DisplaySettings with split ratio clamping and attaches data-source-line to every top-level Markdown block" $ do
+            -- 1. DisplaySettings Phase 2 defaults, clamping, and backward-compatible JSON codecs
+            defaultDisplaySettings.sidebarCollapsed `shouldBe` False
+            defaultDisplaySettings.splitRatioPercent `shouldBe` defaultSplitRatioPercent
+            defaultDisplaySettings.scrollSyncEnabled `shouldBe` True
+            clampSplitRatioPercent 5 `shouldBe` 20
+            clampSplitRatioPercent 50 `shouldBe` 50
+            clampSplitRatioPercent 95 `shouldBe` 80
+
+            let customDs :: DisplaySettings
+                customDs = defaultDisplaySettings
+                    { sidebarCollapsed  = True
+                    , splitRatioPercent = 65
+                    , scrollSyncEnabled = False
+                    }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson customDs) `shouldBe` customDs
+            decodeDisplaySettingsJson "{\"sidebarCollapsed\":true,\"splitRatioPercent\":5,\"scrollSyncEnabled\":false}"
+                `shouldBe` defaultDisplaySettings
+                    { sidebarCollapsed  = True
+                    , splitRatioPercent = 20
+                    , scrollSyncEnabled = False
+                    }
+            decodeDisplaySettingsJson "{\"splitRatioPercent\":99}"
+                `shouldBe` defaultDisplaySettings { splitRatioPercent = 80 }
+            decodeEditorEventJson "{\"type\":\"splitRatioChanged\",\"ratio\":62}"
+                `shouldBe` Right (EvtSplitRatioChanged 62)
+
+            -- 2. renderLocatedMarkdownBlocks / renderLocatedMarkdownBlocksWithCodeCopy attach accurate source-line attrs
+            let sampleDoc :: Text
+                sampleDoc = Txt.unlines
+                    [ "# 見出し1"
+                    , ""
+                    , "段落の1行目"
+                    , "段落の2行目"
+                    , ""
+                    , "```haskell"
+                    , "main = pure ()"
+                    , "```"
+                    , ""
+                    , "> # 引用内見出し"
+                    , "> 引用2行目"
+                    , ""
+                    , "- 箇条書きA"
+                    , "  - ネスト項目"
+                    , "- 箇条書きB"
+                    , ""
+                    , "1. 番号1"
+                    , "2. 番号2"
+                    , ""
+                    , "| 列A | 列B |"
+                    , "| --- | --- |"
+                    , "| 値1 | 値2 |"
+                    , ""
+                    , "---"
+                    ]
+                locatedBlocks :: [LocatedMarkdownBlock]
+                locatedBlocks = parseMarkdownLocated sampleDoc
+                copyCfg :: CodeBlockCopyConfig ClientAction
+                copyCfg = CodeBlockCopyConfig
+                    { copyLabel     = "コピー"
+                    , copyAriaLabel = "コードをコピー"
+                    , onCopy        = CopyPreviewCode
+                    }
+                renderedNoCopy :: Text
+                renderedNoCopy = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocks locatedBlocks)))
+                renderedWithCopy :: Text
+                renderedWithCopy = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocksWithCodeCopy (Just copyCfg) locatedBlocks)))
+
+            -- Heading (line 1..1), paragraph (3..4), code block (6..8), quote (10..11),
+            -- unordered list with nested child (13..15), ordered list (17..18), table (20..22), thematic break (24..24)
+            forM_ [renderedNoCopy, renderedWithCopy] $ \ html -> do
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し1\""
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-引用内見出し\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"1\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"3\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"4\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"6\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"8\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"10\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"11\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"13\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"15\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"17\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"18\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"20\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"22\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"24\""
+            -- Top-level block count equals data-source-line attribute count (nested quoted headings & nested lists do not duplicate)
+            Txt.count "data-source-line=\"" renderedWithCopy `shouldBe` length locatedBlocks
+
+        it "toggles desktop sidebar collapse, persists split pane ratios and scroll sync, and renders split resizer only in Markdown ModeSplit" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m48-p2" "分割ペイン検証"
+            let stBase :: ClientState
+                stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    }
+
+            -- 1. ToggleDesktopSidebar persists collapsed/expanded state and renders accessible header button + sidebar id
+            (stCollapsed, _) <- runActionQueue env [ToggleDesktopSidebar] stBase
+            stCollapsed.displaySettings.sidebarCollapsed `shouldBe` True
+            let collapsedHtml :: Text
+                collapsedHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stCollapsed (viewClient jaMessages stCollapsed)))
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-sidebar-toggle-btn"
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-sidebar\""
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"false\""
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionExpandSidebar
+            -- ModeEdit omits split resizer and toolbar scroll-sync quick button
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+
+            -- 2. Split ratio setters, ResetSplitRatio, EvtSplitRatioChanged, and SetScrollSyncEnabled
+            writeIORef savedDsRef []
+            (stSplit, _) <- runActionQueue env
+                [ SetEditorViewMode ModeSplit
+                , SetSplitRatioPercent 92
+                , EditorEventReceived (EvtSplitRatioChanged 35)
+                , SetScrollSyncEnabled False
+                ]
+                stCollapsed
+            stSplit.displaySettings.splitRatioPercent `shouldBe` 35
+            stSplit.displaySettings.scrollSyncEnabled `shouldBe` False
+            savedSteps <- readIORef savedDsRef
+            map (.splitRatioPercent) savedSteps `shouldBe` [80, 35, 35]
+            map (.scrollSyncEnabled) savedSteps `shouldBe` [True, True, False]
+
+            -- Duplicate EvtSplitRatioChanged with identical ratio does not trigger redundant storage write
+            writeIORef savedDsRef []
+            (stSameRatio, _) <- runActionQueue env [EditorEventReceived (EvtSplitRatioChanged 35)] stSplit
+            stSameRatio.displaySettings.splitRatioPercent `shouldBe` 35
+            readIORef savedDsRef `shouldReturn` []
+
+            -- ModeSplit renders split resizer with ARIA range, scroll-sync toggle button, and data-source-line preview blocks
+            let splitHtml :: Text
+                splitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stSplit (viewClient jaMessages stSplit)))
+            splitHtml `shouldSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "role=\"separator\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "aria-valuenow=\"35\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+            splitHtml `shouldSatisfy` Txt.isInfixOf "data-source-line=\"1\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayScrollSyncLabel
+
+            -- 3. ResetSplitRatio restores 50%; PlainText also renders split resizer and scroll-sync toggle (M67 Phase 1)
+            (stReset, _) <- runActionQueue env [ResetSplitRatio] stSplit
+            stReset.displaySettings.splitRatioPercent `shouldBe` 50
+            let stPlainSplit :: ClientState
+                stPlainSplit = stReset { draft = withDraftFormat FormatPlainText stReset.draft }
+                plainSplitHtml :: Text
+                plainSplitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stPlainSplit (viewClient jaMessages stPlainSplit)))
+            plainSplitHtml `shouldSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            plainSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+
+
+    describe "M62 per-document local Markdown preview mode persistence" $ do
+        it "roundtrips rememberDocViewMode as device-local DisplaySettings and validates DocumentViewMode / TabDocViewModeUpdated / resolveDocumentViewMode" $ do
+            -- 1. rememberDocViewMode defaults True, roundtrips JSON, and stays device-local across synced display updates & logout scrub
+            defaultDisplaySettings.rememberDocViewMode `shouldBe` True
+            (decodeDisplaySettingsJson "{}").rememberDocViewMode `shouldBe` True
+            let dsOff :: DisplaySettings
+                dsOff = defaultDisplaySettings { rememberDocViewMode = False }
+            (decodeDisplaySettingsJson (encodeDisplaySettingsJson dsOff)).rememberDocViewMode `shouldBe` False
+            let syncedFromServer = extractSyncedDisplaySettings (defaultDisplaySettings { theme = ThemeDark })
+            (applySyncedDisplaySettings syncedFromServer dsOff).rememberDocViewMode `shouldBe` False
+            (resetSyncedDisplayToBaseline defaultDisplaySettings dsOff).rememberDocViewMode `shouldBe` False
+
+            -- 2. DocumentViewMode JSON & owner-isolated filtering / rename / merge helpers
+            maxStoredDocViewModes `shouldBe` 500
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob   <- mkSampleUserId "user-bob"
+            doc1Id   <- expectRight (mkDocumentId "doc-m62-1")
+            doc2Id   <- expectRight (mkDocumentId "doc-m62-2")
+            localId  <- expectRight (mkDocumentId "local-m62-1")
+            let recOld :: DocumentViewMode
+                recOld = DocumentViewMode uidAlice doc1Id ModeSplit sampleUtcTime
+                recNew :: DocumentViewMode
+                recNew = DocumentViewMode uidAlice doc1Id ModePreview sampleLaterUtcTime
+                recBob :: DocumentViewMode
+                recBob = DocumentViewMode uidBob doc1Id ModeEdit sampleLaterUtcTime
+                listJson :: Text
+                listJson =
+                    "{\"ok\":true,\"items\":["
+                        <> encodeDocumentViewModeJson recOld
+                        <> ","
+                        <> encodeDocumentViewModeJson recNew
+                        <> ","
+                        <> encodeDocumentViewModeJson recBob
+                        <> "]}"
+            decoded <- expectRight (decodeDocumentViewModeListJson listJson)
+            filterDocViewModesForUser uidAlice decoded `shouldBe` Map.singleton doc1Id ModePreview
+            filterDocViewModesForUser uidBob decoded `shouldBe` Map.singleton doc1Id ModeEdit
+            decodeDocumentViewModeListJson "{\"ok\":true,\"items\":[{\"ownerId\":\"user-alice\",\"docId\":\"doc-1\",\"viewMode\":\"unknown\",\"updatedAt\":\"2026-11-20T09:30:00Z\"}]}"
+                `shouldSatisfy` isLeftEither
+
+            mergeLoadedDocViewModes (Map.singleton doc1Id ModeSplit) (Map.fromList [(doc1Id, ModePreview), (doc2Id, ModePreview)])
+                `shouldBe` Map.fromList [(doc1Id, ModeSplit), (doc2Id, ModePreview)]
+
+            -- renameDocViewModeInMap migrates local -> server id and keeps existing server entry if already set
+            renameDocViewModeInMap localId doc1Id (Map.singleton localId ModeSplit)
+                `shouldBe` Map.singleton doc1Id ModeSplit
+            renameDocViewModeInMap localId doc1Id (Map.fromList [(localId, ModeEdit), (doc1Id, ModePreview)])
+                `shouldBe` Map.singleton doc1Id ModePreview
+
+            -- TabDocViewModeUpdated JSON roundtrip
+            let tabEv :: TabSyncEvent
+                tabEv = TabDocViewModeUpdated uidAlice doc1Id ModeSplit
+            decodeTabSyncEventJson (encodeTabSyncEventJson tabEv) `shouldBe` Just tabEv
+
+            -- 3. resolveDocumentViewMode pure contract
+            let vmMap :: Map.Map DocumentId EditorViewMode
+                vmMap = Map.fromList [(doc1Id, ModeSplit), (doc2Id, ModePreview)]
+            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatMarkdown `shouldBe` (ModeSplit, False)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, True)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc2Id FormatMarkdown `shouldBe` (ModePreview, False)
+            resolveDocumentViewMode defaultDisplaySettings False vmMap localId FormatMarkdown `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatPlainText `shouldBe` (ModeSplit, False)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, True)
+            resolveDocumentViewMode dsOff False vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode dsOff False vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, False)
+
+        it "remembers preview modes per Markdown document via explicit switches, opens unremembered docs in ModeEdit, and never overwrites memory on plain-text or narrow fallbacks" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-a" "文書A"
+            docB <- mkSampleDocument "doc-m62-b" "文書B"
+            docPBase <- mkSampleDocument "doc-m62-p" "プレーン文書"
+            let docP :: Document
+                docP = Document
+                    { id        = docPBase.id
+                    , title     = docPBase.title
+                    , body      = DocumentBody "plain text body"
+                    , format    = FormatPlainText
+                    , folder    = docPBase.folder
+                    , tags      = docPBase.tags
+                    , isPinned  = docPBase.isPinned
+                    , revision  = docPBase.revision
+                    , createdAt = docPBase.createdAt
+                    , updatedAt = docPBase.updatedAt
+                    , deletedAt = docPBase.deletedAt
+                    }
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            tabEvRef   <- newIORef ([] :: [TabSyncEvent])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else if Txt.isSuffixOf (toText docB.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                        else if Txt.isSuffixOf (toText docP.id) req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict docP)))
+                            else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putDocViewMode    = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        , broadcastTabEvent = \ ev -> modifyIORef' tabEvRef (\ xs -> xs <> [ev])
+                        }
+                    }
+                st0 :: ClientState
+                st0 = mkAuthenticatedStateFor sessionAlice
+
+            -- Open Doc A (unremembered -> ModeEdit, no write), switch to ModeSplit -> persisted & broadcast
+            (stA0, _) <- runActionQueue env [RequestOpenDocument docA.id] st0
+            stA0.editorViewMode `shouldBe` ModeEdit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stASplit, _) <- runActionQueue env [SetEditorViewMode ModeSplit] stA0
+            stASplit.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id stASplit.docViewModes `shouldBe` Just ModeSplit
+            saved1 <- readIORef savedVmRef
+            map (\ r -> (r.docId, r.viewMode)) saved1 `shouldBe` [(docA.id, ModeSplit)]
+            tabEvs1 <- readIORef tabEvRef
+            tabEvs1 `shouldContain` [TabDocViewModeUpdated sessionAlice.user.id docA.id ModeSplit]
+
+            -- Switch to unremembered Doc B -> opens in ModeEdit (no spurious write), then toggle via shortcut twice -> ModePreview
+            writeIORef savedVmRef []
+            (stB0, _) <- runActionQueue env [RequestOpenDocument docB.id] stASplit
+            stB0.editorViewMode `shouldBe` ModeEdit
+            readIORef savedVmRef `shouldReturn` []
+            (stBPrev, _) <- runActionQueue env
+                [ EditorEventReceived EvtTogglePreview
+                , EditorEventReceived EvtTogglePreview
+                ]
+                stB0
+            stBPrev.editorViewMode `shouldBe` ModePreview
+            Map.lookup docB.id stBPrev.docViewModes `shouldBe` Just ModePreview
+
+            -- Switch back to Doc A -> restores ModeSplit with preview cache; switch to Doc B -> restores ModePreview without autoFocus & closes search
+            writeIORef savedVmRef []
+            (stARestored, _) <- runActionQueue env [RequestOpenDocument docA.id] stBPrev
+            stARestored.editorViewMode `shouldBe` ModeSplit
+            stARestored.previewCache.hasCachedPreview `shouldBe` True
+            readIORef savedVmRef `shouldReturn` []
+
+            let stARestoredWithSearch :: ClientState
+                stARestoredWithSearch = stARestored { searchPanel = stARestored.searchPanel { isOpen = True } }
+            writeIORef cmdRef []
+            (stBRestored, _) <- runActionQueue env [RequestOpenDocument docB.id] stARestoredWithSearch
+            stBRestored.editorViewMode `shouldBe` ModePreview
+            stBRestored.searchPanel.isOpen `shouldBe` True
+            stBRestored.searchPanel.showReplace `shouldBe` False
+            cmdsB <- readIORef cmdRef
+            case cmdsB of
+                (CmdClearSearch : CmdSyncDocument p : _) | p.docId == toText docB.id ->
+                    p.autoFocus `shouldBe` False
+                other -> expectationFailure ("Expected CmdClearSearch followed by CmdSyncDocument (autoFocus=False), got: " <> show other)
+
+            -- Plain-text format switch preserves current ModeSplit and remembered memory (M67 Phase 1),
+            -- and PlainText documents independently remember their own preview mode
+            writeIORef savedVmRef []
+            (stAPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stARestored
+            stAPlain.editorViewMode `shouldBe` ModeSplit
+            stAPlain.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            Map.lookup docA.id stAPlain.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+            (stABackMd, _) <- runActionQueue env [UpdateDraftFormat FormatMarkdown] stAPlain
+            stABackMd.editorViewMode `shouldBe` ModeSplit
+            stABackMd.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
+            readIORef savedVmRef `shouldReturn` []
+
+            (stP, _) <- runActionQueue env [RequestOpenDocument docP.id] stARestored
+            stP.editorViewMode `shouldBe` ModeEdit
+            (stPPrev, _) <- runActionQueue env [SetEditorViewMode ModePreview] stP
+            stPPrev.editorViewMode `shouldBe` ModePreview
+            Map.lookup docP.id stPPrev.docViewModes `shouldBe` Just ModePreview
+            writeIORef savedVmRef []
+            (stAAfterP, _) <- runActionQueue env [RequestOpenDocument docA.id] stPPrev
+            stAAfterP.editorViewMode `shouldBe` ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+            (stPRestored, _) <- runActionQueue env [RequestOpenDocument docP.id] stAAfterP
+            stPRestored.editorViewMode `shouldBe` ModePreview
+            stPRestored.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            readIORef savedVmRef `shouldReturn` []
+
+            -- Narrow viewport resize temporarily falls back ModeSplit -> ModeEdit without overwriting memory,
+            -- blocks explicit ModeSplit writes on narrow, and restores ModeSplit on widening back
+            (stNarrow, _) <- runActionQueue env [ViewportNarrowChanged True] stARestored
+            stNarrow.editorViewMode `shouldBe` ModeEdit
+            stNarrow.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id stNarrow.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stNarrowBlocked, _) <- runActionQueue env [SetEditorViewMode ModeSplit] stNarrow
+            stNarrowBlocked.editorViewMode `shouldBe` ModeEdit
+            Map.lookup docA.id stNarrowBlocked.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stWideAgain, _) <- runActionQueue env [ViewportNarrowChanged False] stNarrowBlocked
+            stWideAgain.editorViewMode `shouldBe` ModeSplit
+            stWideAgain.splitFallbackSuppressed `shouldBe` False
+            stWideAgain.previewCache.hasCachedPreview `shouldBe` True
+
+            -- Opening a ModeSplit-remembered doc directly while narrow falls back safely and keeps memory intact
+            let stNarrowIdle :: ClientState
+                stNarrowIdle = stARestored { isNarrowViewport = True, selectedDocument = Nothing, editorViewMode = ModeEdit }
+            (stOpenedNarrow, _) <- runActionQueue env [RequestOpenDocument docA.id] stNarrowIdle
+            stOpenedNarrow.editorViewMode `shouldBe` ModeEdit
+            stOpenedNarrow.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id stOpenedNarrow.docViewModes `shouldBe` Just ModeSplit
+
+        it "toggles device-local rememberDocViewMode in advanced display settings UI without mutating stored records or server prefs sync" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-toggle" "切替テスト"
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (\ xs -> xs <> [ds])
+                        , putDocViewMode      = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        }
+                    }
+                st0 :: ClientState
+                st0 = (mkAuthenticatedStateFor sessionAlice)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , docViewModes        = Map.singleton docA.id ModeSplit
+                    }
+
+            -- UI renders the device-local remember toggle in advanced display settings
+            let htmlOn :: Text
+                htmlOn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st0 (viewClient jaMessages st0)))
+            htmlOn `shouldSatisfy` Txt.isInfixOf "tt-display-remember-view-mode-group"
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeLabel
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeOn
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeOff
+
+            -- Turning OFF saves DisplaySettings locally without marking server prefs dirty
+            (stOff, _) <- runActionQueue env [SetRememberDocViewMode False] st0
+            stOff.displaySettings.rememberDocViewMode `shouldBe` False
+            stOff.prefsSync.prefsDirty `shouldBe` False
+            savedDs <- readIORef savedDsRef
+            map (.rememberDocViewMode) savedDs `shouldBe` [False]
+
+            -- While OFF, opening Doc A opens in ModeEdit, and manual switches do NOT overwrite stored ModeSplit
+            (stOffOpened, _) <- runActionQueue env [RequestOpenDocument docA.id] stOff
+            stOffOpened.editorViewMode `shouldBe` ModeEdit
+            (stOffSwitched, _) <- runActionQueue env [SetEditorViewMode ModePreview] stOffOpened
+            stOffSwitched.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id stOffSwitched.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            -- Turning ON again and reopening Doc A (after leaving Doc A) restores the preserved ModeSplit
+            (stBackOn, _) <- runActionQueue env [SetRememberDocViewMode True] stOffSwitched
+            (stRestored, _) <- runActionQueue env [RequestOpenDocument docA.id] (stBackOn { selectedDocument = Nothing })
+            stRestored.editorViewMode `shouldBe` ModeSplit
+
+        it "waits for DocViewModesLoaded at bootstrap, applies delayed loads to untouched open docs, and protects already-touched docs" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-boot" "起動ディープリンク"
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let savedVm :: DocumentViewMode
+                savedVm = DocumentViewMode sessionAlice.user.id docA.id ModePreview sampleUtcTime
+                bootState :: ClientState
+                bootState = (mkAuthenticatedStateFor sessionAlice)
+                    { routing = (mkAuthenticatedStateFor sessionAlice).routing
+                        { initialRoutePending    = False
+                        , pendingDeepLinkDocId   = Just docA.id
+                        }
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    , cursorPositionsLoading = True
+                    , docViewModesLoading    = True
+                    }
+
+            -- Waiting on DocViewModesLoaded even after offline/drafts/cursors arrive
+            (stStillWaiting, _) <- runActionQueue baseEnv
+                [ OfflineSummariesLoaded 1 (Right []) (Right []) (Right [])
+                , DraftsLoaded 1 (Right [])
+                , CursorPositionsLoaded 1 sessionAlice.user.id (Right [])
+                ]
+                bootState
+            stStillWaiting.selectedDocument `shouldBe` Nothing
+            stStillWaiting.docViewModesLoading `shouldBe` True
+
+            -- Once DocViewModesLoaded arrives, deep-link doc opens immediately in remembered ModePreview
+            (stBootOpened, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stStillWaiting
+            stBootOpened.docViewModesLoading `shouldBe` False
+            fmap (.id) stBootOpened.selectedDocument `shouldBe` Just docA.id
+            stBootOpened.editorViewMode `shouldBe` ModePreview
+            stBootOpened.previewCache.hasCachedPreview `shouldBe` True
+
+            -- Delayed DocViewModesLoaded after manual open applies to untouched doc (retaining preview search with replace hidden)
+            let stManualOpen :: ClientState
+                stManualOpen = (mkAuthenticatedStateFor sessionAlice)
+                    { docViewModesLoading = True
+                    , selectedDocument    = Just docA
+                    , draft               = draftFromDocument docA
+                    , editorViewMode      = ModeEdit
+                    , searchPanel         = emptySearchPanelState { isOpen = True }
+                    }
+            writeIORef cmdRef []
+            (stDelayedApplied, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stManualOpen
+            stDelayedApplied.editorViewMode `shouldBe` ModePreview
+            stDelayedApplied.searchPanel.isOpen `shouldBe` True
+            stDelayedApplied.searchPanel.showReplace `shouldBe` False
+            stDelayedApplied.previewCache.hasCachedPreview `shouldBe` True
+            readIORef cmdRef `shouldReturn` [CmdClearSearch]
+
+            -- If user already switched mode manually before DocViewModesLoaded arrives, delayed load must NOT overwrite
+            let stManualTouched :: ClientState
+                stManualTouched = stManualOpen
+                    { editorViewMode        = ModeSplit
+                    , docViewModes          = Map.singleton docA.id ModeSplit
+                    , viewModeTouchedDocIds = Set.singleton docA.id
+                    }
+            (stProtected, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stManualTouched
+            stProtected.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id stProtected.docViewModes `shouldBe` Just ModeSplit
+
+        it "handles local-* ID promotion rename, soft-delete retention, permanent-delete cleanup, multi-tab sync, and logout reset" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            localId <- expectRight (mkDocumentId "local-m62-promo")
+            promotedDoc <- mkSampleDocument "doc-m62-promoted" "昇格後文書"
+            trashedDocBase <- mkSampleDocument "doc-m62-trashed" "ゴミ箱文書"
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) trashedDocBase
+                localDoc :: Document
+                localDoc = Document
+                    { id        = localId
+                    , title     = promotedDoc.title
+                    , body      = promotedDoc.body
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            clearedRef <- newIORef ([] :: [UserId])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodDelete || Txt.isSuffixOf "/logout" req.url
+                    then pure (Right (mkHttpResponse 204 ""))
+                    else if Txt.isSuffixOf (toText trashedDoc.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict promotedDoc)))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { renameDocViewMode    = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteDocViewMode    = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , clearUserOfflineData = \ u -> modifyIORef' clearedRef (\ xs -> xs <> [u])
+                        }
+                    }
+                stLocal :: ClientState
+                stLocal = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just localDoc
+                    , draft            = draftFromDocument localDoc
+                    , editorViewMode   = ModeSplit
+                    , docViewModes     = Map.fromList [(localId, ModeSplit), (trashedDoc.id, ModePreview)]
+                    , displaySettings  = defaultDisplaySettings { rememberDocViewMode = False }
+                    }
+
+            -- 1. local-* -> server id promotion renames docViewModes in state and IndexedDB
+            (stPromoted, _) <- runActionQueue env
+                [ DocumentSaved 1 localId (Right promotedDoc) ]
+                stLocal
+            Map.lookup localId stPromoted.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stPromoted.docViewModes `shouldBe` Just ModeSplit
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 2. Soft-deleted (trashed) Markdown document retains and restores its remembered ModePreview when enabled
+            let stForTrash :: ClientState
+                stForTrash = stPromoted { displaySettings = defaultDisplaySettings { rememberDocViewMode = True } }
+            (stTrashedOpened, _) <- runActionQueue env [RequestOpenDocument trashedDoc.id] stForTrash
+            stTrashedOpened.editorViewMode `shouldBe` ModePreview
+
+            -- 3. Multi-tab TabDocViewModeUpdated updates map without forcing current tab's active editorViewMode
+            (stAfterTabEv, _) <- runActionQueue env
+                [ TabEventReceived (TabDocViewModeUpdated sessionAlice.user.id trashedDoc.id ModeEdit) ]
+                stTrashedOpened
+            stAfterTabEv.editorViewMode `shouldBe` ModePreview
+            Map.lookup trashedDoc.id stAfterTabEv.docViewModes `shouldBe` Just ModeEdit
+
+            -- 4. Permanent delete cleans up state map & calls deleteDocViewMode
+            (stAfterPermDel, _) <- runActionQueue env
+                [ DocumentPermanentlyDeleted 1 promotedDoc.id (Right ()) ]
+                stAfterTabEv
+            Map.lookup promotedDoc.id stAfterPermDel.docViewModes `shouldBe` Nothing
+            readIORef deletesRef `shouldReturn` [(sessionAlice.user.id, promotedDoc.id)]
+
+            -- 5. Logout clears in-memory docViewModes, invokes clearUserOfflineData, and preserves device-local rememberDocViewMode
+            let stBeforeLogout :: ClientState
+                stBeforeLogout = stAfterPermDel { displaySettings = defaultDisplaySettings { rememberDocViewMode = False } }
+            (stLoggedOut, _) <- runActionQueue env [RequestLogout] stBeforeLogout
+            stLoggedOut.docViewModes `shouldBe` Map.empty
+            stLoggedOut.displaySettings.rememberDocViewMode `shouldBe` False
+            readIORef clearedRef `shouldReturn` [sessionAlice.user.id]
+
+        it "guards InitialRouteLoaded and offline sync until DocViewModesLoaded, handles palette vertical toggle, conflict apply/merge, bulk trash, local discard, TabDocSaved/TabDocDeleted, and 401 expiry" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-reg-a" "回帰文書A"
+            docB <- mkSampleDocument "doc-m62-reg-b" "回帰文書B"
+            localId <- expectRight (mkDocumentId "local-m62-sync")
+            promotedDoc <- mkSampleDocument "doc-m62-sync-srv" "同期昇格文書"
+            localDiscardId <- expectRight (mkDocumentId "local-m62-discard")
+            let mkLocalDoc :: DocumentId -> Document
+                mkLocalDoc did = Document
+                    { id        = did
+                    , title     = promotedDoc.title
+                    , body      = promotedDoc.body
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                localDoc :: Document
+                localDoc = mkLocalDoc localId
+                mkPending :: DocumentId -> Bool -> DocumentTitle -> DocumentBody -> PendingSyncSave
+                mkPending did isLocal t b = PendingSyncSave
+                    { docId         = did
+                    , ownerId       = sessionAlice.user.id
+                    , title         = t
+                    , body          = b
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = isLocal
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                pendingLocal :: PendingSyncSave
+                pendingLocal = mkPending localId True localDoc.title localDoc.body
+                conflictB :: SyncConflict
+                conflictB = SyncConflict
+                    { docId      = docB.id
+                    , ownerId    = sessionAlice.user.id
+                    , localSave  = mkPending docB.id False docB.title (DocumentBody "# ローカル競合版")
+                    , detectedAt = sampleLaterUtcTime
+                    , reason     = "revision mismatch"
+                    , kind       = ConflictRevisionMismatch
+                    }
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            clearedRef <- newIORef ([] :: [UserId])
+            httpReqsRef <- newIORef ([] :: [HttpRequest])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' httpReqsRef (\ xs -> xs <> [req])
+                if Txt.isSuffixOf "/api/documents" req.url && req.method == MethodPost
+                    then pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
+                    else if Txt.isSuffixOf (toText docA.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                        else if Txt.isSuffixOf (toText docB.id) req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                            else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putDocViewMode       = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        , renameDocViewMode    = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteDocViewMode    = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , clearUserOfflineData = \ u -> modifyIORef' clearedRef (\ xs -> xs <> [u])
+                        }
+                    }
+                savedVmA :: DocumentViewMode
+                savedVmA = DocumentViewMode sessionAlice.user.id docA.id ModePreview sampleUtcTime
+                savedVmLocal :: DocumentViewMode
+                savedVmLocal = DocumentViewMode sessionAlice.user.id localId ModeSplit sampleUtcTime
+
+            -- 1. Critical #1: InitialRouteLoaded arriving while docViewModesLoading=True must wait for DocViewModesLoaded
+            let stBootRoute :: ClientState
+                stBootRoute = (mkAuthenticatedStateFor sessionAlice)
+                    { routing = (mkAuthenticatedStateFor sessionAlice).routing { initialRoutePending    = True }
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = False
+                    , docViewModesLoading    = True
+                    }
+            (stAfterRoute, _) <- runActionQueue env [InitialRouteLoaded ("/documents/" <> toText docA.id)] stBootRoute
+            stAfterRoute.selectedDocument `shouldBe` Nothing
+            stAfterRoute.routing.pendingDeepLinkDocId `shouldBe` Just docA.id
+            (stAfterVmBoot, _) <- runActionQueue env [DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVmA])] stAfterRoute
+            fmap (.id) stAfterVmBoot.selectedDocument `shouldBe` Just docA.id
+            stAfterVmBoot.editorViewMode `shouldBe` ModePreview
+
+            -- 2. Critical #2: Offline sync (NetworkOnline / TriggerSyncQueue) must wait for docViewModesLoading=False,
+            --    then promote local-* -> server id and migrate docViewModes & viewModeTouchedDocIds cleanly
+            writeIORef httpReqsRef []
+            writeIORef renamesRef []
+            let stPendingBoot :: ClientState
+                stPendingBoot = (mkAuthenticatedStateFor sessionAlice)
+                    { routing = (mkAuthenticatedStateFor sessionAlice).routing { initialRoutePending    = False }
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = False
+                    , docViewModesLoading    = True
+                    , networkStatus          = NetworkOffline
+                    , pendingSaves           = Map.singleton localId pendingLocal
+                    , cachedDocuments        = Map.singleton localId (CachedDocument sessionAlice.user.id localDoc sampleUtcTime)
+                    , cachedDocSummaries     = Map.singleton localId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary localDoc) sampleUtcTime)
+                    , viewModeTouchedDocIds  = Set.singleton localId
+                    }
+            (stBlockedSync, _) <- runActionQueue env [NetworkStatusChanged NetworkOnline, TriggerSyncQueue] stPendingBoot
+            stBlockedSync.syncingDocId `shouldBe` Nothing
+            reqsWhileWaiting <- readIORef httpReqsRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) reqsWhileWaiting `shouldBe` False
+
+            (stAfterSyncVm, _) <- runActionQueue env [DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVmLocal])] stBlockedSync
+            Map.lookup localId stAfterSyncVm.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stAfterSyncVm.docViewModes `shouldBe` Just ModeSplit
+            Set.member promotedDoc.id stAfterSyncVm.viewModeTouchedDocIds `shouldBe` True
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 3. TabDocSaved promotion also renames docViewModes & viewModeTouchedDocIds
+            writeIORef renamesRef []
+            let stTabPromote :: ClientState
+                stTabPromote = (mkAuthenticatedStateFor sessionAlice)
+                    { docViewModes          = Map.singleton localId ModePreview
+                    , viewModeTouchedDocIds = Set.singleton localId
+                    }
+            (stAfterTabPromote, _) <- runActionQueue env
+                [ TabEventReceived (TabDocSaved sessionAlice.user.id (Just localId) promotedDoc.id initialRevisionNumber) ]
+                stTabPromote
+            Map.lookup localId stAfterTabPromote.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stAfterTabPromote.docViewModes `shouldBe` Just ModePreview
+            Set.member promotedDoc.id stAfterTabPromote.viewModeTouchedDocIds `shouldBe` True
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 4. Major #2: ApplyConflictLocalCopy from another doc never leaks ModePreview or splitFallbackSuppressed;
+            --    ConflictMergeSaved opening fresh doc restores remembered view mode & clears search if ModePreview
+            let stConflictFromOther :: ClientState
+                stConflictFromOther = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument        = Just docA
+                    , draft                   = draftFromDocument docA
+                    , editorViewMode          = ModePreview
+                    , splitFallbackSuppressed = True
+                    , syncConflicts           = Map.singleton docB.id conflictB
+                    , cachedDocuments         = Map.singleton docB.id (CachedDocument sessionAlice.user.id docB sampleUtcTime)
+                    }
+            (stAppliedConflict, _) <- runActionQueue env [ApplyConflictLocalCopy docB.id] stConflictFromOther
+            fmap (.id) stAppliedConflict.selectedDocument `shouldBe` Just docB.id
+            stAppliedConflict.editorViewMode `shouldBe` ModeEdit
+            stAppliedConflict.splitFallbackSuppressed `shouldBe` False
+
+            let stMergeFresh :: ClientState
+                stMergeFresh = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Nothing
+                    , docViewModes     = Map.singleton docB.id ModePreview
+                    , searchPanel      = emptySearchPanelState { isOpen = True }
+                    }
+            writeIORef cmdRef []
+            (stMergeOpened, _) <- runActionQueue env [DraftCenterMergeAct (ConflictMergeSaved 1 docB.id (Right docB))] stMergeFresh
+            fmap (.id) stMergeOpened.selectedDocument `shouldBe` Just docB.id
+            stMergeOpened.editorViewMode `shouldBe` ModePreview
+            stMergeOpened.searchPanel.isOpen `shouldBe` True
+            stMergeOpened.searchPanel.showReplace `shouldBe` False
+            cmdsMerge <- readIORef cmdRef
+            cmdsMerge `shouldContain` [CmdClearSearch]
+
+            -- 5. Command palette AppCmdToggleVerticalPreview persists ModeEdit -> ModePreview switch
+            writeIORef savedVmRef []
+            let stVertBase :: ClientState
+                stVertBase = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docA
+                    , draft            = draftFromDocument docA
+                    , editorViewMode   = ModeEdit
+                    }
+            (stVertAfter, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdToggleVerticalPreview] stVertBase
+            stVertAfter.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id stVertAfter.docViewModes `shouldBe` Just ModePreview
+            savedVert <- readIORef savedVmRef
+            map (\ r -> (r.docId, r.viewMode)) savedVert `shouldBe` [(docA.id, ModePreview)]
+
+            -- 6. Bulk trash empty, local unsynced discard, and TabDocDeleted (soft retain vs permanent remove)
+            writeIORef deletesRef []
+            let stCleanupBase :: ClientState
+                stCleanupBase = (mkAuthenticatedStateFor sessionAlice)
+                    { bulkTrash = (mkAuthenticatedStateFor sessionAlice).bulkTrash
+                        { isBulkTrashMutating = True
+                        , bulkTrashSeq        = 5
+                        }
+                    , docViewModes        = Map.fromList
+                        [ (docA.id, ModeSplit)
+                        , (docB.id, ModePreview)
+                        , (localDiscardId, ModeSplit)
+                        ]
+                    , pendingSaves        = Map.singleton localDiscardId (mkPending localDiscardId True localDoc.title localDoc.body)
+                    , cachedDocSummaries  = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
+                    }
+            (stAfterBulk, _) <- runActionQueue env
+                [ BulkTrashStepCompleted 1 5 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docA.id] [])) ]
+                stCleanupBase
+            Map.lookup docA.id stAfterBulk.docViewModes `shouldBe` Nothing
+
+            -- Soft delete via TabDocDeleted preserves docB; permanent delete removes docB
+            (stAfterTabSoft, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id (TabSoftDelete (Just sampleLaterUtcTime))) ]
+                stAfterBulk
+            Map.lookup docB.id stAfterTabSoft.docViewModes `shouldBe` Just ModePreview
+            (stAfterTabPerm, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id TabPermanentDelete) ]
+                stAfterTabSoft
+            Map.lookup docB.id stAfterTabPerm.docViewModes `shouldBe` Nothing
+
+            -- Local unsynced discard removes localDiscardId
+            (stAfterDiscard, _) <- runActionQueue env
+                [ SoftDeleteDocument localDiscardId
+                , ConfirmSoftDeleteDocument localDiscardId
+                ]
+                stAfterTabPerm
+            Map.lookup localDiscardId stAfterDiscard.docViewModes `shouldBe` Nothing
+            dels <- readIORef deletesRef
+            dels `shouldContain` [(sessionAlice.user.id, docA.id)]
+            dels `shouldContain` [(sessionAlice.user.id, docB.id)]
+            dels `shouldContain` [(sessionAlice.user.id, localDiscardId)]
+
+            -- 7. 401 session expiry resets in-memory docViewModes without calling clearUserOfflineData and preserves rememberDocViewMode
+            writeIORef clearedRef []
+            let st401Base :: ClientState
+                st401Base = (mkAuthenticatedStateFor sessionAlice)
+                    { openingDocumentId = Just docA.id
+                    , docViewModes      = Map.singleton docA.id ModeSplit
+                    , displaySettings   = defaultDisplaySettings { rememberDocViewMode = False }
+                    }
+            (st401After, _) <- runActionQueue env
+                [ DocumentLoaded 1 docA.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))) ]
+                st401Base
+            st401After.docViewModes `shouldBe` Map.empty
+            st401After.displaySettings.rememberDocViewMode `shouldBe` False
+            readIORef clearedRef `shouldReturn` []
+
+
+    describe "M63 Phase 1: Print expansion, multi-cursor stats, PlainText indent, and Markdown parser boundary fixes" $ do
+        it "preserves trailing escaped pipe in GFM table rows instead of stripping it as a closing delimiter" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "| Key | Value |"
+                    , "| --- | --- |"
+                    , "| a | b \\|"
+                    , "| c | d \\\\|"
+                    ]
+            case parseMarkdown md of
+                [MdTable _ _ rows] ->
+                    rows `shouldBe`
+                        [ [ [InlineText "a"], [InlineText "b |"] ]
+                        , [ [InlineText "c"], [InlineText "d \\"] ]
+                        ]
+                other -> expectationFailure ("Expected single MdTable, got: " <> show other)
+
+        it "preserves trailing text after single-line and multi-line HTML comment closures with accurate line numbers" $ do
+            let singleLine :: Text
+                singleLine = "<!-- memo --> 後ろの本文"
+            parseMarkdownLocated singleLine `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "後ろの本文"]) ]
+
+            let multiComments :: Text
+                multiComments = "<!-- a --> <!-- b --> 続き"
+            parseMarkdownLocated multiComments `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "続き"]) ]
+
+            let multiLine :: Text
+                multiLine = Txt.unlines
+                    [ "先頭"
+                    , "<!-- start"
+                    , "middle"
+                    , "end --> 閉じ行の後ろ"
+                    , "最終行"
+                    ]
+            parseMarkdownLocated multiLine `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "先頭"])
+                , LocatedMarkdownBlock 4 5 (MdParagraph [InlineText "閉じ行の後ろ", InlineSoftBreak, InlineText "最終行"])
+                ]
+
+            -- Closed comment followed by heading, whitespace-only trailing, or unclosed comment on same line
+            parseMarkdownLocated "<!-- a --> # 見出し" `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdHeading 1 [InlineText "見出し"]) ]
+            parseMarkdownLocated "<!-- a -->   " `shouldBe` []
+            parseMarkdownLocated "<!-- a --> <!-- unclosed" `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "<!-- unclosed"]) ]
+
+        it "decodes multi-cursor selectionCount in EditorStats with default 1 and renders status indicator and print button" $ do
+            let jsonDefault :: Text
+                jsonDefault = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":3,\"charCount\":10,\"cursorLine\":1,\"cursorCol\":1}}"
+                jsonMulti :: Text
+                jsonMulti = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":3,\"charCount\":10,\"cursorLine\":2,\"cursorCol\":4,\"selectedCodePoints\":6,\"selectionCount\":3}}"
+            case decodeEditorEventJson jsonDefault of
+                Right (EvtCursorMoved st) -> st.selectionCount `shouldBe` 1
+                other                     -> expectationFailure ("Unexpected decode: " <> show other)
+            case decodeEditorEventJson jsonMulti of
+                Right (EvtCursorMoved st) -> do
+                    st.selectionCount `shouldBe` 3
+                    st.selectedCodePoints `shouldBe` 6
+                other -> expectationFailure ("Unexpected decode: " <> show other)
+
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-view" "表示確認"
+            let stSingle :: ClientState
+                stSingle = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docBase
+                    , draft            = draftFromDocument docBase
+                    , toolbarMenuOpen  = True
+                    , editorStats      = emptyEditorStats { selectionCount = 1 }
+                    }
+                stMulti :: ClientState
+                stMulti = stSingle { editorStats = emptyEditorStats { selectionCount = 3, selectedCodePoints = 6 } }
+                htmlSingle :: Text
+                htmlSingle = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSingle (viewClient jaMessages stSingle)))
+                htmlMulti :: Text
+                htmlMulti = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMulti (viewClient jaMessages stMulti)))
+            htmlSingle `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionPrintDocument
+            htmlSingle `shouldSatisfy` (not . Txt.isInfixOf "tt-status-multicursor")
+            htmlMulti `shouldSatisfy` Txt.isInfixOf "tt-status-multicursor"
+            htmlMulti `shouldSatisfy` Txt.isInfixOf ("3" <> jaMessages.writingStatsUi.statsMultiCursorUnit)
+
+        it "expands all preview blocks before CmdPrintWindow (including pending split body) and warns only on long ModeEdit printing" $ do
+            (env0, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-print" "長文印刷テスト"
+            let longBody :: DocumentBody
+                longBody = DocumentBody (Txt.intercalate "\n\n" (map (\ n -> "段落 " <> Txt.pack (show n)) ([1 .. 300] :: [Int])))
+                docLong :: Document
+                docLong = withDocBody longBody docBase
+                envWithPending :: ClientEnv
+                envWithPending = env0
+                    { consumePendingBody = pure (Just (PendingEditorBody (toText longBody) emptyEditorStats (Just (toText docLong.id)) (Just 1)))
+                    }
+                stSplitPending :: ClientState
+                stSplitPending = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument     = Just docBase
+                    , draft                = draftFromDocument docBase
+                    , editorViewMode       = ModeSplit
+                    , previewCache = (mkAuthenticatedStateFor sessionAlice).previewCache
+                        { previewRenderLimit   = defaultPreviewRenderLimit
+                        , previewDebounceSeq   = 7
+                        }
+                    , hasPendingEditorBody = True
+                    , editorSyncVersion    = 1
+                    , toolbarMenuOpen      = True
+                    }
+            (stAfterSplitPrint, _) <- runActionQueue envWithPending [PrintCurrentDocument] stSplitPending
+            stAfterSplitPrint.previewCache.previewRenderLimit `shouldBe` maxBound
+            stAfterSplitPrint.previewCache.previewDebounceSeq `shouldBe` 8
+            stAfterSplitPrint.toolbarMenuOpen `shouldBe` False
+            length stAfterSplitPrint.previewCache.cachedPreviewBlocks `shouldBe` 300
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+            -- Short ModeEdit (lineCount <= 200) does not show long-edit warning
+            writeIORef cmdRef []
+            let stShortEdit :: ClientState
+                stShortEdit = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docLong
+                    , draft            = draftFromDocument docLong
+                    , editorViewMode   = ModeEdit
+                    , editorStats      = emptyEditorStats { lineCount = 200 }
+                    }
+            (stAfterShortEdit, _) <- runActionQueue env0 [PrintCurrentDocument] stShortEdit
+            stAfterShortEdit.statusNotice `shouldBe` Nothing
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+            -- Long ModeEdit printing emits recommendation notice
+            writeIORef cmdRef []
+            let stLongEdit :: ClientState
+                stLongEdit = stShortEdit { editorStats = emptyEditorStats { lineCount = 250 } }
+            (stAfterEditPrint, _) <- runActionQueue env0 [ExecutePaletteAppCommand AppCmdPrintDocument] stLongEdit
+            fmap (.message) stAfterEditPrint.statusNotice `shouldBe` Just jaMessages.editorToolsUi.noticePrintEditModeLongHint
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+        it "allows EditorIndentMore and EditorIndentLess in PlainText documents as well as Markdown" $ do
+            (env, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-plain" "プレーン文書"
+            let docPlain :: Document
+                docPlain = Document
+                    docBase.id
+                    docBase.title
+                    (DocumentBody "一行目")
+                    FormatPlainText
+                    docBase.folder
+                    docBase.tags
+                    docBase.isPinned
+                    docBase.revision
+                    docBase.createdAt
+                    docBase.updatedAt
+                    docBase.deletedAt
+                stPlain :: ClientState
+                stPlain = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docPlain
+                    , draft            = draftFromDocument docPlain
+                    , editorViewMode   = ModeEdit
+                    }
+            _ <- runActionQueue env [EditorIndentMore, EditorIndentLess] stPlain
+            readIORef cmdRef `shouldReturn` [CmdIndentMore, CmdIndentLess]
+
+
+    describe "M63 Phase 2: Import file names, trash tags/deletedAt sort, shortcut reset confirmations, dynamic extension summary, and offline sync recovery" $ do
+        it "preserves fileName in FileImportError decoding/formatting and surfaces failing file names in multi-file & backup imports" $ do
+            let singleErrJson :: Text
+                singleErrJson = "{\"status\":\"error\",\"code\":\"invalid_utf8\",\"message\":\"bad bytes\",\"fileName\":\"broken.bin\"}"
+            decodeFilePickResultJson singleErrJson
+                `shouldBe` FilePickError (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+            formatFileImportError jaMessages (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+                `shouldBe` ("broken.bin: " <> jaMessages.errImportInvalidUtf8)
+            unwrapFileImportError (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+                `shouldBe` ImportInvalidUtf8 "bad bytes"
+            withImportFileName "   " (ImportInvalidUtf8 "bad") `shouldBe` ImportInvalidUtf8 "bad"
+
+            let multiErrJson :: Text
+                multiErrJson =
+                    "{\"status\":\"selected_many\",\"files\":[{\"fileName\":\"ok.md\",\"content\":\"# OK\"}],"
+                        <> "\"errors\":[{\"code\":\"invalid_utf8\",\"message\":\"bad\",\"fileName\":\"bad.bin\"},"
+                        <> "{\"code\":\"too_large\",\"actualBytes\":6000000,\"maxBytes\":5242880,\"fileName\":\"huge.md\"}]}"
+            let decodedMany :: FilePickResult
+                decodedMany = decodeFilePickResultJson multiErrJson
+            decodedMany `shouldBe` FilePickSelectedMany
+                [ ImportedFile "ok.md" "# OK" ]
+                [ ImportFileErrorWithName "bad.bin" (ImportInvalidUtf8 "bad")
+                , ImportFileErrorWithName "huge.md" (ImportFileTooLarge 6000000 5242880)
+                ]
+
+            authBase <- mkAuthenticatedState
+            okDoc <- mkSampleDocument "doc-imp-ok" "OK"
+            (envOnline, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict okDoc)))
+                (MethodGet, url)
+                    | "/api/tags" `Txt.isPrefixOf` url    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    | "/api/folders" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            (sPartial, _) <- runActionQueue envOnline [ImportFilePicked decodedMany] authBase
+            statusNoticeMessage sPartial `shouldSatisfy` maybe False (Txt.isInfixOf "bad.bin")
+            statusNoticeMessage sPartial `shouldSatisfy` maybe False (Txt.isInfixOf "huge.md")
+
+            -- Backup file too large preserves fileName
+            (sBackupErr, _) <- runActionQueue envOnline
+                [BackupZipAct (BackupJsonFilePicked authBase.authSessionSeq (FilePickError (ImportFileErrorWithName "oversized-backup.json" (ImportFileTooLarge 60000000 52428800))))]
+                authBase
+            sBackupErr.backupZip.parseError
+                `shouldBe` Just ("oversized-backup.json: " <> jaMessages.backupZipUi.errBackupFileTooLarge)
+
+        it "queries /api/tags?status=..., guards stale TagsLoaded by status, displays deletedAt and deleted_desc/asc sort in trash, and resets deleted sort when leaving trash" $ do
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusActive).url `shouldBe` "/api/tags"
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusTrashed).url `shouldBe` "/api/tags?status=trashed"
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusAll).url `shouldBe` "/api/tags?status=all"
+
+            authBase <- mkAuthenticatedState
+            tagActive <- expectRight (mkTag "active-tag")
+            tagTrash <- expectRight (mkTag "trash-tag")
+            docTrOld <- mkSampleDocument "doc-tr-old" "古い削除"
+            docTrNew <- mkSampleDocument "doc-tr-new" "新しい削除"
+            let tOldDel :: UTCTime
+                tOldDel = addUTCTime 60 sampleUtcTime
+                tNewDel :: UTCTime
+                tNewDel = addUTCTime 600 sampleUtcTime
+                sumTrOld :: DocumentSummary
+                sumTrOld = toDocumentSummary (withDocDeletedAt (Just tOldDel) docTrOld)
+                sumTrNew :: DocumentSummary
+                sumTrNew = toDocumentSummary (withDocDeletedAt (Just tNewDel) docTrNew)
+
+            -- Offline sortDocumentSummaries orders SortDeletedDesc / SortDeletedAsc by deletedAt
+            map (.id) (sortDocumentSummaries SortDeletedDesc [sumTrOld, sumTrNew]) `shouldBe` [sumTrNew.id, sumTrOld.id]
+            map (.id) (sortDocumentSummaries SortDeletedAsc [sumTrNew, sumTrOld]) `shouldBe` [sumTrOld.id, sumTrNew.id]
+
+            (envTrash, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumTrNew, sumTrOld] 2))))
+                    | url == "/api/tags?status=trashed" ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleTagListResponse [tagTrash]))))
+                    | url == "/api/tags" ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleTagListResponse [tagActive]))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+
+            (sTrash, _) <- runActionQueue envTrash [RequestStatusFilter StatusTrashed] authBase
+            reqsTrash <- readIORef reqRef
+            any (\ r -> r.url == "/api/tags?status=trashed") reqsTrash `shouldBe` True
+            sTrash.availableTags `shouldBe` [tagTrash]
+
+            -- Stale TagsLoaded for StatusActive must be ignored while on StatusTrashed
+            (sAfterStaleTag, _) <- runUpdateStep envTrash
+                (TagsLoaded sTrash.authSessionSeq StatusActive (Right (mkSimpleTagListResponse [tagActive])))
+                sTrash
+            sAfterStaleTag.availableTags `shouldBe` [tagTrash]
+
+            -- Trash list renders deletedAt prefix and (with detail filters expanded) deleted_desc / deleted_asc sort options
+            let sTrashExpanded :: ClientState
+                sTrashExpanded = sTrash { listFiltersExpandedOverride = Just True }
+                htmlTrash :: Text
+                htmlTrash = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sTrashExpanded (viewClient jaMessages sTrashExpanded)))
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.docDeletedAtPrefix
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.sortDeletedDesc
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.sortDeletedAsc
+
+            -- Selecting SortDeletedDesc in Trash and switching back to StatusActive resets sortOrder to SortUpdatedDesc
+            (sTrashSorted, _) <- runActionQueue envTrash [SelectSortOrder SortDeletedDesc] sTrash
+            sTrashSorted.filterState.sortOrder `shouldBe` SortDeletedDesc
+            (sBackActive, _) <- runActionQueue envTrash [RequestStatusFilter StatusActive] sTrashSorted
+            sBackActive.filterState.sortOrder `shouldBe` SortUpdatedDesc
+            sBackActive.availableTags `shouldBe` [tagActive]
+
+        it "prefers dynamic ExtensionResult.summary in localizeExtensionSummary and falls back when Nothing or blank" $ do
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "動的サマリ: 3 件")
+                `shouldBe` "動的サマリ: 3 件"
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "   ")
+                `shouldBe` jaMessages.extTransformCmdAlnumSummary
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty Nothing
+                `shouldBe` jaMessages.extTransformCmdAlnumSummary
+
+        it "recovers from transient ClientNetworkError when navigator.onLine is true and retries 5xx/429 sync failures with exponential backoff" $ do
+            maxSyncRetryAttempts `shouldBe` 5
+            map syncRetryDelayMs [1, 2, 3, 4, 5] `shouldBe` [2000, 4000, 8000, 16000, 30000]
+
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-sync" "自動復旧文書"
+            let docRev2 :: Document
+                docRev2 = Document
+                    { id        = doc.id
+                    , title     = doc.title
+                    , body      = DocumentBody "復旧後本文"
+                    , format    = doc.format
+                    , folder    = doc.folder
+                    , tags      = doc.tags
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+            -- 1. Transient network error on SaveCurrentDocument while browser online:
+            --    1st PUT fails with network error, 1st health probe fails, 2nd health probe succeeds -> online + PUT succeeds!
+            putAttemptsRef <- newIORef (0 :: Int)
+            healthAttemptsRef <- newIORef (0 :: Int)
+            delaysRef <- newIORef ([] :: [Int])
+            (envBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' putAttemptsRef (\ k -> (k + 1, k + 1))
+                    if n == 1
+                        then pure (Left "transient socket reset")
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodGet, "/api/health") -> do
+                    h <- atomicModifyIORef' healthAttemptsRef (\ k -> (k + 1, k + 1))
+                    if h == 1
+                        then pure (Left "still restarting")
+                        else pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"registration_enabled\":true}"))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let envRecover :: ClientEnv
+                envRecover = envBase
+                    { delayMs = \ ms -> modifyIORef' delaysRef (\ xs -> xs <> [ms])
+                    }
+                stEditing :: ClientState
+                stEditing = authBase
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "復旧後本文") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+            (sRecovered, _) <- runActionQueue envRecover [SaveCurrentDocument] stEditing
+            sRecovered.networkStatus `shouldBe` NetworkOnline
+            Map.null sRecovered.pendingSaves `shouldBe` True
+            sRecovered.syncRetryAttempt `shouldBe` 0
+            readIORef delaysRef `shouldReturn` [2000, 4000]
+            readIORef healthAttemptsRef `shouldReturn` 2
+            readIORef putAttemptsRef `shouldReturn` 2
+
+            -- 2. Browser genuinely offline (isBrowserOnline == False): no background probe loop
+            healthOffRef <- newIORef (0 :: Int)
+            (envTrueOffBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/health") -> do
+                    modifyIORef' healthOffRef (+ 1)
+                    pure (Left "offline")
+                _ -> pure (Left "offline")
+            let envTrueOff :: ClientEnv
+                envTrueOff = envTrueOffBase
+                    { offlineStore = noopOfflineStore { isBrowserOnline = pure False }
+                    }
+            (sTrueOff, _) <- runActionQueue envTrueOff [SaveCurrentDocument] stEditing
+            sTrueOff.networkStatus `shouldBe` NetworkOffline
+            readIORef healthOffRef `shouldReturn` 0
+
+            -- 3. 429 rate-limited sync item automatically retries with backoff and drains queue on recovery
+            uid <- mkSampleUserId "user-alice"
+            rateAttemptsRef <- newIORef (0 :: Int)
+            rateDelaysRef <- newIORef ([] :: [Int])
+            (env429Base, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' rateAttemptsRef (\ k -> (k + 1, k + 1))
+                    if n <= 2
+                        then pure (Right (mkHttpResponse 429 "{\"error\":\"rate_limited\",\"message\":\"slow down\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let env429 :: ClientEnv
+                env429 = env429Base
+                    { delayMs = \ ms -> modifyIORef' rateDelaysRef (\ xs -> xs <> [ms])
+                    }
+                pending429 :: PendingSyncSave
+                pending429 = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "復旧後本文"
+                    , format        = doc.format
+                    , folder        = doc.folder
+                    , tags          = doc.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just doc.updatedAt
+                    , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just False))
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                stQueued429 :: ClientState
+                stQueued429 = authBase
+                    { networkStatus = NetworkOnline
+                    , pendingSaves  = Map.singleton doc.id pending429
+                    }
+            (sAfter429, _) <- runActionQueue env429 [TriggerSyncQueue] stQueued429
+            Map.null sAfter429.pendingSaves `shouldBe` True
+            sAfter429.syncRetryAttempt `shouldBe` 0
+            readIORef rateAttemptsRef `shouldReturn` 3
+            readIORef rateDelaysRef `shouldReturn` [2000, 4000]
+
+            -- 4. Multi-item queue resets syncRetryAttempt on every item success so item 2 still gets retries
+            --    even after item 1 consumed maxSyncRetryAttempts retries, and empty-queue SyncReconnectProbed resets retry count
+            docTwo <- mkSampleDocument "doc-m63-sync-2" "自動復旧文書2"
+            let docTwoRev2 :: Document
+                docTwoRev2 = Document
+                    { id        = docTwo.id
+                    , title     = docTwo.title
+                    , body      = DocumentBody "復旧後本文2"
+                    , format    = docTwo.format
+                    , folder    = docTwo.folder
+                    , tags      = docTwo.tags
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber docTwo.revision
+                    , createdAt = docTwo.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                pendingDocTwo :: PendingSyncSave
+                pendingDocTwo = pending429
+                    { docId    = docTwo.id
+                    , title    = docTwo.title
+                    , body     = DocumentBody "復旧後本文2"
+                    , queuedAt = sampleLaterUtcTime
+                    }
+            doc1AttRef <- newIORef (0 :: Int)
+            doc2AttRef <- newIORef (0 :: Int)
+            (envTwoBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' doc1AttRef (\ k -> (k + 1, k + 1))
+                    if n <= 5
+                        then pure (Right (mkHttpResponse 503 "{\"error\":\"internal_error\",\"message\":\"busy\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodPut, "/api/documents/doc-m63-sync-2") -> do
+                    n <- atomicModifyIORef' doc2AttRef (\ k -> (k + 1, k + 1))
+                    if n <= 2
+                        then pure (Right (mkHttpResponse 429 "{\"error\":\"rate_limited\",\"message\":\"slow\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docTwoRev2)))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2, toDocumentSummary docTwoRev2] 2))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let stTwoQueued :: ClientState
+                stTwoQueued = authBase
+                    { networkStatus    = NetworkOnline
+                    , syncRetryAttempt = maxSyncRetryAttempts
+                    , pendingSaves     = Map.fromList [(doc.id, pending429), (docTwo.id, pendingDocTwo)]
+                    }
+            -- Item 1 succeeds while item 2 fails with 429 twice -> item 1 success resets syncRetryAttempt so item 2 retries and succeeds!
+            writeIORef doc1AttRef 5
+            (sAfterTwo, _) <- runActionQueue envTwoBase [SyncItemCompleted authBase.authSessionSeq doc.id (Right docRev2)] (stTwoQueued { syncingDocId = Just doc.id, syncingItem = Just pending429 })
+            Map.null sAfterTwo.pendingSaves `shouldBe` True
+            sAfterTwo.syncRetryAttempt `shouldBe` 0
+            readIORef doc2AttRef `shouldReturn` 3
+
+            -- Empty-queue SyncReconnectProbed (Right healthOk) resets syncRetryAttempt to 0
+            let stStuckRetryEmpty :: ClientState
+                stStuckRetryEmpty = authBase
+                    { networkStatus    = NetworkOffline
+                    , syncRetryAttempt = maxSyncRetryAttempts
+                    , syncRetrySeq     = 7
+                    , pendingSaves     = Map.empty
+                    }
+            (sEmptyProbed, _) <- runUpdateStep envTwoBase
+                (SyncReconnectProbed authBase.authSessionSeq 7 maxSyncRetryAttempts (Right healthOk))
+                stStuckRetryEmpty
+            sEmptyProbed.networkStatus `shouldBe` NetworkOnline
+            sEmptyProbed.syncRetryAttempt `shouldBe` 0
+
+
+    describe "M63 Phase 3: Accessibility landmarks, skip link, roving tabindex, and ARIA wiring" $ do
+        it "renders skip-to-main-content link and #tt-main-content landmark across AuthChecking, Unauthenticated, and Authenticated views" $ do
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                stChecking :: ClientState
+                stChecking = (initialClientState bundledExtensions)
+                    { authState = AuthChecking
+                    }
+
+                stUnauth :: ClientState
+                stUnauth = (initialClientState bundledExtensions)
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                    }
+            stAuth <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-a11y" "A11yテスト"
+            let stWithDoc :: ClientState
+                stWithDoc = stAuth
+                    { documentSummaries = [toDocumentSummary doc]
+                    , totalDocuments    = 1
+                    , selectedDocument  = Just doc
+                    , draft             = draftFromDocument doc
+                    , editorViewMode    = ModeSplit
+                    }
+
+                htmlChecking :: Text
+                htmlChecking = renderHtml stChecking
+
+                htmlUnauth :: Text
+                htmlUnauth = renderHtml stUnauth
+
+                htmlAuth :: Text
+                htmlAuth = renderHtml stWithDoc
+
+            forM_ [htmlChecking, htmlUnauth, htmlAuth] $ \ html -> do
+                html `shouldSatisfy` Txt.isInfixOf "class=\"tt-skip-link\""
+                html `shouldSatisfy` Txt.isInfixOf "href=\"#tt-main-content\""
+                html `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.skipToMainContent
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-main-content\""
+                html `shouldSatisfy` Txt.isInfixOf "tabindex=\"-1\""
+
+            -- Auth screen tablist aria-label & roving tabindex
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistAuthModeAria <> "\"")
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\""
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\""
+
+            -- Authenticated sidebar status tabs, tabpanel pairing, and editor mode tabs
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-sidebar\" tabindex=\"-1\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistStatusAria <> "\"")
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "aria-controls=\"tt-doc-list-panel\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistEditorModeAria <> "\"")
+
+            -- Empty & loading document list states also render #tt-doc-list-panel tabpanel
+            let htmlEmpty :: Text
+                htmlEmpty = renderHtml (stAuth { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = False })
+                htmlLoading :: Text
+                htmlLoading = renderHtml (stAuth { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = True })
+            htmlEmpty `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+            htmlLoading `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+
+        it "renders roving tabindex and aria-label on revision detail tabs, command palette tabs, and folder tree with collapsed fallback" $ do
+            stAuth <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-a11y-2" "A11yツリー"
+            fpWork <- expectRight (mkFolderPath "work")
+            fpSub <- expectRight (mkFolderPath "work/sub")
+            revId <- expectRight (mkRevisionId "rev-m63-a11y-1")
+            revHash <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                folderResp :: FolderListResponse
+                folderResp = FolderListResponse
+                    { folders      = [fpWork, fpSub]
+                    , folderCounts =
+                        [ FolderCountEntry fpWork 1
+                        , FolderCountEntry fpSub 1
+                        ]
+                    , totalCount   = 2
+                    , rootCount    = 0
+                    }
+
+                revDetail :: RevisionDetail
+                revDetail = RevisionDetail
+                    { id               = revId
+                    , documentId       = doc.id
+                    , revision         = doc.revision
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = doc.format
+                    , diff             = emptyUnifiedDiff
+                    , contentHash      = revHash
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 0
+                    , removedLines     = 0
+                    }
+
+                -- Revision panel open -> revision detail tablist
+                stRev :: ClientState
+                stRev = stAuth
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen    = True
+                        , documentId       = Just doc.id
+                        , revisions        = [toRevisionSummary revDetail]
+                        , totalRevisions   = 1
+                        , selectedRevision = Just doc.revision
+                        , revisionDetail   = Just revDetail
+                        , activeTab        = RevTabDiff
+                        }
+                    }
+                htmlRev :: Text
+                htmlRev = renderHtml stRev
+
+                -- Command palette open -> palette tabs roving tabindex
+                stPal :: ClientState
+                stPal = stAuth
+                    { quickPalette = stAuth.quickPalette
+                        { commandPaletteOpen = True
+                        , paletteMode        = PaletteModeCommands
+                        }
+                    }
+                htmlPal :: Text
+                htmlPal = renderHtml stPal
+
+                -- Folder tree with visible selected child vs collapsed parent fallback
+                stTreeVisible :: ClientState
+                stTreeVisible = stAuth
+                    { folderCountsResponse        = folderResp
+                    , filterState                 = defaultFilterState { folderSelection = FolderSelectPath fpSub }
+                    , listFiltersExpandedOverride = Just True
+                    }
+                htmlTreeVisible :: Text
+                htmlTreeVisible = renderHtml stTreeVisible
+
+                stTreeCollapsed :: ClientState
+                stTreeCollapsed = stTreeVisible
+                    { collapsedFolders = Set.singleton fpWork
+                    }
+                htmlTreeCollapsed :: Text
+                htmlTreeCollapsed = renderHtml stTreeCollapsed
+
+            htmlRev `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistRevisionDetailAria <> "\"")
+            htmlRev `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\""
+            htmlRev `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\""
+
+            htmlPal `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\" class=\"tt-palette-tab\""
+            htmlPal `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\" class=\"tt-palette-tab tt-palette-tab-active\""
+
+            -- Folder toggle button is excluded from Tab order (-1) while selected child owns tabindex="0"
+            htmlTreeVisible `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-toggle\" tabindex=\"-1\""
+            htmlTreeVisible `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-btn tt-folder-tree-btn-active\" tabindex=\"0\""
+            -- When selected child is hidden under collapsed parent, FolderSelectAll falls back to tabindex="0"
+            htmlTreeCollapsed `shouldNotSatisfy` Txt.isInfixOf "data-folder-path=\"work/sub\""
+            htmlTreeCollapsed `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-btn\" tabindex=\"0\""
+
+
+    describe "M64 Phase 1: Lightweight outline scan, ModeEdit outline debounce, and deferred hidden writing stats" $ do
+        it "extractOutlineHeadingsFast matches extractOutlineHeadings . parseMarkdownLocated on edge cases" $ do
+            let trickyMd :: Text
+                trickyMd = Txt.unlines
+                    [ "# 見出しA"
+                    , ""
+                    , "> # 見出しA"
+                    , "> > ## ネスト引用"
+                    , ""
+                    , "# 見出しA"
+                    , "```markdown"
+                    , "# フェンス内は無視"
+                    , "```"
+                    , "- リスト項目"
+                    , "  ```"
+                    , "  # リスト内フェンスも無視"
+                    , "  ```"
+                    , "<!--"
+                    , "# コメント内も無視"
+                    , "--> # 閉じ行後続見出し"
+                    , "| col1 | col2 |"
+                    , "| --- | --- |"
+                    , "| # 表セル | val |"
+                    , "## **太字** と ｜漢字《かんじ》"
+                    , "<!-- 未閉鎖コメント"
+                    , "### 未閉鎖後の見出し"
+                    ]
+            extractOutlineHeadingsFast trickyMd
+                `shouldBe` extractOutlineHeadings (parseMarkdownLocated trickyMd)
+
+        it "extractOutlineHeadingsFast matches extractOutlineHeadings . parseMarkdownLocated for arbitrary Markdown (QuickCheck)" $
+            let lineGen :: Gen Text
+                lineGen = elements
+                    [ ""
+                    , "# 見出し"
+                    , "## 見出し"
+                    , "### **強調** 見出し"
+                    , "> # 引用見出し"
+                    , "> > ## 深い引用"
+                    , "```"
+                    , "~~~"
+                    , "  ```"
+                    , "- リスト項目"
+                    , "1. 番号リスト"
+                    , "  継続テキスト"
+                    , "| a | b |"
+                    , "| --- | --- |"
+                    , "<!-- コメント -->"
+                    , "<!--"
+                    , "--> # 後続"
+                    , "---"
+                    , "通常段落テキスト"
+                    ]
+            in  property $ forAll (resize 25 (listOf lineGen)) $ \ ls ->
+                let docTxt :: Text
+                    docTxt = Txt.intercalate "\n" ls
+                in  extractOutlineHeadingsFast docTxt == extractOutlineHeadings (parseMarkdownLocated docTxt)
+
+        it "debounces ModeEdit outline updates via FlushSplitPreview without populating preview AST, and debounces hidden writing stats via FlushWritingStats" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m64-p1" "M64 Phase 1"
+            let stOpen :: ClientState
+                stOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorViewMode   = ModeEdit
+                    , outline = (applyDocumentCreated jaMessages (Right doc) authBase).outline { outlinePanelOpen = True }
+                    , writingStats = (applyDocumentCreated jaMessages (Right doc) authBase).writingStats
+                        { writingGoals     = Map.singleton doc.id 100
+                        , statsPopoverOpen = False
+                        }
+                    }
+                stSynced0 :: ClientState
+                stSynced0 = stOpen
+                    { previewCache = stOpen.previewCache
+                        { hasCachedPreview         = False
+                        , cachedPreviewBlocks      = []
+                        }
+                    , outline = stOpen.outline
+                        { hasCachedOutline         = True
+                        , cachedOutlineSource      = toText doc.body
+                        , cachedOutlineHeadings    = extractOutlineHeadingsFast (toText doc.body)
+                        }
+                    , writingStats = stOpen.writingStats
+                        { cachedWritingStatsSource = toText doc.body
+                        , cachedWritingStats       = computeWritingStats (toText doc.body)
+                        }
+                    }
+                newBody :: Text
+                newBody = "# 新章1\n\n長い本文段落\n\n## 新節2"
+                evt :: ClientAction
+                evt = EditorEventReceived (EvtBodyChanged newBody (computeTextStats newBody) (Just (toText doc.id)) (Just stSynced0.editorSyncVersion))
+
+            -- 1. Single EvtBodyChanged in ModeEdit with outline open & hidden writing goal:
+            --    must NOT synchronously recompute outline or writing stats, and must emit both Flush actions.
+            (stAfterStep, emitted) <- runUpdateStep env evt stSynced0
+            stAfterStep.previewCache.hasCachedPreview `shouldBe` False
+            stAfterStep.outline.cachedOutlineSource `shouldBe` toText doc.body
+            stAfterStep.writingStats.cachedWritingStatsSource `shouldBe` toText doc.body
+            emitted `shouldContain` [FlushSplitPreview stAfterStep.previewCache.previewDebounceSeq]
+            emitted `shouldContain` [FlushWritingStats stAfterStep.writingStats.writingStatsDebounceSeq]
+
+            -- 2. Stale sequence numbers are ignored
+            (stAfterStale, _) <- runUpdateStep env (FlushSplitPreview (stAfterStep.previewCache.previewDebounceSeq - 1)) stAfterStep
+            stAfterStale.outline.cachedOutlineSource `shouldBe` toText doc.body
+            (stAfterStaleStats, _) <- runUpdateStep env (FlushWritingStats (stAfterStep.writingStats.writingStatsDebounceSeq - 1)) stAfterStale
+            stAfterStaleStats.writingStats.cachedWritingStatsSource `shouldBe` toText doc.body
+
+            -- 3. Matching FlushSplitPreview updates outline via fast scanner without populating preview AST
+            (stFlushedOutline, _) <- runUpdateStep env (FlushSplitPreview stAfterStep.previewCache.previewDebounceSeq) stAfterStep
+            stFlushedOutline.previewCache.hasCachedPreview `shouldBe` False
+            stFlushedOutline.previewCache.cachedPreviewBlocks `shouldBe` []
+            stFlushedOutline.outline.hasCachedOutline `shouldBe` True
+            stFlushedOutline.outline.cachedOutlineSource `shouldBe` newBody
+            stFlushedOutline.outline.cachedOutlineHeadings `shouldBe` extractOutlineHeadingsFast newBody
+
+            -- 4. Matching FlushWritingStats updates cachedWritingStats
+            (stFlushedStats, _) <- runUpdateStep env (FlushWritingStats stAfterStep.writingStats.writingStatsDebounceSeq) stFlushedOutline
+            stFlushedStats.writingStats.cachedWritingStatsSource `shouldBe` newBody
+            stFlushedStats.writingStats.cachedWritingStats `shouldBe` computeWritingStats newBody
+
+            -- 5. Opening stats popover before debounce fires computes stats synchronously
+            let body2 :: Text
+                body2 = "# すぐ開く\n本文テスト"
+                evt2 :: ClientAction
+                evt2 = EditorEventReceived (EvtBodyChanged body2 (computeTextStats body2) (Just (toText doc.id)) (Just stFlushedStats.editorSyncVersion))
+            (stPending2, _) <- runUpdateStep env evt2 stFlushedStats
+            stPending2.writingStats.cachedWritingStatsSource `shouldBe` newBody
+            (stOpenedPopover, _) <- runUpdateStep env ToggleStatsPopover stPending2
+            stOpenedPopover.writingStats.statsPopoverOpen `shouldBe` True
+            stOpenedPopover.writingStats.cachedWritingStatsSource `shouldBe` body2
+            stOpenedPopover.writingStats.cachedWritingStats `shouldBe` computeWritingStats body2
+
+
+    describe "M70 Phase 1: Mobile List One-Handed Bottom Dock, Structured Overflow, Advanced Sheet, Keyboard Quick Actions & Touch Modal Focus" $ do
+        it "renders mobile list bottom dock only in narrow non-Top modes, switches right/left classes, moves tabs without duplication, and manages upward menu lifecycle" $ do
+            authBase <- mkAuthenticatedState
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                mkListSt :: Bool -> MobileToolbarPosition -> ClientState
+                mkListSt isNarrow pos = authBase
+                    { isNarrowViewport = isNarrow
+                    , mobilePane       = PaneList
+                    , displaySettings  = defaultDisplaySettings { mobileToolbarPosition = pos }
+                    , filterState      = defaultFilterState { onlyPinned = True }
+                    }
+
+            -- 1. Desktop wide & narrow ToolbarTop omit list bottom dock and keep top segmented tabs
+            let htmlDesktop :: Text
+                htmlDesktop = renderHtml (mkListSt False ToolbarBottomRight)
+                htmlTop :: Text
+                htmlTop = renderHtml (mkListSt True ToolbarTop)
+            Txt.isInfixOf "tt-list-bottom-dock" htmlDesktop `shouldBe` False
+            Txt.isInfixOf "tt-list-bottom-dock" htmlTop `shouldBe` False
+
+            -- 2. Narrow Bottom-Right & Bottom-Left render list bottom dock with handedness classes, active badge, and single tablist
+            let stRight :: ClientState
+                stRight = mkListSt True ToolbarBottomRight
+                htmlRight :: Text
+                htmlRight = renderHtml stRight
+            Txt.isInfixOf "tt-sidebar-bottom-right" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-dock" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-filter-badge" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-quick-btn" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-create-btn" htmlRight `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-menu-panel" htmlRight `shouldBe` False
+            -- Exactly one status tablist (moved to bottom dock, not duplicated)
+            length (Txt.splitOn ("aria-label=\"" <> jaMessages.editorToolsUi.tablistStatusAria <> "\"") htmlRight) `shouldBe` 2
+
+            let htmlLeft :: Text
+                htmlLeft = renderHtml (mkListSt True ToolbarBottomLeft)
+            Txt.isInfixOf "tt-sidebar-bottom-left" htmlLeft `shouldBe` True
+            Txt.isInfixOf "tt-list-bottom-dock" htmlLeft `shouldBe` True
+
+            -- 3. ToggleListBottomMenu opens upward panel, yields to HeaderMenu/CloseOverflowMenus/Desktop/ToolbarTop
+            (stMenuOpen, _) <- runActionQueue env [ToggleListBottomMenu] stRight
+            stMenuOpen.listBottomMenuOpen `shouldBe` True
+            let htmlMenuOpen :: Text
+                htmlMenuOpen = renderHtml stMenuOpen
+            Txt.isInfixOf "tt-list-bottom-menu-panel" htmlMenuOpen `shouldBe` True
+            Txt.isInfixOf "aria-expanded=\"true\"" htmlMenuOpen `shouldBe` True
+
+            (stAfterHeader, _) <- runActionQueue env [ToggleHeaderMenu] stMenuOpen
+            stAfterHeader.listBottomMenuOpen `shouldBe` False
+            stAfterHeader.headerMenuOpen `shouldBe` True
+
+            (stReopen, _) <- runActionQueue env [ToggleListBottomMenu] stAfterHeader
+            stReopen.listBottomMenuOpen `shouldBe` True
+            stReopen.headerMenuOpen `shouldBe` False
+
+            (stClosed, _) <- runActionQueue env [CloseOverflowMenus] stReopen
+            stClosed.listBottomMenuOpen `shouldBe` False
+
+            (stWide, _) <- runActionQueue env [ViewportNarrowChanged False] stReopen
+            stWide.listBottomMenuOpen `shouldBe` False
+
+            (stResetTop, _) <- runActionQueue env [SetMobileToolbarPosition ToolbarTop] stReopen
+            stResetTop.listBottomMenuOpen `shouldBe` False
+
+        it "structures editor overflow menu with category headings, renders mobile advanced sheet header/backdrop, and exposes keyboard accessory Preview/Search" $ do
+            docMd <- mkSampleDocument "doc-m70p1-md" "Markdown 文書"
+            let docPlain :: Document
+                docPlain = Document
+                    { id        = docMd.id
+                    , title     = docMd.title
+                    , body      = docMd.body
+                    , format    = FormatPlainText
+                    , folder    = docMd.folder
+                    , tags      = docMd.tags
+                    , isPinned  = docMd.isPinned
+                    , revision  = docMd.revision
+                    , createdAt = docMd.createdAt
+                    , updatedAt = docMd.updatedAt
+                    , deletedAt = docMd.deletedAt
+                    }
+                docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleUtcTime) docMd
+            authBase <- mkAuthenticatedState
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                stEditableBottom :: ClientState
+                stEditableBottom = authBase
+                    { isNarrowViewport    = True
+                    , mobilePane          = PaneEditor
+                    , selectedDocument    = Just docMd
+                    , draft               = draftFromDocument docMd
+                    , toolbarMenuOpen     = True
+                    , displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , displaySettings     = defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                    }
+                htmlEditable :: Text
+                htmlEditable = renderHtml stEditableBottom
+
+            -- Structured overflow menu headings & dividers (5 categories for editable doc)
+            Txt.isInfixOf "tt-overflow-group-heading" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-overflow-divider" htmlEditable `shouldBe` True
+            Txt.isInfixOf "表示・移動" htmlEditable `shouldBe` True
+            Txt.isInfixOf "編集・ツール" htmlEditable `shouldBe` True
+            Txt.isInfixOf "マクロ" htmlEditable `shouldBe` True
+            Txt.isInfixOf "出力・印刷" htmlEditable `shouldBe` True
+            Txt.isInfixOf "文書操作" htmlEditable `shouldBe` True
+
+            -- Read-only trashed doc omits 文書操作 category heading
+            let htmlTrashed :: Text
+                htmlTrashed = renderHtml stEditableBottom
+                    { selectedDocument = Just docTrashed
+                    , draft            = draftFromDocument docTrashed
+                    }
+            Txt.isInfixOf "表示・移動" htmlTrashed `shouldBe` True
+            Txt.isInfixOf "文書操作" htmlTrashed `shouldBe` False
+
+            -- Mobile advanced display settings bottom sheet markup when displayAdvancedOpen = True
+            Txt.isInfixOf "tt-display-advanced-backdrop" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-display-advanced-sheet-header" htmlEditable `shouldBe` True
+            Txt.isInfixOf "data-sheet-close=\"true\"" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-display-advanced-body" htmlEditable `shouldBe` True
+            let htmlSheetClosed :: Text
+                htmlSheetClosed = renderHtml stEditableBottom { displayAdvancedOpen = False }
+            Txt.isInfixOf "tt-display-advanced-backdrop" htmlSheetClosed `shouldBe` False
+
+            -- Keyboard accessory Search & Preview inside .tt-md-helper-bar when expanded
+            Txt.isInfixOf "tt-kb-search-btn" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-kb-preview-btn" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-kb-quick-actions" htmlEditable `shouldBe` False
+
+            -- PlainText or collapsed MD helper renders .tt-kb-quick-actions with Search & Preview
+            let htmlPlainBottom :: Text
+                htmlPlainBottom = renderHtml stEditableBottom
+                    { selectedDocument = Just docPlain
+                    , draft            = draftFromDocument docPlain
+                    }
+                htmlCollapsedBottom :: Text
+                htmlCollapsedBottom = renderHtml stEditableBottom
+                    { displaySettings = defaultDisplaySettings
+                        { mobileToolbarPosition = ToolbarBottomRight
+                        , mdHelperCollapsed     = True
+                        }
+                    }
+                htmlTopMode :: Text
+                htmlTopMode = renderHtml stEditableBottom
+                    { displaySettings = defaultDisplaySettings { mobileToolbarPosition = ToolbarTop }
+                    }
+            Txt.isInfixOf "tt-kb-quick-actions" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-search-btn" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-preview-btn" htmlPlainBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-quick-actions" htmlCollapsedBottom `shouldBe` True
+            Txt.isInfixOf "tt-kb-search-btn" htmlTopMode `shouldBe` False
+            Txt.isInfixOf "tt-kb-quick-actions" htmlTopMode `shouldBe` False
+
+        it "suppresses modal input auto-focus commands on touch devices without external keyboard while preserving desktop and external-keyboard focus" $ do
+            doc <- mkSampleDocument "doc-m70p1-focus" "フォーカス検証"
+            authBase <- mkAuthenticatedState
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let macroSlot :: MacroSlot
+                macroSlot = MacroSlot (MacroSlotId "slot-1") "テスト" [MacroInsertText "x"]
+                baseSt :: ClientState
+                baseSt = authBase
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , macroStore       = defaultMacroStore { slots = [macroSlot], activeSlotId = macroSlot.slotId }
+                    }
+                touchSt :: ClientState
+                touchSt = baseSt
+                    { isNarrowViewport    = True
+                    , mobilePane          = PaneEditor
+                    , hasCoarsePointer    = True
+                    , hasExternalKeyboard = False
+                    }
+                touchExtKbdSt :: ClientState
+                touchExtKbdSt = touchSt { hasExternalKeyboard = True }
+
+            shouldAutoFocusModalInput baseSt        `shouldBe` True
+            shouldAutoFocusModalInput touchSt       `shouldBe` False
+            shouldAutoFocusModalInput touchExtKbdSt `shouldBe` True
+
+            -- Touch without external keyboard: OpenQuickSwitcher / ToggleCommandPalette / OpenMacroRepeatModal / CloseMacroRepeatModal emit no focus commands
+            writeIORef cmdRef []
+            (stPalTouch, _) <- runActionQueue env [OpenQuickSwitcher] touchSt
+            stPalTouch.quickPalette.commandPaletteOpen `shouldBe` True
+            cmdsTouchPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsTouchPal `shouldBe` False
+
+            writeIORef cmdRef []
+            (stRepTouch, _) <- runActionQueue env [MacroAct (OpenMacroRepeatModal Nothing)] touchSt
+            stRepTouch.macroUiState.macroRepeatModalOpen `shouldBe` True
+            cmdsTouchRep <- readIORef cmdRef
+            elem CmdFocusMacroRepeatInput cmdsTouchRep `shouldBe` False
+
+            writeIORef cmdRef []
+            (stRepClosed, _) <- runActionQueue env [MacroAct CloseMacroRepeatModal] stRepTouch
+            stRepClosed.macroUiState.macroRepeatModalOpen `shouldBe` False
+            cmdsTouchClose <- readIORef cmdRef
+            elem CmdFocusFromModal cmdsTouchClose `shouldBe` False
+            elem CmdFocus cmdsTouchClose `shouldBe` False
+
+            -- Desktop & Touch+ExternalKeyboard still emit focus commands as expected
+            let focusFromModalJson :: Text
+                focusFromModalJson = encodeEditorCommandJson CmdFocusFromModal
+            focusFromModalJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"focus\""
+            focusFromModalJson `shouldSatisfy` Txt.isInfixOf "\"fromModal\":true"
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env [ToggleCommandPalette] baseSt
+            cmdsDeskPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsDeskPal `shouldBe` True
+
+            writeIORef cmdRef []
+            (stExtRepOpen, _) <- runActionQueue env [OpenQuickSwitcher] touchExtKbdSt
+            cmdsExtPal <- readIORef cmdRef
+            elem CmdFocusCommandPaletteInput cmdsExtPal `shouldBe` True
+
+            writeIORef cmdRef []
+            (stExtRep, _) <- runActionQueue env [MacroAct (OpenMacroRepeatModal Nothing)] stExtRepOpen
+            cmdsExtRep <- readIORef cmdRef
+            elem CmdFocusMacroRepeatInput cmdsExtRep `shouldBe` True
+
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env [MacroAct CloseMacroRepeatModal] stExtRep
+            cmdsExtClose <- readIORef cmdRef
+            elem CmdFocusFromModal cmdsExtClose `shouldBe` True
+
+
+    describe "M70 Phase 2 (Sepia / High-Contrast themes & XL font size)" $ do
+        it "round-trips ThemeSepia, ThemeHighContrast, and FontXLarge across local JSON, M54 sync conversion, theme cycling, and display settings view" $ do
+            -- 1. Local DisplaySettings JSON wire format & M54 SyncedDisplaySettings conversion
+            let sepiaXl :: DisplaySettings
+                sepiaXl = defaultDisplaySettings
+                    { theme    = ThemeSepia
+                    , fontSize = FontXLarge
+                    }
+                hcXl :: DisplaySettings
+                hcXl = defaultDisplaySettings
+                    { theme    = ThemeHighContrast
+                    , fontSize = FontXLarge
+                    }
+                sepiaJson :: Text
+                sepiaJson = encodeDisplaySettingsJson sepiaXl
+                hcJson :: Text
+                hcJson = encodeDisplaySettingsJson hcXl
+            sepiaJson `shouldSatisfy` Txt.isInfixOf "\"theme\":\"sepia\""
+            sepiaJson `shouldSatisfy` Txt.isInfixOf "\"fontSize\":\"xlarge\""
+            hcJson `shouldSatisfy` Txt.isInfixOf "\"theme\":\"high-contrast\""
+            decodeDisplaySettingsJson sepiaJson `shouldBe` sepiaXl
+            decodeDisplaySettingsJson hcJson `shouldBe` hcXl
+
+            let syncedSepia :: Prefs.SyncedDisplaySettings
+                syncedSepia = extractSyncedDisplaySettings sepiaXl
+                syncedHc :: Prefs.SyncedDisplaySettings
+                syncedHc = extractSyncedDisplaySettings hcXl
+            syncedSepia.theme `shouldBe` Prefs.SyncedThemeSepia
+            syncedSepia.fontSize `shouldBe` Prefs.SyncedFontXLarge
+            syncedHc.theme `shouldBe` Prefs.SyncedThemeHighContrast
+            syncedHc.fontSize `shouldBe` Prefs.SyncedFontXLarge
+            applySyncedDisplaySettings syncedSepia defaultDisplaySettings `shouldBe` sepiaXl
+            applySyncedDisplaySettings syncedHc defaultDisplaySettings `shouldBe` hcXl
+
+            -- 2. Command palette theme cycle walks all 5 themes and wraps back to ThemeSystem
+            authBase <- mkAuthenticatedState
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            (st1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] authBase
+            st1.displaySettings.theme `shouldBe` ThemeLight
+            (st2, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st1
+            st2.displaySettings.theme `shouldBe` ThemeDark
+            (st3, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st2
+            st3.displaySettings.theme `shouldBe` ThemeSepia
+            (st4, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st3
+            st4.displaySettings.theme `shouldBe` ThemeHighContrast
+            (st5, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st4
+            st5.displaySettings.theme `shouldBe` ThemeSystem
+
+            -- 3. Display settings bar renders Sepia, High-Contrast, XL buttons with wrapping group and active aria-pressed
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+                buttonAttrsFor :: Text -> Text -> Text
+                buttonAttrsFor lbl html = case Txt.splitOn (">" <> lbl <> "</button>") html of
+                    (prefix : _ : _) -> snd (Txt.breakOnEnd "<button" prefix)
+                    _                -> ""
+                htmlSepia :: Text
+                htmlSepia = renderHtml (authBase { displaySettingsOpen = True, displaySettings = sepiaXl })
+                htmlHc :: Text
+                htmlHc = renderHtml (authBase { displaySettingsOpen = True, displaySettings = hcXl })
+            Txt.isInfixOf "tt-display-theme-segmented" htmlSepia `shouldBe` True
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "tt-seg-btn-active"
+            buttonAttrsFor jaMessages.editorToolsUi.displayFontXLarge htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+
+
+    describe "M70 Phase 3 (Multilingual i18n: JA / EN)" $ do
+        it "resolves browser/override locales, round-trips UiLocale in local/synced settings, and switches messages dynamically in updateClient" $ do
+            -- 1. Locale parsing & resolution
+            parseBrowserLocale "en-US" `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "en_GB" `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "ja-JP" `shouldBe` ResolvedLocaleJa
+            parseBrowserLocale "fr-FR" `shouldBe` ResolvedLocaleJa
+            parseBrowserLocale "" `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleAuto ResolvedLocaleEn `shouldBe` ResolvedLocaleEn
+            resolveUiLocale LocaleAuto ResolvedLocaleJa `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleJa ResolvedLocaleEn `shouldBe` ResolvedLocaleJa
+            resolveUiLocale LocaleEn ResolvedLocaleJa `shouldBe` ResolvedLocaleEn
+            localeCode ResolvedLocaleJa `shouldBe` "ja"
+            localeCode ResolvedLocaleEn `shouldBe` "en"
+            isEnglishMessages (resolveUiMessages ResolvedLocaleJa) `shouldBe` False
+            isEnglishMessages (resolveUiMessages ResolvedLocaleEn) `shouldBe` True
+
+            -- 2. DisplaySettings JSON & M54 SyncedDisplaySettings round-trip
+            let enSettings :: DisplaySettings
+                enSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                jaSettings :: DisplaySettings
+                jaSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleJa }
+                enJson :: Text
+                enJson = encodeDisplaySettingsJson enSettings
+            enJson `shouldSatisfy` Txt.isInfixOf "\"locale\":\"en\""
+            decodeDisplaySettingsJson enJson `shouldBe` enSettings
+            decodeDisplaySettingsJson "{\"theme\":\"light\"}" `shouldBe` defaultDisplaySettings { theme = ThemeLight, locale = LocaleAuto }
+            (extractSyncedDisplaySettings enSettings).locale `shouldBe` Prefs.SyncedLocaleEn
+            (extractSyncedDisplaySettings jaSettings).locale `shouldBe` Prefs.SyncedLocaleJa
+            (extractSyncedDisplaySettings defaultDisplaySettings).locale `shouldBe` Prefs.SyncedLocaleAuto
+            applySyncedDisplaySettings (extractSyncedDisplaySettings enSettings) defaultDisplaySettings `shouldBe` enSettings
+
+            -- 3. Dynamic updateClient switching (BrowserLocaleDetected, SetUiLocale, AppCmdCycleLocale) + CodeMirror re-sync
+            doc <- mkSampleDocument "doc-m70-i18n" "Locale Switch Doc"
+            authBase <- mkAuthenticatedState
+            let editingBase :: ClientState
+                editingBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { hasPendingEditorBody = True
+                    }
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- BrowserLocaleDetected switches Auto -> English and refreshes CodeMirror placeholder/compartments
+            -- via CmdSyncShortcuts without bumping editorSyncVersion or overwriting unflushed editor edits
+            writeIORef cmdRef []
+            (stAutoEn, _) <- runActionQueue env [BrowserLocaleDetected ResolvedLocaleEn] editingBase
+            resolveStateLocale stAutoEn `shouldBe` ResolvedLocaleEn
+            isEnglishMessages (resolveStateMessages stAutoEn) `shouldBe` True
+            stAutoEn.editorSyncVersion `shouldBe` editingBase.editorSyncVersion
+            stAutoEn.hasPendingEditorBody `shouldBe` True
+            cmdsAfterAuto <- readIORef cmdRef
+            any (\ case
+                CmdSyncShortcuts p -> Txt.isPrefixOf enMessages.shortcutUi.editorPlaceholderPlain p.placeholder
+                _                  -> False
+                ) cmdsAfterAuto `shouldBe` True
+            any (\ case
+                CmdSyncDocument{} -> True
+                _                 -> False
+                ) cmdsAfterAuto `shouldBe` False
+
+            -- AppCmdCycleLocale cycles Auto -> Ja -> En -> Auto
+            (stJa, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stAutoEn
+            stJa.displaySettings.locale `shouldBe` LocaleJa
+            resolveStateLocale stJa `shouldBe` ResolvedLocaleJa
+            (stEn, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stJa
+            stEn.displaySettings.locale `shouldBe` LocaleEn
+            resolveStateLocale stEn `shouldBe` ResolvedLocaleEn
+            (stBackAuto, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stEn
+            stBackAuto.displaySettings.locale `shouldBe` LocaleAuto
+            resolveStateLocale stBackAuto `shouldBe` ResolvedLocaleEn
+
+            -- Explicit SetUiLocale LocaleJa while in ModePreview updates placeholder via CmdSyncShortcuts
+            -- without bumping editorSyncVersion (preserving CodeMirror Undo/Redo preservedMountState)
+            let previewEn :: ClientState
+                previewEn = stEn { editorViewMode = ModePreview }
+            writeIORef cmdRef []
+            (stExplicitJa, _) <- runActionQueue env [SetUiLocale LocaleJa] previewEn
+            resolveStateLocale stExplicitJa `shouldBe` ResolvedLocaleJa
+            stExplicitJa.editorSyncVersion `shouldBe` previewEn.editorSyncVersion
+            cmdsAfterJa <- readIORef cmdRef
+            any (\ case
+                CmdSyncShortcuts p -> Txt.isPrefixOf jaMessages.shortcutUi.editorPlaceholderPlain p.placeholder
+                _                  -> False
+                ) cmdsAfterJa `shouldBe` True
+            any (\ case
+                CmdSyncDocument{} -> True
+                _                 -> False
+                ) cmdsAfterJa `shouldBe` False
+
+        it "renders English workspace/display-bar/preview chrome cleanly and formats pluralized/localized strings without Japanese leakage" $ do
+            -- 1. Pluralization and word-order formatters
+            formatCountEn 1 "item" "items" `shouldBe` "1 item"
+            formatCountEn 2 "item" "items" `shouldBe` "2 items"
+            formatParen enMessages "3" `shouldBe` " (3)"
+            formatParen jaMessages "3" `shouldBe` "（3）"
+            formatQuoted enMessages "Test" `shouldBe` "\"Test\""
+            formatQuoted jaMessages "テスト" `shouldBe` "「テスト」"
+            formatFilterActiveAria enMessages "Tags" 2 `shouldBe` "Tags (2 active)"
+            formatFilterActiveAria jaMessages "タグ" 2 `shouldBe` "タグ（2件適用中）"
+            formatMacroExtStepLabel enMessages "Trim" "Whitespace" (Just 1) `shouldBe` "Extension: Trim (Whitespace) [1 arg]"
+            formatMacroExtStepLabel enMessages "Trim" "Whitespace" (Just 3) `shouldBe` "Extension: Trim (Whitespace) [3 args]"
+            formatMacroExtStepLabel jaMessages "整形" "空白" (Just 2) `shouldBe` "拡張: 整形 (空白) [引数 2件]"
+            formatDocumentsCount enMessages 1 `shouldBe` "1 doc"
+            formatDocumentsCount enMessages 4 `shouldBe` "4 docs"
+            formatBulkSelectedCount enMessages 2 `shouldBe` "2 selected"
+            formatSearchHitCount enMessages 1 `shouldBe` "1 match"
+            formatSearchHitCount enMessages 5 `shouldBe` "5 matches"
+            formatPaletteMatchesCount enMessages 1 `shouldBe` "1 match"
+            formatPaletteMatchesCount enMessages 3 `shouldBe` "3 matches"
+            formatRecStepsCount enMessages 1 `shouldBe` "1 step"
+            formatRecStepsCount enMessages 4 `shouldBe` "4 steps"
+            formatMacroRecordStoppedNotice enMessages 1 False `shouldBe` "Macro saved (1 step)."
+            formatMacroRecordStoppedNotice enMessages 3 True `shouldBe` "Macro saved (3 steps). (step limit reached; extra steps omitted)"
+            formatMacroReplayNotice enMessages "completed" 2 "" `shouldBe` "Macro replayed 2 times."
+            formatMacroReplayNotice enMessages "extension_error" 0 "" `shouldSatisfy` Txt.isInfixOf enMessages.errExtensionFailedPrefix
+            formatLintFixAllNotice enMessages 1 `shouldBe` "Applied 1 quick fix."
+            formatLintFixAllNotice enMessages 4 `shouldBe` "Applied 4 quick fixes."
+            formatMergeCleanFolded enMessages 1 `shouldBe` "... 1 unchanged line folded"
+            formatMergeCleanFolded enMessages 5 `shouldBe` "... 5 unchanged lines folded"
+            formatGoToLinePrompt enMessages 12 3 `shouldBe` "Enter a line number from 1 to 12 (currently line 3)"
+            formatGoToLineConfirm enMessages 7 Nothing `shouldBe` "Jump to line 7"
+            formatGoToLineConfirm enMessages 99 (Just 12) `shouldBe` "Jump to line 99 (moves to last line 12)"
+            formatRestoreIssuesMore enMessages 2 `shouldBe` "...and 2 more errors"
+            formatReadingTime enMessages 3 `shouldBe` "~3 mins"
+            enMessages.writingStatsUi.statsSpeedUnit `shouldBe` " chars/min"
+            formatManuscriptPages enMessages "2.5" 10 `shouldBe` "2.5 pages (10 lines)"
+            formatExportSiteWarning enMessages (WarnLongBodyChars 50000 30000) `shouldSatisfy` Txt.isInfixOf "50000"
+            formatBackupEntryIssue enMessages (BackupEntryIssue 1 (Just "a.md") (BackupEntryMissingField "title"))
+                `shouldSatisfy` Txt.isInfixOf "#1 \"a.md\":"
+            formatMacroStepLocalized True (MacroInsertText "hello") `shouldBe` "Type \"hello\""
+            formatMacroStepLocalized True (MacroEditorCmd "moveLineUp") `shouldBe` "Move line up"
+
+            -- 2. All 8 bundled extensions have English names, commands, and parameter placeholders
+            forM_ bundledExtensions $ \ ext -> do
+                let enName :: Text
+                    enName = localizeExtensionName enMessages ext.metadata
+                Txt.null enName `shouldBe` False
+                forM_ ext.commands $ \ cmd -> do
+                    let enCmdLbl :: Text
+                        enCmdLbl = localizeCommandLabel enMessages ext.metadata.extensionId (toExtensionCommandInfo cmd)
+                    Txt.null enCmdLbl `shouldBe` False
+            localizeParamPlaceholder enMessages (ExtensionId "japanese-prose-lint") (CommandId "lint-japanese-prose") "custom_ng_words" (Just "例: foo")
+                `shouldBe` Just "e.g. very,extremely"
+
+            -- 3. English View rendering: display bar Language selector + Markdown Preview TOC/Footnotes/WikiLink
+            docBase <- mkSampleDocument "doc-en-view" "English Preview Doc"
+            let docWithFeatures :: Document
+                docWithFeatures = withDocBody
+                    (DocumentBody "---\ntitle: Spec\n---\n\n[TOC]\n\n# Overview\n\nSee [[Missing Note]] and footnote[^1].\n\n[^1]: Note details.\n")
+                    docBase
+            authBase <- mkAuthenticatedState
+            let enState :: ClientState
+                enState = (applyDocumentCreated enMessages (Right docWithFeatures) authBase)
+                    { displaySettingsOpen = True
+                    , editorViewMode      = ModeSplit
+                    , displaySettings     = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                    }
+                enHtml :: Text
+                enHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () enState (viewClient enMessages enState)))
+            enHtml `shouldSatisfy` Txt.isInfixOf "Language"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">Auto<"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">日本語<"
+            enHtml `shouldSatisfy` Txt.isInfixOf ">English<"
+            enHtml `shouldSatisfy` Txt.isInfixOf "Table of Contents"
+            enHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"Footnotes\""
+            enHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"Back to footnote reference\""
+            enHtml `shouldSatisfy` Txt.isInfixOf "Unmatched document link: Missing Note"
+            -- No leaked Japanese labels in English preview chrome
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"目次\""
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"脚注\""
+            enHtml `shouldNotSatisfy` Txt.isInfixOf "未作成リンク:"
+

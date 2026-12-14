@@ -52,6 +52,7 @@ import           TamaTsuzura.Client.State
     , ShareExpiryPreset(..)
     , currentAuthSession
     , resetDocumentShareModalState
+    , RoutingState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
@@ -472,7 +473,7 @@ handleCopyShareUrl env = do
     case sm.shareStatus >>= (.share) of
         Just info | sm.shareModalOpen -> do
             let fullUrl :: Text
-                fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl st.appBasePath info.token
+                fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl st.routing.appBasePath info.token
             io (ShareAct . ShareActUrlCopied sm.shareFetchSeq <$> env.fileTransfer.copyText fullUrl)
         _ -> pure ()
 
@@ -600,8 +601,10 @@ handlePublicExit env = do
     modify $ \ s -> s
         { publicShareView              = Nothing
         , displaySettingsOpen          = False
-        , pendingDeepLinkDocId         = Nothing
-        , suppressInitialDraftAutoOpen = False
+        , routing = s.routing
+            { pendingDeepLinkDocId         = Nothing
+            , suppressInitialDraftAutoOpen = False
+            }
         , lastError                    = Nothing
         }
     syncBrowserUrl env HistoryPush RouteHome

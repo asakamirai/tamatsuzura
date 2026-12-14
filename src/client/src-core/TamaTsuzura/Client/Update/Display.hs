@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Display
-    ( handleClientPreferencesLoaded
+    ( handleVersionInfoAction
+    , handleClientPreferencesLoaded
     , handleGuestDisplaySettingsLoaded
     , handleSetSyncDisplaySettings
     , handleToggleDisplaySettings
@@ -190,6 +191,7 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , VersionInfoAction(..)
     )
 import           TamaTsuzura.Client.State
     ( SystemDiagnosticsClient(..)
@@ -209,6 +211,13 @@ import           TamaTsuzura.Client.State
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , ClientState(..)
+    , PreviewCacheState(..)
+    , OutlineState(..)
+    , DraftCenterState(..)
+    , BulkTrashState(..)
+    , PrefsSyncState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( canCustomizeShortcuts
@@ -252,7 +261,7 @@ handleClientPreferencesLoaded env tzOff ds = do
     modify $ \ st ->
         let effectiveDs :: DisplaySettings
             effectiveDs =
-                if st.prefsLocalLoaded || st.prefsServerLoaded || st.userPrefsMutationSeq > 0
+                if st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsServerLoaded || st.prefsSync.userPrefsMutationSeq > 0
                     then applySyncedDisplaySettings (extractSyncedDisplaySettings st.displaySettings) ds
                     else ds
         in  syncWritingStatsCache st
@@ -281,8 +290,10 @@ handleSetSyncDisplaySettings env enabled = do
             nextDs = st.displaySettings { syncDisplaySettings = enabled }
         modify $ \ s -> s
             { displaySettings                = nextDs
-            , prefsUserDisplayLoadedOrEdited = not enabled && s.prefsUserDisplayLoadedOrEdited
-            , prefsPreEditDisplay            = if enabled then Nothing else s.prefsPreEditDisplay
+            , prefsSync = s.prefsSync
+                { prefsUserDisplayLoadedOrEdited = not enabled && s.prefsSync.prefsUserDisplayLoadedOrEdited
+                , prefsPreEditDisplay            = if enabled then Nothing else s.prefsSync.prefsPreEditDisplay
+                }
             }
         io_ (env.offlineStore.saveDisplaySettings nextDs)
         when (enabled && isJust (currentUserId st)) $ do
@@ -290,14 +301,14 @@ handleSetSyncDisplaySettings env enabled = do
             case stAfter.authState of
                 AuthAuthenticated{}
                     | stAfter.networkStatus == NetworkOnline && not stAfter.isLoggingOut ->
-                        if stAfter.prefsPushInFlight
-                            then modify (\ s -> s { prefsNeedPullAfterPush = True })
+                        if stAfter.prefsSync.prefsPushInFlight
+                            then modify (\ s -> s { prefsSync = s.prefsSync { prefsNeedPullAfterPush = True } })
                             else triggerPreferencesPullOnly env
                 _ ->
-                    for_ (stAfter.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
+                    for_ (stAfter.prefsSync.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
                         modify $ \ s -> s
                             { displaySettings                = applySyncedDisplaySettings cachedSd s.displaySettings
-                            , prefsUserDisplayLoadedOrEdited = True
+                            , prefsSync = s.prefsSync { prefsUserDisplayLoadedOrEdited = True }
                             }
                         syncDisplaySettingsToDomAndEditor env
 
@@ -443,7 +454,7 @@ handlePlatformDetected env platform = do
         let knownCmdKeys :: Set (ExtensionId, CommandId)
             knownCmdKeys = Set.fromList
                 [ (entry.metadata.extensionId, cmd.commandId)
-                | entry <- st.extensionCatalog
+                | entry <- st.extRuntime.extensionCatalog
                 , cmd <- entry.commands
                 ]
         in  st
@@ -588,8 +599,8 @@ handleSetIdleAutoSaveInterval env interval = do
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { idleAutoSaveInterval = interval })
     stAfter <- get
     let nextSeq :: Int
-        nextSeq = stAfter.idleAutoSaveSeq + 1
-    modify (\ s -> s { idleAutoSaveSeq = nextSeq })
+        nextSeq = stAfter.draftCenter.idleAutoSaveSeq + 1
+    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextSeq } })
     case (idleAutoSaveIntervalMs interval, stAfter.selectedDocument) of
         (Just delayVal, Just doc)
             | isJust (currentUserProfile stAfter)
@@ -616,14 +627,14 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
                 || isJust st.syncingDocId
                 || st.isImportingDocument
                 || st.isCreatingDocument
-                || st.isBulkTrashMutating
+                || st.bulkTrash.isBulkTrashMutating
                 || st.bulkOrganize.isMutating
                 || hasBlockingModalOpen st
                 || st.shortcutsModalOpen
                 || st.exportModalOpen
-                || st.commandPaletteOpen
+                || st.quickPalette.commandPaletteOpen
     when (st.authSessionSeq == authSeq
-            && st.idleAutoSaveSeq == idleSeq
+            && st.draftCenter.idleAutoSaveSeq == idleSeq
             && st.displaySettings.idleAutoSaveInterval /= IdleAutoSaveOff
             && isJust (currentUserProfile st)
             && not st.isLoggingOut
@@ -673,13 +684,15 @@ handleToggleOutlinePanel = do
     st <- get
     when (canToggleOutlinePanel st) $
         let nextOpen :: Bool
-            nextOpen = not st.outlinePanelOpen
+            nextOpen = not st.outline.outlinePanelOpen
         in  modify (\ s -> s
-                { outlinePanelOpen        = nextOpen
-                , hasCachedOutline        = nextOpen && s.hasCachedOutline
-                , cachedOutlineSource     = if nextOpen then s.cachedOutlineSource else ""
-                , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
-                , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
+                { outline = s.outline
+                    { outlinePanelOpen        = nextOpen
+                    , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
+                    , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
+                    , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
+                    , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
+                    }
                 , headerMenuOpen          = False
                 , listBottomMenuOpen      = False
                 , toolbarMenuOpen         = False
@@ -689,11 +702,13 @@ handleToggleOutlinePanel = do
 handleCloseOutlinePanel :: Effect () () ClientState ClientAction
 handleCloseOutlinePanel =
     modify (\ s -> s
-        { outlinePanelOpen        = False
-        , hasCachedOutline        = False
-        , cachedOutlineSource     = ""
-        , cachedOutlineHeadings   = []
-        , cachedOutlineCharCounts = []
+        { outline = s.outline
+            { outlinePanelOpen        = False
+            , hasCachedOutline        = False
+            , cachedOutlineSource     = ""
+            , cachedOutlineHeadings   = []
+            , cachedOutlineCharCounts = []
+            }
         })
 
 -- | 'JumpToOutlineHeading' アクションを処理する: ライブアウトラインの指定見出し（1 始まりソース行番号, プレビューアンカー ID）へジャンプする
@@ -702,7 +717,7 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
     st <- get
     let canJump :: Bool
         canJump =
-            if st.commandPaletteOpen
+            if st.quickPalette.commandPaletteOpen
                 then isJust st.selectedDocument && st.draft.format == FormatMarkdown
                 else canToggleOutlinePanel st
     when canJump $ do
@@ -718,33 +733,35 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
 
             previewBlocks :: [MarkdownBlock]
             previewBlocks =
-                if st.hasCachedPreview
-                    then map (.block) st.cachedPreviewBlocks
+                if st.previewCache.hasCachedPreview
+                    then map (.block) st.previewCache.cachedPreviewBlocks
                     else map (.block) (parseMarkdownLocated (toText st.draft.body))
 
             shouldExpandPreview :: Bool
             shouldExpandPreview =
                 st.editorViewMode /= ModeEdit
-                    && st.previewRenderLimit < maxBound
+                    && st.previewCache.previewRenderLimit < maxBound
                     && not (Txt.null anchorId)
-                    && not (null (drop st.previewRenderLimit previewBlocks))
-                    && not (hasHeadingAnchorInBlocks anchorId (take st.previewRenderLimit previewBlocks))
+                    && not (null (drop st.previewCache.previewRenderLimit previewBlocks))
+                    && not (hasHeadingAnchorInBlocks anchorId (take st.previewCache.previewRenderLimit previewBlocks))
         modify $ \ s ->
             let base :: ClientState
                 base =
-                    if s.commandPaletteOpen
+                    if s.quickPalette.commandPaletteOpen
                         then (resetQuickSwitcherSearchState s)
-                            { commandPaletteOpen  = False
-                            , commandPaletteQuery = ""
-                            , paletteActiveIndex  = 0
+                            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                                { commandPaletteOpen  = False
+                                , commandPaletteQuery = ""
+                                , paletteActiveIndex  = 0
+                                }
                             , mobilePane          = PaneEditor
                             , revisionHistory     = resetRevisionHistory s.revisionHistory
-                            , extensionsPanelOpen = False
+                            , extRuntime = (resetQuickSwitcherSearchState s).extRuntime { extensionsPanelOpen = False }
                             }
                         else s
             in  base
                     { editorStats        = base.editorStats { cursorLine = targetLine, cursorCol = 1 }
-                    , previewRenderLimit = if shouldExpandPreview then maxBound else base.previewRenderLimit
+                    , previewCache = base.previewCache { previewRenderLimit = if shouldExpandPreview then maxBound else base.previewCache.previewRenderLimit }
                     }
         io_ $ do
             env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
@@ -856,8 +873,10 @@ handleToggleShortcutsModal = do
     when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
         modify $ \ s -> s
             { shortcutsModalOpen  = opening
-            , commandPaletteOpen  = not opening && s.commandPaletteOpen
-            , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
+            , quickPalette = s.quickPalette
+                { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
+                , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
+                }
             , exportModalOpen     = not opening && s.exportModalOpen
             , headerMenuOpen      = False
             , listBottomMenuOpen  = False
@@ -935,7 +954,7 @@ handleOpenVersionInfoModal env = do
             shouldFetchServer = initialServerState == ServerVersionLoading
         modify $ \ s -> s
             { shortcutsModalOpen = False
-            , commandPaletteOpen = False
+            , quickPalette = s.quickPalette { commandPaletteOpen = False }
             , exportModalOpen    = False
             , versionInfo        = s.versionInfo
                 { modalOpen              = True
@@ -948,9 +967,9 @@ handleOpenVersionInfoModal env = do
                 , fetchSeq               = nextFetchSeq
                 }
             }
-        io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+        io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
         when shouldFetchServer $
-            withAuthedApi env (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+            withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
 
 -- | 'CloseVersionInfoModal' アクションを処理する: 「バージョン情報」モーダルを閉じる
 handleCloseVersionInfoModal :: Effect () () ClientState ClientAction
@@ -983,9 +1002,9 @@ handleRefreshVersionInfo env = do
                 , fetchSeq               = nextFetchSeq
                 }
             }
-        io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+        io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
         when shouldFetchServer $
-            withAuthedApi env (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+            withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
 
 -- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
 handleVersionDiagnosticsLoaded ::
@@ -1043,7 +1062,7 @@ handleTriggerSwUpdateCheck env = do
                 , swCheckOutcome = Nothing
                 }
             }
-        io (SwUpdateCheckCompleted curFetchSeq <$> env.diagnostics.checkServiceWorkerUpdate)
+        io (VersionInfoAct . SwUpdateCheckCompleted curFetchSeq <$> env.diagnostics.checkServiceWorkerUpdate)
 
 -- | 'SwUpdateCheckCompleted' アクションを処理する: 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
 handleSwUpdateCheckCompleted :: Int -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
@@ -1106,7 +1125,7 @@ handleConfirmRebuildAppCache env = do
                         , cacheRebuildOutcome    = Nothing
                         }
                     }
-                io (AppCacheRebuildCompleted curFetchSeq <$> env.diagnostics.rebuildAppCache)
+                io (VersionInfoAct . AppCacheRebuildCompleted curFetchSeq <$> env.diagnostics.rebuildAppCache)
 
 -- | 'AppCacheRebuildCompleted' アクションを処理する: キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
 handleAppCacheRebuildCompleted :: Int -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
@@ -1134,7 +1153,7 @@ handleShortcutEditorOp env op = do
         commitCustomMap nextCustom = do
             modify $ \ s -> s
                 { customShortcuts        = nextCustom
-                , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
+                , prefsSync = s.prefsSync { userPrefsMutationSeq   = s.prefsSync.userPrefsMutationSeq + 1 }
                 , shortcutsTransferError = Nothing
                 , shortcutEditor         = s.shortcutEditor
                     { recordingTarget     = Nothing
@@ -1398,3 +1417,29 @@ determineServerVersionState st
         AuthAuthenticated{} -> ServerVersionLoading
         AuthOfflineCached{} -> ServerVersionOffline
         _                   -> ServerVersionUnauthenticated
+
+-- | バージョン情報・Service Worker 診断・キャッシュ再構築モーダルのサブアクションを処理する。
+handleVersionInfoAction :: ClientEnv -> VersionInfoAction -> Effect () () ClientState ClientAction
+handleVersionInfoAction env action = case action of
+    OpenVersionInfoModal ->
+        handleOpenVersionInfoModal env
+    CloseVersionInfoModal ->
+        handleCloseVersionInfoModal
+    RefreshVersionInfo ->
+        handleRefreshVersionInfo env
+    VersionDiagnosticsLoaded a1 a2 a3 ->
+        handleVersionDiagnosticsLoaded a1 a2 a3
+    ServerVersionLoadedResult a1 a2 a3 ->
+        handleServerVersionLoadedResult env a1 a2 a3
+    TriggerSwUpdateCheck ->
+        handleTriggerSwUpdateCheck env
+    SwUpdateCheckCompleted a1 a2 ->
+        handleSwUpdateCheckCompleted a1 a2
+    RequestRebuildAppCache ->
+        handleRequestRebuildAppCache
+    CancelRebuildAppCache ->
+        handleCancelRebuildAppCache
+    ConfirmRebuildAppCache ->
+        handleConfirmRebuildAppCache env
+    AppCacheRebuildCompleted a1 a2 ->
+        handleAppCacheRebuildCompleted a1 a2

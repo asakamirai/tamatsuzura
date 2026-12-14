@@ -97,6 +97,7 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , AccountSettingsAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
@@ -119,6 +120,12 @@ import           TamaTsuzura.Client.State
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
     , ClientState(..)
+    , WritingStatsState(..)
+    , PrefsSyncState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
@@ -188,7 +195,7 @@ loadOfflineWorkspace env = do
     for_ (currentUserId st) $ \ uid -> do
         let authSeq :: Int
             authSeq = st.authSessionSeq
-        modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, docViewModesLoading = True, prefsLocalLoading = True })
+        modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, docViewModesLoading = True, prefsSync = s.prefsSync { prefsLocalLoading = True } })
         io $ do
             eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
             ePending   <- env.offlineStore.listPendingSaves uid
@@ -196,7 +203,7 @@ loadOfflineWorkspace env = do
         io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
         io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
         io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-        io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+        io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
 probeRemainingStoredDrafts :: ClientEnv -> Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
 probeRemainingStoredDrafts env seqNo mExcludeId = do
@@ -228,9 +235,11 @@ reconcileFailedDeepLinkRoute env = do
                 modify $ \ s -> (clearSelectedDocumentState s)
                     { openingDocumentId   = Nothing
                     , autoOpeningDraftId  = Nothing
-                    , openingHistoryMode  = Nothing
-                    , openingFromDeepLink = False
-                    , pendingSearchJump   = Nothing
+                    , routing = (clearSelectedDocumentState s).routing
+                        { openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        }
+                    , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump   = Nothing }
                     , mobilePane          = PaneList
                     }
                 resetEditorForDocumentLeave env
@@ -264,8 +273,10 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                                 ((touchCachedDoc docId s)
                                     { openingDocumentId   = Just docId
                                     , autoOpeningDraftId  = Nothing
-                                    , openingHistoryMode  = mHistoryMode
-                                    , openingFromDeepLink = isDeepLink
+                                    , routing = (touchCachedDoc docId s).routing
+                                        { openingHistoryMode  = mHistoryMode
+                                        , openingFromDeepLink = isDeepLink
+                                        }
                                     })
                         in  setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
@@ -274,8 +285,10 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                     modify $ \ s -> s
                         { openingDocumentId   = Just docId
                         , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = mHistoryMode
-                        , openingFromDeepLink = isDeepLink
+                        , routing = s.routing
+                            { openingHistoryMode  = mHistoryMode
+                            , openingFromDeepLink = isDeepLink
+                            }
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -284,8 +297,10 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                     modify $ \ s -> s
                         { openingDocumentId   = Just docId
                         , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = mHistoryMode
-                        , openingFromDeepLink = isDeepLink
+                        , routing = s.routing
+                            { openingHistoryMode  = mHistoryMode
+                            , openingFromDeepLink = isDeepLink
+                            }
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -295,22 +310,22 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
 maybeOpenInitialDocument :: ClientEnv -> Int -> Effect () () ClientState ClientAction
 maybeOpenInitialDocument env seqNo = do
     stMid <- get
-    unless stMid.initialRoutePending $
-        if stMid.suppressInitialDraftAutoOpen
+    unless stMid.routing.initialRoutePending $
+        if stMid.routing.suppressInitialDraftAutoOpen
             then do
-                modify (\ s -> s { suppressInitialDraftAutoOpen = False })
+                modify (\ s -> s { routing = s.routing { suppressInitialDraftAutoOpen = False } })
                 probeRemainingStoredDrafts env seqNo Nothing
-            else case stMid.pendingDeepLinkDocId of
+            else case stMid.routing.pendingDeepLinkDocId of
                 Just deepId
                     | isNothing stMid.selectedDocument
                         && isNothing stMid.openingDocumentId
                         && not stMid.isCreatingDocument
                         && not stMid.isImportingDocument -> do
-                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                         openDocumentWithMode env (Just HistoryReplace) True deepId
                         probeRemainingStoredDrafts env seqNo (Just deepId)
                     | otherwise ->
-                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                 Nothing ->
                     maybeAutoOpenLatestDraft env seqNo
 
@@ -324,7 +339,7 @@ maybeAutoOpenLatestDraft env seqNo = do
         canAutoOpen =
             isNothing stMid.selectedDocument
                 && isNothing stMid.openingDocumentId
-                && isNothing stMid.pendingDeepLinkDocId
+                && isNothing stMid.routing.pendingDeepLinkDocId
                 && not stMid.isCreatingDocument
                 && not stMid.isImportingDocument
     when canAutoOpen $
@@ -345,8 +360,10 @@ maybeAutoOpenLatestDraft env seqNo = do
                                 (s
                                     { openingDocumentId   = Just latest.docId
                                     , autoOpeningDraftId  = Just latest.docId
-                                    , openingHistoryMode  = Just HistoryReplace
-                                    , openingFromDeepLink = False
+                                    , routing = s.routing
+                                        { openingHistoryMode  = Just HistoryReplace
+                                        , openingFromDeepLink = False
+                                        }
                                     })
                         syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
                         syncEditorForOpen env False
@@ -355,8 +372,10 @@ maybeAutoOpenLatestDraft env seqNo = do
                             modify $ \ s -> s
                                 { openingDocumentId   = Just latest.docId
                                 , autoOpeningDraftId  = Just latest.docId
-                                , openingHistoryMode  = Just HistoryReplace
-                                , openingFromDeepLink = False
+                                , routing = s.routing
+                                    { openingHistoryMode  = Just HistoryReplace
+                                    , openingFromDeepLink = False
+                                    }
                                 }
                             io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument uid latest.docId)
                         | otherwise -> pure ()
@@ -365,8 +384,10 @@ maybeAutoOpenLatestDraft env seqNo = do
                     modify $ \ s -> s
                         { openingDocumentId   = Just latest.docId
                         , autoOpeningDraftId  = Just latest.docId
-                        , openingHistoryMode  = Just HistoryReplace
-                        , openingFromDeepLink = False
+                        , routing = s.routing
+                            { openingHistoryMode  = Just HistoryReplace
+                            , openingFromDeepLink = False
+                            }
                         , mobilePane          = PaneEditor
                         }
                     withAuthedApi env (\ api -> DocumentLoaded seqNo latest.docId <$> getDocument api latest.docId)
@@ -458,19 +479,19 @@ discardLocalUnsyncedDocument env docId = do
                 , canUndo             = not wasSelected && s.canUndo
                 , canRedo             = not wasSelected && s.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory s.revisionHistory else s.revisionHistory
-                , extensionsPanelOpen = not wasSelected && s.extensionsPanelOpen
+                , extRuntime = s.extRuntime { extensionsPanelOpen = not wasSelected && s.extRuntime.extensionsPanelOpen }
                 , restoredDraftDocId  = if s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
                 , staleDraftPrompt   = case s.staleDraftPrompt of
                     Just sd | sd.docId == docId -> Nothing
                     other                       -> other
                 , mobilePane         = if wasSelected then PaneList else s.mobilePane
-                , writingGoals       = Map.delete docId s.writingGoals
-                , recentDocIds       = removeMruItem docId s.recentDocIds
+                , writingStats = s.writingStats { writingGoals       = Map.delete docId s.writingStats.writingGoals }
+                , quickPalette = s.quickPalette { recentDocIds       = removeMruItem docId s.quickPalette.recentDocIds }
                 , lastError          = Nothing
                 }
                 & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
-    when (Map.member docId stBefore.writingGoals) $ do
-        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+    when (Map.member docId stBefore.writingStats.writingGoals) $ do
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
         persistCurrentUserPrefs env
     for_ (currentUserId stBefore) $ \ uid ->
         io_ $ do
@@ -504,7 +525,7 @@ loadAuthenticatedWorkspace env = do
                 , draftsLoading          = True
                 , cursorPositionsLoading = True
                 , docViewModesLoading    = True
-                , prefsLocalLoading      = True
+                , prefsSync = s.prefsSync { prefsLocalLoading      = True }
                 }
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
             withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
@@ -518,20 +539,20 @@ loadAuthenticatedWorkspace env = do
                 io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
                 io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
                 io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-                io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
                 when (st.networkStatus == NetworkOnline) $ do
-                    modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
+                    modify (\ s -> s { prefsSync = s.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
                     withAuthedApi env (fmap (ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
                     withAuthedApi env (fmap (ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
                     withAuthedApi env $ \ api -> do
                         now <- env.getCurrentUtcTime
-                        StorageUsageLoaded authSeq now <$> fetchStorageUsage api
+                        AccountSettingsAct . StorageUsageLoaded authSeq now <$> fetchStorageUsage api
 
 -- | 未保存変更の確認を経た遷移要求 ('PendingNavigation') を実際の文書切替・作成・複製・ログアウト等へ実行する。
 executeNavigation :: ClientEnv -> PendingNavigation -> Effect () () ClientState ClientAction
 executeNavigation env nav = case nav of
     NavOpenDocument docId -> do
-        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
         openDocumentWithMode env (Just HistoryPush) False docId
     NavCreateDocument ->
         executeCreateDocument env Nothing
@@ -547,10 +568,12 @@ executeNavigation env nav = case nav of
                     else emptyBulkOrganizeState
             , openingDocumentId    = Nothing
             , autoOpeningDraftId   = Nothing
-            , openingHistoryMode   = Nothing
-            , openingFromDeepLink  = False
-            , pendingDeepLinkDocId = Nothing
-            , pendingSearchJump    = Nothing
+            , routing = s.routing
+                { openingHistoryMode   = Nothing
+                , openingFromDeepLink  = False
+                , pendingDeepLinkDocId = Nothing
+                }
+            , savedSearch = s.savedSearch { pendingSearchJump    = Nothing }
             , selectedDocument     = Nothing
             , draft              = emptyEditorDraft
             , draftSyncState     = DraftSyncIdle
@@ -560,9 +583,11 @@ executeNavigation env nav = case nav of
             , canUndo             = False
             , canRedo             = False
             , revisionHistory     = resetRevisionHistory s.revisionHistory
-            , extensionsPanelOpen = False
-            , commandPaletteOpen  = False
-            , commandPaletteQuery = ""
+            , extRuntime = s.extRuntime { extensionsPanelOpen = False }
+            , quickPalette = s.quickPalette
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                }
             , exportModalOpen     = False
             , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
             , mobilePane          = PaneList
@@ -579,7 +604,7 @@ executeNavigation env nav = case nav of
                     seqNo = stAfterStatus.authSessionSeq
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
-                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                    AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
     NavDuplicateDocument docId ->
         executeDuplicateDocument env docId
     NavForkFromRevision docId detail ->
@@ -600,12 +625,14 @@ executeNavigation env nav = case nav of
                     , editorStats          = computeTextStats (toText resetDraft.body)
                     , canUndo              = False
                     , canRedo              = False
-                    , commandPaletteOpen   = False
-                    , commandPaletteQuery  = ""
+                    , quickPalette = s.quickPalette
+                        { commandPaletteOpen   = False
+                        , commandPaletteQuery  = ""
+                        }
                     , exportModalOpen      = False
                     , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
-                    , pendingDeepLinkDocId = Nothing
-                    , pendingSearchJump    = Nothing
+                    , routing = s.routing { pendingDeepLinkDocId = Nothing }
+                    , savedSearch = s.savedSearch { pendingSearchJump    = Nothing }
                     , mobilePane           = PaneList
                     }
         syncBrowserUrl env HistoryPush RouteHome
@@ -677,16 +704,18 @@ executeNavigation env nav = case nav of
     NavLogout ->
         executeLogout env
     NavPopStateRoute targetRoute -> do
-        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
         case targetRoute of
             RouteHome -> do
                 flushSelectedCursorPosition env
                 modify $ \ s -> (clearSelectedDocumentState s)
                     { openingDocumentId   = Nothing
                     , autoOpeningDraftId  = Nothing
-                    , openingHistoryMode  = Nothing
-                    , openingFromDeepLink = False
-                    , pendingSearchJump   = Nothing
+                    , routing = (clearSelectedDocumentState s).routing
+                        { openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        }
+                    , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump   = Nothing }
                     , mobilePane          = PaneList
                     }
                 resetEditorForDocumentLeave env
@@ -732,7 +761,7 @@ executeNavigation env nav = case nav of
                     modify $ \ s -> s
                         { isCreatingDocument           = True
                         , pendingListReloadAfterCreate = fromTrash
-                        , pendingSearchJump            = Nothing
+                        , savedSearch = s.savedSearch { pendingSearchJump            = Nothing }
                         , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = mTargetFolder }
                         , lastError                    = Nothing
                         , statusNotice                 = Nothing

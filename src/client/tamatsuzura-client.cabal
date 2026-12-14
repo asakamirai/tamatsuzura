@@ -44,9 +44,11 @@ library client-core
     TamaTsuzura.Client.View
   other-modules:
     TamaTsuzura.Client.Action
+    TamaTsuzura.Client.Action.SubActions
     TamaTsuzura.Client.Logic
     TamaTsuzura.Client.State
     TamaTsuzura.Client.State.Helpers
+    TamaTsuzura.Client.State.SubStates
     TamaTsuzura.Client.Update.Auth
     TamaTsuzura.Client.Update.BackupExport
     TamaTsuzura.Client.Update.Core
@@ -136,6 +138,17 @@ test-suite tamatsuzura-client-test
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
+  other-modules:
+    ApiRoutingSpec
+    AuthAccountSpec
+    BackupTransferSpec
+    DocumentsOrganizeSpec
+    EditorDisplaySpec
+    ExtensionsMacrosSpec
+    MarkdownViewSpec
+    OfflineSyncSpec
+    RevisionsDiffSpec
+    TestHelpers
   build-depends:
       aeson                     >= 2.1  && < 2.3
     , base                      >= 4.18 && < 5

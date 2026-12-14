@@ -288,6 +288,12 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , BacklinksState(..)
     , ClientState(..)
+    , BulkTrashState(..)
+    , WritingStatsState(..)
+    , PrefsSyncState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , QuickPaletteState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
@@ -478,7 +484,7 @@ handleRequestStatusFilter env nextStatus = do
     if isNothing (currentUserProfile st)
         || st.filterState.status == nextStatus
         || st.bulkOrganize.isMutating
-        || st.isBulkTrashMutating
+        || st.bulkTrash.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just (NavSwitchStatus nextStatus) })
@@ -498,7 +504,7 @@ handleUpdateListSearchInput env txt = do
         nextDebSeq = st.listSearchDebounceSeq + 1
     modify $ \ s -> s
         { filterState           = s.filterState { searchInput = txt }
-        , listSearchMatches     = Map.empty
+        , savedSearch = s.savedSearch { listSearchMatches     = Map.empty }
         , listSearchDebounceSeq = nextDebSeq
         }
     if wasNonEmpty && isNowEmpty
@@ -619,7 +625,7 @@ handleClearFilters env = do
         { filterState = (setFilterStatus st.filterState.status defaultFilterState)
             { sortOrder = st.filterState.sortOrder
             }
-        , listSearchMatches = Map.empty
+        , savedSearch = st.savedSearch { listSearchMatches = Map.empty }
         , lastError         = Nothing
         }
     reloadDocumentsForCurrentFilter env
@@ -629,16 +635,18 @@ handleToggleSavedSearchForm :: Effect () () ClientState ClientAction
 handleToggleSavedSearchForm =
     modify $ \ st ->
         let nextOpen :: Bool
-            nextOpen = not st.savedSearchFormOpen
+            nextOpen = not st.savedSearch.savedSearchFormOpen
         in  st
-                { savedSearchFormOpen  = nextOpen
-                , savedSearchNameInput = if nextOpen then st.savedSearchNameInput else ""
+                { savedSearch = st.savedSearch
+                    { savedSearchFormOpen  = nextOpen
+                    , savedSearchNameInput = if nextOpen then st.savedSearch.savedSearchNameInput else ""
+                    }
                 }
 
 -- | 'UpdateSavedSearchName' アクションを処理する: 保存済み検索の名前入力欄を更新する
 handleUpdateSavedSearchName :: Text -> Effect () () ClientState ClientAction
 handleUpdateSavedSearchName txt =
-    modify (\ st -> st { savedSearchNameInput = txt })
+    modify (\ st -> st { savedSearch = st.savedSearch { savedSearchNameInput = txt } })
 
 -- | 'SaveCurrentSearch' アクションを処理する: 現在の検索・絞込条件を保存済み検索（スマートビュー）として保存・同期する
 handleSaveCurrentSearch :: ClientEnv -> Effect () () ClientState ClientAction
@@ -648,19 +656,19 @@ handleSaveCurrentSearch env = do
         oUi = env.messages.organizeUi
 
         rawName :: Text
-        rawName = Txt.strip st.savedSearchNameInput
+        rawName = Txt.strip st.savedSearch.savedSearchNameInput
     if isNothing (currentUserProfile st)
         then pure ()
         else if Txt.null rawName || Txt.any Char.isControl rawName
             then modify (setAutoDismissNotice oUi.noticeSavedSearchNameEmpty)
-            else if length st.savedSearches >= maxSavedSearchesCount
+            else if length st.savedSearch.savedSearches >= maxSavedSearchesCount
                 then modify (setAutoDismissNotice oUi.noticeSavedSearchLimitReached)
                 else do
                     let clippedName :: Text
                         clippedName = Txt.take maxSavedSearchNameLength rawName
 
                         existingIds :: Set Text
-                        existingIds = Set.fromList (map (.ssId) st.savedSearches)
+                        existingIds = Set.fromList (map (.ssId) st.savedSearch.savedSearches)
 
                         draftEntry :: SavedSearch
                         draftEntry = filterStateToSavedSearch "" clippedName st.filterState
@@ -671,10 +679,12 @@ handleSaveCurrentSearch env = do
                         savedEntry :: SavedSearch
                         savedEntry = draftEntry { ssId = newId }
                     modify $ \ s -> setAutoDismissNotice oUi.noticeSavedSearchSaved s
-                        { savedSearches        = s.savedSearches <> [savedEntry]
-                        , savedSearchFormOpen  = False
-                        , savedSearchNameInput = ""
-                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        { savedSearch = s.savedSearch
+                            { savedSearches        = s.savedSearch.savedSearches <> [savedEntry]
+                            , savedSearchFormOpen  = False
+                            , savedSearchNameInput = ""
+                            }
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                         }
                     persistCurrentUserPrefs env
   where
@@ -714,7 +724,7 @@ handleSaveCurrentSearch env = do
 handleApplySavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleApplySavedSearch env targetId = do
     st <- get
-    case find (\ ss -> ss.ssId == targetId) st.savedSearches of
+    case find (\ ss -> ss.ssId == targetId) st.savedSearch.savedSearches of
         Nothing -> pure ()
         Just ss -> do
             modify $ \ s -> s
@@ -728,11 +738,11 @@ handleDeleteSavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientA
 handleDeleteSavedSearch env targetId = do
     st <- get
     let nextSaved :: [SavedSearch]
-        nextSaved = filter (\ ss -> ss.ssId /= targetId) st.savedSearches
-    when (length nextSaved /= length st.savedSearches) $ do
+        nextSaved = filter (\ ss -> ss.ssId /= targetId) st.savedSearch.savedSearches
+    when (length nextSaved /= length st.savedSearch.savedSearches) $ do
         modify $ \ s -> setAutoDismissNotice env.messages.organizeUi.noticeSavedSearchDeleted s
-            { savedSearches        = nextSaved
-            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            { savedSearch = s.savedSearch { savedSearches        = nextSaved }
+            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
             }
         persistCurrentUserPrefs env
 
@@ -747,7 +757,7 @@ handleTogglePinDocument env docId = do
                 || fmap fst st.savingDocument == Just docId
                 || st.restoringRevisionDoc == Just docId
                 || isJust st.mutatingDocumentId
-                || st.isBulkTrashMutating
+                || st.bulkTrash.isBulkTrashMutating
                 || st.bulkOrganize.isMutating
                 || st.syncingDocId == Just docId -> pure ()
             | otherwise ->
@@ -847,7 +857,7 @@ handleDuplicateDocument env docId = do
         || isJust st.savingDocument
         || isJust st.restoringRevisionDoc
         || isJust st.mutatingDocumentId
-        || st.isBulkTrashMutating
+        || st.bulkTrash.isBulkTrashMutating
         || st.bulkOrganize.isMutating
         then pure ()
         else case resolvePinTargetState docId st of
@@ -912,7 +922,7 @@ handleDocumentDuplicated env seqNo eDoc =
                         base = (applyDocumentCreated env.messages (Right doc) s)
                             { duplicatingDocId             = Nothing
                             , pendingListReloadAfterCreate = False
-                            , pendingDeepLinkDocId         = Nothing
+                            , routing = (applyDocumentCreated env.messages (Right doc) s).routing { pendingDeepLinkDocId         = Nothing }
                             }
                         nextState :: ClientState
                         nextState = if shouldReloadList then base { filterState = defaultFilterState } else base
@@ -985,7 +995,7 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
                     (applyDocumentCreated env.messages (Right localDoc) s)
                         { duplicatingDocId             = Nothing
                         , pendingListReloadAfterCreate = False
-                        , pendingDeepLinkDocId         = Nothing
+                        , routing = (applyDocumentCreated env.messages (Right localDoc) s).routing { pendingDeepLinkDocId         = Nothing }
                         , filterState                  = if fromTrash then defaultFilterState else s.filterState
                         , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                         , pendingOfflineWrites         = s.pendingOfflineWrites + 1
@@ -1031,7 +1041,7 @@ handleRequestOpenSearchResult env docId = do
             [] -> Nothing
             (firstTerm : _) ->
                 let mHitLine :: Maybe Int
-                    mHitLine = Map.lookup docId st.listSearchMatches >>= (.firstHitLine)
+                    mHitLine = Map.lookup docId st.savedSearch.listSearchMatches >>= (.firstHitLine)
                 in  Just PendingSearchJump
                         { psjDocId      = docId
                         , psjSearchTerm = firstTerm.rawText
@@ -1039,7 +1049,7 @@ handleRequestOpenSearchResult env docId = do
                         }
     requestOpenDocumentWithJump env mJump docId
     stAfter <- get
-    when (fmap (.id) stAfter.selectedDocument == Just docId && isJust stAfter.pendingSearchJump) $
+    when (fmap (.id) stAfter.selectedDocument == Just docId && isJust stAfter.savedSearch.pendingSearchJump) $
         applyPendingSearchJumpIfMatched env
 
 -- | 'RequestOpenDocument' アクションを処理する: 文書を開く要求 (未保存変更があれば確認ダイアログ)
@@ -1112,7 +1122,7 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
 
 requestOpenDocumentWithJump :: ClientEnv -> Maybe PendingSearchJump -> DocumentId -> Effect () () ClientState ClientAction
 requestOpenDocumentWithJump env mJump docId = do
-    modify (\ s -> s { pendingSearchJump = mJump })
+    modify (\ s -> s { savedSearch = s.savedSearch { pendingSearchJump = mJump } })
     st <- get
     if isNothing (currentUserProfile st)
         then pure ()
@@ -1120,7 +1130,7 @@ requestOpenDocumentWithJump env mJump docId = do
             then do
                 modify $ \ s -> s
                     { openingDocumentId    = Nothing
-                    , pendingDeepLinkDocId = Nothing
+                    , routing = s.routing { pendingDeepLinkDocId = Nothing }
                     , mobilePane           = PaneEditor
                     , lastError            = Nothing
                     }
@@ -1318,7 +1328,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                 , serverListOffset   = max 0 (s.serverListOffset - removedCount)
                                                 , cachedDocuments    = Map.delete docId s.cachedDocuments
                                                 , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
-                                                , recentDocIds       = removeMruItem docId s.recentDocIds
+                                                , quickPalette = (clearSelectedDocumentState s).quickPalette { recentDocIds       = removeMruItem docId s.quickPalette.recentDocIds }
                                                 , storedDrafts       = case mOrphanDraft of
                                                     Just _  -> s.storedDrafts
                                                     Nothing -> Map.delete docId s.storedDrafts
@@ -1354,10 +1364,10 @@ handleDocumentLoaded env seqNo docId eDoc =
             isCurrentOpen = stBefore.openingDocumentId == Just docId
 
             mHistoryMode :: Maybe HistoryMode
-            mHistoryMode = stBefore.openingHistoryMode
+            mHistoryMode = stBefore.routing.openingHistoryMode
 
             wasDeepLink :: Bool
-            wasDeepLink = stBefore.openingFromDeepLink
+            wasDeepLink = stBefore.routing.openingFromDeepLink
         case eDoc of
             Right serverDoc -> do
                 let mPending :: Maybe PendingSyncSave
@@ -1415,7 +1425,7 @@ handleDocumentLoaded env seqNo docId eDoc =
 handleRequestCreateDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestCreateDocument env = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.isBulkTrashMutating
+    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavCreateDocument })
@@ -1425,7 +1435,7 @@ handleRequestCreateDocument env = do
 handleRequestCreateDocumentInFolder :: ClientEnv -> FolderPath -> Effect () () ClientState ClientAction
 handleRequestCreateDocumentInFolder env targetFolder = do
     st <- get
-    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.isBulkTrashMutating
+    if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId || st.bulkOrganize.isMutating || st.bulkTrash.isBulkTrashMutating
         then pure ()
         else if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just (NavCreateInFolder targetFolder) })
@@ -1477,7 +1487,7 @@ handleDocumentCreated env seqNo eDoc =
                 syncEditorFromCurrentState env False
                 case eDoc of
                     Right doc -> do
-                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
                         cacheDocumentLocally env doc
                         syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                         when shouldReloadList (reloadDocumentsForCurrentFilter env)
@@ -1515,7 +1525,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                 base = setAutoDismissNotice createdNotice $ insertCachedDocWithLru cachedRec $
                     (applyDocumentCreated env.messages (Right localDoc) s)
                         { pendingListReloadAfterCreate = False
-                        , pendingDeepLinkDocId         = Nothing
+                        , routing = (applyDocumentCreated env.messages (Right localDoc) s).routing { pendingDeepLinkDocId         = Nothing }
                         , bulkOrganize                 = s.bulkOrganize { pendingCreateFolder = Nothing }
                         , templateModal                = s.templateModal { tplPendingCreateReq = Nothing }
                         , filterState                  = if fromTrash then defaultFilterState else s.filterState
@@ -1558,7 +1568,7 @@ handleReturnToList env = do
         then modify (\ s -> s { pendingNavigation = Just NavReturnToList })
         else do
             flushSelectedCursorPosition env
-            modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, commandPaletteOpen = False, pendingDeepLinkDocId = Nothing })
+            modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, quickPalette = s.quickPalette { commandPaletteOpen = False }, routing = s.routing { pendingDeepLinkDocId = Nothing } })
             syncBrowserUrl env HistoryPush RouteHome
 
 -- | 'ConfirmDiscardNavigation' アクションを処理する: 未保存変更破棄を確認して保留中の遷移を実行する
@@ -1637,7 +1647,7 @@ handleCancelPendingNavigation env = do
     st <- get
     abortPendingNavHandle env st.pendingNavigation
     abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
-    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
 
 -- | 'ConfirmSaveAndNavigate' アクションを処理する: 未保存変更を保存してから保留中の遷移を実行する
 handleConfirmSaveAndNavigate :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1667,7 +1677,7 @@ handleConfirmSaveAndNavigate env = do
                                     triggerSaveCurrentDocument env
                                 else do
                                     abortPendingNavHandle env (Just nav)
-                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, pendingImportDiscardDocId = Nothing })
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, pendingImportDiscardDocId = Nothing })
                 _ -> do
                     modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                     executeNavigation env nav
@@ -1932,9 +1942,9 @@ handleDocumentSaved env seqNo docId eDoc =
                                     , totalDocuments           = nextTotal
                                     , selectedDocument         = if isSameSelected then Just doc else s.selectedDocument
                                     , openingDocumentId        = if s.openingDocumentId == Just docId then Just doc.id else s.openingDocumentId
-                                    , pendingDeepLinkDocId     = if s.pendingDeepLinkDocId == Just docId then Just doc.id else s.pendingDeepLinkDocId
+                                    , routing = s.routing { pendingDeepLinkDocId     = if s.routing.pendingDeepLinkDocId == Just docId then Just doc.id else s.routing.pendingDeepLinkDocId }
                                     , restoredDraftDocId       = if s.restoredDraftDocId == Just docId then Just doc.id else s.restoredDraftDocId
-                                    , confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
+                                    , bulkTrash = s.bulkTrash { confirmSoftDelete        = if s.bulkTrash.confirmSoftDelete == Just docId then Nothing else s.bulkTrash.confirmSoftDelete }
                                     , confirmPermanentDelete   = if s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
                                     , storedDrafts             = nextStoredDrafts
                                     , cursorPositions          = maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
@@ -1958,8 +1968,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                         if idChanged
                                             then renameDocIdInSet docId doc.id s.viewModeTouchedDocIds
                                             else s.viewModeTouchedDocIds
-                                    , writingGoals             = renameWritingGoalInMap docId doc.id s.writingGoals
-                                    , recentDocIds             = renameMruItem docId doc.id s.recentDocIds
+                                    , writingStats = s.writingStats { writingGoals             = renameWritingGoalInMap docId doc.id s.writingStats.writingGoals }
+                                    , quickPalette = s.quickPalette { recentDocIds             = renameMruItem docId doc.id s.quickPalette.recentDocIds }
                                     , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
                                     , cachedDocuments          = Map.delete docId s.cachedDocuments
                                     , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
@@ -1994,8 +2004,8 @@ handleDocumentSaved env seqNo docId eDoc =
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                             when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                 env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
-                        when (Map.member docId stBefore.writingGoals && docId /= doc.id) $ do
-                            modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                        when (Map.member docId stBefore.writingStats.writingGoals && docId /= doc.id) $ do
+                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                             persistCurrentUserPrefs env
                         when (fmap (.id) stAfter.selectedDocument == Just doc.id && isShowingDocumentUrl stAfter) $
                             syncBrowserUrl env HistoryReplace (RouteDocument doc.id)
@@ -2030,14 +2040,18 @@ handleDocumentSaved env seqNo docId eDoc =
                                         if idChanged
                                             then renameDocIdInSet docId doc.id base.viewModeTouchedDocIds
                                             else base.viewModeTouchedDocIds
-                                    , writingGoals             =
+                                    , writingStats = base.writingStats
+                                        { writingGoals             =
                                         if idChanged
-                                            then renameWritingGoalInMap docId doc.id base.writingGoals
-                                            else base.writingGoals
-                                    , recentDocIds             =
+                                            then renameWritingGoalInMap docId doc.id base.writingStats.writingGoals
+                                            else base.writingStats.writingGoals
+                                        }
+                                    , quickPalette = base.quickPalette
+                                        { recentDocIds             =
                                         if idChanged
-                                            then renameMruItem docId doc.id base.recentDocIds
-                                            else base.recentDocIds
+                                            then renameMruItem docId doc.id base.quickPalette.recentDocIds
+                                            else base.quickPalette.recentDocIds
+                                        }
                                     , cachedDocuments          = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
                                     , cachedDocSummaries       = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
                                     , syncConflicts            = Map.delete docId (Map.delete doc.id base.syncConflicts)
@@ -2048,10 +2062,12 @@ handleDocumentSaved env seqNo docId eDoc =
                                         if idChanged && base.openingDocumentId == Just docId
                                             then Just doc.id
                                             else base.openingDocumentId
-                                    , pendingDeepLinkDocId     =
-                                        if idChanged && base.pendingDeepLinkDocId == Just docId
+                                    , routing = base.routing
+                                        { pendingDeepLinkDocId     =
+                                        if idChanged && base.routing.pendingDeepLinkDocId == Just docId
                                             then Just doc.id
-                                            else base.pendingDeepLinkDocId
+                                            else base.routing.pendingDeepLinkDocId
+                                        }
                                     }
                         cacheDocumentLocally env doc
                         stAfter <- get
@@ -2072,8 +2088,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                     env.offlineStore.renameCursorPosition uid docId doc.id
                                     env.offlineStore.renameDocViewMode uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
-                        when (idChanged && Map.member docId stBefore.writingGoals) $ do
-                            modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                        when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
+                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                             persistCurrentUserPrefs env
                         if fmap (.id) stAfter.selectedDocument == Just doc.id
                             then do
@@ -2112,7 +2128,7 @@ handleDocumentSaved env seqNo docId eDoc =
                             (_, Just (navDocId, nav))
                                 | navDocId == docId -> do
                                     abortPendingNavHandle env (Just nav)
-                                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+                                    modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
                             _ -> pure ()
             Left err
                 | isNetworkError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
@@ -2131,15 +2147,15 @@ handleDocumentSaved env seqNo docId eDoc =
                             if isDocumentInTrashError err
                                 then (ConflictInTrash, env.messages.errSyncInTrashReason)
                                 else (ConflictRevisionMismatch, env.messages.errSyncConflictReason)
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Nothing })
                     stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel conflictKind reasonText
                 | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, savingRevisionNote = Nothing, savingSnapshotLabel = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Nothing })
                     stashSaveConflictFromDraftWithMeta env docId stBefore.savingBaseDocument sentDraft stBefore.savingRevisionNote stBefore.savingSnapshotLabel ConflictServerNotFound env.messages.errSyncNotFoundReason
                 | otherwise -> do
                     abortPendingNavHandle env (fmap snd stBefore.pendingNavAfterSave)
-                    modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
+                    modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing, savedSearch = (applyDocumentSaved env.messages docId (Left err) s).savedSearch { pendingSearchJump = Nothing } })
 
 -- | 'SoftDeleteDocument' アクションを処理する: 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@; 未保存ドラフトがある場合は確認モーダル経由)
 handleSoftDeleteDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -2152,19 +2168,19 @@ handleSoftDeleteDocument env docId = do
                 || Map.member docId st.pendingSaves
                 || (fmap (.id) st.selectedDocument == Just docId && isCurrentDocumentDirty st)
     if hasUnsaved
-        then modify (\ s -> s { confirmSoftDelete = Just docId })
+        then modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Just docId } })
         else executeSoftDelete env docId
 
 -- | 'ConfirmSoftDeleteDocument' アクションを処理する: 未保存ドラフト破棄を承認して指定文書をゴミ箱へ移動する
 handleConfirmSoftDeleteDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleConfirmSoftDeleteDocument env docId = do
-    modify (\ s -> s { confirmSoftDelete = Nothing })
+    modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Nothing } })
     executeSoftDelete env docId
 
 -- | 'CancelSoftDeleteDocument' アクションを処理する: 未保存ドラフト付き文書のゴミ箱移動確認モーダルを閉じる
 handleCancelSoftDeleteDocument :: Effect () () ClientState ClientAction
 handleCancelSoftDeleteDocument =
-    modify (\ s -> s { confirmSoftDelete = Nothing })
+    modify (\ s -> s { bulkTrash = s.bulkTrash { confirmSoftDelete = Nothing } })
 
 -- | 'DocumentSoftDeleted' アクションを処理する: 論理削除の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentSoftDeleted ::
@@ -2210,7 +2226,7 @@ handleRestoreDocument env docId = do
     case currentAuthSession st of
         Just session
             | st.networkStatus == NetworkOnline
-                && not st.isBulkTrashMutating
+                && not st.bulkTrash.isBulkTrashMutating
                 && not st.bulkOrganize.isMutating
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc -> do
@@ -2274,7 +2290,7 @@ handleConfirmPermanentDelete env docId = do
         else case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
-                    && not st.isBulkTrashMutating
+                    && not st.bulkTrash.isBulkTrashMutating
                     && not st.bulkOrganize.isMutating
                     && isNothing st.mutatingDocumentId
                     && isNothing st.restoringRevisionDoc -> do
@@ -2320,14 +2336,14 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                             , cursorNeedsStamp         = Set.delete docId s.cursorNeedsStamp
                             , docViewModes             = Map.delete docId s.docViewModes
                             , viewModeTouchedDocIds    = Set.delete docId s.viewModeTouchedDocIds
-                            , writingGoals             = Map.delete docId s.writingGoals
+                            , writingStats = s.writingStats { writingGoals             = Map.delete docId s.writingStats.writingGoals }
                             , bulkOrganize             = s.bulkOrganize
                                 { selectedDocIds             = nextBulkSelected
                                 , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
                                 }
                             }
-                when (Map.member docId stBefore.writingGoals) $ do
-                    modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                when (Map.member docId stBefore.writingStats.writingGoals) $ do
+                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                     persistCurrentUserPrefs env
                 for_ (currentUserId stBefore) $ \ uid -> do
                     io_ (env.offlineStore.deleteCachedDocument uid docId)
@@ -2352,11 +2368,13 @@ handleRequestRestoreAllTrash env =
 handleCancelBulkTrash :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelBulkTrash env = do
     st <- get
-    when st.isBulkTrashMutating $ do
+    when st.bulkTrash.isBulkTrashMutating $ do
         modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkTrashCancelled s
-            { isBulkTrashMutating = False
-            , bulkTrashSeq        = s.bulkTrashSeq + 1
-            , bulkTrashProgress   = Nothing
+            { bulkTrash = s.bulkTrash
+                { isBulkTrashMutating = False
+                , bulkTrashSeq        = s.bulkTrash.bulkTrashSeq + 1
+                , bulkTrashProgress   = Nothing
+                }
             }
         reloadDocumentsForCurrentFilter env
         reloadTagsAndFolders env
@@ -2372,12 +2390,14 @@ handleBulkTrashTargetsLoaded ::
 handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
     guardAuthResponse env seqNo eIds $ do
         st <- get
-        when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $
+        when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq) $
             case eIds of
                 Left apiErr ->
                     modify $ \ s -> s
-                        { isBulkTrashMutating = False
-                        , bulkTrashProgress   = Nothing
+                        { bulkTrash = s.bulkTrash
+                            { isBulkTrashMutating = False
+                            , bulkTrashProgress   = Nothing
+                            }
                         , lastError           = Just (formatApiClientError env.messages apiErr)
                         }
                 Right ids ->
@@ -2385,12 +2405,12 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                         totalCnt = length ids
                     in  if totalCnt == 0
                             then do
-                                modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
+                                modify (\ s -> s { bulkTrash = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing } })
                                 if isEmptyTrash
                                     then io (pure (BulkEmptyTrashFinished seqNo (Right ([], 0))))
                                     else io (pure (BulkRestoreAllTrashFinished seqNo (Right ([], 0))))
                             else do
-                                modify (\ s -> s { bulkTrashProgress = Just (0, totalCnt) })
+                                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (0, totalCnt) } })
                                 stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt ids [] 0
 
 -- | 'BulkTrashStepCompleted' アクションを処理する: ゴミ箱一括操作の 1 チャンク完了応答 (最大 200 件バッチ単位)
@@ -2409,7 +2429,7 @@ handleBulkTrashStepCompleted ::
 handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt chunkLen rest okAcc failCnt eBatch =
     guardAuthResponse env seqNo eBatch $ do
         st <- get
-        when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $ do
+        when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq) $ do
             (nextOkAcc, nextFailCnt) <- case eBatch of
                 Right batchResp -> do
                     if isEmptyTrash
@@ -2431,8 +2451,10 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
         case eRes of
             Left apiErr ->
                 modify $ \ s -> s
-                    { isBulkTrashMutating = False
-                    , bulkTrashProgress   = Nothing
+                    { bulkTrash = s.bulkTrash
+                        { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
+                        }
                     , lastError           = Just (formatApiClientError env.messages apiErr)
                     }
             Right (restoredIds, failCount) -> do
@@ -2456,8 +2478,10 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
                                 in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
                             | otherwise = Nothing
                     in  setMaybeNotice mNotice s
-                            { isBulkTrashMutating = False
-                            , bulkTrashProgress   = Nothing
+                            { bulkTrash = s.bulkTrash
+                                { isBulkTrashMutating = False
+                                , bulkTrashProgress   = Nothing
+                                }
                             , lastError           =
                                 if okCount == 0 && failCount > 0
                                     then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
@@ -2471,13 +2495,13 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
 handleRequestEmptyTrash :: Effect () () ClientState ClientAction
 handleRequestEmptyTrash = do
     st <- get
-    when (not st.isBulkTrashMutating && isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
-        modify (\ s -> s { confirmEmptyTrash = True })
+    when (not st.bulkTrash.isBulkTrashMutating && isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
+        modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = True } })
 
 -- | 'CancelEmptyTrash' アクションを処理する: 「ゴミ箱を空にする」確認ダイアログを閉じる
 handleCancelEmptyTrash :: Effect () () ClientState ClientAction
 handleCancelEmptyTrash =
-    modify (\ s -> s { confirmEmptyTrash = False })
+    modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = False } })
 
 -- | 'ConfirmEmptyTrash' アクションを処理する: ゴミ箱内のすべての文書を完全削除する
 handleConfirmEmptyTrash :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2495,8 +2519,10 @@ handleBulkEmptyTrashFinished env seqNo eRes =
         case eRes of
             Left apiErr ->
                 modify $ \ s -> s
-                    { isBulkTrashMutating = False
-                    , bulkTrashProgress   = Nothing
+                    { bulkTrash = s.bulkTrash
+                        { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
+                        }
                     , lastError           = Just (formatApiClientError env.messages apiErr)
                     }
             Right (deletedIds, failCount) -> do
@@ -2520,8 +2546,10 @@ handleBulkEmptyTrashFinished env seqNo eRes =
                                 in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
                             | otherwise = Nothing
                     in  setMaybeNotice mNotice s
-                            { isBulkTrashMutating = False
-                            , bulkTrashProgress   = Nothing
+                            { bulkTrash = s.bulkTrash
+                                { isBulkTrashMutating = False
+                                , bulkTrashProgress   = Nothing
+                                }
                             , lastError           =
                                 if okCount == 0 && failCount > 0
                                     then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
@@ -2659,7 +2687,7 @@ executeSoftDelete env docId = do
         else case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
-                    && not st.isBulkTrashMutating
+                    && not st.bulkTrash.isBulkTrashMutating
                     && not st.bulkOrganize.isMutating
                     && isNothing st.mutatingDocumentId
                     && isNothing st.savingDocument
@@ -2678,29 +2706,31 @@ startBulkTrashOperation env isEmptyTrash = do
     case currentAuthSession st of
         Just _
             | st.networkStatus == NetworkOnline
-                && not st.isBulkTrashMutating
+                && not st.bulkTrash.isBulkTrashMutating
                 && not st.bulkOrganize.isMutating
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
                 case buildListQueryFromFilter (setFilterStatus StatusTrashed st.filterState) of
                     Left vErr ->
-                        modify (\ s -> s { confirmEmptyTrash = False, lastError = Just (formatValidationError env.messages vErr) })
+                        modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = False }, lastError = Just (formatValidationError env.messages vErr) })
                     Right baseQuery -> do
                         let seqNo :: Int
                             seqNo = st.authSessionSeq
                             nextTrashSeq :: Int
-                            nextTrashSeq = st.bulkTrashSeq + 1
+                            nextTrashSeq = st.bulkTrash.bulkTrashSeq + 1
                         modify $ \ s -> s
-                            { isBulkTrashMutating = True
-                            , bulkTrashSeq        = nextTrashSeq
-                            , bulkTrashProgress   = Just (0, 0)
-                            , confirmEmptyTrash   = False
+                            { bulkTrash = s.bulkTrash
+                                { isBulkTrashMutating = True
+                                , bulkTrashSeq        = nextTrashSeq
+                                , bulkTrashProgress   = Just (0, 0)
+                                , confirmEmptyTrash   = False
+                                }
                             , lastError           = Nothing
                             , statusNotice        = Nothing
                             }
                         withAuthedApi env (\ api -> BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds api baseQuery)
-        _ -> modify (\ s -> s { confirmEmptyTrash = False })
+        _ -> modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = False } })
 
 stepBulkTrashOperation ::
        ClientEnv
@@ -2714,10 +2744,10 @@ stepBulkTrashOperation ::
     -> Effect () () ClientState ClientAction
 stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt remaining okAcc failCnt = do
     st <- get
-    when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $
+    when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq) $
         case splitAt maxBatchDocumentIds remaining of
             ([], _) -> do
-                modify (\ s -> s { bulkTrashProgress = Just (totalCnt, totalCnt) })
+                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (totalCnt, totalCnt) } })
                 let finalRes = Right (reverse okAcc, failCnt)
                 if isEmptyTrash
                     then io (pure (BulkEmptyTrashFinished seqNo finalRes))
@@ -2734,10 +2764,10 @@ stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt remaining okAcc 
                         { documentIds = chunk
                         , action      = batchAct
                         }
-                modify (\ s -> s { bulkTrashProgress = Just (doneCnt, totalCnt) })
+                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (doneCnt, totalCnt) } })
                 case currentAuthSession st of
                     Nothing ->
-                        modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
+                        modify (\ s -> s { bulkTrash = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing } })
                     Just session ->
                         withAuthedApi env $ \ api -> do
                             eRes <- batchMutateDocuments api session.csrfToken batchReq
@@ -2754,7 +2784,7 @@ handleBulkOrganizeAction env op = do
         org = env.messages.organizeUi
     case op of
         BulkActToggleSelectMode ->
-            when (isJust (currentUserProfile st) && not bo.isMutating && not st.isBulkTrashMutating) $
+            when (isJust (currentUserProfile st) && not bo.isMutating && not st.bulkTrash.isBulkTrashMutating) $
                 if bo.bulkSelectMode
                     then modify $ \ s -> s
                         { bulkOrganize = s.bulkOrganize
@@ -3289,7 +3319,7 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
 isBulkMutationBlocked :: ClientState -> Bool
 isBulkMutationBlocked st =
     st.bulkOrganize.isMutating
-        || st.isBulkTrashMutating
+        || st.bulkTrash.isBulkTrashMutating
         || isJust st.savingDocument
         || isJust st.mutatingDocumentId
         || isJust st.restoringRevisionDoc
@@ -3329,8 +3359,8 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
 
         touchedGoalsOrMru :: Bool
         touchedGoalsOrMru =
-            any (`Map.member` st.writingGoals) affectedIds
-                || any (`Set.member` idSet) st.recentDocIds
+            any (`Map.member` st.writingStats.writingGoals) affectedIds
+                || any (`Set.member` idSet) st.quickPalette.recentDocIds
     modify $ \ s ->
         let base :: ClientState
             base = if clearSelected then clearSelectedDocumentState s else s
@@ -3347,7 +3377,7 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
                 other                           -> other
 
             nextConfirmSoft :: Maybe DocumentId
-            nextConfirmSoft = case base.confirmSoftDelete of
+            nextConfirmSoft = case base.bulkTrash.confirmSoftDelete of
                 Just did | Set.member did idSet -> Nothing
                 other                           -> other
 
@@ -3355,7 +3385,7 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
             nextBulkSelected = dropSetIds base.bulkOrganize.selectedDocIds
         in  base
                 { confirmPermanentDelete   = nextConfirmDel
-                , confirmSoftDelete        = nextConfirmSoft
+                , bulkTrash = base.bulkTrash { confirmSoftDelete        = nextConfirmSoft }
                 , bulkOrganize             = base.bulkOrganize
                     { selectedDocIds             = nextBulkSelected
                     , confirmBulkPermanentDelete = base.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
@@ -3376,12 +3406,14 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
                 , cursorNeedsStamp         = dropSetIds base.cursorNeedsStamp
                 , docViewModes             = dropIds base.docViewModes
                 , viewModeTouchedDocIds    = dropSetIds base.viewModeTouchedDocIds
-                , writingGoals             = dropIds base.writingGoals
-                , recentDocIds             = foldr removeMruItem base.recentDocIds affectedIds
-                , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickSwitcherDocs
+                , writingStats = base.writingStats { writingGoals             = dropIds base.writingStats.writingGoals }
+                , quickPalette = base.quickPalette
+                    { recentDocIds             = foldr removeMruItem base.quickPalette.recentDocIds affectedIds
+                    , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickPalette.quickSwitcherDocs
+                    }
                 }
     when touchedGoalsOrMru $ do
-        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
         persistCurrentUserPrefs env
     for_ (currentUserId st) $ \ uid ->
         for_ affectedIds $ \ did -> do
@@ -3407,7 +3439,7 @@ cleanupSoftDeletedDocs env affectedIds = do
         clearSelected = maybe False (\ doc -> Set.member doc.id idSet) st.selectedDocument
 
         touchedMru :: Bool
-        touchedMru = any (`Set.member` idSet) st.recentDocIds
+        touchedMru = any (`Set.member` idSet) st.quickPalette.recentDocIds
     modify $ \ s ->
         let base :: ClientState
             base = if clearSelected then clearSelectedDocumentState s else s
@@ -3419,14 +3451,14 @@ cleanupSoftDeletedDocs env affectedIds = do
             dropSetIds xs = Set.difference xs idSet
 
             nextConfirmSoft :: Maybe DocumentId
-            nextConfirmSoft = case base.confirmSoftDelete of
+            nextConfirmSoft = case base.bulkTrash.confirmSoftDelete of
                 Just did | Set.member did idSet -> Nothing
                 other                           -> other
 
             nextBulkSelected :: Set DocumentId
             nextBulkSelected = dropSetIds base.bulkOrganize.selectedDocIds
         in  base
-                { confirmSoftDelete        = nextConfirmSoft
+                { bulkTrash = base.bulkTrash { confirmSoftDelete        = nextConfirmSoft }
                 , bulkOrganize             = base.bulkOrganize
                     { selectedDocIds             = nextBulkSelected
                     , confirmBulkPermanentDelete = base.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelected)
@@ -3440,11 +3472,13 @@ cleanupSoftDeletedDocs env affectedIds = do
                 , pendingSaveRollbacks     = dropIds base.pendingSaveRollbacks
                 , syncConflicts            = dropIds base.syncConflicts
                 , conflictWriteRollbacks   = dropIds base.conflictWriteRollbacks
-                , recentDocIds             = foldr removeMruItem base.recentDocIds affectedIds
-                , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickSwitcherDocs
+                , quickPalette = base.quickPalette
+                    { recentDocIds             = foldr removeMruItem base.quickPalette.recentDocIds affectedIds
+                    , quickSwitcherDocs        = filter (\ d -> not (Set.member d.id idSet)) base.quickPalette.quickSwitcherDocs
+                    }
                 }
     when touchedMru $ do
-        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
         persistCurrentUserPrefs env
     for_ (currentUserId st) $ \ uid ->
         for_ affectedIds $ \ did -> do

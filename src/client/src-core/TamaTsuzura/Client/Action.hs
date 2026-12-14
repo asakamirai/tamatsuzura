@@ -7,6 +7,13 @@
 
 module TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , VersionInfoAction(..)
+    , ExportModalAction(..)
+    , AccountSettingsAction(..)
+    , MacroAction(..)
+    , BackupZipAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
     , isAppCommandDisabled
     , isExtensionCommandDisabled
     , isMacroBasicCommandDisabled
@@ -22,19 +29,46 @@ module TamaTsuzura.Client.Action
 
 import           Data.Map.Strict                 (Map)
 import           Data.Maybe                      (isJust, isNothing)
-import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
+import           TamaTsuzura.Client.Action.SubActions
+    ( AccountSettingsAction(..)
+    , BackupZipAction(..)
+    , DraftCenterMergeAction(..)
+    , ExportModalAction(..)
+    , MacroAction(..)
+    , RevisionDiffAction(..)
+    , VersionInfoAction(..)
+    , accountSettingsMayAffectDocLinkCandidates
+    , accountSettingsMayAffectWorkspace
+    , accountSettingsShouldCloseOverflowMenus
+    , backupZipMayAffectDocLinkCandidates
+    , backupZipMayAffectWorkspace
+    , backupZipShouldCloseOverflowMenus
+    , draftCenterMergeMayAffectDocLinkCandidates
+    , draftCenterMergeMayAffectWorkspace
+    , draftCenterMergeRequiresPendingBodyFlush
+    , draftCenterMergeShouldCloseOverflowMenus
+    , exportModalRequiresPendingBodyFlush
+    , exportModalShouldCloseOverflowMenus
+    , macroShouldCloseOverflowMenus
+    , revisionDiffMayAffectDocLinkCandidates
+    , revisionDiffMayAffectWorkspace
+    , revisionDiffRequiresPendingBodyFlush
+    , revisionDiffShouldCloseOverflowMenus
+    , shareActionMayAffectWorkspace
+    , shareActionShouldCloseOverflowMenus
+    , templateActionMayChangeSelectedDocument
+    , templateActionRequiresPendingBodyFlush
+    , templateActionShouldCloseOverflowMenus
+    , versionInfoMayAffectWorkspace
+    , versionInfoRequiresPendingBodyFlush
+    , versionInfoShouldCloseOverflowMenus
+    )
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
-    )
-import           TamaTsuzura.Client.BackupZip
-    ( BackupDocumentEntry(..)
-    , BackupRestoreConflictPolicy(..)
-    , ZipExportScope(..)
-    , ZipImportCandidate(..)
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorageEvent(..)
@@ -48,14 +82,9 @@ import           TamaTsuzura.Client.EditorBridge
     , PendingEditorBody(..)
     , TableEditOp(..)
     )
-import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
-    ( BackupOrZipPickResult(..)
-    , ExportBoutenOption(..)
-    , ExportTarget(..)
-    , FileDropEvent(..)
+    ( FileDropEvent(..)
     , FilePickResult(..)
-    , ZipEntryReadResult(..)
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -83,10 +112,6 @@ import           TamaTsuzura.Client.Macro
     , quickSlotId
     , summarizeMacroStep
     )
-import           TamaTsuzura.Client.Markdown
-    ( HtmlBoutenStyle(..)
-    , HtmlWritingDirection(..)
-    )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
@@ -100,7 +125,6 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorLineHeight(..)
     , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
-    , LocalCacheUsage(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , OfflineBodySearchResult(..)
@@ -139,19 +163,13 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , FolderMutationResponse(..)
     , HealthStatus(..)
-    , SystemVersionInfo(..)
     , TagFilterMode(..)
     , TagListResponse(..)
     , TagMutationResponse(..)
     )
 import           TamaTsuzura.Common.Auth
-    ( ActiveSessionListResponse(..)
-    , AuthSessionResponse(..)
-    , RevokeSessionsResponse(..)
-    , SessionId
-    , StorageUsageResponse(..)
+    ( AuthSessionResponse(..)
     , UserId
-    , UserProfile(..)
     )
 import           TamaTsuzura.Common.DocLink      (BacklinksResponse)
 import           TamaTsuzura.Common.Document
@@ -160,25 +178,14 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
-    , RevisionNumber
     , Tag
     , TagSet
     , isTrashed
-    )
-import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
-import           TamaTsuzura.Common.Merge
-    ( ConflictChoice(..)
     )
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
     , UserPreferencesResponse(..)
-    )
-import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse(..)
-    , RevisionDetail(..)
-    , RevisionListResponse(..)
-    , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -199,15 +206,8 @@ import           TamaTsuzura.Client.State
     , currentUserProfile
     , EditorViewMode(..)
     , EditorDraft(..)
-    , RevisionDetailTab(..)
     , RevisionHistoryState(..)
-    , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
-    , MergeCompareBaseline(..)
-    , MergePreviewBaseline(..)
-    , MergeViewTab(..)
-    , MetadataField(..)
-    , MetadataChoice(..)
     , ExtensionCatalogEntry(..)
     , ShortcutEditorOp(..)
     , MacroUiState(..)
@@ -220,6 +220,10 @@ import           TamaTsuzura.Client.State
     , DocumentShareModalState(..)
     , ShareAction(..)
     , ClientState(..)
+    , BulkTrashState(..)
+    , DraftCenterState(..)
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
@@ -635,84 +639,6 @@ data ClientAction
       -- ^ コマンドパレットから個別マクロスロットを直接 1 回再生し MRU へ記録する
     | UserExtensionPrefsLoaded !Int !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
       -- ^ IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
-    | RequestBulkExport
-      -- ^ 稼働中文書を JSON バックアップとして一括エクスポートする
-    | CancelBulkExport
-      -- ^ 実行中の一括エクスポートをキャンセルする
-    | BulkExportPageLoaded !Int !Int ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
-      -- ^ 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 収集済みサマリ, 結果)
-    | BulkExportDocLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
-      -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
-    | BulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
-      -- ^ 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
-    | BulkExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text Int)
-      -- ^ ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, サーバサマリ, 未同期ローカル専用文書, ハンドル結果)
-    | OfflineBulkExportLoaded !Int !Int !(Either Text [CachedDocumentSummary])
-      -- ^ オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
-    | OfflineBulkExportStreamStarted !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text Int)
-      -- ^ オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, 対象ID一覧, ローカル専用未同期, ハンドル結果)
-    | OfflineBulkExportDocLoaded !Int !Int !Int !Int !Int !DocumentId ![DocumentId] ![PendingSyncSave] !(Either Text (Maybe CachedDocument))
-      -- ^ オフライン一括エクスポート用の単一キャッシュ文書読込結果
-    | OfflineBulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text ())
-      -- ^ オフライン一括エクスポート用の単一文書ストリーム追記結果
-    | BulkExportFinished !Int !(Either ApiClientError (Either Text Int))
-      -- ^ 全文書一括エクスポートの完了結果 (セッション世代番号, 認証エラー / 実行結果件数)
-    | OpenBackupZipModal
-      -- ^ バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを開く
-    | CloseBackupZipModal
-      -- ^ バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを閉じる
-    | SetZipExportScope !ZipExportScope
-      -- ^ ZIP 一括出力の対象範囲を切り替える (稼働中全文書 / 現在絞込条件)
-    | RequestZipExport
-      -- ^ フォルダ階層＋YAML Frontmatter 付き ZIP 一括エクスポートを開始する
-    | CancelZipExport
-      -- ^ 進行中の ZIP 一括エクスポートをキャンセルする
-    | ZipExportPageLoaded !Int !Int !ZipExportScope ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
-      -- ^ ZIP 出力用の文書一覧ページ取得結果 (認証世代, ZIP世代, 対象範囲, 蓄積サマリ, 結果)
-    | ZipExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Set Text) !(Either Text Int)
-      -- ^ ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, 対象サマリ, ローカル専用未同期, 予約パス集合, ハンドル)
-    | ZipExportDocLoaded !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
-      -- ^ ZIP 出力用の単一文書本文取得結果
-    | ZipExportDocAppended !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
-      -- ^ ZIP 出力用の単一エントリ追記結果
-    | OfflineZipExportLoaded !Int !Int !ZipExportScope !(Maybe (Set DocumentId)) !(Either Text [CachedDocumentSummary])
-      -- ^ オフライン ZIP 出力用のキャッシュサマリ一覧および本文検索一致 ID 取得結果
-    | OfflineZipExportStreamStarted !Int !Int ![DocumentId] ![PendingSyncSave] !(Set Text) !(Either Text Int)
-      -- ^ オフライン ZIP ストリーミング開始結果
-    | OfflineZipExportDocLoaded !Int !Int !Int !Int !Int !(Set Text) !DocumentId ![DocumentId] ![PendingSyncSave] !(Either Text (Maybe CachedDocument))
-      -- ^ オフライン ZIP 出力用の単一キャッシュ文書読込結果
-    | OfflineZipExportDocAppended !Int !Int !Int !Int !Int !(Set Text) ![DocumentId] ![PendingSyncSave] !(Either Text ())
-      -- ^ オフライン ZIP 出力用の単一エントリ追記結果
-    | ZipExportFinished !Int !Int !(Either ApiClientError (Either Text Int))
-      -- ^ フォルダ階層 ZIP 一括エクスポートの完了結果 (認証世代, ZIP世代, 結果件数)
-    | RequestPickBackupJsonFile
-      -- ^ 復元対象の JSON / ZIP バックアップファイル選択ダイアログを開く
-    | BackupJsonFilePicked !Int !FilePickResult
-      -- ^ バックアップ JSON ファイル選択結果 (認証世代, 選択結果、後方互換・テスト用)
-    | BackupOrZipFilePicked !Int !BackupOrZipPickResult
-      -- ^ バックアップ JSON または ZIP ファイル選択・事前スキャン結果 (認証世代, 結果)
-    | ClearBackupRestoreFile
-      -- ^ 選択済みのバックアップファイルとプレビューをクリアする
-    | SetBackupRestoreConflictPolicy !BackupRestoreConflictPolicy
-      -- ^ バックアップ復元時の重複衝突ポリシーを切り替える
-    | BackupRestoreExistingPageLoaded !Int !Int ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
-      -- ^ 重複スキップ判定用の稼働中文書サマリ一覧取得結果 (オンライン)
-    | BackupRestoreExistingOfflineLoaded !Int !Int !(Either Text [CachedDocumentSummary])
-      -- ^ 重複スキップ判定用のキャッシュサマリ一覧取得結果 (オフライン)
-    | StartBackupRestore
-      -- ^ 検証済み JSON / ZIP バックアップからの直列復元インポートを開始する
-    | CancelBackupRestore
-      -- ^ 進行中のバックアップ復元インポートを中断する
-    | BackupRestoreItemCompleted !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either ApiClientError Document)
-      -- ^ オンライン JSON 復元 1 件完了応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, API結果)
-    | BackupRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either Text (Document, PendingSyncSave, CachedDocument))
-      -- ^ オフライン JSON 復元 1 件永続化応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, 永続化結果)
-    | ZipRestoreEntryRead !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) !ZipImportCandidate ![ZipImportCandidate] !ZipEntryReadResult
-      -- ^ ZIP 復元 1 件のオンデマンド本文展開結果 (認証世代, 復元世代, JSハンドル, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 対象候補, 残候補, 展開結果)
-    | ZipRestoreItemCompleted !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either ApiClientError Document)
-      -- ^ オンライン ZIP 復元 1 件作成完了応答
-    | ZipRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either Text (Document, PendingSyncSave, CachedDocument))
-      -- ^ オフライン ZIP 復元 1 件永続化応答
     | MultiImportFinished !Int !(Either ApiClientError ([Document], Int, Maybe Text))
       -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
     | MultiImportFileRead !Int !Int !Int !Int !Int !(Maybe FolderPath) !TagSet !Bool !FilePickResult
@@ -723,8 +649,6 @@ data ClientAction
       -- ^ オフライン複数ファイル逐次インポートの 1 件永続化応答
     | CancelMultiImport
       -- ^ 進行中の複数ファイル逐次インポートをキャンセルする
-    | ToggleImportParseFrontmatter
-      -- ^ 通常 @.md@ インポート時の任意 YAML Frontmatter メタデータ復元トグルを切り替える
     | FileDropped !FileDropEvent
       -- ^ ワークスペースへのドラッグ＆ドロップ取り込みイベント受信
     | DropImportConfirmed !FilePickResult ![Text]
@@ -763,8 +687,6 @@ data ClientAction
       -- ^ 孤立ドラフトからの新規文書作成応答 (認証セッション世代番号, 元文書 ID, 結果)
     | DiscardOrphanedDraft !DocumentId
       -- ^ 孤立ドラフトをローカルから破棄する
-    | ExportCurrentDocument
-      -- ^ 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
     | PrintCurrentDocument
       -- ^ 現在の文書を印刷する (Markdown プレビュー／分割表示時は 250 ブロック制限を全展開してから印刷)
     | CopyPreviewCode !Text
@@ -773,30 +695,6 @@ data ClientAction
       -- ^ プレビューコードブロックのクリップボードコピー結果
     | TogglePreviewTaskCheckbox !Int
       -- ^ プレビュー上のタスクリストチェックボックスをクリックし、元 Markdown の指定 1 始まり行の @[ ]@ / @[x]@ を直接トグルする (M67 Phase 1)
-    | OpenExportModal
-      -- ^ 形式変換エクスポートモーダルを開く
-    | CloseExportModal
-      -- ^ 形式変換エクスポートモーダルを閉じる
-    | SetExportTarget !ExportTarget
-      -- ^ 形式変換エクスポートの出力形式ターゲットを変更する
-    | SetExportBoutenOption !ExportBoutenOption
-      -- ^ 外部小説サイト向けテキスト出力時の傍点変換オプションを変更する
-    | SetExportHtmlBoutenStyle !HtmlBoutenStyle
-      -- ^ HTML 出力時の傍点表現スタイルを変更する
-    | SetExportHtmlWritingDirection !HtmlWritingDirection
-      -- ^ スタンドアロン HTML 出力時の書字方向 (横書き / 縦書き) を変更する
-    | ToggleExportStripMarkdown
-      -- ^ 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
-    | ExecuteConvertedExport
-      -- ^ 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
-    | CopyConvertedExport
-      -- ^ 形式変換エクスポートモーダルで選択した設定の変換結果をクリップボードへコピーする
-    | ConvertedExportCopied !Int !(Either Text ())
-      -- ^ 形式変換結果のクリップボードコピー完了結果受信 (認証世代番号, 成否)
-    | CopyConvertedRichHtml
-      -- ^ 形式変換エクスポートの HTML 出力をリッチテキスト (@text/html@ + プレーンテキスト) としてクリップボードへコピーする (M67 Phase 3)
-    | ConvertedRichHtmlCopied !Int !(Either Text ())
-      -- ^ リッチテキスト (HTML) のクリップボードコピー完了結果受信 (認証世代番号, 成否, M67 Phase 3)
     | OpenInternalDocumentLink !DocumentId
       -- ^ プレビュー内リンクまたはバックリンク一覧から対象文書へ SPA 遷移する (M67 Phase 3)
     | OpenWikiLinkTitle !Text
@@ -805,98 +703,12 @@ data ClientAction
       -- ^ 現在選択中文書のバックリンク一覧を再取得／再算出する (M67 Phase 3)
     | BacklinksLoaded !Int !Int !DocumentId !(Either ApiClientError BacklinksResponse)
       -- ^ @GET /api/documents/{id}/backlinks@ の結果受信 (認証世代, バックリンク世代, 対象文書 ID, 結果, M67 Phase 3)
-    | ExportFinished !Text !(Either Text ())
-      -- ^ エクスポート処理の結果受信 (ファイル名, 成否)
     | RequestImportDocument
       -- ^ ローカルファイルからのインポート開始要求 (未保存変更があれば確認ダイアログ)
     | ImportFilePicked !FilePickResult
       -- ^ ファイル選択ダイアログからの読み込み結果受信
     | DocumentImported !Int !Text !(Either ApiClientError Document)
       -- ^ インポートに伴う @POST /api/documents@ の結果受信 (認証セッション世代番号, 元ファイル名, 結果)
-    | ToggleRevisionHistory
-      -- ^ リビジョン履歴パネルの開閉
-    | RefreshRevisionHistory
-      -- ^ 現在開いている文書のリビジョン履歴一覧を再取得する
-    | LoadMoreRevisions
-      -- ^ 現在開いている文書のリビジョン履歴の次ページを追加取得する
-    | RevisionListLoaded !Int !Int !DocumentId !Bool !(Either ApiClientError RevisionListResponse)
-      -- ^ @GET /api/documents/{id}/revisions@ の結果受信 (認証世代, 一覧世代, 文書 ID, 追加読み込みフラグ, 結果)
-    | SelectRevision !RevisionNumber
-      -- ^ 履歴一覧から特定リビジョンを選択し詳細を取得する
-    | RevisionDetailLoaded !Int !Int !DocumentId !RevisionNumber !(Either ApiClientError RevisionDetail)
-      -- ^ @GET /api/documents/{id}/revisions/{revision}@ の結果受信 (認証世代, 詳細世代, 文書 ID, リビジョン番号, 結果)
-    | SetRevisionDetailTab !RevisionDetailTab
-      -- ^ リビジョン詳細ビューの本文 / 差分 / 2 版比較タブ切替
-    | SetCompareFromRevision !RevisionNumber
-      -- ^ 任意 2 版比較の比較元リビジョン番号を選択する
-    | SetCompareToRevision !RevisionNumber
-      -- ^ 任意 2 版比較の比較先リビジョン番号を選択する
-    | SetCompareContextLines !Int
-      -- ^ 任意 2 版比較 API (@context@) のコンテキスト行数を変更する
-    | SetDiffDisplayMode !DiffDisplayMode
-      -- ^ 差分表示レイアウトモード (Unified / Side-by-Side) を切り替える
-    | OpenDiffBeforeSaveModal
-      -- ^ 保存前差分確認モーダルを開き、直近保存版と未保存ドラフトの差分を表示する
-    | CloseDiffBeforeSaveModal
-      -- ^ 保存前差分確認モーダルを閉じる
-    | SetDiffBeforeSaveContext !DiffBeforeSaveContext
-      -- ^ 保存前差分確認モーダルのコンテキスト行数オプションを変更して差分を再計算する
-    | SetDiffBeforeSaveNote !Text
-      -- ^ 保存前差分確認モーダルのリビジョンメモ入力欄を更新する (M68 Phase 1)
-    | SetDiffBeforeSaveLabel !Text
-      -- ^ 保存前差分確認モーダルのスナップショットラベル入力欄を更新する (M68 Phase 1)
-    | ExpandDiffBeforeSave !Bool
-      -- ^ 保存前差分確認モーダルの表示行数上限を拡張する ('True' で全表示)
-    | SaveFromDiffBeforeSave
-      -- ^ 保存前差分確認モーダルを閉じてそのまま現在のドラフトを保存する
-    | ToggleRevisionNamedOnly
-      -- ^ 履歴パネルの名前付きスナップショットのみフィルタを切り替える (M68 Phase 1)
-    | SetRevisionSearchInput !Text
-      -- ^ 履歴パネルのキーワード検索入力欄を更新する (M68 Phase 1)
-    | SubmitRevisionSearch
-      -- ^ 履歴パネルのキーワード検索を適用して一覧を再取得する (M68 Phase 1)
-    | ClearRevisionSearch
-      -- ^ 履歴パネルのキーワード検索・フィルタを解除して一覧を再取得する (M68 Phase 1)
-    | SetRevisionDetailContextLines !Int
-      -- ^ 単一リビジョン詳細 API (@context@) のコンテキスト行数を変更する (M68 Phase 1)
-    | SetRevisionDraftDiffContext !DiffBeforeSaveContext
-      -- ^ 履歴パネルの編集中ドラフト比較タブのコンテキスト行数を変更する (M68 Phase 1)
-    | RefreshRevisionDraftDiff
-      -- ^ 履歴パネルの編集中ドラフト比較タブを最新の編集内容から再計算する (M68 Phase 1)
-    | StartEditRevisionMeta !RevisionNumber
-      -- ^ 選択リビジョンのメモ・スナップショットラベル編集フォームを開く (M68 Phase 1)
-    | CancelEditRevisionMeta
-      -- ^ リビジョンメモ・スナップショットラベル編集フォームを閉じる (M68 Phase 1)
-    | SetEditRevisionNoteInput !Text
-      -- ^ リビジョンメモ編集入力欄を更新する (M68 Phase 1)
-    | SetEditRevisionLabelInput !Text
-      -- ^ スナップショットラベル編集入力欄を更新する (M68 Phase 1)
-    | SaveRevisionMeta
-      -- ^ 編集中のリビジョンメモ・スナップショットラベルを保存する (M68 Phase 1)
-    | RevisionMetaSaved !Int !DocumentId !RevisionNumber !(Either ApiClientError RevisionSummary)
-      -- ^ @PUT /api/documents/{id}/revisions/{revision}/metadata@ の結果受信 (M68 Phase 1)
-    | ForkFromRevision !RevisionNumber
-      -- ^ 選択中の過去リビジョンから別文書を新規作成（フォーク）する (M68 Phase 1)
-    | RevisionForked !Int !(Either ApiClientError Document)
-      -- ^ 過去版フォーク (@POST /api/documents@) の結果受信 (M68 Phase 1)
-    | CopyRevisionBody
-      -- ^ 選択中の過去リビジョン本文をクリップボードへコピーする (M68 Phase 1)
-    | RevisionBodyCopied !Int !(Either Text ())
-      -- ^ 過去リビジョン本文コピーの完了結果受信 (M68 Phase 1)
-    | ExportRevisionBody
-      -- ^ 選択中の過去リビジョン本文をローカルファイルとしてダウンロードする (M68 Phase 1)
-    | CompareRevisions
-      -- ^ 現在選択中の比較元・比較先リビジョンで比較 API を実行する
-    | RevisionsCompared !Int !Int !DocumentId !(Either ApiClientError RevisionCompareResponse)
-      -- ^ @GET /api/documents/{id}/revisions/compare@ の結果受信 (認証世代, 比較世代, 文書 ID, 結果)
-    | RequestRestoreRevision !RevisionNumber
-      -- ^ 選択リビジョンへの復元確認ダイアログを表示する
-    | CancelRestoreRevision
-      -- ^ 過去リビジョン復元の確認ダイアログを閉じる
-    | ConfirmRestoreRevision !RevisionNumber
-      -- ^ 過去リビジョンへの復元を確定実行する (@POST /api/documents/{id}/revisions/{revision}/restore@)
-    | RevisionRestored !Int !DocumentId !(Either ApiClientError Document)
-      -- ^ 過去リビジョン復元の結果受信 (認証世代, 文書 ID, 結果)
     | NetworkStatusChanged !NetworkStatus
       -- ^ ブラウザのオンライン / オフライン状態変化通知
     | OfflineStoreLoaded !Int !(Either Text [CachedDocument]) !(Either Text [PendingSyncSave]) !(Either Text [SyncConflict])
@@ -949,114 +761,8 @@ data ClientAction
       -- ^ 競合退避からの別文書作成応答 (認証世代, 元文書 ID, 結果)
     | DismissSyncConflict !DocumentId
       -- ^ 競合退避レコードをローカルから破棄する
-    | OpenConflictMerge !DocumentId
-      -- ^ 競合退避レコードに対して 3-way マージ解決モーダルを開く
-    | ConflictMergeLoaded !Int !Int !DocumentId !(Either ApiClientError Document) !(Either ApiClientError RevisionDetail)
-      -- ^ 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
-    | SelectMergeChoice !Int !ConflictChoice
-      -- ^ 3-way マージ内の特定競合ブロックの解決方針を選択する
-    | SelectMergeMetadataChoice !MetadataField !MetadataChoice
-      -- ^ 3-way マージ内の特定メタデータ項目 (タイトル・形式・フォルダ・タグ) の採用方針を選択する
-    | SelectAllMergeChoices !ConflictChoice
-      -- ^ 3-way マージ内の全競合ブロックへ一括で解決方針を設定する
-    | ToggleMergeCleanRegion !Int
-      -- ^ 3-way マージ内の折りたたまれた無競合 ('MergeClean') ブロックを開閉する
-    | JumpToNextUnresolvedConflict
-      -- ^ 3-way マージ内の次の未解決競合カードへスクロール移動する
     | ExpandPreviewBlocks !Bool
       -- ^ 大容量 Markdown プレビューの描画ブロック上限を拡張する ('True' で全表示)
-    | ExpandRevisionBody !Bool
-      -- ^ 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)
-    | ExpandRevisionDiff !Bool
-      -- ^ 大容量リビジョン差分の表示行数上限を拡張する ('True' で全表示)
-    | SaveResolvedMerge
-      -- ^ 3-way マージ結果をサーバへ保存 (@PUT /api/documents/{id}@ with @base_revision@) する
-    | ConflictMergeSaved !Int !DocumentId !(Either ApiClientError Document)
-      -- ^ 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
-    | ConflictMergeReloaded !Int !Int !DocumentId !PendingSyncSave !(Either ApiClientError Document)
-      -- ^ 連続 409 時の最新サーバ版再取得応答 (認証世代, マージ世代, 文書 ID, 編集維持済みローカル案, 最新サーバ文書)
-    | CloseConflictMerge
-      -- ^ 3-way マージ解決モーダルを閉じる
-    | ToggleAccountSettings
-      -- ^ アカウント設定モーダルの開閉
-    | InputAccountDisplayName !Text
-      -- ^ アカウント設定の表示名入力変更
-    | SubmitAccountProfile
-      -- ^ @PUT /api/auth/profile@ の送信
-    | AccountProfileUpdated !Int !(Either ApiClientError UserProfile)
-      -- ^ @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
-    | InputCurrentPassword !Text
-      -- ^ 現在のパスワード入力変更
-    | InputNewPassword !Text
-      -- ^ 新しいパスワード入力変更
-    | InputNewPasswordConfirm !Text
-      -- ^ 新しいパスワード確認入力変更
-    | ToggleCurrentPasswordVisibility
-      -- ^ 現在のパスワード表示/非表示切替
-    | ToggleNewPasswordVisibility
-      -- ^ 新しいパスワード表示/非表示切替
-    | ToggleNewPasswordConfirmVisibility
-      -- ^ 新しいパスワード確認表示/非表示切替
-    | SubmitChangePassword
-      -- ^ @PUT /api/auth/password@ の送信
-    | PasswordChanged !Int !(Either ApiClientError AuthSessionResponse)
-      -- ^ @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
-    | RequestRevokeAllSessions
-      -- ^ 全端末セッション失効の確認ステップを開く
-    | CancelRevokeAllSessions
-      -- ^ 全端末セッション失効の確認ステップを閉じる
-    | ConfirmRevokeAllSessions
-      -- ^ @POST /api/auth/sessions/revoke-all@ を実行する
-    | AllSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
-      -- ^ @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
-    | RefreshStorageUsage
-      -- ^ アカウント設定モーダルのストレージ使用量・ローカルキャッシュ使用量を再取得する (M71 Phase 1)
-    | StorageUsageLoaded !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
-      -- ^ @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
-    | LocalCacheUsageLoaded !Int !(Either Text LocalCacheUsage)
-      -- ^ IndexedDB ローカルキャッシュ使用量集計の応答受信 (認証世代, 結果)
-    | RequestClearLocalCache
-      -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を開く
-    | CancelClearLocalCache
-      -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を閉じる
-    | ConfirmClearLocalCache
-      -- ^ IndexedDB ローカル文書キャッシュのみを安全クリアする (未保存ドラフト・未同期キュー・競合退避は保護)
-    | LocalCacheCleared !Int !(Either Text ())
-      -- ^ IndexedDB ローカル文書キャッシュクリアの完了結果 (認証世代, 結果)
-    | SelectTrashRetentionDays !(Maybe Int)
-      -- ^ ゴミ箱自動期限削除の保持日数プリセット選択変更 ('Nothing' は無効)
-    | SubmitTrashRetention
-      -- ^ @PUT /api/auth/trash-retention@ の送信
-    | TrashRetentionSaved !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
-      -- ^ @PUT /api/auth/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 最新使用量サマリ)
-    | RefreshActiveSessions
-      -- ^ アクティブセッション一覧 (@GET /api/auth/sessions@) を再取得する (M71 Phase 2)
-    | ActiveSessionsLoaded !Int !Int !(Either ApiClientError ActiveSessionListResponse)
-      -- ^ @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
-    | RevokeActiveSession !SessionId
-      -- ^ 指定した非現在セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する
-    | ActiveSessionRevoked !Int !SessionId !(Either ApiClientError ())
-      -- ^ @DELETE /api/auth/sessions/{sessionId}@ の応答受信 (認証世代, 対象セッション ID, 結果)
-    | RequestRevokeOtherSessions
-      -- ^ 「現在の端末以外をすべてサインアウト」の二段階確認ステップを開く
-    | CancelRevokeOtherSessions
-      -- ^ 「現在の端末以外をすべてサインアウト」の確認ステップを閉じる
-    | ConfirmRevokeOtherSessions
-      -- ^ @POST /api/auth/sessions/revoke-others@ を実行する
-    | OtherSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
-      -- ^ @POST /api/auth/sessions/revoke-others@ の応答受信 (認証世代, 結果)
-    | InputDeleteAccountPassword !Text
-      -- ^ セルフサービスアカウント削除用の現在パスワード入力変更
-    | ToggleDeleteAccountPasswordVisibility
-      -- ^ セルフサービスアカウント削除用パスワードの表示/非表示切替
-    | RequestDeleteAccount
-      -- ^ セルフサービスアカウント削除の最終確認ステップを開く (パスワード入力検証後)
-    | CancelDeleteAccount
-      -- ^ セルフサービスアカウント削除の確認ステップを閉じる
-    | ConfirmDeleteAccount
-      -- ^ @DELETE /api/auth/account@ を確定実行する
-    | AccountDeleted !Int !(Either ApiClientError ())
-      -- ^ @DELETE /api/auth/account@ の応答受信 (認証世代, 結果)
     | TabBecameVisible
       -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
     | TabBecameHidden
@@ -1087,28 +793,6 @@ data ClientAction
       -- ^ 自動消去トーストのタイマーを一時停止する (ブラウザ実行時は JS 側で直接一時停止し、本アクションは純粋 MVU 整合・テスト用)
     | ResumeNoticeAutoDismiss
       -- ^ 自動消去トーストのタイマーを再開する (ブラウザ実行時は JS 側で直接再開し、本アクションは純粋 MVU 整合・テスト用)
-    | OpenVersionInfoModal
-      -- ^ ヘッダ「表示」設定パネル末尾から「バージョン情報」モーダルを開き、クライアント・SW・サーバ情報を取得する
-    | CloseVersionInfoModal
-      -- ^ 「バージョン情報」モーダルを閉じる
-    | RefreshVersionInfo
-      -- ^ 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
-    | VersionDiagnosticsLoaded !Int !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus
-      -- ^ クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
-    | ServerVersionLoadedResult !Int !Int !(Either ApiClientError SystemVersionInfo)
-      -- ^ @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
-    | TriggerSwUpdateCheck
-      -- ^ 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
-    | SwUpdateCheckCompleted !Int !Ffi.SwUpdateCheckResult
-      -- ^ 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
-    | RequestRebuildAppCache
-      -- ^ 「バージョン情報」モーダル内でキャッシュ再構築の確認ステップを開く
-    | CancelRebuildAppCache
-      -- ^ キャッシュ再構築の確認ステップをキャンセルする
-    | ConfirmRebuildAppCache
-      -- ^ キャッシュ再構築を確定し、SW 解除・キャッシュ消去・ページ再読み込みを実行する
-    | AppCacheRebuildCompleted !Int !Ffi.CacheRebuildResult
-      -- ^ キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
     | ToggleStatsPopover
       -- ^ ステータスバーの執筆統計詳細ポップオーバーを開閉する
     | CloseStatsPopover
@@ -1121,66 +805,6 @@ data ClientAction
       -- ^ プリセット目標文字数を現在文書へ即時設定する
     | ClearWritingGoal
       -- ^ 現在文書の目標文字数設定を解除する
-    | ToggleMacroRecording
-      -- ^ キーボードマクロ録画の開始 / 停止を切り替える
-    | StopMacroRecording
-      -- ^ 進行中のキーボードマクロ録画を明示的に停止する
-    | PlayActiveMacroOnce
-      -- ^ 現在アクティブなマクロスロットを 1 回再生する
-    | PlayMacroSlotOnce !MacroSlotId
-      -- ^ 指定マクロスロットを 1 回再生する
-    | OpenMacroRepeatModal !(Maybe MacroSlotId)
-      -- ^ 回数指定 / 末尾まで再生モーダルを開く (省略時はアクティブスロット)
-    | CloseMacroRepeatModal
-      -- ^ 回数指定 / 末尾まで再生モーダルを閉じる
-    | UpdateMacroRepeatSlot !MacroSlotId
-      -- ^ 回数指定モーダル内の対象スロットを切り替える
-    | UpdateMacroRepeatCountInput !Text
-      -- ^ 回数指定モーダル内の繰り返し回数入力欄を更新する
-    | ToggleMacroRepeatUntilEnd
-      -- ^ 回数指定モーダル内の「末尾まで繰り返す」チェックを切り替える
-    | ExecuteMacroRepeat
-      -- ^ 回数指定モーダルの条件でマクロ繰り返し再生を開始する
-    | OpenMacroManagerModal
-      -- ^ マクロ管理・スロット切替モーダルを開く
-    | CloseMacroManagerModal
-      -- ^ マクロ管理・スロット切替モーダルを閉じる
-    | SelectMacroSlot !MacroSlotId
-      -- ^ 指定マクロスロットをアクティブ化する
-    | UpdateMacroNewSlotName !Text
-      -- ^ 新規名前付きスロット名入力欄を更新する
-    | SaveActiveMacroAsNewSlot
-      -- ^ 現在アクティブなマクロ手順を新しい名前付きスロットへ保存する
-    | StartRenameMacroSlot !MacroSlotId
-      -- ^ 指定マクロスロットの名前変更を開始する
-    | UpdateMacroRenameInput !Text
-      -- ^ マクロスロット名前変更入力欄を更新する
-    | ConfirmRenameMacroSlot
-      -- ^ マクロスロット名前変更を確定保存する
-    | CancelRenameMacroSlot
-      -- ^ マクロスロット名前変更をキャンセルする
-    | DeleteMacroSlotAct !MacroSlotId
-      -- ^ 指定マクロスロットを削除する (確定実行)
-    | RequestDeleteMacroSlot !MacroSlotId
-      -- ^ 指定マクロスロットの 2 段階削除確認を表示する (M69 Phase 3)
-    | CancelDeleteMacroSlot
-      -- ^ マクロスロット削除確認をキャンセルする (M69 Phase 3)
-    | DuplicateMacroSlotAct !MacroSlotId
-      -- ^ 指定マクロスロットを別名複製する (M69 Phase 3)
-    | DeleteMacroStepAct !MacroSlotId !Int
-      -- ^ 指定マクロスロットの指定 0 始まりステップを削除する (M69 Phase 3)
-    | MoveMacroStepAct !MacroSlotId !Int !Int
-      -- ^ 指定マクロスロットの指定ステップを上下移動する (slotId, index, delta) (M69 Phase 3)
-    | CancelMacroReplay
-      -- ^ 進行中のマクロ再生を明示中断する (M69 Phase 3)
-    | ExportMacrosJson
-      -- ^ 登録済みキーボードマクロ定義を JSON ファイルへエクスポートする
-    | MacrosJsonExported !Int !(Either Text ())
-      -- ^ マクロ定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
-    | RequestImportMacrosJson
-      -- ^ キーボードマクロ定義 JSON ファイルの選択ダイアログを開く
-    | MacrosJsonFilePicked !Int !FilePickResult
-      -- ^ マクロ定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
     | ShortcutsJsonExported !Int !(Either Text ())
       -- ^ ショートカット定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
     | ShortcutsJsonFilePicked !Int !FilePickResult
@@ -1198,64 +822,26 @@ data ClientAction
     | TemplateDocReadyToCreate !Int !CreateDocumentRequest
       -- ^ 変数展開済みのテンプレート新規文書リクエスト準備完了 (認証世代, 作成リクエスト)
     -- M68 Phase 2: ドラフトセンター・3-way マージ UI 強化・アイドル自動保存・完全バックアップ選択肢
-    | OpenDraftCenter
-      -- ^ 全フォルダ横断ドラフトセンターモーダルを開く
-    | CloseDraftCenter
-      -- ^ ドラフトセンターモーダルを閉じる
-    | DraftCenterOpenDocument !DocumentId
-      -- ^ ドラフトセンターから対象文書を開く（未保存変更ガード付き）
-    | DraftCenterDiscardDraft !DocumentId
-      -- ^ ドラフトセンターから指定文書の未保存ローカルドラフトを破棄する
-    | DraftCenterRequestDiscardAllDrafts
-      -- ^ ドラフトセンターの未保存ドラフト全件破棄の 2 段階確認を開始する
-    | DraftCenterCancelDiscardAllDrafts
-      -- ^ ドラフトセンターの未保存ドラフト全件破棄確認をキャンセルする
-    | DraftCenterConfirmDiscardAllDrafts
-      -- ^ ドラフトセンターの未保存ローカルドラフトを全件破棄する
-    | DraftCenterSyncNow
-      -- ^ ドラフトセンターから未同期保存キューの一括同期を開始する
-    | DraftCenterOpenMerge !DocumentId
-      -- ^ ドラフトセンターから対象競合の 3-way マージモーダルを開く
-    | DraftCenterRecoverOrphan !DocumentId
-      -- ^ ドラフトセンターから孤立ドラフトを別文書として復元する
-    | DraftCenterDiscardOrphan !DocumentId
-      -- ^ ドラフトセンターから孤立ドラフトを破棄する
-    | DraftCenterRecoverConflictAsNew !DocumentId
-      -- ^ ドラフトセンターから競合退避変更を別文書として保存する
-    | DraftCenterDiscardConflict !DocumentId
-      -- ^ ドラフトセンターから競合退避を破棄する
-    | SetMergeViewTab !MergeViewTab
-      -- ^ 3-way マージモーダルの表示タブ（解決 / 結果プレビュー）を切り替える
-    | SetMergeCompareBaseline !MergeCompareBaseline
-      -- ^ 3-way マージ競合カードの比較基準（ローカル vs サーバ / Base から対比）を切り替える
-    | SetMergePreviewBaseline !MergePreviewBaseline
-      -- ^ 3-way マージ結果プレビューの差分比較基準（サーバ最新版 / Base）を切り替える
-    | ExpandMergePreviewDiff !Bool
-      -- ^ 3-way マージ結果プレビュー差分の表示行数上限を拡張する ('True' で全表示)
-    | FocusMergeConflict !Int
-      -- ^ 3-way マージ内の指定競合ブロックをキーボード操作対象としてアクティブ化する
-    | JumpToMergeConflictStep !Int
-      -- ^ 3-way マージ内で次 (+1) または前 (-1) の競合ブロックへ移動しスクロールする
-    | InsertConflictCustomTemplate !Int !ConflictChoice
-      -- ^ 3-way マージのカスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける
-    | SaveMergedAsNewDocument
-      -- ^ 解決済み 3-way マージ結果を別名の新規文書として保存 (@POST /api/documents@) する
-    | MergedSavedAsNew !Int !DocumentId !(Either ApiClientError Document)
-      -- ^ 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答 (認証世代, 元競合文書 ID, 結果)
     | SetIdleAutoSaveInterval !IdleAutoSaveInterval
       -- ^ オプトインのアイドル自動保存間隔を設定する（端末ローカル永続化・既定オフ）
     | IdleAutoSaveTimerFired !Int !Int !DocumentId
       -- ^ アイドル自動保存タイマー満了通知 (認証世代, アイドルタイマー世代, 対象文書 ID)
-    | ToggleBackupIncludeTrashed
-      -- ^ JSON バックアップ出力オプション: ゴミ箱の文書も含める
-    | ToggleBackupIncludeRevisions
-      -- ^ JSON バックアップ出力オプション: リビジョン履歴も含める（オンライン専用）
-    | BulkExportDocRevisionsLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionSummary] !(Either ApiClientError RevisionListResponse)
-      -- ^ 完全 JSON バックアップ用の単一文書リビジョン一覧ページ取得結果
-    | BulkExportDocRevisionDetailLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionDetail] ![RevisionNumber] !(Either ApiClientError RevisionDetail)
-      -- ^ 完全 JSON バックアップ用の単一リビジョン詳細取得結果
     | ShareAct !ShareAction
       -- ^ 読み取り専用公開リンク共有モーダル・公開閲覧ビューの操作 (M71 Phase 3)
+    | VersionInfoAct !VersionInfoAction
+      -- ^ バージョン情報・SW 診断・キャッシュ再構築モーダル操作 (M38 / M72 Phase 3)
+    | ExportModalAct !ExportModalAction
+      -- ^ 形式変換エクスポートモーダル・コピー・単体エクスポート操作 (M46 / M49 / M67 / M72 Phase 3)
+    | AccountSettingsAct !AccountSettingsAction
+      -- ^ アカウント設定モーダル（プロフィール・パスワード・ストレージ・ゴミ箱・セッション・退会）操作 (M13 / M71 / M72 Phase 3)
+    | MacroAct !MacroAction
+      -- ^ キーボードマクロ録画・再生・繰り返し・スロット管理・JSON 入出力操作 (M43 / M54 / M69 / M72 Phase 3)
+    | BackupZipAct !BackupZipAction
+      -- ^ 全文書 JSON バックアップ・ZIP エクスポートおよび JSON/ZIP 復元操作 (M52 / M66 / M68 / M72 Phase 3)
+    | RevisionDiffAct !RevisionDiffAction
+      -- ^ リビジョン履歴・2 版比較・保存前差分確認・メタデータ編集・複製操作 (M4 / M7 / M53 / M68 / M72 Phase 3)
+    | DraftCenterMergeAct !DraftCenterMergeAction
+      -- ^ ドラフトセンターおよび 3-way 競合マージモーダル操作 (M7 / M68 / M72 Phase 3)
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -1280,7 +866,7 @@ cannotRunMacroInPalette state =
             || isBusy
             || state.editorViewMode == ModePreview
             || state.revisionHistory.isHistoryOpen
-            || state.extensionsPanelOpen
+            || state.extRuntime.extensionsPanelOpen
 
 -- | 指定したアプリ標準コマンドが現在のクライアント状態で実行不可か判定する。
 -- 'buildPaletteCommands' の表示制御と 'ExecutePaletteAppCommand' の実行ガードの単一ソースとして共有する。
@@ -1306,7 +892,7 @@ isAppCommandDisabled state appCmdId =
                 || state.isImportingDocument
                 || isJust state.duplicatingDocId
                 || state.bulkOrganize.isMutating
-                || state.isBulkTrashMutating
+                || state.bulkTrash.isBulkTrashMutating
         isOffline :: Bool
         isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
         isLocalDoc :: Bool
@@ -1316,21 +902,21 @@ isAppCommandDisabled state appCmdId =
         isSyncingSelected :: Bool
         isSyncingSelected = maybe False (\ d -> state.syncingDocId == Just d.id) state.selectedDocument
         sidePanelOpen :: Bool
-        sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen
+        sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extRuntime.extensionsPanelOpen
     in  case appCmdId of
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
             AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
             AppCmdOpenTemplateModal     -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.templateModal.tplModalOpen)
             AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
             AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || (hasBlockingModalOpen state && not state.diffBeforeSave.diffModalOpen)
-            AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.isBulkTrashMutating || isSyncingSelected
-            AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || isCreatingOrImporting || state.isBulkTrashMutating
+            AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.bulkTrash.isBulkTrashMutating || isSyncingSelected
+            AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || isCreatingOrImporting || state.bulkTrash.isBulkTrashMutating
             AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || (isOffline && not isLocalDoc)
             AppCmdExportOriginal        -> not hasDoc
             AppCmdOpenExportModal       -> not hasDoc
             AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
             AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || isCreatingOrImporting || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
-            AppCmdOpenDraftCenter       -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.draftCenterOpen)
+            AppCmdOpenDraftCenter       -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.draftCenter.draftCenterOpen)
             AppCmdPrintDocument         -> not hasDoc
             AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
@@ -1378,7 +964,7 @@ isExtensionCommandDisabled state extId cmdId =
                 || isJust state.restoringRevisionDoc
         cmdEligible :: Bool
         cmdEligible =
-            Set.member extId state.enabledExtensions
+            Set.member extId state.extRuntime.enabledExtensions
                 && any
                     (\ entry ->
                         entry.metadata.extensionId == extId
@@ -1389,12 +975,12 @@ isExtensionCommandDisabled state extId cmdId =
                                 )
                                 entry.commands
                     )
-                    state.extensionCatalog
+                    state.extRuntime.extensionCatalog
     in  not hasDoc
             || readOnly
             || isBusy
             || state.revisionHistory.isHistoryOpen
-            || state.extensionsPanelOpen
+            || state.extRuntime.extensionsPanelOpen
             || not cmdEligible
 
 -- | 指定したマクロ基本操作が現在のクライアント状態で実行不可か判定する。
@@ -1563,9 +1149,9 @@ buildPaletteCommands msgs state =
                 , isRecent     = False
                 , action       = ExecutePaletteExtensionCommand extId cmdId
                 }
-            | entry <- state.extensionCatalog
+            | entry <- state.extRuntime.extensionCatalog
             , let extId = entry.metadata.extensionId
-            , Set.member extId state.enabledExtensions
+            , Set.member extId state.extRuntime.enabledExtensions
             , let extName = localizeExtensionName msgs entry.metadata
             , cmd <- entry.commands
             , let cmdId = cmd.commandId
@@ -1632,7 +1218,7 @@ buildPaletteCommands msgs state =
                         || state.isImportingDocument
                         || isJust state.duplicatingDocId
                         || state.bulkOrganize.isMutating
-                        || state.isBulkTrashMutating
+                        || state.bulkTrash.isBulkTrashMutating
             in  [ QuickCommandCandidate
                     { key          = PalKeyTemplateCreate tpl.tplId
                     , category     = PalCatDocument
@@ -1688,424 +1274,41 @@ buildPaletteCommands msgs state =
             , not (null slot.steps)
             ]
     in  let effectiveCmdQuery :: Text
-            effectiveCmdQuery = case resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery of
+            effectiveCmdQuery = case resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery of
                 PaletteInputCommands q -> q
-                _                      -> state.commandPaletteQuery
+                _                      -> state.quickPalette.commandPaletteQuery
         in  rankQuickCommandCandidates
                 effectiveCmdQuery
-                state.recentCmdKeys
+                state.quickPalette.recentCmdKeys
                 (appEntries <> templateEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
 
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool
 requiresPendingBodyFlush action = case action of
-    SaveCurrentDocument                           -> True
-    ToggleStatsPopover                            -> True
-    EditorEventReceived EvtSaveShortcut           -> True
-    EditorEventReceived EvtTogglePreview          -> True
-    EditorEventReceived EvtToggleOutline          -> True
-    ToggleOutlinePanel                            -> True
-    EditorEventReceived EvtRunExtensionShortcut{} -> True
-    EditorEventReceived EvtMacroPlaySlotShortcut{} -> True
-    EditorEventReceived EvtBuiltinShortcut{}      -> True
-    SetEditorViewMode ModePreview        -> True
-    SetEditorViewMode ModeSplit          -> True
-    ExportCurrentDocument                -> True
-    PrintCurrentDocument                 -> True
-    OpenExportModal                      -> True
-    OpenDiffBeforeSaveModal              -> True
-    SaveFromDiffBeforeSave               -> True
-    SetRevisionDetailTab RevTabDraftDiff -> True
-    SetRevisionDraftDiffContext{}        -> True
-    RefreshRevisionDraftDiff             -> True
-    ExecuteConvertedExport               -> True
-    CopyConvertedExport                  -> True
-    CopyConvertedRichHtml                -> True
-    OpenInternalDocumentLink{}           -> True
-    OpenWikiLinkTitle{}                  -> True
-    RunExtensionCommand{}                -> True
-    ConfirmExtensionParamPrompt          -> True
-    ApplyDiagnosticQuickFix{}            -> True
-    ApplyAllDiagnosticQuickFixes         -> True
-    JumpToDiagnostic{}                   -> True
-    RerunLastLintCommand                 -> True
-    TogglePreviewTaskCheckbox{}          -> True
-    UpdateDraftFormat{}                  -> True
-    ConfirmSaveAndNavigate               -> True
-    RequestOpenDocument{}                -> True
-    RequestOpenSearchResult{}            -> True
-    RequestCreateDocument                -> True
-    RequestCreateDocumentInFolder{}      -> True
-    TemplateAct TplActFillFromCurrentDoc -> True
-    TemplateAct TplActRequestCreateDoc{} -> True
-    DuplicateDocument{}                  -> True
-    ForkFromRevision{}                   -> True
-    OpenDraftCenter                      -> True
-    DraftCenterOpenDocument{}            -> True
-    DraftCenterDiscardDraft{}            -> True
-    DraftCenterConfirmDiscardAllDrafts   -> True
-    DraftCenterRecoverOrphan{}           -> True
-    DraftCenterRecoverConflictAsNew{}    -> True
-    SaveMergedAsNewDocument              -> True
-    IdleAutoSaveTimerFired{}             -> True
-    RequestStatusFilter{}                -> True
-    ReturnToList                         -> True
-    RequestImportDocument                -> True
-    RecoverOrphanedDraft {}              -> True
-    ApplyConflictLocalCopy{}             -> True
-    RecoverConflictAsNewDocument{}       -> True
-    RequestLogout                        -> True
-    ConfirmRebuildAppCache               -> True
-    BrowserPopState{}                    -> True
-    _                                    -> False
-
--- | プレビューキャッシュの再同期が必要なアクションかを判定する。
--- カーソル移動・検索語変更・パネル開閉など本文や表示モードに影響しないアクションでは
--- @cachedPreviewSource == rawBody@ の全文比較すら実行しない。
-mayAffectPreview :: ClientAction -> Bool
-mayAffectPreview action = case action of
-    EditorEventReceived EvtCursorMoved{}               -> False
-    EditorEventReceived EvtCursorPositionChanged{}     -> False
-    EditorEventReceived EvtHistoryState{}              -> False
-    EditorEventReceived EvtSearchStatus{}              -> False
-    EditorEventReceived EvtBodyDirty{}                 -> False
-    EditorEventReceived EvtOpenSearch{}                -> False
-    EditorEventReceived EvtCloseSearch                 -> False
-    EditorEventReceived EvtPreviewFindStep{}           -> False
-    EditorEventReceived EvtSaveShortcut                -> True
-    EditorEventReceived EvtOpenCommandPalette          -> False
-    EditorEventReceived EvtOpenQuickSwitcher           -> False
-    EditorEventReceived EvtPaletteKeyNav{}             -> False
-    EditorEventReceived EvtOpenShortcutsHelp           -> False
-    EditorEventReceived EvtShortcutKeyRecorded{}       -> False
-    EditorEventReceived EvtShortcutRecordCancelled     -> False
-    EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
-    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
-    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
-    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
-    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
-    EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
-    EditorEventReceived EvtHardwareKeyboardDetected     -> False
-    EditorEventReceived EvtMacroRecordingStateChanged{} -> False
-    EditorEventReceived EvtMacroRecorded{}              -> False
-    EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
-    EditorEventReceived EvtMacroReplayFinished{}        -> False
-    FlushSplitPreview{}                   -> False
-    FlushWritingStats{}                   -> False
-    SyncRetryTimerFired{}                 -> False
-    SyncReconnectProbed{}                 -> False
-    UpdateSearchQuery{}                   -> False
-    UpdateReplaceText{}                   -> False
-    ToggleSearchPanel{}                   -> False
-    ToggleReplaceRow                      -> False
-    CloseSearchPanel                      -> False
-    ToggleSearchCaseSensitive             -> False
-    ToggleSearchWholeWord                 -> False
-    ToggleSearchRegex                     -> False
-    FindNextMatch                         -> False
-    FindPrevMatch                         -> False
-    ToggleDisplaySettings                 -> False
-    ToggleDisplayAdvancedSettings         -> False
-    ToggleHeaderMenu                      -> False
-    ToggleListBottomMenu                  -> False
-    ToggleToolbarMenu                     -> False
-    CloseOverflowMenus                    -> False
-    ToggleDocRowMenu{}                    -> False
-    CloseDocRowMenu                       -> False
-    CoarsePointerChanged{}                -> False
-    PlatformDetected{}                    -> False
-    BrowserLocaleDetected{}               -> False
-    SetThemeMode{}                        -> False
-    SetUiLocale{}                         -> False
-    SetEditorFontSize{}                   -> False
-    SetLayoutDensity{}                    -> False
-    SetMobileToolbarPosition{}            -> False
-    SetShowInvisibles{}                   -> False
-    SetEditorFontFamily{}                 -> False
-    SetEditorLineHeight{}                 -> False
-    SetEditorContentWidth{}               -> False
-    SetShowLineNumbers{}                  -> False
-    SetLineWrapping{}                     -> False
-    SetTypewriterScroll{}                 -> False
-    ToggleDesktopSidebar                  -> False
-    SetSplitRatioPercent{}                -> False
-    ResetSplitRatio                       -> False
-    SetScrollSyncEnabled{}                -> False
-    SetPreviewWritingDirection{}          -> False
-    SetRememberDocViewMode{}              -> False
-    SetMarkdownGfmBreaks{}                -> False
-    SetVerticalParagraphIndent{}          -> False
-    SetReadingSpeedCpm{}                  -> False
-    ToggleZenMode                         -> False
-    ExitZenMode                           -> False
-    EditorEventReceived EvtToggleZenMode  -> False
-    EditorEventReceived EvtSplitRatioChanged{} -> False
-    FoldAllEditor                         -> False
-    UnfoldAllEditor                       -> False
-    CloseOutlinePanel                     -> False
-    JumpToOutlineHeading{}                -> False
-    ToggleMdHelperBar                     -> False
-    ToggleExtQuickBar                     -> False
-    ToggleListFilters                     -> False
-    ToggleMetadataPanel                   -> False
-    ToggleExtensionsPanel                 -> False
-    UpdateExtensionParam{}                -> False
-    TogglePinQuickBarCommand{}            -> False
-    MovePinQuickBarCommand{}              -> False
-    ResetQuickBarCommands                 -> False
-    ToggleSaveHookCommand{}               -> False
-    OpenExtensionParamPrompt{}            -> False
-    UpdateExtensionParamPromptValue{}     -> False
-    CancelExtensionParamPrompt            -> False
-    ToggleLintPanel                       -> False
-    ClearLintDiagnostics                  -> False
-    JumpToDiagnostic{}                    -> False
-    RerunLastLintCommand                  -> False
-    ToggleCommandPalette                  -> False
-    OpenQuickSwitcher                     -> False
-    OpenGoToLinePalette                   -> False
-    SetPaletteMode{}                      -> False
-    CloseCommandPalette                   -> False
-    UpdateCommandPaletteQuery{}           -> False
-    QuickSwitcherSearchDebounceFired{}    -> False
-    QuickSwitcherDocsLoaded{}             -> False
-    JumpToLineNumber{}                    -> False
-    PaletteMoveSelection{}                -> False
-    ToggleShortcutsModal                  -> False
-    CloseShortcutsModal                   -> False
-    ShortcutEditorAct{}                   -> False
-    ToggleInlineFormat{}                  -> False
-    SetHeadingLevel{}                     -> False
-    ToggleListFormat{}                    -> False
-    ToggleBlockquote                      -> False
-    ToggleTaskDone                        -> False
-    InsertMarkdownTable                   -> False
-    ApplyTableEdit{}                      -> False
-    RenumberOrderedList                   -> False
-    InsertLinkSnippet                     -> False
-    CopyPreviewCode{}                     -> False
-    PreviewCodeCopied{}                   -> False
-    TogglePreviewTaskCheckbox{}           -> True
-    ToggleStatsPopover                    -> False
-    CloseStatsPopover                     -> False
-    UpdateWritingGoalInput{}              -> False
-    ApplyWritingGoal                      -> False
-    SetWritingGoalPreset{}                -> False
-    ClearWritingGoal                      -> False
-    OpenExportModal                       -> False
-    CloseExportModal                      -> False
-    SetExportTarget{}                     -> False
-    SetExportBoutenOption{}               -> False
-    SetExportHtmlBoutenStyle{}            -> False
-    SetExportHtmlWritingDirection{}       -> False
-    ToggleExportStripMarkdown             -> False
-    ExecuteConvertedExport                -> False
-    CopyConvertedExport                   -> False
-    ConvertedExportCopied{}               -> False
-    CopyConvertedRichHtml                 -> False
-    ConvertedRichHtmlCopied{}             -> False
-    RefreshDocumentBacklinks              -> False
-    BacklinksLoaded{}                     -> False
-    CancelBulkExport                      -> False
-    BulkExportPageLoaded{}                -> False
-    OfflineBulkExportLoaded{}             -> False
-    OfflineBulkExportStreamStarted{}      -> False
-    OfflineBulkExportDocLoaded{}          -> False
-    OfflineBulkExportDocAppended{}        -> False
-    BulkExportStreamStarted{}             -> False
-    BulkExportDocLoaded{}                 -> False
-    BulkExportDocAppended{}               -> False
-    OpenBackupZipModal                    -> False
-    CloseBackupZipModal                   -> False
-    SetZipExportScope{}                   -> False
-    RequestZipExport                      -> False
-    CancelZipExport                       -> False
-    ZipExportPageLoaded{}                 -> False
-    ZipExportStreamStarted{}              -> False
-    ZipExportDocLoaded{}                  -> False
-    ZipExportDocAppended{}                -> False
-    OfflineZipExportLoaded{}              -> False
-    OfflineZipExportStreamStarted{}       -> False
-    OfflineZipExportDocLoaded{}           -> False
-    OfflineZipExportDocAppended{}         -> False
-    ZipExportFinished{}                   -> False
-    RequestPickBackupJsonFile             -> False
-    BackupJsonFilePicked{}                -> False
-    BackupOrZipFilePicked{}               -> False
-    ClearBackupRestoreFile                -> False
-    SetBackupRestoreConflictPolicy{}      -> False
-    BackupRestoreExistingPageLoaded{}     -> False
-    BackupRestoreExistingOfflineLoaded{}  -> False
-    StartBackupRestore                    -> False
-    CancelBackupRestore                   -> False
-    BackupRestoreItemCompleted{}          -> False
-    BackupRestoreOfflineItemSaved{}       -> False
-    ZipRestoreEntryRead{}                 -> False
-    ZipRestoreItemCompleted{}             -> False
-    ZipRestoreOfflineItemSaved{}          -> False
-    ToggleImportParseFrontmatter          -> False
-    FileDropped{}                         -> False
-    DropImportConfirmed{}                 -> False
-    TemplateAct{}                         -> False
-    TemplatePreviewTimeLoaded{}           -> False
-    TemplatesLoaded{}                     -> False
-    TemplateSaved{}                       -> False
-    TemplateDeleted{}                     -> False
-    ShareAct{}                            -> False
-    ToggleMergeCleanRegion{}              -> False
-    JumpToNextUnresolvedConflict          -> False
-    ExpandPreviewBlocks{}                 -> False
-    PrintCurrentDocument                  -> False
-    ExpandRevisionBody{}                  -> False
-    ExpandRevisionDiff{}                  -> False
-    UpdateListSearchInput{}               -> False
-    UpdateDraftTitle{}                    -> False
-    UpdateDraftFolder{}                   -> False
-    SelectDraftFolderSuggestion{}         -> False
-    UpdateDraftTags{}                     -> False
-    ToggleDraftTagSuggestion{}            -> False
-    DraftStorageEventReceived{}           -> False
-    OfflineBodySearchFinished{}           -> False
-    ToggleSavedSearchForm                 -> False
-    UpdateSavedSearchName{}               -> False
-    SaveCurrentSearch                     -> False
-    ApplySavedSearch{}                    -> False
-    DeleteSavedSearch{}                   -> False
-    StoredDraftProbed{}                   -> False
-    SyncConflictPersisted{}               -> False
-    InitialRouteLoaded{}                  -> False
-    GuestDisplaySettingsLoaded{}          -> False
-    SetSyncDisplaySettings{}              -> False
-    TabBecameVisible                      -> False
-    TabBecameHidden                       -> False
-    VisibilityAuthChecked{}               -> False
-    ServerUserPreferencesLoaded{}         -> False
-    ServerUserPreferencesSaved{}          -> False
-    ServerCursorPositionsLoaded{}         -> False
-    ServerCursorPositionsSaved{}          -> False
-    TriggerSyncPreferencesNow             -> False
-    BootCachedAuthScrubChecked{}          -> False
-    CursorPositionTimestamped{}           -> False
-    DismissError                          -> False
-    DismissNotice                         -> False
-    NoticeAutoDismissExpired{}            -> False
-    PauseNoticeAutoDismiss                -> False
-    ResumeNoticeAutoDismiss               -> False
-    OpenVersionInfoModal                  -> False
-    CloseVersionInfoModal                 -> False
-    RefreshVersionInfo                    -> False
-    VersionDiagnosticsLoaded{}            -> False
-    ServerVersionLoadedResult{}           -> False
-    TriggerSwUpdateCheck                  -> False
-    SwUpdateCheckCompleted{}              -> False
-    RequestRebuildAppCache                -> False
-    CancelRebuildAppCache                 -> False
-    ConfirmRebuildAppCache                -> False
-    AppCacheRebuildCompleted{}            -> False
-    OpenMacroRepeatModal{}                -> False
-    CloseMacroRepeatModal                 -> False
-    UpdateMacroRepeatSlot{}               -> False
-    UpdateMacroRepeatCountInput{}         -> False
-    ToggleMacroRepeatUntilEnd             -> False
-    OpenMacroManagerModal                 -> False
-    CloseMacroManagerModal                -> False
-    SelectMacroSlot{}                     -> False
-    UpdateMacroNewSlotName{}              -> False
-    StartRenameMacroSlot{}                -> False
-    UpdateMacroRenameInput{}              -> False
-    CancelRenameMacroSlot                 -> False
-    ExportMacrosJson                      -> False
-    MacrosJsonExported{}                  -> False
-    RequestImportMacrosJson               -> False
-    MacrosJsonFilePicked{}                -> False
-    ShortcutsJsonExported{}               -> False
-    ShortcutsJsonFilePicked{}             -> False
-    SetDiffDisplayMode{}                  -> False
-    SetCompareContextLines{}              -> False
-    OpenDiffBeforeSaveModal               -> False
-    CloseDiffBeforeSaveModal              -> False
-    SetDiffBeforeSaveContext{}            -> False
-    SetDiffBeforeSaveNote{}               -> False
-    SetDiffBeforeSaveLabel{}              -> False
-    ExpandDiffBeforeSave{}                -> False
-    ToggleRevisionNamedOnly               -> False
-    SetRevisionSearchInput{}              -> False
-    SubmitRevisionSearch                  -> False
-    ClearRevisionSearch                   -> False
-    SetRevisionDetailContextLines{}       -> False
-    SetRevisionDraftDiffContext{}         -> False
-    RefreshRevisionDraftDiff              -> False
-    StartEditRevisionMeta{}               -> False
-    CancelEditRevisionMeta                -> False
-    SetEditRevisionNoteInput{}            -> False
-    SetEditRevisionLabelInput{}           -> False
-    SaveRevisionMeta                      -> False
-    RevisionMetaSaved{}                   -> False
-    ForkFromRevision{}                    -> False
-    OpenDraftCenter                       -> False
-    CloseDraftCenter                      -> False
-    DraftCenterRequestDiscardAllDrafts    -> False
-    DraftCenterCancelDiscardAllDrafts     -> False
-    DraftCenterSyncNow                    -> False
-    DraftCenterOpenMerge{}                -> False
-    DraftCenterDiscardOrphan{}            -> False
-    DraftCenterDiscardConflict{}          -> False
-    SetMergeViewTab{}                     -> False
-    SetMergeCompareBaseline{}             -> False
-    SetMergePreviewBaseline{}             -> False
-    ExpandMergePreviewDiff{}              -> False
-    FocusMergeConflict{}                  -> False
-    JumpToMergeConflictStep{}             -> False
-    InsertConflictCustomTemplate{}        -> False
-    SaveMergedAsNewDocument               -> False
-    SetIdleAutoSaveInterval{}             -> False
-    IdleAutoSaveTimerFired{}              -> True
-    ToggleBackupIncludeTrashed            -> False
-    ToggleBackupIncludeRevisions          -> False
-    BulkExportDocRevisionsLoaded{}        -> False
-    BulkExportDocRevisionDetailLoaded{}   -> False
-    CopyRevisionBody                      -> False
-    RevisionBodyCopied{}                  -> False
-    ExportRevisionBody                    -> False
-    RequestDeleteMacroSlot{}              -> False
-    CancelDeleteMacroSlot                 -> False
-    DuplicateMacroSlotAct{}               -> False
-    DeleteMacroStepAct{}                  -> False
-    MoveMacroStepAct{}                    -> False
-    CancelMacroReplay                     -> False
-    BulkOrganizeAct{}                     -> False
-    RefreshActiveSessions                 -> False
-    RevokeActiveSession{}                 -> False
-    RequestRevokeOtherSessions            -> False
-    CancelRevokeOtherSessions             -> False
-    ConfirmRevokeOtherSessions            -> False
-    InputDeleteAccountPassword{}          -> False
-    ToggleDeleteAccountPasswordVisibility -> False
-    RequestDeleteAccount                  -> False
-    CancelDeleteAccount                   -> False
-    ConfirmDeleteAccount                  -> False
-    _                                     -> True
-
--- | 執筆統計キャッシュの再計算が必要なアクションかを判定する。
--- カーソル移動・デバウンス前ダーティ通知・検索ステータス・メタデータ入力などでは
--- 詳細統計算出（ルビ除去・原稿用紙換算）を一切走らせない。
-mayAffectWritingStats :: ClientAction -> Bool
-mayAffectWritingStats action = case action of
-    EditorEventReceived EvtCursorMoved{}           -> False
-    EditorEventReceived EvtCursorPositionChanged{} -> False
-    EditorEventReceived EvtBodyDirty{}             -> False
-    EditorEventReceived EvtHistoryState{}          -> False
-    EditorEventReceived EvtSearchStatus{}          -> False
-    EditorEventReceived EvtOpenSearch{}            -> False
-    EditorEventReceived EvtCloseSearch             -> False
-    UpdateWritingGoalInput{}                       -> False
-    CloseStatsPopover                              -> False
-    UpdateDraftTitle{}                             -> False
-    UpdateDraftFolder{}                            -> False
-    SelectDraftFolderSuggestion{}                  -> False
-    UpdateDraftTags{}                              -> False
-    ToggleDraftTagSuggestion{}                     -> False
-    UpdateListSearchInput{}                        -> False
+    Initialize                                     -> False
+    InitialRouteLoaded{}                           -> False
+    BrowserPopState{}                              -> True
+    ClientPreferencesLoaded{}                      -> False
+    GuestDisplaySettingsLoaded{}                   -> False
+    SetSyncDisplaySettings{}                       -> False
+    ToggleDisplaySettings                          -> False
+    ToggleDisplayAdvancedSettings                  -> False
+    ToggleHeaderMenu                               -> False
+    ToggleListBottomMenu                           -> False
+    ToggleToolbarMenu                              -> False
+    CloseOverflowMenus                             -> False
+    ToggleDocRowMenu{}                             -> False
+    CloseDocRowMenu                                -> False
+    ViewportNarrowChanged{}                        -> False
+    ViewportCompactChanged{}                       -> False
+    CoarsePointerChanged{}                         -> False
+    PlatformDetected{}                             -> False
+    BrowserLocaleDetected{}                        -> False
+    SetThemeMode{}                                 -> False
+    SetUiLocale{}                                  -> False
+    SetEditorFontSize{}                            -> False
+    SetLayoutDensity{}                             -> False
+    SetMobileToolbarPosition{}                     -> False
     SetShowInvisibles{}                            -> False
     SetEditorFontFamily{}                          -> False
     SetEditorLineHeight{}                          -> False
@@ -2121,26 +1324,162 @@ mayAffectWritingStats action = case action of
     SetRememberDocViewMode{}                       -> False
     SetMarkdownGfmBreaks{}                         -> False
     SetVerticalParagraphIndent{}                   -> False
-    DocViewModesLoaded{}                           -> False
-    ToggleDisplayAdvancedSettings                  -> False
-    ToggleHeaderMenu                               -> False
-    ToggleListBottomMenu                           -> False
-    ToggleToolbarMenu                              -> False
-    CloseOverflowMenus                             -> False
-    ToggleDocRowMenu{}                             -> False
-    CloseDocRowMenu                                -> False
+    SetReadingSpeedCpm{}                           -> False
     ToggleZenMode                                  -> False
     ExitZenMode                                    -> False
     FoldAllEditor                                  -> False
     UnfoldAllEditor                                -> False
-    ToggleOutlinePanel                             -> False
+    ToggleOutlinePanel                             -> True
     CloseOutlinePanel                              -> False
     JumpToOutlineHeading{}                         -> False
-    EditorEventReceived EvtToggleOutline           -> False
-    EditorEventReceived EvtToggleZenMode           -> False
-    EditorEventReceived EvtOpenCommandPalette      -> False
-    EditorEventReceived EvtOpenQuickSwitcher       -> False
-    EditorEventReceived EvtPaletteKeyNav{}         -> False
+    ToggleMdHelperBar                              -> False
+    ToggleExtQuickBar                              -> False
+    ToggleListFilters                              -> False
+    ApplyMarkdownSnippet{}                         -> False
+    ToggleInlineFormat{}                           -> False
+    SetHeadingLevel{}                              -> False
+    ToggleListFormat{}                             -> False
+    ToggleBlockquote                               -> False
+    ToggleTaskDone                                 -> False
+    InsertMarkdownTable                            -> False
+    ApplyTableEdit{}                               -> False
+    RenumberOrderedList                            -> False
+    InsertLinkSnippet                              -> False
+    ToggleShortcutsModal                           -> False
+    CloseShortcutsModal                            -> False
+    ShortcutEditorAct{}                            -> False
+    ApplyRubySnippet{}                             -> False
+    EditorIndentMore                               -> False
+    EditorIndentLess                               -> False
+    RefreshAll                                     -> False
+    HealthChecked{}                                -> False
+    AuthSessionChecked{}                           -> False
+    OfflineAuthProfileLoaded{}                     -> False
+    AuthSessionRevalidated{}                       -> False
+    SwitchAuthMode{}                               -> False
+    UpdateAuthUsername{}                           -> False
+    UpdateAuthDisplayName{}                        -> False
+    UpdateAuthPassword{}                           -> False
+    UpdateAuthPasswordConfirm{}                    -> False
+    ToggleAuthPasswordVisibility                   -> False
+    ToggleAuthPasswordConfirmVisibility            -> False
+    SubmitAuthForm                                 -> False
+    AuthSubmitted{}                                -> False
+    RequestLogout                                  -> True
+    LoggedOut{}                                    -> False
+    DocumentsLoaded{}                              -> False
+    LoadMoreDocuments                              -> False
+    MoreDocumentsLoaded{}                          -> False
+    SelectSortOrder{}                              -> False
+    TagsLoaded{}                                   -> False
+    FoldersLoaded{}                                -> False
+    RequestStatusFilter{}                          -> True
+    UpdateListSearchInput{}                        -> False
+    ListSearchDebounceFired{}                      -> False
+    SubmitListSearch                               -> False
+    SelectFilterTag{}                              -> False
+    AddFilterTag{}                                 -> False
+    RemoveFilterTag{}                              -> False
+    SetFilterTagMode{}                             -> False
+    ToggleFilterUntagged                           -> False
+    SelectFilterFormat{}                           -> False
+    ToggleFilterPinned                             -> False
+    SelectFilterFolder{}                           -> False
+    ToggleFolderTreeExpand{}                       -> False
+    ToggleIncludeSubfolders{}                      -> False
+    ClearFilters                                   -> False
+    ToggleSavedSearchForm                          -> False
+    UpdateSavedSearchName{}                        -> False
+    SaveCurrentSearch                              -> False
+    ApplySavedSearch{}                             -> False
+    DeleteSavedSearch{}                            -> False
+    TogglePinDocument{}                            -> False
+    DocumentPinToggled{}                           -> False
+    OfflinePinSourceLoaded{}                       -> False
+    DuplicateDocument{}                            -> True
+    DuplicateSourceLoaded{}                        -> False
+    DocumentDuplicated{}                           -> False
+    OfflineDuplicateSourceLoaded{}                 -> False
+    LocalDocumentDuplicated{}                      -> False
+    RequestOpenDocument{}                          -> True
+    RequestOpenSearchResult{}                      -> True
+    DocumentLoaded{}                               -> False
+    SelectedDocumentRefreshed{}                    -> False
+    RequestCreateDocument                          -> True
+    RequestCreateDocumentInFolder{}                -> True
+    BulkOrganizeAct{}                              -> False
+    BulkActionFinished{}                           -> False
+    FolderMutationFinished{}                       -> False
+    TagMutationFinished{}                          -> False
+    DocumentCreated{}                              -> False
+    LocalDocumentCreated{}                         -> False
+    ReturnToList                                   -> True
+    ConfirmDiscardNavigation                       -> False
+    ConfirmSaveAndNavigate                         -> True
+    CancelPendingNavigation                        -> False
+    UpdateDraftTitle{}                             -> False
+    UpdateDraftFormat{}                            -> True
+    UpdateDraftFolder{}                            -> False
+    SelectDraftFolderSuggestion{}                  -> False
+    UpdateDraftTags{}                              -> False
+    ToggleDraftTagSuggestion{}                     -> False
+    ToggleMetadataPanel                            -> False
+    SetEditorViewMode ModeEdit                     -> False
+    SetEditorViewMode ModePreview                  -> True
+    SetEditorViewMode ModeSplit                    -> True
+    SaveCurrentDocument                            -> True
+    DocumentSaved{}                                -> False
+    EditorUndoClicked                              -> False
+    EditorRedoClicked                              -> False
+    EditorEventReceived EvtSaveShortcut            -> True
+    EditorEventReceived EvtTogglePreview           -> True
+    EditorEventReceived EvtToggleOutline           -> True
+    EditorEventReceived EvtRunExtensionShortcut{}  -> True
+    EditorEventReceived EvtMacroPlaySlotShortcut{} -> True
+    EditorEventReceived EvtBuiltinShortcut{}       -> True
+    EditorEventReceived{}                          -> False
+    PendingBodySynced{}                            -> False
+    FlushSplitPreview{}                            -> False
+    FlushWritingStats{}                            -> False
+    ToggleSearchPanel{}                            -> False
+    ToggleReplaceRow                               -> False
+    CloseSearchPanel                               -> False
+    UpdateSearchQuery{}                            -> False
+    UpdateReplaceText{}                            -> False
+    ToggleSearchCaseSensitive                      -> False
+    ToggleSearchWholeWord                          -> False
+    ToggleSearchRegex                              -> False
+    FindNextMatch                                  -> False
+    FindPrevMatch                                  -> False
+    ReplaceCurrentMatch                            -> False
+    ReplaceAllMatches                              -> False
+    SoftDeleteDocument{}                           -> False
+    ConfirmSoftDeleteDocument{}                    -> False
+    CancelSoftDeleteDocument                       -> False
+    DocumentSoftDeleted{}                          -> False
+    RestoreDocument{}                              -> False
+    DocumentRestored{}                             -> False
+    RequestPermanentDelete{}                       -> False
+    CancelPermanentDelete                          -> False
+    ConfirmPermanentDelete{}                       -> False
+    DocumentPermanentlyDeleted{}                   -> False
+    ToggleExtensionsPanel                          -> False
+    ToggleExtensionEnabled{}                       -> False
+    UpdateExtensionParam{}                         -> False
+    TogglePinQuickBarCommand{}                     -> False
+    MovePinQuickBarCommand{}                       -> False
+    ResetQuickBarCommands                          -> False
+    ToggleSaveHookCommand{}                        -> False
+    OpenExtensionParamPrompt{}                     -> False
+    UpdateExtensionParamPromptValue{}              -> False
+    ConfirmExtensionParamPrompt                    -> True
+    CancelExtensionParamPrompt                     -> False
+    ToggleLintPanel                                -> False
+    ClearLintDiagnostics                           -> False
+    JumpToDiagnostic{}                             -> True
+    ApplyDiagnosticQuickFix{}                      -> True
+    ApplyAllDiagnosticQuickFixes                   -> True
+    RerunLastLintCommand                           -> True
     ToggleCommandPalette                           -> False
     OpenQuickSwitcher                              -> False
     OpenGoToLinePalette                            -> False
@@ -2151,268 +1490,279 @@ mayAffectWritingStats action = case action of
     QuickSwitcherDocsLoaded{}                      -> False
     JumpToLineNumber{}                             -> False
     PaletteMoveSelection{}                         -> False
-    EditorEventReceived EvtSplitRatioChanged{}     -> False
+    PaletteConfirmSelection                        -> False
+    SelectQuickSwitcherDocument{}                  -> False
+    ExecutePaletteAppCommand{}                     -> False
+    ExecutePaletteExtensionCommand{}               -> False
+    ExecutePaletteMacroBasic{}                     -> False
+    ExecutePaletteMacroSlot{}                      -> False
+    UserExtensionPrefsLoaded{}                     -> False
+    MultiImportFinished{}                          -> False
+    MultiImportFileRead{}                          -> False
+    MultiImportItemCompleted{}                     -> False
+    MultiImportOfflineItemSaved{}                  -> False
+    CancelMultiImport                              -> False
+    FileDropped{}                                  -> False
+    DropImportConfirmed{}                          -> False
+    RequestRestoreAllTrash                         -> False
+    CancelBulkTrash                                -> False
+    BulkTrashTargetsLoaded{}                       -> False
+    BulkTrashStepCompleted{}                       -> False
+    BulkRestoreAllTrashFinished{}                  -> False
+    RequestEmptyTrash                              -> False
+    CancelEmptyTrash                               -> False
+    ConfirmEmptyTrash                              -> False
+    BulkEmptyTrashFinished{}                       -> False
+    RunExtensionCommand{}                          -> True
+    DraftsLoaded{}                                 -> False
+    DraftStorageEventReceived{}                    -> False
+    ApplyStaleDraft                                -> False
+    DiscardCurrentDraft                            -> False
+    RecoverOrphanedDraft{}                         -> True
+    OrphanDraftRecovered{}                         -> False
+    DiscardOrphanedDraft{}                         -> False
+    PrintCurrentDocument                           -> True
+    CopyPreviewCode{}                              -> False
+    PreviewCodeCopied{}                            -> False
+    TogglePreviewTaskCheckbox{}                    -> True
+    OpenInternalDocumentLink{}                     -> True
+    OpenWikiLinkTitle{}                            -> True
+    RefreshDocumentBacklinks                       -> False
+    BacklinksLoaded{}                              -> False
+    RequestImportDocument                          -> True
+    ImportFilePicked{}                             -> False
+    DocumentImported{}                             -> False
+    NetworkStatusChanged{}                         -> False
+    OfflineStoreLoaded{}                           -> False
+    OfflineSummariesLoaded{}                       -> False
+    CursorPositionsLoaded{}                        -> False
+    DocViewModesLoaded{}                           -> False
+    CachedDocumentLoaded{}                         -> False
+    OfflineWriteChecked{}                          -> False
+    PendingSavePersisted{}                         -> False
+    CachedDocWriteChecked{}                        -> False
+    TriggerSyncQueue                               -> False
+    SyncLockAcquired{}                             -> False
+    TabEventReceived{}                             -> False
+    TabDocReloaded{}                               -> False
+    TabPendingReloaded{}                           -> False
+    OfflineBodySearchFinished{}                    -> False
+    StoredDraftProbed{}                            -> False
+    SyncConflictPersisted{}                        -> False
+    OfflineImportCreated{}                         -> False
+    SyncItemCompleted{}                            -> False
+    SyncRetryTimerFired{}                          -> False
+    SyncReconnectProbed{}                          -> False
+    ApplyConflictLocalCopy{}                       -> True
+    ConflictLocalApplyLoaded{}                     -> False
+    RecoverConflictAsNewDocument{}                 -> True
+    ConflictRecoveredAsNew{}                       -> False
+    DismissSyncConflict{}                          -> False
+    ExpandPreviewBlocks{}                          -> False
+    TabBecameVisible                               -> False
+    TabBecameHidden                                -> False
+    ServerUserPreferencesLoaded{}                  -> False
+    ServerUserPreferencesSaved{}                   -> False
+    ServerCursorPositionsLoaded{}                  -> False
+    ServerCursorPositionsSaved{}                   -> False
+    TriggerSyncPreferencesNow                      -> False
+    BootCachedAuthScrubChecked{}                   -> False
+    CursorPositionTimestamped{}                    -> False
+    VisibilityAuthChecked{}                        -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
     NoticeAutoDismissExpired{}                     -> False
     PauseNoticeAutoDismiss                         -> False
     ResumeNoticeAutoDismiss                        -> False
-    CopyPreviewCode{}                              -> False
-    SyncRetryTimerFired{}                          -> False
-    SyncReconnectProbed{}                          -> False
-    PreviewCodeCopied{}                            -> False
-    TogglePreviewTaskCheckbox{}                    -> True
-    OpenExportModal                                -> False
-    CloseExportModal                               -> False
-    PrintCurrentDocument                           -> False
-    SetExportTarget{}                              -> False
-    SetExportBoutenOption{}                        -> False
-    SetExportHtmlBoutenStyle{}                     -> False
-    SetExportHtmlWritingDirection{}                -> False
-    ToggleExportStripMarkdown                      -> False
-    ExecuteConvertedExport                         -> False
-    CopyConvertedExport                            -> False
-    ConvertedExportCopied{}                        -> False
-    CopyConvertedRichHtml                          -> False
-    ConvertedRichHtmlCopied{}                      -> False
-    RefreshDocumentBacklinks                       -> False
-    BacklinksLoaded{}                              -> False
-    ExportFinished{}                               -> False
-    OpenBackupZipModal                             -> False
-    CloseBackupZipModal                            -> False
-    SetZipExportScope{}                            -> False
-    RequestZipExport                               -> False
-    CancelZipExport                                -> False
-    ZipExportPageLoaded{}                          -> False
-    ZipExportStreamStarted{}                       -> False
-    ZipExportDocLoaded{}                           -> False
-    ZipExportDocAppended{}                         -> False
-    OfflineZipExportLoaded{}                       -> False
-    OfflineZipExportStreamStarted{}                -> False
-    OfflineZipExportDocLoaded{}                    -> False
-    OfflineZipExportDocAppended{}                  -> False
-    ZipExportFinished{}                            -> False
-    RequestPickBackupJsonFile                      -> False
-    BackupJsonFilePicked{}                         -> False
-    BackupOrZipFilePicked{}                        -> False
-    ClearBackupRestoreFile                         -> False
-    SetBackupRestoreConflictPolicy{}               -> False
-    BackupRestoreExistingPageLoaded{}              -> False
-    BackupRestoreExistingOfflineLoaded{}           -> False
-    StartBackupRestore                             -> False
-    CancelBackupRestore                            -> False
-    BackupRestoreItemCompleted{}                   -> False
-    BackupRestoreOfflineItemSaved{}                -> False
-    ZipRestoreEntryRead{}                          -> False
-    ZipRestoreItemCompleted{}                      -> False
-    ZipRestoreOfflineItemSaved{}                   -> False
-    ToggleImportParseFrontmatter                   -> False
-    FileDropped{}                                  -> False
-    DropImportConfirmed{}                          -> False
-    SetDiffDisplayMode{}                           -> False
-    SetCompareContextLines{}                       -> False
-    OpenDiffBeforeSaveModal                        -> False
-    CloseDiffBeforeSaveModal                       -> False
-    SetDiffBeforeSaveContext{}                     -> False
-    SetDiffBeforeSaveNote{}                        -> False
-    SetDiffBeforeSaveLabel{}                       -> False
-    ExpandDiffBeforeSave{}                         -> False
-    ToggleRevisionNamedOnly                        -> False
-    SetRevisionSearchInput{}                       -> False
-    SubmitRevisionSearch                           -> False
-    ClearRevisionSearch                            -> False
-    SetRevisionDetailContextLines{}                -> False
-    SetRevisionDraftDiffContext{}                  -> False
-    RefreshRevisionDraftDiff                       -> False
-    StartEditRevisionMeta{}                        -> False
-    CancelEditRevisionMeta                         -> False
-    SetEditRevisionNoteInput{}                     -> False
-    SetEditRevisionLabelInput{}                    -> False
-    SaveRevisionMeta                               -> False
-    RevisionMetaSaved{}                            -> False
-    ForkFromRevision{}                             -> False
-    CopyRevisionBody                               -> False
-    RevisionBodyCopied{}                           -> False
-    ExportRevisionBody                             -> False
-    ExportMacrosJson                               -> False
-    MacrosJsonExported{}                           -> False
-    RequestImportMacrosJson                        -> False
-    MacrosJsonFilePicked{}                         -> False
+    ToggleStatsPopover                             -> True
+    CloseStatsPopover                              -> False
+    UpdateWritingGoalInput{}                       -> False
+    ApplyWritingGoal                               -> False
+    SetWritingGoalPreset{}                         -> False
+    ClearWritingGoal                               -> False
     ShortcutsJsonExported{}                        -> False
     ShortcutsJsonFilePicked{}                      -> False
-    RequestRebuildAppCache                         -> False
-    CancelRebuildAppCache                          -> False
-    ConfirmRebuildAppCache                         -> False
-    AppCacheRebuildCompleted{}                     -> False
-    FlushSplitPreview{}                            -> False
-    FlushWritingStats{}                            -> False
-    RequestDeleteMacroSlot{}                       -> False
-    CancelDeleteMacroSlot                          -> False
-    DuplicateMacroSlotAct{}                        -> False
-    DeleteMacroStepAct{}                           -> False
-    MoveMacroStepAct{}                             -> False
-    CancelMacroReplay                              -> False
-    EditorEventReceived EvtHardwareKeyboardDetected -> False
-    BulkOrganizeAct{}                              -> False
-    TemplateAct{}                                  -> False
+    TemplateAct sub                                -> templateActionRequiresPendingBodyFlush sub
     TemplatePreviewTimeLoaded{}                    -> False
     TemplatesLoaded{}                              -> False
     TemplateSaved{}                                -> False
     TemplateDeleted{}                              -> False
-    ShareAct{}                                     -> False
-    OpenDraftCenter                                -> False
-    CloseDraftCenter                               -> False
-    DraftCenterRequestDiscardAllDrafts             -> False
-    DraftCenterCancelDiscardAllDrafts              -> False
-    DraftCenterSyncNow                             -> False
-    DraftCenterOpenMerge{}                         -> False
-    DraftCenterDiscardOrphan{}                     -> False
-    DraftCenterDiscardConflict{}                   -> False
-    SetMergeViewTab{}                              -> False
-    SetMergeCompareBaseline{}                      -> False
-    SetMergePreviewBaseline{}                      -> False
-    ExpandMergePreviewDiff{}                       -> False
-    FocusMergeConflict{}                           -> False
-    JumpToMergeConflictStep{}                      -> False
-    InsertConflictCustomTemplate{}                 -> False
-    SaveMergedAsNewDocument                        -> False
-    ToggleSaveHookCommand{}                        -> False
-    OpenExtensionParamPrompt{}                     -> False
-    UpdateExtensionParamPromptValue{}              -> False
-    CancelExtensionParamPrompt                     -> False
-    ToggleLintPanel                                -> False
-    ClearLintDiagnostics                           -> False
-    JumpToDiagnostic{}                             -> False
-    RerunLastLintCommand                           -> False
+    TemplateDocReadyToCreate{}                     -> False
     SetIdleAutoSaveInterval{}                      -> False
     IdleAutoSaveTimerFired{}                       -> True
-    ToggleBackupIncludeTrashed                     -> False
-    ToggleBackupIncludeRevisions                   -> False
-    BulkExportDocRevisionsLoaded{}                 -> False
-    BulkExportDocRevisionDetailLoaded{}            -> False
-    RefreshActiveSessions                          -> False
-    RevokeActiveSession{}                          -> False
-    RequestRevokeOtherSessions                     -> False
-    CancelRevokeOtherSessions                      -> False
-    ConfirmRevokeOtherSessions                     -> False
-    InputDeleteAccountPassword{}                   -> False
-    ToggleDeleteAccountPasswordVisibility          -> False
-    RequestDeleteAccount                           -> False
-    CancelDeleteAccount                            -> False
-    ConfirmDeleteAccount                           -> False
-    _                                              -> True
+    ShareAct{}                                     -> False
+    VersionInfoAct sub                             -> versionInfoRequiresPendingBodyFlush sub
+    ExportModalAct sub                             -> exportModalRequiresPendingBodyFlush sub
+    AccountSettingsAct{}                           -> False
+    MacroAct{}                                     -> False
+    BackupZipAct{}                                 -> False
+    RevisionDiffAct sub                            -> revisionDiffRequiresPendingBodyFlush sub
+    DraftCenterMergeAct sub                        -> draftCenterMergeRequiresPendingBodyFlush sub
 
--- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
-shouldCloseOverflowMenus :: ClientAction -> Bool
-shouldCloseOverflowMenus action = case action of
-    ToggleSearchPanel{}                       -> True
-    ToggleRevisionHistory                     -> True
-    ToggleExtensionsPanel                     -> True
-    ToggleCommandPalette                      -> True
-    OpenQuickSwitcher                         -> True
-    OpenGoToLinePalette                       -> True
-    FoldAllEditor                             -> True
-    UnfoldAllEditor                           -> True
-    ToggleOutlinePanel                        -> True
-    ToggleZenMode                             -> True
-    EditorEventReceived EvtToggleOutline      -> True
-    EditorEventReceived EvtToggleZenMode      -> True
-    ToggleShortcutsModal                      -> True
-    EditorEventReceived EvtOpenCommandPalette -> True
-    EditorEventReceived EvtOpenQuickSwitcher  -> True
-    EditorEventReceived EvtTogglePreview      -> True
-    EditorEventReceived EvtOpenShortcutsHelp  -> True
-    ToggleAccountSettings                           -> True
-    OpenVersionInfoModal                            -> True
-    ToggleMacroRecording                            -> True
-    StopMacroRecording                              -> True
-    PlayActiveMacroOnce                             -> True
-    PlayMacroSlotOnce{}                             -> True
-    OpenMacroRepeatModal{}                          -> True
-    OpenMacroManagerModal                           -> True
-    EditorEventReceived EvtMacroOpenManagerShortcut -> True
-    EditorEventReceived EvtMacroPlayRepeatShortcut  -> True
-    EditorEventReceived EvtBuiltinShortcut{}        -> True
-    ExportCurrentDocument    -> True
-    PrintCurrentDocument     -> True
-    OpenExportModal          -> True
-    OpenBackupZipModal       -> True
-    OpenDraftCenter          -> True
-    OpenDiffBeforeSaveModal  -> True
-    ForkFromRevision{}       -> True
-    SoftDeleteDocument{}     -> True
-    TogglePinDocument{}      -> True
-    DuplicateDocument{}      -> True
-    RequestPermanentDelete{} -> True
-    RefreshAll             -> True
-    RequestImportDocument  -> True
-    FileDropped{}          -> True
-    RequestLogout          -> True
-    RequestCreateDocument  -> True
-    RequestCreateDocumentInFolder{} -> True
-    TemplateAct TplActOpenModal     -> True
-    TemplateAct TplActRequestCreateDoc{} -> True
-    BulkOrganizeAct{}      -> True
-    RequestOpenDocument{}  -> True
-    RequestOpenSearchResult{} -> True
-    OpenInternalDocumentLink{} -> True
-    OpenWikiLinkTitle{}    -> True
-    ReturnToList           -> True
-    SaveCurrentDocument    -> True
-    EditorUndoClicked      -> True
-    EditorRedoClicked      -> True
-    ApplyMarkdownSnippet{} -> True
-    ToggleInlineFormat{}   -> True
-    SetHeadingLevel{}      -> True
-    ToggleListFormat{}     -> True
-    ToggleBlockquote       -> True
-    ToggleTaskDone         -> True
-    InsertMarkdownTable    -> True
-    ApplyTableEdit{}       -> True
-    RenumberOrderedList    -> True
-    InsertLinkSnippet      -> True
-    ApplyRubySnippet{}     -> True
-    RequestStatusFilter{}  -> True
-    SelectFilterFolder{}   -> True
-    SelectFilterTag{}      -> True
-    AddFilterTag{}         -> True
-    RemoveFilterTag{}      -> True
-    SetFilterTagMode{}     -> True
-    ToggleFilterUntagged   -> True
-    SelectFilterFormat{}   -> True
-    ToggleFilterPinned     -> True
-    SelectSortOrder{}      -> True
-    SubmitListSearch       -> True
-    ClearFilters           -> True
-    ApplySavedSearch{}     -> True
-    ToggleListFilters      -> True
-    RequestBulkExport      -> True
-    BrowserPopState{}      -> True
-    _                      -> False
-
--- | @selectedDocument@ を変更し得るアクションかを判定する (安全側デフォルト @True@)。
--- 毎打鍵・カーソル移動・検索語入力などの高頻度アクションで最大 5 MiB の @Eq Document@ 比較を避けるために用いる。
-mayChangeSelectedDocument :: ClientAction -> Bool
-mayChangeSelectedDocument action = case action of
-    SelectedDocumentRefreshed{}                    -> False
-    EditorEventReceived EvtCursorMoved{}           -> False
-    EditorEventReceived EvtCursorPositionChanged{} -> False
-    EditorEventReceived EvtBodyDirty{}             -> False
-    EditorEventReceived EvtBodyChanged{}           -> False
-    EditorEventReceived EvtHistoryState{}          -> False
-    EditorEventReceived EvtSearchStatus{}          -> False
-    EditorEventReceived EvtOpenSearch{}            -> False
-    EditorEventReceived EvtCloseSearch             -> False
-    EditorEventReceived EvtOpenCommandPalette      -> False
-    EditorEventReceived EvtOpenQuickSwitcher       -> False
-    EditorEventReceived EvtPaletteKeyNav{}         -> False
-    EditorEventReceived EvtTogglePreview           -> False
-    EditorEventReceived EvtToggleOutline           -> False
-    EditorEventReceived EvtToggleZenMode           -> False
-    EditorEventReceived EvtSplitRatioChanged{}     -> False
-    EditorEventReceived EvtOpenShortcutsHelp           -> False
-    EditorEventReceived EvtShortcutKeyRecorded{}       -> False
-    EditorEventReceived EvtShortcutRecordCancelled     -> False
+-- | プレビューキャッシュの再同期が必要なアクションかを判定する。
+-- カーソル移動・検索語変更・パネル開閉など本文や表示モードに影響しないアクションでは
+-- @cachedPreviewSource == rawBody@ の全文比較すら実行しない。
+mayAffectPreview :: ClientAction -> Bool
+mayAffectPreview action = case action of
+    Initialize                                          -> True
+    InitialRouteLoaded{}                                -> False
+    BrowserPopState{}                                   -> True
+    ClientPreferencesLoaded{}                           -> True
+    GuestDisplaySettingsLoaded{}                        -> False
+    SetSyncDisplaySettings{}                            -> False
+    ToggleDisplaySettings                               -> False
+    ToggleDisplayAdvancedSettings                       -> False
+    ToggleHeaderMenu                                    -> False
+    ToggleListBottomMenu                                -> False
+    ToggleToolbarMenu                                   -> False
+    CloseOverflowMenus                                  -> False
+    ToggleDocRowMenu{}                                  -> False
+    CloseDocRowMenu                                     -> False
+    ViewportNarrowChanged{}                             -> True
+    ViewportCompactChanged{}                            -> True
+    CoarsePointerChanged{}                              -> False
+    PlatformDetected{}                                  -> False
+    BrowserLocaleDetected{}                             -> False
+    SetThemeMode{}                                      -> False
+    SetUiLocale{}                                       -> False
+    SetEditorFontSize{}                                 -> False
+    SetLayoutDensity{}                                  -> False
+    SetMobileToolbarPosition{}                          -> False
+    SetShowInvisibles{}                                 -> False
+    SetEditorFontFamily{}                               -> False
+    SetEditorLineHeight{}                               -> False
+    SetEditorContentWidth{}                             -> False
+    SetShowLineNumbers{}                                -> False
+    SetLineWrapping{}                                   -> False
+    SetTypewriterScroll{}                               -> False
+    ToggleDesktopSidebar                                -> False
+    SetSplitRatioPercent{}                              -> False
+    ResetSplitRatio                                     -> False
+    SetScrollSyncEnabled{}                              -> False
+    SetPreviewWritingDirection{}                        -> False
+    SetRememberDocViewMode{}                            -> False
+    SetMarkdownGfmBreaks{}                              -> False
+    SetVerticalParagraphIndent{}                        -> False
+    SetReadingSpeedCpm{}                                -> False
+    ToggleZenMode                                       -> False
+    ExitZenMode                                         -> False
+    FoldAllEditor                                       -> False
+    UnfoldAllEditor                                     -> False
+    ToggleOutlinePanel                                  -> True
+    CloseOutlinePanel                                   -> False
+    JumpToOutlineHeading{}                              -> False
+    ToggleMdHelperBar                                   -> False
+    ToggleExtQuickBar                                   -> False
+    ToggleListFilters                                   -> False
+    ApplyMarkdownSnippet{}                              -> True
+    ToggleInlineFormat{}                                -> False
+    SetHeadingLevel{}                                   -> False
+    ToggleListFormat{}                                  -> False
+    ToggleBlockquote                                    -> False
+    ToggleTaskDone                                      -> False
+    InsertMarkdownTable                                 -> False
+    ApplyTableEdit{}                                    -> False
+    RenumberOrderedList                                 -> False
+    InsertLinkSnippet                                   -> False
+    ToggleShortcutsModal                                -> False
+    CloseShortcutsModal                                 -> False
+    ShortcutEditorAct{}                                 -> False
+    ApplyRubySnippet{}                                  -> True
+    EditorIndentMore                                    -> True
+    EditorIndentLess                                    -> True
+    RefreshAll                                          -> True
+    HealthChecked{}                                     -> True
+    AuthSessionChecked{}                                -> True
+    OfflineAuthProfileLoaded{}                          -> True
+    AuthSessionRevalidated{}                            -> True
+    SwitchAuthMode{}                                    -> True
+    UpdateAuthUsername{}                                -> True
+    UpdateAuthDisplayName{}                             -> True
+    UpdateAuthPassword{}                                -> True
+    UpdateAuthPasswordConfirm{}                         -> True
+    ToggleAuthPasswordVisibility                        -> True
+    ToggleAuthPasswordConfirmVisibility                 -> True
+    SubmitAuthForm                                      -> True
+    AuthSubmitted{}                                     -> True
+    RequestLogout                                       -> True
+    LoggedOut{}                                         -> True
+    DocumentsLoaded{}                                   -> True
+    LoadMoreDocuments                                   -> True
+    MoreDocumentsLoaded{}                               -> True
+    SelectSortOrder{}                                   -> True
+    TagsLoaded{}                                        -> True
+    FoldersLoaded{}                                     -> True
+    RequestStatusFilter{}                               -> True
+    UpdateListSearchInput{}                             -> False
+    ListSearchDebounceFired{}                           -> True
+    SubmitListSearch                                    -> True
+    SelectFilterTag{}                                   -> True
+    AddFilterTag{}                                      -> True
+    RemoveFilterTag{}                                   -> True
+    SetFilterTagMode{}                                  -> True
+    ToggleFilterUntagged                                -> True
+    SelectFilterFormat{}                                -> True
+    ToggleFilterPinned                                  -> True
+    SelectFilterFolder{}                                -> True
+    ToggleFolderTreeExpand{}                            -> True
+    ToggleIncludeSubfolders{}                           -> True
+    ClearFilters                                        -> True
+    ToggleSavedSearchForm                               -> False
+    UpdateSavedSearchName{}                             -> False
+    SaveCurrentSearch                                   -> False
+    ApplySavedSearch{}                                  -> False
+    DeleteSavedSearch{}                                 -> False
+    TogglePinDocument{}                                 -> True
+    DocumentPinToggled{}                                -> True
+    OfflinePinSourceLoaded{}                            -> True
+    DuplicateDocument{}                                 -> True
+    DuplicateSourceLoaded{}                             -> True
+    DocumentDuplicated{}                                -> True
+    OfflineDuplicateSourceLoaded{}                      -> True
+    LocalDocumentDuplicated{}                           -> True
+    RequestOpenDocument{}                               -> True
+    RequestOpenSearchResult{}                           -> True
+    DocumentLoaded{}                                    -> True
+    SelectedDocumentRefreshed{}                         -> True
+    RequestCreateDocument                               -> True
+    RequestCreateDocumentInFolder{}                     -> True
+    BulkOrganizeAct{}                                   -> False
+    BulkActionFinished{}                                -> True
+    FolderMutationFinished{}                            -> True
+    TagMutationFinished{}                               -> True
+    DocumentCreated{}                                   -> True
+    LocalDocumentCreated{}                              -> True
+    ReturnToList                                        -> True
+    ConfirmDiscardNavigation                            -> True
+    ConfirmSaveAndNavigate                              -> True
+    CancelPendingNavigation                             -> True
+    UpdateDraftTitle{}                                  -> False
+    UpdateDraftFormat{}                                 -> True
+    UpdateDraftFolder{}                                 -> False
+    SelectDraftFolderSuggestion{}                       -> False
+    UpdateDraftTags{}                                   -> False
+    ToggleDraftTagSuggestion{}                          -> False
+    ToggleMetadataPanel                                 -> False
+    SetEditorViewMode{}                                 -> True
+    SaveCurrentDocument                                 -> True
+    DocumentSaved{}                                     -> True
+    EditorUndoClicked                                   -> True
+    EditorRedoClicked                                   -> True
+    EditorEventReceived EvtCursorMoved{}                -> False
+    EditorEventReceived EvtCursorPositionChanged{}      -> False
+    EditorEventReceived EvtHistoryState{}               -> False
+    EditorEventReceived EvtSearchStatus{}               -> False
+    EditorEventReceived EvtBodyDirty{}                  -> False
+    EditorEventReceived EvtOpenSearch{}                 -> False
+    EditorEventReceived EvtCloseSearch                  -> False
+    EditorEventReceived EvtPreviewFindStep{}            -> False
+    EditorEventReceived EvtSaveShortcut                 -> True
+    EditorEventReceived EvtOpenCommandPalette           -> False
+    EditorEventReceived EvtOpenQuickSwitcher            -> False
+    EditorEventReceived EvtPaletteKeyNav{}              -> False
+    EditorEventReceived EvtOpenShortcutsHelp            -> False
+    EditorEventReceived EvtShortcutKeyRecorded{}        -> False
+    EditorEventReceived EvtShortcutRecordCancelled      -> False
     EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
     EditorEventReceived EvtMacroToggleRecordShortcut    -> False
     EditorEventReceived EvtMacroPlayOnceShortcut        -> False
@@ -2424,378 +1774,1461 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtMacroRecorded{}              -> False
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
-    FlushSplitPreview{}                       -> False
-    FlushWritingStats{}                       -> False
-    SyncRetryTimerFired{}                     -> False
-    SyncReconnectProbed{}                     -> False
-    UpdateDraftTitle{}                        -> False
-    UpdateDraftFormat{}                       -> False
-    UpdateDraftFolder{}                       -> False
-    SelectDraftFolderSuggestion{}             -> False
-    UpdateDraftTags{}                         -> False
-    ToggleDraftTagSuggestion{}                -> False
-    UpdateListSearchInput{}                   -> False
-    ListSearchDebounceFired{}                 -> False
-    SelectFilterTag{}                         -> False
-    AddFilterTag{}                            -> False
-    RemoveFilterTag{}                         -> False
-    SetFilterTagMode{}                        -> False
-    ToggleFilterUntagged                      -> False
-    SelectFilterFormat{}                      -> False
-    ToggleFilterPinned                        -> False
-    UpdateSearchQuery{}                       -> False
-    UpdateReplaceText{}                       -> False
-    ToggleSearchPanel{}                       -> False
-    ToggleReplaceRow                          -> False
-    CloseSearchPanel                          -> False
-    ToggleSearchCaseSensitive                 -> False
-    ToggleSearchWholeWord                     -> False
-    ToggleSearchRegex                         -> False
-    FindNextMatch                             -> False
-    FindPrevMatch                             -> False
-    ToggleDisplaySettings                     -> False
-    ToggleDisplayAdvancedSettings             -> False
-    GuestDisplaySettingsLoaded{}              -> False
-    SetSyncDisplaySettings{}                  -> False
-    TabBecameHidden                           -> False
-    ServerUserPreferencesLoaded{}             -> False
-    ServerUserPreferencesSaved{}              -> False
-    ServerCursorPositionsLoaded{}             -> False
-    ServerCursorPositionsSaved{}              -> False
-    TriggerSyncPreferencesNow                 -> False
-    BootCachedAuthScrubChecked{}              -> False
-    CursorPositionTimestamped{}               -> False
-    ToggleHeaderMenu                          -> False
-    ToggleListBottomMenu                      -> False
-    ToggleToolbarMenu                         -> False
-    CloseOverflowMenus                        -> False
-    ToggleDocRowMenu{}                        -> False
-    CloseDocRowMenu                           -> False
-    ViewportNarrowChanged{}                   -> False
-    ViewportCompactChanged{}                  -> False
-    CoarsePointerChanged{}                    -> False
-    PlatformDetected{}                        -> False
-    BrowserLocaleDetected{}                   -> False
-    SetThemeMode{}                            -> False
-    SetUiLocale{}                             -> False
-    SetEditorFontSize{}                       -> False
-    SetLayoutDensity{}                        -> False
-    SetMobileToolbarPosition{}                -> False
-    SetShowInvisibles{}                       -> False
-    SetEditorFontFamily{}                     -> False
-    SetEditorLineHeight{}                     -> False
-    SetEditorContentWidth{}                   -> False
-    SetShowLineNumbers{}                      -> False
-    SetLineWrapping{}                         -> False
-    SetTypewriterScroll{}                     -> False
-    ToggleDesktopSidebar                      -> False
-    SetSplitRatioPercent{}                    -> False
-    ResetSplitRatio                           -> False
-    SetScrollSyncEnabled{}                    -> False
-    SetPreviewWritingDirection{}              -> False
-    SetRememberDocViewMode{}                  -> False
-    SetMarkdownGfmBreaks{}                    -> False
-    SetVerticalParagraphIndent{}              -> False
-    SetReadingSpeedCpm{}                      -> False
-    SetIdleAutoSaveInterval{}                 -> False
-    IdleAutoSaveTimerFired{}                  -> False
-    OpenDraftCenter                           -> False
-    CloseDraftCenter                          -> False
-    DraftCenterDiscardDraft{}                 -> False
-    DraftCenterRequestDiscardAllDrafts        -> False
-    DraftCenterCancelDiscardAllDrafts         -> False
-    DraftCenterConfirmDiscardAllDrafts        -> False
-    DraftCenterSyncNow                        -> False
-    DraftCenterOpenMerge{}                    -> False
-    DraftCenterDiscardOrphan{}                -> False
-    DraftCenterDiscardConflict{}              -> False
-    SetMergeViewTab{}                         -> False
-    SetMergeCompareBaseline{}                 -> False
-    SetMergePreviewBaseline{}                 -> False
-    ExpandMergePreviewDiff{}                  -> False
-    FocusMergeConflict{}                      -> False
-    JumpToMergeConflictStep{}                 -> False
-    InsertConflictCustomTemplate{}            -> False
-    SaveMergedAsNewDocument                   -> False
-    ToggleBackupIncludeTrashed                -> False
-    ToggleBackupIncludeRevisions              -> False
-    BulkExportDocRevisionsLoaded{}            -> False
-    BulkExportDocRevisionDetailLoaded{}       -> False
-    DocViewModesLoaded{}                      -> False
-    ToggleZenMode                             -> False
-    ExitZenMode                               -> False
-    FoldAllEditor                             -> False
-    UnfoldAllEditor                           -> False
-    ToggleOutlinePanel                        -> False
-    CloseOutlinePanel                         -> False
-    JumpToOutlineHeading{}                    -> False
-    ToggleMdHelperBar                         -> False
-    ToggleExtQuickBar                         -> False
-    ToggleListFilters                         -> False
-    ToggleMetadataPanel                       -> False
-    ToggleExtensionsPanel                     -> False
-    UpdateExtensionParam{}                    -> False
-    TogglePinQuickBarCommand{}                -> False
-    MovePinQuickBarCommand{}                  -> False
-    ResetQuickBarCommands                     -> False
-    ToggleSaveHookCommand{}                   -> False
-    OpenExtensionParamPrompt{}                -> False
-    UpdateExtensionParamPromptValue{}         -> False
-    ConfirmExtensionParamPrompt               -> False
-    CancelExtensionParamPrompt                -> False
-    ToggleLintPanel                           -> False
-    ClearLintDiagnostics                      -> False
-    JumpToDiagnostic{}                        -> False
-    ApplyDiagnosticQuickFix{}                 -> False
-    ApplyAllDiagnosticQuickFixes              -> False
-    RerunLastLintCommand                      -> False
-    ToggleCommandPalette                      -> False
-    OpenQuickSwitcher                         -> False
-    SetPaletteMode{}                          -> False
-    CloseCommandPalette                       -> False
-    UpdateCommandPaletteQuery{}               -> False
-    PaletteMoveSelection{}                    -> False
-    ToggleShortcutsModal                      -> False
-    CloseShortcutsModal                       -> False
-    ShortcutEditorAct{}                       -> False
-    ToggleInlineFormat{}                      -> False
-    SetHeadingLevel{}                         -> False
-    ToggleListFormat{}                        -> False
-    ToggleBlockquote                          -> False
-    ToggleTaskDone                            -> False
-    InsertMarkdownTable                       -> False
-    ApplyTableEdit{}                          -> False
-    RenumberOrderedList                       -> False
-    InsertLinkSnippet                         -> False
-    OpenExportModal                           -> False
-    CloseExportModal                          -> False
-    PrintCurrentDocument                      -> False
-    OpenBackupZipModal                        -> False
-    CloseBackupZipModal                       -> False
-    SetZipExportScope{}                       -> False
-    RequestZipExport                          -> False
-    CancelZipExport                           -> False
-    ZipExportPageLoaded{}                     -> False
-    ZipExportStreamStarted{}                  -> False
-    ZipExportDocLoaded{}                      -> False
-    ZipExportDocAppended{}                    -> False
-    OfflineZipExportLoaded{}                  -> False
-    OfflineZipExportStreamStarted{}           -> False
-    OfflineZipExportDocLoaded{}               -> False
-    OfflineZipExportDocAppended{}             -> False
-    ZipExportFinished{}                       -> False
-    RequestPickBackupJsonFile                 -> False
-    BackupJsonFilePicked{}                    -> False
-    BackupOrZipFilePicked{}                   -> False
-    ClearBackupRestoreFile                    -> False
-    SetBackupRestoreConflictPolicy{}          -> False
-    BackupRestoreExistingPageLoaded{}         -> False
-    BackupRestoreExistingOfflineLoaded{}      -> False
-    StartBackupRestore                        -> False
-    CancelBackupRestore                       -> False
-    BackupRestoreItemCompleted{}              -> False
-    BackupRestoreOfflineItemSaved{}           -> False
-    ZipRestoreEntryRead{}                     -> False
-    ZipRestoreItemCompleted{}                 -> False
-    ZipRestoreOfflineItemSaved{}              -> False
-    ToggleImportParseFrontmatter              -> False
-    FileDropped{}                             -> False
-    DropImportConfirmed{}                     -> False
-    SetDiffDisplayMode{}                      -> False
-    SetCompareContextLines{}                  -> False
-    OpenDiffBeforeSaveModal                   -> False
-    CloseDiffBeforeSaveModal                  -> False
-    SetDiffBeforeSaveContext{}                -> False
-    SetDiffBeforeSaveNote{}                   -> False
-    SetDiffBeforeSaveLabel{}                  -> False
-    ExpandDiffBeforeSave{}                    -> False
-    ToggleRevisionNamedOnly                   -> False
-    SetRevisionSearchInput{}                  -> False
-    SubmitRevisionSearch                      -> False
-    ClearRevisionSearch                       -> False
-    SetRevisionDetailContextLines{}           -> False
-    SetRevisionDraftDiffContext{}             -> False
-    RefreshRevisionDraftDiff                  -> False
-    StartEditRevisionMeta{}                   -> False
-    CancelEditRevisionMeta                    -> False
-    SetEditRevisionNoteInput{}                -> False
-    SetEditRevisionLabelInput{}               -> False
-    SaveRevisionMeta                          -> False
-    RevisionMetaSaved{}                       -> False
-    ForkFromRevision{}                        -> False
-    CopyRevisionBody                          -> False
-    RevisionBodyCopied{}                      -> False
-    ExportRevisionBody                        -> False
-    CopyPreviewCode{}                         -> False
-    PreviewCodeCopied{}                       -> False
-    TogglePreviewTaskCheckbox{}               -> True
-    ToggleStatsPopover                        -> False
-    CloseStatsPopover                         -> False
-    UpdateWritingGoalInput{}                  -> False
-    ApplyWritingGoal                          -> False
-    SetWritingGoalPreset{}                    -> False
-    ClearWritingGoal                          -> False
-    SetExportTarget{}                         -> False
-    SetExportBoutenOption{}                   -> False
-    SetExportHtmlBoutenStyle{}                -> False
-    SetExportHtmlWritingDirection{}           -> False
-    ToggleExportStripMarkdown                 -> False
-    ExecuteConvertedExport                    -> False
-    CopyConvertedExport                       -> False
-    ConvertedExportCopied{}                   -> False
-    CopyConvertedRichHtml                     -> False
-    ConvertedRichHtmlCopied{}                 -> False
-    RefreshDocumentBacklinks                  -> False
-    BacklinksLoaded{}                         -> False
-    ExportFinished{}                          -> False
-    DraftStorageEventReceived{}               -> False
-    OfflineBodySearchFinished{}               -> False
-    ToggleSavedSearchForm                     -> False
-    UpdateSavedSearchName{}                   -> False
-    SaveCurrentSearch                         -> False
-    ApplySavedSearch{}                        -> False
-    DeleteSavedSearch{}                       -> False
-    OpenGoToLinePalette                       -> False
-    QuickSwitcherSearchDebounceFired{}        -> False
-    QuickSwitcherDocsLoaded{}                 -> False
-    JumpToLineNumber{}                        -> False
-    EditorEventReceived EvtPreviewFindStep{}  -> False
-    StoredDraftProbed{}                       -> False
-    DismissError                              -> False
-    DismissNotice                             -> False
-    NoticeAutoDismissExpired{}                -> False
-    PauseNoticeAutoDismiss                    -> False
-    ResumeNoticeAutoDismiss                   -> False
-    OpenVersionInfoModal                      -> False
-    CloseVersionInfoModal                     -> False
-    ToggleMacroRecording                      -> False
-    StopMacroRecording                        -> False
-    PlayActiveMacroOnce                       -> False
-    PlayMacroSlotOnce{}                       -> False
-    OpenMacroRepeatModal{}                    -> False
-    CloseMacroRepeatModal                     -> False
-    UpdateMacroRepeatSlot{}                   -> False
-    UpdateMacroRepeatCountInput{}             -> False
-    ToggleMacroRepeatUntilEnd                 -> False
-    ExecuteMacroRepeat                        -> False
-    OpenMacroManagerModal                     -> False
-    CloseMacroManagerModal                    -> False
-    SelectMacroSlot{}                         -> False
-    UpdateMacroNewSlotName{}                  -> False
-    SaveActiveMacroAsNewSlot                  -> False
-    StartRenameMacroSlot{}                    -> False
-    UpdateMacroRenameInput{}                  -> False
-    ConfirmRenameMacroSlot                    -> False
-    CancelRenameMacroSlot                     -> False
-    DeleteMacroSlotAct{}                      -> False
-    RequestDeleteMacroSlot{}                  -> False
-    CancelDeleteMacroSlot                     -> False
-    DuplicateMacroSlotAct{}                   -> False
-    DeleteMacroStepAct{}                      -> False
-    MoveMacroStepAct{}                        -> False
-    CancelMacroReplay                         -> False
-    ExportMacrosJson                          -> False
-    MacrosJsonExported{}                      -> False
-    RequestImportMacrosJson                   -> False
-    MacrosJsonFilePicked{}                    -> False
-    ShortcutsJsonExported{}                   -> False
-    ShortcutsJsonFilePicked{}                 -> False
-    RefreshVersionInfo                        -> False
-    VersionDiagnosticsLoaded{}                -> False
-    ServerVersionLoadedResult{}               -> False
-    TriggerSwUpdateCheck                      -> False
-    SwUpdateCheckCompleted{}                  -> False
-    RequestRebuildAppCache                    -> False
-    CancelRebuildAppCache                     -> False
-    ConfirmRebuildAppCache                    -> False
-    AppCacheRebuildCompleted{}                -> False
-    BulkOrganizeAct{}                         -> False
-    TemplateAct TplActRequestCreateDoc{}      -> True
-    TemplateAct{}                             -> False
-    TemplatePreviewTimeLoaded{}               -> False
-    TemplatesLoaded{}                         -> False
-    TemplateSaved{}                           -> False
-    TemplateDeleted{}                         -> False
-    ShareAct ShareActPublicExit               -> True
-    ShareAct{}                                -> False
-    RefreshStorageUsage                       -> False
-    StorageUsageLoaded{}                      -> False
-    LocalCacheUsageLoaded{}                   -> False
-    RequestClearLocalCache                    -> False
-    CancelClearLocalCache                     -> False
-    ConfirmClearLocalCache                    -> False
-    LocalCacheCleared{}                       -> False
-    SelectTrashRetentionDays{}                -> False
-    SubmitTrashRetention                      -> False
-    TrashRetentionSaved{}                     -> False
-    RefreshActiveSessions                     -> False
-    RevokeActiveSession{}                     -> False
-    RequestRevokeOtherSessions                -> False
-    CancelRevokeOtherSessions                 -> False
-    ConfirmRevokeOtherSessions                -> False
-    InputDeleteAccountPassword{}              -> False
-    ToggleDeleteAccountPasswordVisibility     -> False
-    RequestDeleteAccount                      -> False
-    CancelDeleteAccount                       -> False
-    ConfirmDeleteAccount                      -> False
-    PendingBodySynced next _                  -> mayChangeSelectedDocument next
-    _                                         -> True
+    EditorEventReceived EvtToggleZenMode                -> False
+    EditorEventReceived EvtSplitRatioChanged{}          -> False
+    EditorEventReceived{}                               -> True
+    PendingBodySynced{}                                 -> True
+    FlushSplitPreview{}                                 -> False
+    FlushWritingStats{}                                 -> False
+    ToggleSearchPanel{}                                 -> False
+    ToggleReplaceRow                                    -> False
+    CloseSearchPanel                                    -> False
+    UpdateSearchQuery{}                                 -> False
+    UpdateReplaceText{}                                 -> False
+    ToggleSearchCaseSensitive                           -> False
+    ToggleSearchWholeWord                               -> False
+    ToggleSearchRegex                                   -> False
+    FindNextMatch                                       -> False
+    FindPrevMatch                                       -> False
+    ReplaceCurrentMatch                                 -> True
+    ReplaceAllMatches                                   -> True
+    SoftDeleteDocument{}                                -> True
+    ConfirmSoftDeleteDocument{}                         -> True
+    CancelSoftDeleteDocument                            -> True
+    DocumentSoftDeleted{}                               -> True
+    RestoreDocument{}                                   -> True
+    DocumentRestored{}                                  -> True
+    RequestPermanentDelete{}                            -> True
+    CancelPermanentDelete                               -> True
+    ConfirmPermanentDelete{}                            -> True
+    DocumentPermanentlyDeleted{}                        -> True
+    ToggleExtensionsPanel                               -> False
+    ToggleExtensionEnabled{}                            -> True
+    UpdateExtensionParam{}                              -> False
+    TogglePinQuickBarCommand{}                          -> False
+    MovePinQuickBarCommand{}                            -> False
+    ResetQuickBarCommands                               -> False
+    ToggleSaveHookCommand{}                             -> False
+    OpenExtensionParamPrompt{}                          -> False
+    UpdateExtensionParamPromptValue{}                   -> False
+    ConfirmExtensionParamPrompt                         -> True
+    CancelExtensionParamPrompt                          -> False
+    ToggleLintPanel                                     -> False
+    ClearLintDiagnostics                                -> False
+    JumpToDiagnostic{}                                  -> False
+    ApplyDiagnosticQuickFix{}                           -> True
+    ApplyAllDiagnosticQuickFixes                        -> True
+    RerunLastLintCommand                                -> False
+    ToggleCommandPalette                                -> False
+    OpenQuickSwitcher                                   -> False
+    OpenGoToLinePalette                                 -> False
+    SetPaletteMode{}                                    -> False
+    CloseCommandPalette                                 -> False
+    UpdateCommandPaletteQuery{}                         -> False
+    QuickSwitcherSearchDebounceFired{}                  -> False
+    QuickSwitcherDocsLoaded{}                           -> True
+    JumpToLineNumber{}                                  -> False
+    PaletteMoveSelection{}                              -> False
+    PaletteConfirmSelection                             -> True
+    SelectQuickSwitcherDocument{}                       -> True
+    ExecutePaletteAppCommand{}                          -> True
+    ExecutePaletteExtensionCommand{}                    -> True
+    ExecutePaletteMacroBasic{}                          -> True
+    ExecutePaletteMacroSlot{}                           -> True
+    UserExtensionPrefsLoaded{}                          -> True
+    MultiImportFinished{}                               -> True
+    MultiImportFileRead{}                               -> True
+    MultiImportItemCompleted{}                          -> True
+    MultiImportOfflineItemSaved{}                       -> True
+    CancelMultiImport                                   -> True
+    FileDropped{}                                       -> False
+    DropImportConfirmed{}                               -> False
+    RequestRestoreAllTrash                              -> True
+    CancelBulkTrash                                     -> True
+    BulkTrashTargetsLoaded{}                            -> True
+    BulkTrashStepCompleted{}                            -> True
+    BulkRestoreAllTrashFinished{}                       -> True
+    RequestEmptyTrash                                   -> True
+    CancelEmptyTrash                                    -> True
+    ConfirmEmptyTrash                                   -> True
+    BulkEmptyTrashFinished{}                            -> True
+    RunExtensionCommand{}                               -> True
+    DraftsLoaded{}                                      -> True
+    DraftStorageEventReceived{}                         -> False
+    ApplyStaleDraft                                     -> True
+    DiscardCurrentDraft                                 -> True
+    RecoverOrphanedDraft{}                              -> True
+    OrphanDraftRecovered{}                              -> True
+    DiscardOrphanedDraft{}                              -> True
+    PrintCurrentDocument                                -> False
+    CopyPreviewCode{}                                   -> False
+    PreviewCodeCopied{}                                 -> False
+    TogglePreviewTaskCheckbox{}                         -> True
+    OpenInternalDocumentLink{}                          -> True
+    OpenWikiLinkTitle{}                                 -> True
+    RefreshDocumentBacklinks                            -> False
+    BacklinksLoaded{}                                   -> True
+    RequestImportDocument                               -> True
+    ImportFilePicked{}                                  -> True
+    DocumentImported{}                                  -> True
+    NetworkStatusChanged{}                              -> True
+    OfflineStoreLoaded{}                                -> True
+    OfflineSummariesLoaded{}                            -> True
+    CursorPositionsLoaded{}                             -> True
+    DocViewModesLoaded{}                                -> True
+    CachedDocumentLoaded{}                              -> True
+    OfflineWriteChecked{}                               -> True
+    PendingSavePersisted{}                              -> True
+    CachedDocWriteChecked{}                             -> True
+    TriggerSyncQueue                                    -> True
+    SyncLockAcquired{}                                  -> True
+    TabEventReceived{}                                  -> True
+    TabDocReloaded{}                                    -> True
+    TabPendingReloaded{}                                -> True
+    OfflineBodySearchFinished{}                         -> False
+    StoredDraftProbed{}                                 -> False
+    SyncConflictPersisted{}                             -> False
+    OfflineImportCreated{}                              -> True
+    SyncItemCompleted{}                                 -> True
+    SyncRetryTimerFired{}                               -> False
+    SyncReconnectProbed{}                               -> False
+    ApplyConflictLocalCopy{}                            -> True
+    ConflictLocalApplyLoaded{}                          -> True
+    RecoverConflictAsNewDocument{}                      -> True
+    ConflictRecoveredAsNew{}                            -> True
+    DismissSyncConflict{}                               -> True
+    ExpandPreviewBlocks{}                               -> False
+    TabBecameVisible                                    -> False
+    TabBecameHidden                                     -> False
+    ServerUserPreferencesLoaded{}                       -> True
+    ServerUserPreferencesSaved{}                        -> True
+    ServerCursorPositionsLoaded{}                       -> True
+    ServerCursorPositionsSaved{}                        -> True
+    TriggerSyncPreferencesNow                           -> False
+    BootCachedAuthScrubChecked{}                        -> False
+    CursorPositionTimestamped{}                         -> False
+    VisibilityAuthChecked{}                             -> False
+    DismissError                                        -> False
+    DismissNotice                                       -> False
+    NoticeAutoDismissExpired{}                          -> False
+    PauseNoticeAutoDismiss                              -> False
+    ResumeNoticeAutoDismiss                             -> False
+    ToggleStatsPopover                                  -> False
+    CloseStatsPopover                                   -> False
+    UpdateWritingGoalInput{}                            -> False
+    ApplyWritingGoal                                    -> False
+    SetWritingGoalPreset{}                              -> False
+    ClearWritingGoal                                    -> False
+    ShortcutsJsonExported{}                             -> False
+    ShortcutsJsonFilePicked{}                           -> False
+    TemplateAct{}                                       -> False
+    TemplatePreviewTimeLoaded{}                         -> False
+    TemplatesLoaded{}                                   -> True
+    TemplateSaved{}                                     -> True
+    TemplateDeleted{}                                   -> True
+    TemplateDocReadyToCreate{}                          -> True
+    SetIdleAutoSaveInterval{}                           -> False
+    IdleAutoSaveTimerFired{}                            -> True
+    ShareAct sub                                        -> shareActionMayAffectWorkspace sub
+    VersionInfoAct sub                                  -> versionInfoMayAffectWorkspace sub
+    ExportModalAct{}                                    -> False
+    AccountSettingsAct sub                              -> accountSettingsMayAffectWorkspace sub
+    MacroAct{}                                          -> False
+    BackupZipAct sub                                    -> backupZipMayAffectWorkspace sub
+    RevisionDiffAct sub                                 -> revisionDiffMayAffectWorkspace sub
+    DraftCenterMergeAct sub                             -> draftCenterMergeMayAffectWorkspace sub
+
+-- | 執筆統計キャッシュの再計算が必要なアクションかを判定する。
+-- カーソル移動・デバウンス前ダーティ通知・検索ステータス・メタデータ入力などでは
+-- 詳細統計算出（ルビ除去・原稿用紙換算）を一切走らせない。
+mayAffectWritingStats :: ClientAction -> Bool
+mayAffectWritingStats action = case action of
+    Initialize                                      -> True
+    InitialRouteLoaded{}                            -> True
+    BrowserPopState{}                               -> True
+    ClientPreferencesLoaded{}                       -> True
+    GuestDisplaySettingsLoaded{}                    -> True
+    SetSyncDisplaySettings{}                        -> True
+    ToggleDisplaySettings                           -> True
+    ToggleDisplayAdvancedSettings                   -> False
+    ToggleHeaderMenu                                -> False
+    ToggleListBottomMenu                            -> False
+    ToggleToolbarMenu                               -> False
+    CloseOverflowMenus                              -> False
+    ToggleDocRowMenu{}                              -> False
+    CloseDocRowMenu                                 -> False
+    ViewportNarrowChanged{}                         -> True
+    ViewportCompactChanged{}                        -> True
+    CoarsePointerChanged{}                          -> True
+    PlatformDetected{}                              -> True
+    BrowserLocaleDetected{}                         -> True
+    SetThemeMode{}                                  -> True
+    SetUiLocale{}                                   -> True
+    SetEditorFontSize{}                             -> True
+    SetLayoutDensity{}                              -> True
+    SetMobileToolbarPosition{}                      -> True
+    SetShowInvisibles{}                             -> False
+    SetEditorFontFamily{}                           -> False
+    SetEditorLineHeight{}                           -> False
+    SetEditorContentWidth{}                         -> False
+    SetShowLineNumbers{}                            -> False
+    SetLineWrapping{}                               -> False
+    SetTypewriterScroll{}                           -> False
+    ToggleDesktopSidebar                            -> False
+    SetSplitRatioPercent{}                          -> False
+    ResetSplitRatio                                 -> False
+    SetScrollSyncEnabled{}                          -> False
+    SetPreviewWritingDirection{}                    -> False
+    SetRememberDocViewMode{}                        -> False
+    SetMarkdownGfmBreaks{}                          -> False
+    SetVerticalParagraphIndent{}                    -> False
+    SetReadingSpeedCpm{}                            -> True
+    ToggleZenMode                                   -> False
+    ExitZenMode                                     -> False
+    FoldAllEditor                                   -> False
+    UnfoldAllEditor                                 -> False
+    ToggleOutlinePanel                              -> False
+    CloseOutlinePanel                               -> False
+    JumpToOutlineHeading{}                          -> False
+    ToggleMdHelperBar                               -> True
+    ToggleExtQuickBar                               -> True
+    ToggleListFilters                               -> True
+    ApplyMarkdownSnippet{}                          -> True
+    ToggleInlineFormat{}                            -> True
+    SetHeadingLevel{}                               -> True
+    ToggleListFormat{}                              -> True
+    ToggleBlockquote                                -> True
+    ToggleTaskDone                                  -> True
+    InsertMarkdownTable                             -> True
+    ApplyTableEdit{}                                -> True
+    RenumberOrderedList                             -> True
+    InsertLinkSnippet                               -> True
+    ToggleShortcutsModal                            -> True
+    CloseShortcutsModal                             -> True
+    ShortcutEditorAct{}                             -> True
+    ApplyRubySnippet{}                              -> True
+    EditorIndentMore                                -> True
+    EditorIndentLess                                -> True
+    RefreshAll                                      -> True
+    HealthChecked{}                                 -> True
+    AuthSessionChecked{}                            -> True
+    OfflineAuthProfileLoaded{}                      -> True
+    AuthSessionRevalidated{}                        -> True
+    SwitchAuthMode{}                                -> True
+    UpdateAuthUsername{}                            -> True
+    UpdateAuthDisplayName{}                         -> True
+    UpdateAuthPassword{}                            -> True
+    UpdateAuthPasswordConfirm{}                     -> True
+    ToggleAuthPasswordVisibility                    -> True
+    ToggleAuthPasswordConfirmVisibility             -> True
+    SubmitAuthForm                                  -> True
+    AuthSubmitted{}                                 -> True
+    RequestLogout                                   -> True
+    LoggedOut{}                                     -> True
+    DocumentsLoaded{}                               -> True
+    LoadMoreDocuments                               -> True
+    MoreDocumentsLoaded{}                           -> True
+    SelectSortOrder{}                               -> True
+    TagsLoaded{}                                    -> True
+    FoldersLoaded{}                                 -> True
+    RequestStatusFilter{}                           -> True
+    UpdateListSearchInput{}                         -> False
+    ListSearchDebounceFired{}                       -> True
+    SubmitListSearch                                -> True
+    SelectFilterTag{}                               -> True
+    AddFilterTag{}                                  -> True
+    RemoveFilterTag{}                               -> True
+    SetFilterTagMode{}                              -> True
+    ToggleFilterUntagged                            -> True
+    SelectFilterFormat{}                            -> True
+    ToggleFilterPinned                              -> True
+    SelectFilterFolder{}                            -> True
+    ToggleFolderTreeExpand{}                        -> True
+    ToggleIncludeSubfolders{}                       -> True
+    ClearFilters                                    -> True
+    ToggleSavedSearchForm                           -> True
+    UpdateSavedSearchName{}                         -> True
+    SaveCurrentSearch                               -> True
+    ApplySavedSearch{}                              -> True
+    DeleteSavedSearch{}                             -> True
+    TogglePinDocument{}                             -> True
+    DocumentPinToggled{}                            -> True
+    OfflinePinSourceLoaded{}                        -> True
+    DuplicateDocument{}                             -> True
+    DuplicateSourceLoaded{}                         -> True
+    DocumentDuplicated{}                            -> True
+    OfflineDuplicateSourceLoaded{}                  -> True
+    LocalDocumentDuplicated{}                       -> True
+    RequestOpenDocument{}                           -> True
+    RequestOpenSearchResult{}                       -> True
+    DocumentLoaded{}                                -> True
+    SelectedDocumentRefreshed{}                     -> True
+    RequestCreateDocument                           -> True
+    RequestCreateDocumentInFolder{}                 -> True
+    BulkOrganizeAct{}                               -> False
+    BulkActionFinished{}                            -> True
+    FolderMutationFinished{}                        -> True
+    TagMutationFinished{}                           -> True
+    DocumentCreated{}                               -> True
+    LocalDocumentCreated{}                          -> True
+    ReturnToList                                    -> True
+    ConfirmDiscardNavigation                        -> True
+    ConfirmSaveAndNavigate                          -> True
+    CancelPendingNavigation                         -> True
+    UpdateDraftTitle{}                              -> False
+    UpdateDraftFormat{}                             -> True
+    UpdateDraftFolder{}                             -> False
+    SelectDraftFolderSuggestion{}                   -> False
+    UpdateDraftTags{}                               -> False
+    ToggleDraftTagSuggestion{}                      -> False
+    ToggleMetadataPanel                             -> True
+    SetEditorViewMode{}                             -> True
+    SaveCurrentDocument                             -> True
+    DocumentSaved{}                                 -> True
+    EditorUndoClicked                               -> True
+    EditorRedoClicked                               -> True
+    EditorEventReceived EvtCursorMoved{}            -> False
+    EditorEventReceived EvtCursorPositionChanged{}  -> False
+    EditorEventReceived EvtBodyDirty{}              -> False
+    EditorEventReceived EvtHistoryState{}           -> False
+    EditorEventReceived EvtSearchStatus{}           -> False
+    EditorEventReceived EvtOpenSearch{}             -> False
+    EditorEventReceived EvtCloseSearch              -> False
+    EditorEventReceived EvtToggleOutline            -> False
+    EditorEventReceived EvtToggleZenMode            -> False
+    EditorEventReceived EvtOpenCommandPalette       -> False
+    EditorEventReceived EvtOpenQuickSwitcher        -> False
+    EditorEventReceived EvtPaletteKeyNav{}          -> False
+    EditorEventReceived EvtSplitRatioChanged{}      -> False
+    EditorEventReceived EvtHardwareKeyboardDetected -> False
+    EditorEventReceived{}                           -> True
+    PendingBodySynced{}                             -> True
+    FlushSplitPreview{}                             -> False
+    FlushWritingStats{}                             -> False
+    ToggleSearchPanel{}                             -> True
+    ToggleReplaceRow                                -> True
+    CloseSearchPanel                                -> True
+    UpdateSearchQuery{}                             -> True
+    UpdateReplaceText{}                             -> True
+    ToggleSearchCaseSensitive                       -> True
+    ToggleSearchWholeWord                           -> True
+    ToggleSearchRegex                               -> True
+    FindNextMatch                                   -> True
+    FindPrevMatch                                   -> True
+    ReplaceCurrentMatch                             -> True
+    ReplaceAllMatches                               -> True
+    SoftDeleteDocument{}                            -> True
+    ConfirmSoftDeleteDocument{}                     -> True
+    CancelSoftDeleteDocument                        -> True
+    DocumentSoftDeleted{}                           -> True
+    RestoreDocument{}                               -> True
+    DocumentRestored{}                              -> True
+    RequestPermanentDelete{}                        -> True
+    CancelPermanentDelete                           -> True
+    ConfirmPermanentDelete{}                        -> True
+    DocumentPermanentlyDeleted{}                    -> True
+    ToggleExtensionsPanel                           -> True
+    ToggleExtensionEnabled{}                        -> True
+    UpdateExtensionParam{}                          -> True
+    TogglePinQuickBarCommand{}                      -> True
+    MovePinQuickBarCommand{}                        -> True
+    ResetQuickBarCommands                           -> True
+    ToggleSaveHookCommand{}                         -> False
+    OpenExtensionParamPrompt{}                      -> False
+    UpdateExtensionParamPromptValue{}               -> False
+    ConfirmExtensionParamPrompt                     -> True
+    CancelExtensionParamPrompt                      -> False
+    ToggleLintPanel                                 -> False
+    ClearLintDiagnostics                            -> False
+    JumpToDiagnostic{}                              -> False
+    ApplyDiagnosticQuickFix{}                       -> True
+    ApplyAllDiagnosticQuickFixes                    -> True
+    RerunLastLintCommand                            -> False
+    ToggleCommandPalette                            -> False
+    OpenQuickSwitcher                               -> False
+    OpenGoToLinePalette                             -> False
+    SetPaletteMode{}                                -> False
+    CloseCommandPalette                             -> False
+    UpdateCommandPaletteQuery{}                     -> False
+    QuickSwitcherSearchDebounceFired{}              -> False
+    QuickSwitcherDocsLoaded{}                       -> True
+    JumpToLineNumber{}                              -> False
+    PaletteMoveSelection{}                          -> False
+    PaletteConfirmSelection                         -> True
+    SelectQuickSwitcherDocument{}                   -> True
+    ExecutePaletteAppCommand{}                      -> True
+    ExecutePaletteExtensionCommand{}                -> True
+    ExecutePaletteMacroBasic{}                      -> True
+    ExecutePaletteMacroSlot{}                       -> True
+    UserExtensionPrefsLoaded{}                      -> True
+    MultiImportFinished{}                           -> True
+    MultiImportFileRead{}                           -> True
+    MultiImportItemCompleted{}                      -> True
+    MultiImportOfflineItemSaved{}                   -> True
+    CancelMultiImport                               -> True
+    FileDropped{}                                   -> False
+    DropImportConfirmed{}                           -> False
+    RequestRestoreAllTrash                          -> True
+    CancelBulkTrash                                 -> True
+    BulkTrashTargetsLoaded{}                        -> True
+    BulkTrashStepCompleted{}                        -> True
+    BulkRestoreAllTrashFinished{}                   -> True
+    RequestEmptyTrash                               -> True
+    CancelEmptyTrash                                -> True
+    ConfirmEmptyTrash                               -> True
+    BulkEmptyTrashFinished{}                        -> True
+    RunExtensionCommand{}                           -> True
+    DraftsLoaded{}                                  -> True
+    DraftStorageEventReceived{}                     -> True
+    ApplyStaleDraft                                 -> True
+    DiscardCurrentDraft                             -> True
+    RecoverOrphanedDraft{}                          -> True
+    OrphanDraftRecovered{}                          -> True
+    DiscardOrphanedDraft{}                          -> True
+    PrintCurrentDocument                            -> False
+    CopyPreviewCode{}                               -> False
+    PreviewCodeCopied{}                             -> False
+    TogglePreviewTaskCheckbox{}                     -> True
+    OpenInternalDocumentLink{}                      -> True
+    OpenWikiLinkTitle{}                             -> True
+    RefreshDocumentBacklinks                        -> False
+    BacklinksLoaded{}                               -> True
+    RequestImportDocument                           -> True
+    ImportFilePicked{}                              -> True
+    DocumentImported{}                              -> True
+    NetworkStatusChanged{}                          -> True
+    OfflineStoreLoaded{}                            -> True
+    OfflineSummariesLoaded{}                        -> True
+    CursorPositionsLoaded{}                         -> True
+    DocViewModesLoaded{}                            -> False
+    CachedDocumentLoaded{}                          -> True
+    OfflineWriteChecked{}                           -> True
+    PendingSavePersisted{}                          -> True
+    CachedDocWriteChecked{}                         -> True
+    TriggerSyncQueue                                -> True
+    SyncLockAcquired{}                              -> True
+    TabEventReceived{}                              -> True
+    TabDocReloaded{}                                -> True
+    TabPendingReloaded{}                            -> True
+    OfflineBodySearchFinished{}                     -> True
+    StoredDraftProbed{}                             -> True
+    SyncConflictPersisted{}                         -> True
+    OfflineImportCreated{}                          -> True
+    SyncItemCompleted{}                             -> True
+    SyncRetryTimerFired{}                           -> False
+    SyncReconnectProbed{}                           -> False
+    ApplyConflictLocalCopy{}                        -> True
+    ConflictLocalApplyLoaded{}                      -> True
+    RecoverConflictAsNewDocument{}                  -> True
+    ConflictRecoveredAsNew{}                        -> True
+    DismissSyncConflict{}                           -> True
+    ExpandPreviewBlocks{}                           -> True
+    TabBecameVisible                                -> True
+    TabBecameHidden                                 -> True
+    ServerUserPreferencesLoaded{}                   -> True
+    ServerUserPreferencesSaved{}                    -> True
+    ServerCursorPositionsLoaded{}                   -> True
+    ServerCursorPositionsSaved{}                    -> True
+    TriggerSyncPreferencesNow                       -> True
+    BootCachedAuthScrubChecked{}                    -> True
+    CursorPositionTimestamped{}                     -> True
+    VisibilityAuthChecked{}                         -> True
+    DismissError                                    -> False
+    DismissNotice                                   -> False
+    NoticeAutoDismissExpired{}                      -> False
+    PauseNoticeAutoDismiss                          -> False
+    ResumeNoticeAutoDismiss                         -> False
+    ToggleStatsPopover                              -> True
+    CloseStatsPopover                               -> False
+    UpdateWritingGoalInput{}                        -> False
+    ApplyWritingGoal                                -> True
+    SetWritingGoalPreset{}                          -> True
+    ClearWritingGoal                                -> True
+    ShortcutsJsonExported{}                         -> False
+    ShortcutsJsonFilePicked{}                       -> False
+    TemplateAct{}                                   -> False
+    TemplatePreviewTimeLoaded{}                     -> False
+    TemplatesLoaded{}                               -> True
+    TemplateSaved{}                                 -> True
+    TemplateDeleted{}                               -> True
+    TemplateDocReadyToCreate{}                      -> True
+    SetIdleAutoSaveInterval{}                       -> False
+    IdleAutoSaveTimerFired{}                        -> True
+    ShareAct sub                                    -> shareActionMayAffectWorkspace sub
+    VersionInfoAct sub                              -> versionInfoMayAffectWorkspace sub
+    ExportModalAct{}                                -> False
+    AccountSettingsAct sub                          -> accountSettingsMayAffectWorkspace sub
+    MacroAct{}                                      -> False
+    BackupZipAct sub                                -> backupZipMayAffectWorkspace sub
+    RevisionDiffAct sub                             -> revisionDiffMayAffectWorkspace sub
+    DraftCenterMergeAct sub                         -> draftCenterMergeMayAffectWorkspace sub
+
+-- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
+shouldCloseOverflowMenus :: ClientAction -> Bool
+shouldCloseOverflowMenus action = case action of
+    Initialize                                      -> False
+    InitialRouteLoaded{}                            -> False
+    BrowserPopState{}                               -> True
+    ClientPreferencesLoaded{}                       -> False
+    GuestDisplaySettingsLoaded{}                    -> False
+    SetSyncDisplaySettings{}                        -> False
+    ToggleDisplaySettings                           -> False
+    ToggleDisplayAdvancedSettings                   -> False
+    ToggleHeaderMenu                                -> False
+    ToggleListBottomMenu                            -> False
+    ToggleToolbarMenu                               -> False
+    CloseOverflowMenus                              -> False
+    ToggleDocRowMenu{}                              -> False
+    CloseDocRowMenu                                 -> False
+    ViewportNarrowChanged{}                         -> False
+    ViewportCompactChanged{}                        -> False
+    CoarsePointerChanged{}                          -> False
+    PlatformDetected{}                              -> False
+    BrowserLocaleDetected{}                         -> False
+    SetThemeMode{}                                  -> False
+    SetUiLocale{}                                   -> False
+    SetEditorFontSize{}                             -> False
+    SetLayoutDensity{}                              -> False
+    SetMobileToolbarPosition{}                      -> False
+    SetShowInvisibles{}                             -> False
+    SetEditorFontFamily{}                           -> False
+    SetEditorLineHeight{}                           -> False
+    SetEditorContentWidth{}                         -> False
+    SetShowLineNumbers{}                            -> False
+    SetLineWrapping{}                               -> False
+    SetTypewriterScroll{}                           -> False
+    ToggleDesktopSidebar                            -> False
+    SetSplitRatioPercent{}                          -> False
+    ResetSplitRatio                                 -> False
+    SetScrollSyncEnabled{}                          -> False
+    SetPreviewWritingDirection{}                    -> False
+    SetRememberDocViewMode{}                        -> False
+    SetMarkdownGfmBreaks{}                          -> False
+    SetVerticalParagraphIndent{}                    -> False
+    SetReadingSpeedCpm{}                            -> False
+    ToggleZenMode                                   -> True
+    ExitZenMode                                     -> False
+    FoldAllEditor                                   -> True
+    UnfoldAllEditor                                 -> True
+    ToggleOutlinePanel                              -> True
+    CloseOutlinePanel                               -> False
+    JumpToOutlineHeading{}                          -> False
+    ToggleMdHelperBar                               -> False
+    ToggleExtQuickBar                               -> False
+    ToggleListFilters                               -> True
+    ApplyMarkdownSnippet{}                          -> True
+    ToggleInlineFormat{}                            -> True
+    SetHeadingLevel{}                               -> True
+    ToggleListFormat{}                              -> True
+    ToggleBlockquote                                -> True
+    ToggleTaskDone                                  -> True
+    InsertMarkdownTable                             -> True
+    ApplyTableEdit{}                                -> True
+    RenumberOrderedList                             -> True
+    InsertLinkSnippet                               -> True
+    ToggleShortcutsModal                            -> True
+    CloseShortcutsModal                             -> False
+    ShortcutEditorAct{}                             -> False
+    ApplyRubySnippet{}                              -> True
+    EditorIndentMore                                -> False
+    EditorIndentLess                                -> False
+    RefreshAll                                      -> True
+    HealthChecked{}                                 -> False
+    AuthSessionChecked{}                            -> False
+    OfflineAuthProfileLoaded{}                      -> False
+    AuthSessionRevalidated{}                        -> False
+    SwitchAuthMode{}                                -> False
+    UpdateAuthUsername{}                            -> False
+    UpdateAuthDisplayName{}                         -> False
+    UpdateAuthPassword{}                            -> False
+    UpdateAuthPasswordConfirm{}                     -> False
+    ToggleAuthPasswordVisibility                    -> False
+    ToggleAuthPasswordConfirmVisibility             -> False
+    SubmitAuthForm                                  -> False
+    AuthSubmitted{}                                 -> False
+    RequestLogout                                   -> True
+    LoggedOut{}                                     -> False
+    DocumentsLoaded{}                               -> False
+    LoadMoreDocuments                               -> False
+    MoreDocumentsLoaded{}                           -> False
+    SelectSortOrder{}                               -> True
+    TagsLoaded{}                                    -> False
+    FoldersLoaded{}                                 -> False
+    RequestStatusFilter{}                           -> True
+    UpdateListSearchInput{}                         -> False
+    ListSearchDebounceFired{}                       -> False
+    SubmitListSearch                                -> True
+    SelectFilterTag{}                               -> True
+    AddFilterTag{}                                  -> True
+    RemoveFilterTag{}                               -> True
+    SetFilterTagMode{}                              -> True
+    ToggleFilterUntagged                            -> True
+    SelectFilterFormat{}                            -> True
+    ToggleFilterPinned                              -> True
+    SelectFilterFolder{}                            -> True
+    ToggleFolderTreeExpand{}                        -> False
+    ToggleIncludeSubfolders{}                       -> False
+    ClearFilters                                    -> True
+    ToggleSavedSearchForm                           -> False
+    UpdateSavedSearchName{}                         -> False
+    SaveCurrentSearch                               -> False
+    ApplySavedSearch{}                              -> True
+    DeleteSavedSearch{}                             -> False
+    TogglePinDocument{}                             -> True
+    DocumentPinToggled{}                            -> False
+    OfflinePinSourceLoaded{}                        -> False
+    DuplicateDocument{}                             -> True
+    DuplicateSourceLoaded{}                         -> False
+    DocumentDuplicated{}                            -> False
+    OfflineDuplicateSourceLoaded{}                  -> False
+    LocalDocumentDuplicated{}                       -> False
+    RequestOpenDocument{}                           -> True
+    RequestOpenSearchResult{}                       -> True
+    DocumentLoaded{}                                -> False
+    SelectedDocumentRefreshed{}                     -> False
+    RequestCreateDocument                           -> True
+    RequestCreateDocumentInFolder{}                 -> True
+    BulkOrganizeAct{}                               -> True
+    BulkActionFinished{}                            -> False
+    FolderMutationFinished{}                        -> False
+    TagMutationFinished{}                           -> False
+    DocumentCreated{}                               -> False
+    LocalDocumentCreated{}                          -> False
+    ReturnToList                                    -> True
+    ConfirmDiscardNavigation                        -> False
+    ConfirmSaveAndNavigate                          -> False
+    CancelPendingNavigation                         -> False
+    UpdateDraftTitle{}                              -> False
+    UpdateDraftFormat{}                             -> False
+    UpdateDraftFolder{}                             -> False
+    SelectDraftFolderSuggestion{}                   -> False
+    UpdateDraftTags{}                               -> False
+    ToggleDraftTagSuggestion{}                      -> False
+    ToggleMetadataPanel                             -> False
+    SetEditorViewMode{}                             -> False
+    SaveCurrentDocument                             -> True
+    DocumentSaved{}                                 -> False
+    EditorUndoClicked                               -> True
+    EditorRedoClicked                               -> True
+    EditorEventReceived EvtToggleOutline            -> True
+    EditorEventReceived EvtToggleZenMode            -> True
+    EditorEventReceived EvtOpenCommandPalette       -> True
+    EditorEventReceived EvtOpenQuickSwitcher        -> True
+    EditorEventReceived EvtTogglePreview            -> True
+    EditorEventReceived EvtOpenShortcutsHelp        -> True
+    EditorEventReceived EvtMacroOpenManagerShortcut -> True
+    EditorEventReceived EvtMacroPlayRepeatShortcut  -> True
+    EditorEventReceived EvtBuiltinShortcut{}        -> True
+    EditorEventReceived{}                           -> False
+    PendingBodySynced{}                             -> False
+    FlushSplitPreview{}                             -> False
+    FlushWritingStats{}                             -> False
+    ToggleSearchPanel{}                             -> True
+    ToggleReplaceRow                                -> False
+    CloseSearchPanel                                -> False
+    UpdateSearchQuery{}                             -> False
+    UpdateReplaceText{}                             -> False
+    ToggleSearchCaseSensitive                       -> False
+    ToggleSearchWholeWord                           -> False
+    ToggleSearchRegex                               -> False
+    FindNextMatch                                   -> False
+    FindPrevMatch                                   -> False
+    ReplaceCurrentMatch                             -> False
+    ReplaceAllMatches                               -> False
+    SoftDeleteDocument{}                            -> True
+    ConfirmSoftDeleteDocument{}                     -> False
+    CancelSoftDeleteDocument                        -> False
+    DocumentSoftDeleted{}                           -> False
+    RestoreDocument{}                               -> False
+    DocumentRestored{}                              -> False
+    RequestPermanentDelete{}                        -> True
+    CancelPermanentDelete                           -> False
+    ConfirmPermanentDelete{}                        -> False
+    DocumentPermanentlyDeleted{}                    -> False
+    ToggleExtensionsPanel                           -> True
+    ToggleExtensionEnabled{}                        -> False
+    UpdateExtensionParam{}                          -> False
+    TogglePinQuickBarCommand{}                      -> False
+    MovePinQuickBarCommand{}                        -> False
+    ResetQuickBarCommands                           -> False
+    ToggleSaveHookCommand{}                         -> False
+    OpenExtensionParamPrompt{}                      -> False
+    UpdateExtensionParamPromptValue{}               -> False
+    ConfirmExtensionParamPrompt                     -> False
+    CancelExtensionParamPrompt                      -> False
+    ToggleLintPanel                                 -> False
+    ClearLintDiagnostics                            -> False
+    JumpToDiagnostic{}                              -> False
+    ApplyDiagnosticQuickFix{}                       -> False
+    ApplyAllDiagnosticQuickFixes                    -> False
+    RerunLastLintCommand                            -> False
+    ToggleCommandPalette                            -> True
+    OpenQuickSwitcher                               -> True
+    OpenGoToLinePalette                             -> True
+    SetPaletteMode{}                                -> False
+    CloseCommandPalette                             -> False
+    UpdateCommandPaletteQuery{}                     -> False
+    QuickSwitcherSearchDebounceFired{}              -> False
+    QuickSwitcherDocsLoaded{}                       -> True
+    JumpToLineNumber{}                              -> False
+    PaletteMoveSelection{}                          -> False
+    PaletteConfirmSelection                         -> False
+    SelectQuickSwitcherDocument{}                   -> False
+    ExecutePaletteAppCommand{}                      -> False
+    ExecutePaletteExtensionCommand{}                -> False
+    ExecutePaletteMacroBasic{}                      -> False
+    ExecutePaletteMacroSlot{}                       -> False
+    UserExtensionPrefsLoaded{}                      -> False
+    MultiImportFinished{}                           -> False
+    MultiImportFileRead{}                           -> False
+    MultiImportItemCompleted{}                      -> False
+    MultiImportOfflineItemSaved{}                   -> False
+    CancelMultiImport                               -> False
+    FileDropped{}                                   -> True
+    DropImportConfirmed{}                           -> False
+    RequestRestoreAllTrash                          -> False
+    CancelBulkTrash                                 -> False
+    BulkTrashTargetsLoaded{}                        -> False
+    BulkTrashStepCompleted{}                        -> False
+    BulkRestoreAllTrashFinished{}                   -> False
+    RequestEmptyTrash                               -> False
+    CancelEmptyTrash                                -> False
+    ConfirmEmptyTrash                               -> False
+    BulkEmptyTrashFinished{}                        -> False
+    RunExtensionCommand{}                           -> False
+    DraftsLoaded{}                                  -> False
+    DraftStorageEventReceived{}                     -> False
+    ApplyStaleDraft                                 -> False
+    DiscardCurrentDraft                             -> False
+    RecoverOrphanedDraft{}                          -> False
+    OrphanDraftRecovered{}                          -> False
+    DiscardOrphanedDraft{}                          -> False
+    PrintCurrentDocument                            -> True
+    CopyPreviewCode{}                               -> False
+    PreviewCodeCopied{}                             -> False
+    TogglePreviewTaskCheckbox{}                     -> False
+    OpenInternalDocumentLink{}                      -> True
+    OpenWikiLinkTitle{}                             -> True
+    RefreshDocumentBacklinks                        -> False
+    BacklinksLoaded{}                               -> True
+    RequestImportDocument                           -> True
+    ImportFilePicked{}                              -> False
+    DocumentImported{}                              -> False
+    NetworkStatusChanged{}                          -> False
+    OfflineStoreLoaded{}                            -> False
+    OfflineSummariesLoaded{}                        -> False
+    CursorPositionsLoaded{}                         -> False
+    DocViewModesLoaded{}                            -> False
+    CachedDocumentLoaded{}                          -> False
+    OfflineWriteChecked{}                           -> False
+    PendingSavePersisted{}                          -> False
+    CachedDocWriteChecked{}                         -> False
+    TriggerSyncQueue                                -> False
+    SyncLockAcquired{}                              -> False
+    TabEventReceived{}                              -> False
+    TabDocReloaded{}                                -> False
+    TabPendingReloaded{}                            -> False
+    OfflineBodySearchFinished{}                     -> False
+    StoredDraftProbed{}                             -> False
+    SyncConflictPersisted{}                         -> False
+    OfflineImportCreated{}                          -> False
+    SyncItemCompleted{}                             -> False
+    SyncRetryTimerFired{}                           -> False
+    SyncReconnectProbed{}                           -> False
+    ApplyConflictLocalCopy{}                        -> False
+    ConflictLocalApplyLoaded{}                      -> False
+    RecoverConflictAsNewDocument{}                  -> False
+    ConflictRecoveredAsNew{}                        -> False
+    DismissSyncConflict{}                           -> False
+    ExpandPreviewBlocks{}                           -> False
+    TabBecameVisible                                -> False
+    TabBecameHidden                                 -> False
+    ServerUserPreferencesLoaded{}                   -> False
+    ServerUserPreferencesSaved{}                    -> False
+    ServerCursorPositionsLoaded{}                   -> False
+    ServerCursorPositionsSaved{}                    -> False
+    TriggerSyncPreferencesNow                       -> False
+    BootCachedAuthScrubChecked{}                    -> False
+    CursorPositionTimestamped{}                     -> False
+    VisibilityAuthChecked{}                         -> False
+    DismissError                                    -> False
+    DismissNotice                                   -> False
+    NoticeAutoDismissExpired{}                      -> False
+    PauseNoticeAutoDismiss                          -> False
+    ResumeNoticeAutoDismiss                         -> False
+    ToggleStatsPopover                              -> False
+    CloseStatsPopover                               -> False
+    UpdateWritingGoalInput{}                        -> False
+    ApplyWritingGoal                                -> False
+    SetWritingGoalPreset{}                          -> False
+    ClearWritingGoal                                -> False
+    ShortcutsJsonExported{}                         -> False
+    ShortcutsJsonFilePicked{}                       -> False
+    TemplateAct sub                                 -> templateActionShouldCloseOverflowMenus sub
+    TemplatePreviewTimeLoaded{}                     -> False
+    TemplatesLoaded{}                               -> False
+    TemplateSaved{}                                 -> False
+    TemplateDeleted{}                               -> False
+    TemplateDocReadyToCreate{}                      -> False
+    SetIdleAutoSaveInterval{}                       -> False
+    IdleAutoSaveTimerFired{}                        -> False
+    ShareAct sub                                    -> shareActionShouldCloseOverflowMenus sub
+    VersionInfoAct sub                              -> versionInfoShouldCloseOverflowMenus sub
+    ExportModalAct sub                              -> exportModalShouldCloseOverflowMenus sub
+    AccountSettingsAct sub                          -> accountSettingsShouldCloseOverflowMenus sub
+    MacroAct sub                                    -> macroShouldCloseOverflowMenus sub
+    BackupZipAct sub                                -> backupZipShouldCloseOverflowMenus sub
+    RevisionDiffAct sub                             -> revisionDiffShouldCloseOverflowMenus sub
+    DraftCenterMergeAct sub                         -> draftCenterMergeShouldCloseOverflowMenus sub
+
+-- | @selectedDocument@ を変更し得るアクションかを判定する (安全側デフォルト @True@)。
+-- 毎打鍵・カーソル移動・検索語入力などの高頻度アクションで最大 5 MiB の @Eq Document@ 比較を避けるために用いる。
+mayChangeSelectedDocument :: ClientAction -> Bool
+mayChangeSelectedDocument action = case action of
+    Initialize                                          -> True
+    InitialRouteLoaded{}                                -> True
+    BrowserPopState{}                                   -> True
+    ClientPreferencesLoaded{}                           -> True
+    GuestDisplaySettingsLoaded{}                        -> False
+    SetSyncDisplaySettings{}                            -> False
+    ToggleDisplaySettings                               -> False
+    ToggleDisplayAdvancedSettings                       -> False
+    ToggleHeaderMenu                                    -> False
+    ToggleListBottomMenu                                -> False
+    ToggleToolbarMenu                                   -> False
+    CloseOverflowMenus                                  -> False
+    ToggleDocRowMenu{}                                  -> False
+    CloseDocRowMenu                                     -> False
+    ViewportNarrowChanged{}                             -> False
+    ViewportCompactChanged{}                            -> False
+    CoarsePointerChanged{}                              -> False
+    PlatformDetected{}                                  -> False
+    BrowserLocaleDetected{}                             -> False
+    SetThemeMode{}                                      -> False
+    SetUiLocale{}                                       -> False
+    SetEditorFontSize{}                                 -> False
+    SetLayoutDensity{}                                  -> False
+    SetMobileToolbarPosition{}                          -> False
+    SetShowInvisibles{}                                 -> False
+    SetEditorFontFamily{}                               -> False
+    SetEditorLineHeight{}                               -> False
+    SetEditorContentWidth{}                             -> False
+    SetShowLineNumbers{}                                -> False
+    SetLineWrapping{}                                   -> False
+    SetTypewriterScroll{}                               -> False
+    ToggleDesktopSidebar                                -> False
+    SetSplitRatioPercent{}                              -> False
+    ResetSplitRatio                                     -> False
+    SetScrollSyncEnabled{}                              -> False
+    SetPreviewWritingDirection{}                        -> False
+    SetRememberDocViewMode{}                            -> False
+    SetMarkdownGfmBreaks{}                              -> False
+    SetVerticalParagraphIndent{}                        -> False
+    SetReadingSpeedCpm{}                                -> False
+    ToggleZenMode                                       -> False
+    ExitZenMode                                         -> False
+    FoldAllEditor                                       -> False
+    UnfoldAllEditor                                     -> False
+    ToggleOutlinePanel                                  -> False
+    CloseOutlinePanel                                   -> False
+    JumpToOutlineHeading{}                              -> False
+    ToggleMdHelperBar                                   -> False
+    ToggleExtQuickBar                                   -> False
+    ToggleListFilters                                   -> False
+    ApplyMarkdownSnippet{}                              -> True
+    ToggleInlineFormat{}                                -> False
+    SetHeadingLevel{}                                   -> False
+    ToggleListFormat{}                                  -> False
+    ToggleBlockquote                                    -> False
+    ToggleTaskDone                                      -> False
+    InsertMarkdownTable                                 -> False
+    ApplyTableEdit{}                                    -> False
+    RenumberOrderedList                                 -> False
+    InsertLinkSnippet                                   -> False
+    ToggleShortcutsModal                                -> False
+    CloseShortcutsModal                                 -> False
+    ShortcutEditorAct{}                                 -> False
+    ApplyRubySnippet{}                                  -> True
+    EditorIndentMore                                    -> True
+    EditorIndentLess                                    -> True
+    RefreshAll                                          -> True
+    HealthChecked{}                                     -> True
+    AuthSessionChecked{}                                -> True
+    OfflineAuthProfileLoaded{}                          -> True
+    AuthSessionRevalidated{}                            -> True
+    SwitchAuthMode{}                                    -> True
+    UpdateAuthUsername{}                                -> True
+    UpdateAuthDisplayName{}                             -> True
+    UpdateAuthPassword{}                                -> True
+    UpdateAuthPasswordConfirm{}                         -> True
+    ToggleAuthPasswordVisibility                        -> True
+    ToggleAuthPasswordConfirmVisibility                 -> True
+    SubmitAuthForm                                      -> True
+    AuthSubmitted{}                                     -> True
+    RequestLogout                                       -> True
+    LoggedOut{}                                         -> True
+    DocumentsLoaded{}                                   -> True
+    LoadMoreDocuments                                   -> True
+    MoreDocumentsLoaded{}                               -> True
+    SelectSortOrder{}                                   -> True
+    TagsLoaded{}                                        -> True
+    FoldersLoaded{}                                     -> True
+    RequestStatusFilter{}                               -> True
+    UpdateListSearchInput{}                             -> False
+    ListSearchDebounceFired{}                           -> False
+    SubmitListSearch                                    -> True
+    SelectFilterTag{}                                   -> False
+    AddFilterTag{}                                      -> False
+    RemoveFilterTag{}                                   -> False
+    SetFilterTagMode{}                                  -> False
+    ToggleFilterUntagged                                -> False
+    SelectFilterFormat{}                                -> False
+    ToggleFilterPinned                                  -> False
+    SelectFilterFolder{}                                -> True
+    ToggleFolderTreeExpand{}                            -> True
+    ToggleIncludeSubfolders{}                           -> True
+    ClearFilters                                        -> True
+    ToggleSavedSearchForm                               -> False
+    UpdateSavedSearchName{}                             -> False
+    SaveCurrentSearch                                   -> False
+    ApplySavedSearch{}                                  -> False
+    DeleteSavedSearch{}                                 -> False
+    TogglePinDocument{}                                 -> True
+    DocumentPinToggled{}                                -> True
+    OfflinePinSourceLoaded{}                            -> True
+    DuplicateDocument{}                                 -> True
+    DuplicateSourceLoaded{}                             -> True
+    DocumentDuplicated{}                                -> True
+    OfflineDuplicateSourceLoaded{}                      -> True
+    LocalDocumentDuplicated{}                           -> True
+    RequestOpenDocument{}                               -> True
+    RequestOpenSearchResult{}                           -> True
+    DocumentLoaded{}                                    -> True
+    SelectedDocumentRefreshed{}                         -> False
+    RequestCreateDocument                               -> True
+    RequestCreateDocumentInFolder{}                     -> True
+    BulkOrganizeAct{}                                   -> False
+    BulkActionFinished{}                                -> True
+    FolderMutationFinished{}                            -> True
+    TagMutationFinished{}                               -> True
+    DocumentCreated{}                                   -> True
+    LocalDocumentCreated{}                              -> True
+    ReturnToList                                        -> True
+    ConfirmDiscardNavigation                            -> True
+    ConfirmSaveAndNavigate                              -> True
+    CancelPendingNavigation                             -> True
+    UpdateDraftTitle{}                                  -> False
+    UpdateDraftFormat{}                                 -> False
+    UpdateDraftFolder{}                                 -> False
+    SelectDraftFolderSuggestion{}                       -> False
+    UpdateDraftTags{}                                   -> False
+    ToggleDraftTagSuggestion{}                          -> False
+    ToggleMetadataPanel                                 -> False
+    SetEditorViewMode{}                                 -> True
+    SaveCurrentDocument                                 -> True
+    DocumentSaved{}                                     -> True
+    EditorUndoClicked                                   -> True
+    EditorRedoClicked                                   -> True
+    EditorEventReceived EvtCursorMoved{}                -> False
+    EditorEventReceived EvtCursorPositionChanged{}      -> False
+    EditorEventReceived EvtBodyDirty{}                  -> False
+    EditorEventReceived EvtBodyChanged{}                -> False
+    EditorEventReceived EvtHistoryState{}               -> False
+    EditorEventReceived EvtSearchStatus{}               -> False
+    EditorEventReceived EvtOpenSearch{}                 -> False
+    EditorEventReceived EvtCloseSearch                  -> False
+    EditorEventReceived EvtOpenCommandPalette           -> False
+    EditorEventReceived EvtOpenQuickSwitcher            -> False
+    EditorEventReceived EvtPaletteKeyNav{}              -> False
+    EditorEventReceived EvtTogglePreview                -> False
+    EditorEventReceived EvtToggleOutline                -> False
+    EditorEventReceived EvtToggleZenMode                -> False
+    EditorEventReceived EvtSplitRatioChanged{}          -> False
+    EditorEventReceived EvtOpenShortcutsHelp            -> False
+    EditorEventReceived EvtShortcutKeyRecorded{}        -> False
+    EditorEventReceived EvtShortcutRecordCancelled      -> False
+    EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
+    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
+    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
+    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
+    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
+    EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
+    EditorEventReceived EvtHardwareKeyboardDetected     -> False
+    EditorEventReceived EvtMacroRecordingStateChanged{} -> False
+    EditorEventReceived EvtMacroRecorded{}              -> False
+    EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
+    EditorEventReceived EvtMacroReplayFinished{}        -> False
+    EditorEventReceived EvtPreviewFindStep{}            -> False
+    EditorEventReceived{}                               -> True
+    PendingBodySynced next _                            -> mayChangeSelectedDocument next
+    FlushSplitPreview{}                                 -> False
+    FlushWritingStats{}                                 -> False
+    ToggleSearchPanel{}                                 -> False
+    ToggleReplaceRow                                    -> False
+    CloseSearchPanel                                    -> False
+    UpdateSearchQuery{}                                 -> False
+    UpdateReplaceText{}                                 -> False
+    ToggleSearchCaseSensitive                           -> False
+    ToggleSearchWholeWord                               -> False
+    ToggleSearchRegex                                   -> False
+    FindNextMatch                                       -> False
+    FindPrevMatch                                       -> False
+    ReplaceCurrentMatch                                 -> True
+    ReplaceAllMatches                                   -> True
+    SoftDeleteDocument{}                                -> True
+    ConfirmSoftDeleteDocument{}                         -> True
+    CancelSoftDeleteDocument                            -> True
+    DocumentSoftDeleted{}                               -> True
+    RestoreDocument{}                                   -> True
+    DocumentRestored{}                                  -> True
+    RequestPermanentDelete{}                            -> True
+    CancelPermanentDelete                               -> True
+    ConfirmPermanentDelete{}                            -> True
+    DocumentPermanentlyDeleted{}                        -> True
+    ToggleExtensionsPanel                               -> False
+    ToggleExtensionEnabled{}                            -> True
+    UpdateExtensionParam{}                              -> False
+    TogglePinQuickBarCommand{}                          -> False
+    MovePinQuickBarCommand{}                            -> False
+    ResetQuickBarCommands                               -> False
+    ToggleSaveHookCommand{}                             -> False
+    OpenExtensionParamPrompt{}                          -> False
+    UpdateExtensionParamPromptValue{}                   -> False
+    ConfirmExtensionParamPrompt                         -> False
+    CancelExtensionParamPrompt                          -> False
+    ToggleLintPanel                                     -> False
+    ClearLintDiagnostics                                -> False
+    JumpToDiagnostic{}                                  -> False
+    ApplyDiagnosticQuickFix{}                           -> False
+    ApplyAllDiagnosticQuickFixes                        -> False
+    RerunLastLintCommand                                -> False
+    ToggleCommandPalette                                -> False
+    OpenQuickSwitcher                                   -> False
+    OpenGoToLinePalette                                 -> False
+    SetPaletteMode{}                                    -> False
+    CloseCommandPalette                                 -> False
+    UpdateCommandPaletteQuery{}                         -> False
+    QuickSwitcherSearchDebounceFired{}                  -> False
+    QuickSwitcherDocsLoaded{}                           -> True
+    JumpToLineNumber{}                                  -> False
+    PaletteMoveSelection{}                              -> False
+    PaletteConfirmSelection                             -> True
+    SelectQuickSwitcherDocument{}                       -> True
+    ExecutePaletteAppCommand{}                          -> True
+    ExecutePaletteExtensionCommand{}                    -> True
+    ExecutePaletteMacroBasic{}                          -> True
+    ExecutePaletteMacroSlot{}                           -> True
+    UserExtensionPrefsLoaded{}                          -> True
+    MultiImportFinished{}                               -> True
+    MultiImportFileRead{}                               -> True
+    MultiImportItemCompleted{}                          -> True
+    MultiImportOfflineItemSaved{}                       -> True
+    CancelMultiImport                                   -> True
+    FileDropped{}                                       -> False
+    DropImportConfirmed{}                               -> False
+    RequestRestoreAllTrash                              -> True
+    CancelBulkTrash                                     -> True
+    BulkTrashTargetsLoaded{}                            -> True
+    BulkTrashStepCompleted{}                            -> True
+    BulkRestoreAllTrashFinished{}                       -> True
+    RequestEmptyTrash                                   -> True
+    CancelEmptyTrash                                    -> True
+    ConfirmEmptyTrash                                   -> True
+    BulkEmptyTrashFinished{}                            -> True
+    RunExtensionCommand{}                               -> True
+    DraftsLoaded{}                                      -> True
+    DraftStorageEventReceived{}                         -> False
+    ApplyStaleDraft                                     -> True
+    DiscardCurrentDraft                                 -> True
+    RecoverOrphanedDraft{}                              -> True
+    OrphanDraftRecovered{}                              -> True
+    DiscardOrphanedDraft{}                              -> True
+    PrintCurrentDocument                                -> False
+    CopyPreviewCode{}                                   -> False
+    PreviewCodeCopied{}                                 -> False
+    TogglePreviewTaskCheckbox{}                         -> True
+    OpenInternalDocumentLink{}                          -> True
+    OpenWikiLinkTitle{}                                 -> True
+    RefreshDocumentBacklinks                            -> False
+    BacklinksLoaded{}                                   -> True
+    RequestImportDocument                               -> True
+    ImportFilePicked{}                                  -> True
+    DocumentImported{}                                  -> True
+    NetworkStatusChanged{}                              -> True
+    OfflineStoreLoaded{}                                -> True
+    OfflineSummariesLoaded{}                            -> True
+    CursorPositionsLoaded{}                             -> True
+    DocViewModesLoaded{}                                -> False
+    CachedDocumentLoaded{}                              -> True
+    OfflineWriteChecked{}                               -> True
+    PendingSavePersisted{}                              -> True
+    CachedDocWriteChecked{}                             -> True
+    TriggerSyncQueue                                    -> True
+    SyncLockAcquired{}                                  -> True
+    TabEventReceived{}                                  -> True
+    TabDocReloaded{}                                    -> True
+    TabPendingReloaded{}                                -> True
+    OfflineBodySearchFinished{}                         -> False
+    StoredDraftProbed{}                                 -> False
+    SyncConflictPersisted{}                             -> True
+    OfflineImportCreated{}                              -> True
+    SyncItemCompleted{}                                 -> True
+    SyncRetryTimerFired{}                               -> False
+    SyncReconnectProbed{}                               -> False
+    ApplyConflictLocalCopy{}                            -> True
+    ConflictLocalApplyLoaded{}                          -> True
+    RecoverConflictAsNewDocument{}                      -> True
+    ConflictRecoveredAsNew{}                            -> True
+    DismissSyncConflict{}                               -> True
+    ExpandPreviewBlocks{}                               -> True
+    TabBecameVisible                                    -> True
+    TabBecameHidden                                     -> False
+    ServerUserPreferencesLoaded{}                       -> True
+    ServerUserPreferencesSaved{}                        -> True
+    ServerCursorPositionsLoaded{}                       -> True
+    ServerCursorPositionsSaved{}                        -> True
+    TriggerSyncPreferencesNow                           -> False
+    BootCachedAuthScrubChecked{}                        -> False
+    CursorPositionTimestamped{}                         -> False
+    VisibilityAuthChecked{}                             -> True
+    DismissError                                        -> False
+    DismissNotice                                       -> False
+    NoticeAutoDismissExpired{}                          -> False
+    PauseNoticeAutoDismiss                              -> False
+    ResumeNoticeAutoDismiss                             -> False
+    ToggleStatsPopover                                  -> False
+    CloseStatsPopover                                   -> False
+    UpdateWritingGoalInput{}                            -> False
+    ApplyWritingGoal                                    -> False
+    SetWritingGoalPreset{}                              -> False
+    ClearWritingGoal                                    -> False
+    ShortcutsJsonExported{}                             -> False
+    ShortcutsJsonFilePicked{}                           -> False
+    TemplateAct sub                                     -> templateActionMayChangeSelectedDocument sub
+    TemplatePreviewTimeLoaded{}                         -> False
+    TemplatesLoaded{}                                   -> True
+    TemplateSaved{}                                     -> True
+    TemplateDeleted{}                                   -> True
+    TemplateDocReadyToCreate{}                          -> True
+    SetIdleAutoSaveInterval{}                           -> False
+    IdleAutoSaveTimerFired{}                            -> False
+    ShareAct sub                                        -> shareActionMayAffectWorkspace sub
+    VersionInfoAct sub                                  -> versionInfoMayAffectWorkspace sub
+    ExportModalAct{}                                    -> False
+    AccountSettingsAct sub                              -> accountSettingsMayAffectWorkspace sub
+    MacroAct{}                                          -> False
+    BackupZipAct sub                                    -> backupZipMayAffectWorkspace sub
+    RevisionDiffAct sub                                 -> revisionDiffMayAffectWorkspace sub
+    DraftCenterMergeAct sub                             -> draftCenterMergeMayAffectWorkspace sub
 
 -- | 指定の 'ClientAction' が 'TamaTsuzura.Client.State.Helpers.buildDocLinkCandidatesForState' の
 -- 入力（認証セッション・文書一覧・軽量キャッシュ・クイックスイッチャー・選択中文書・未同期保存キュー）を
 -- 変化させ得るか判定する (M67 Phase 3)。
 -- 既定は 'False' とし、文書集合または認証状態に影響するアクションのみ 'CmdSyncDocLinkCandidates' 同期を評価する。
 mayAffectDocLinkCandidates :: ClientAction -> Bool
-mayAffectDocLinkCandidates act = case act of
-    AuthSessionChecked{}            -> True
-    OfflineAuthProfileLoaded{}      -> True
-    AuthSessionRevalidated{}        -> True
-    AuthSubmitted{}                 -> True
-    LoggedOut{}                     -> True
-    AllSessionsRevoked{}            -> True
-    AccountDeleted{}                -> True
-    VisibilityAuthChecked{}         -> True
-    DocumentsLoaded{}               -> True
-    MoreDocumentsLoaded{}           -> True
-    QuickSwitcherDocsLoaded{}       -> True
-    DocumentLoaded{}                -> True
-    SelectedDocumentRefreshed{}     -> True
-    CachedDocumentLoaded{}          -> True
-    DocumentCreated{}               -> True
-    LocalDocumentCreated{}          -> True
-    DocumentSaved{}                 -> True
-    PendingSavePersisted{}          -> True
-    DocumentDuplicated{}            -> True
-    LocalDocumentDuplicated{}       -> True
-    DocumentSoftDeleted{}           -> True
-    DocumentRestored{}              -> True
-    DocumentPermanentlyDeleted{}    -> True
-    DocumentImported{}              -> True
-    OfflineImportCreated{}          -> True
-    MultiImportFinished{}           -> True
-    MultiImportItemCompleted{}      -> True
-    MultiImportOfflineItemSaved{}   -> True
-    BackupRestoreItemCompleted{}    -> True
-    BackupRestoreOfflineItemSaved{} -> True
-    ZipRestoreItemCompleted{}       -> True
-    ZipRestoreOfflineItemSaved{}    -> True
-    BulkActionFinished{}            -> True
-    BulkRestoreAllTrashFinished{}   -> True
-    BulkEmptyTrashFinished{}        -> True
-    FolderMutationFinished{}        -> True
-    OfflineStoreLoaded{}            -> True
-    OfflineSummariesLoaded{}        -> True
-    LocalCacheCleared{}             -> True
-    TabPendingReloaded{}            -> True
-    TabDocReloaded{}                -> True
-    SyncItemCompleted{}             -> True
-    ConflictRecoveredAsNew{}        -> True
-    ConflictMergeSaved{}            -> True
-    MergedSavedAsNew{}              -> True
-    OrphanDraftRecovered{}          -> True
-    RevisionRestored{}              -> True
-    RevisionForked{}                -> True
-    ShareAct ShareActPublicExit     -> True
-    PendingBodySynced next _        -> mayAffectDocLinkCandidates next
-    _                               -> False
-
+mayAffectDocLinkCandidates action = case action of
+    Initialize                          -> False
+    InitialRouteLoaded{}                -> False
+    BrowserPopState{}                   -> False
+    ClientPreferencesLoaded{}           -> False
+    GuestDisplaySettingsLoaded{}        -> False
+    SetSyncDisplaySettings{}            -> False
+    ToggleDisplaySettings               -> False
+    ToggleDisplayAdvancedSettings       -> False
+    ToggleHeaderMenu                    -> False
+    ToggleListBottomMenu                -> False
+    ToggleToolbarMenu                   -> False
+    CloseOverflowMenus                  -> False
+    ToggleDocRowMenu{}                  -> False
+    CloseDocRowMenu                     -> False
+    ViewportNarrowChanged{}             -> False
+    ViewportCompactChanged{}            -> False
+    CoarsePointerChanged{}              -> False
+    PlatformDetected{}                  -> False
+    BrowserLocaleDetected{}             -> False
+    SetThemeMode{}                      -> False
+    SetUiLocale{}                       -> False
+    SetEditorFontSize{}                 -> False
+    SetLayoutDensity{}                  -> False
+    SetMobileToolbarPosition{}          -> False
+    SetShowInvisibles{}                 -> False
+    SetEditorFontFamily{}               -> False
+    SetEditorLineHeight{}               -> False
+    SetEditorContentWidth{}             -> False
+    SetShowLineNumbers{}                -> False
+    SetLineWrapping{}                   -> False
+    SetTypewriterScroll{}               -> False
+    ToggleDesktopSidebar                -> False
+    SetSplitRatioPercent{}              -> False
+    ResetSplitRatio                     -> False
+    SetScrollSyncEnabled{}              -> False
+    SetPreviewWritingDirection{}        -> False
+    SetRememberDocViewMode{}            -> False
+    SetMarkdownGfmBreaks{}              -> False
+    SetVerticalParagraphIndent{}        -> False
+    SetReadingSpeedCpm{}                -> False
+    ToggleZenMode                       -> False
+    ExitZenMode                         -> False
+    FoldAllEditor                       -> False
+    UnfoldAllEditor                     -> False
+    ToggleOutlinePanel                  -> False
+    CloseOutlinePanel                   -> False
+    JumpToOutlineHeading{}              -> False
+    ToggleMdHelperBar                   -> False
+    ToggleExtQuickBar                   -> False
+    ToggleListFilters                   -> False
+    ApplyMarkdownSnippet{}              -> False
+    ToggleInlineFormat{}                -> False
+    SetHeadingLevel{}                   -> False
+    ToggleListFormat{}                  -> False
+    ToggleBlockquote                    -> False
+    ToggleTaskDone                      -> False
+    InsertMarkdownTable                 -> False
+    ApplyTableEdit{}                    -> False
+    RenumberOrderedList                 -> False
+    InsertLinkSnippet                   -> False
+    ToggleShortcutsModal                -> False
+    CloseShortcutsModal                 -> False
+    ShortcutEditorAct{}                 -> False
+    ApplyRubySnippet{}                  -> False
+    EditorIndentMore                    -> False
+    EditorIndentLess                    -> False
+    RefreshAll                          -> False
+    HealthChecked{}                     -> False
+    AuthSessionChecked{}                -> True
+    OfflineAuthProfileLoaded{}          -> True
+    AuthSessionRevalidated{}            -> True
+    SwitchAuthMode{}                    -> False
+    UpdateAuthUsername{}                -> False
+    UpdateAuthDisplayName{}             -> False
+    UpdateAuthPassword{}                -> False
+    UpdateAuthPasswordConfirm{}         -> False
+    ToggleAuthPasswordVisibility        -> False
+    ToggleAuthPasswordConfirmVisibility -> False
+    SubmitAuthForm                      -> False
+    AuthSubmitted{}                     -> True
+    RequestLogout                       -> False
+    LoggedOut{}                         -> True
+    DocumentsLoaded{}                   -> True
+    LoadMoreDocuments                   -> False
+    MoreDocumentsLoaded{}               -> True
+    SelectSortOrder{}                   -> False
+    TagsLoaded{}                        -> True
+    FoldersLoaded{}                     -> True
+    RequestStatusFilter{}               -> False
+    UpdateListSearchInput{}             -> False
+    ListSearchDebounceFired{}           -> False
+    SubmitListSearch                    -> False
+    SelectFilterTag{}                   -> False
+    AddFilterTag{}                      -> False
+    RemoveFilterTag{}                   -> False
+    SetFilterTagMode{}                  -> False
+    ToggleFilterUntagged                -> False
+    SelectFilterFormat{}                -> False
+    ToggleFilterPinned                  -> False
+    SelectFilterFolder{}                -> False
+    ToggleFolderTreeExpand{}            -> False
+    ToggleIncludeSubfolders{}           -> False
+    ClearFilters                        -> False
+    ToggleSavedSearchForm               -> False
+    UpdateSavedSearchName{}             -> False
+    SaveCurrentSearch                   -> False
+    ApplySavedSearch{}                  -> False
+    DeleteSavedSearch{}                 -> False
+    TogglePinDocument{}                 -> False
+    DocumentPinToggled{}                -> True
+    OfflinePinSourceLoaded{}            -> False
+    DuplicateDocument{}                 -> False
+    DuplicateSourceLoaded{}             -> False
+    DocumentDuplicated{}                -> True
+    OfflineDuplicateSourceLoaded{}      -> False
+    LocalDocumentDuplicated{}           -> True
+    RequestOpenDocument{}               -> False
+    RequestOpenSearchResult{}           -> False
+    DocumentLoaded{}                    -> True
+    SelectedDocumentRefreshed{}         -> True
+    RequestCreateDocument               -> False
+    RequestCreateDocumentInFolder{}     -> False
+    BulkOrganizeAct{}                   -> False
+    BulkActionFinished{}                -> True
+    FolderMutationFinished{}            -> True
+    TagMutationFinished{}               -> True
+    DocumentCreated{}                   -> True
+    LocalDocumentCreated{}              -> True
+    ReturnToList                        -> False
+    ConfirmDiscardNavigation            -> False
+    ConfirmSaveAndNavigate              -> False
+    CancelPendingNavigation             -> False
+    UpdateDraftTitle{}                  -> False
+    UpdateDraftFormat{}                 -> False
+    UpdateDraftFolder{}                 -> False
+    SelectDraftFolderSuggestion{}       -> False
+    UpdateDraftTags{}                   -> False
+    ToggleDraftTagSuggestion{}          -> False
+    ToggleMetadataPanel                 -> False
+    SetEditorViewMode{}                 -> False
+    SaveCurrentDocument                 -> False
+    DocumentSaved{}                     -> True
+    EditorUndoClicked                   -> False
+    EditorRedoClicked                   -> False
+    EditorEventReceived{}               -> False
+    PendingBodySynced next _            -> mayAffectDocLinkCandidates next
+    FlushSplitPreview{}                 -> False
+    FlushWritingStats{}                 -> False
+    ToggleSearchPanel{}                 -> False
+    ToggleReplaceRow                    -> False
+    CloseSearchPanel                    -> False
+    UpdateSearchQuery{}                 -> False
+    UpdateReplaceText{}                 -> False
+    ToggleSearchCaseSensitive           -> False
+    ToggleSearchWholeWord               -> False
+    ToggleSearchRegex                   -> False
+    FindNextMatch                       -> False
+    FindPrevMatch                       -> False
+    ReplaceCurrentMatch                 -> False
+    ReplaceAllMatches                   -> False
+    SoftDeleteDocument{}                -> False
+    ConfirmSoftDeleteDocument{}         -> False
+    CancelSoftDeleteDocument            -> False
+    DocumentSoftDeleted{}               -> True
+    RestoreDocument{}                   -> False
+    DocumentRestored{}                  -> True
+    RequestPermanentDelete{}            -> False
+    CancelPermanentDelete               -> False
+    ConfirmPermanentDelete{}            -> False
+    DocumentPermanentlyDeleted{}        -> True
+    ToggleExtensionsPanel               -> False
+    ToggleExtensionEnabled{}            -> False
+    UpdateExtensionParam{}              -> False
+    TogglePinQuickBarCommand{}          -> False
+    MovePinQuickBarCommand{}            -> False
+    ResetQuickBarCommands               -> False
+    ToggleSaveHookCommand{}             -> False
+    OpenExtensionParamPrompt{}          -> False
+    UpdateExtensionParamPromptValue{}   -> False
+    ConfirmExtensionParamPrompt         -> False
+    CancelExtensionParamPrompt          -> False
+    ToggleLintPanel                     -> False
+    ClearLintDiagnostics                -> False
+    JumpToDiagnostic{}                  -> False
+    ApplyDiagnosticQuickFix{}           -> False
+    ApplyAllDiagnosticQuickFixes        -> False
+    RerunLastLintCommand                -> False
+    ToggleCommandPalette                -> False
+    OpenQuickSwitcher                   -> False
+    OpenGoToLinePalette                 -> False
+    SetPaletteMode{}                    -> False
+    CloseCommandPalette                 -> False
+    UpdateCommandPaletteQuery{}         -> False
+    QuickSwitcherSearchDebounceFired{}  -> False
+    QuickSwitcherDocsLoaded{}           -> True
+    JumpToLineNumber{}                  -> False
+    PaletteMoveSelection{}              -> False
+    PaletteConfirmSelection             -> False
+    SelectQuickSwitcherDocument{}       -> False
+    ExecutePaletteAppCommand{}          -> False
+    ExecutePaletteExtensionCommand{}    -> False
+    ExecutePaletteMacroBasic{}          -> False
+    ExecutePaletteMacroSlot{}           -> False
+    UserExtensionPrefsLoaded{}          -> False
+    MultiImportFinished{}               -> True
+    MultiImportFileRead{}               -> False
+    MultiImportItemCompleted{}          -> True
+    MultiImportOfflineItemSaved{}       -> True
+    CancelMultiImport                   -> False
+    FileDropped{}                       -> False
+    DropImportConfirmed{}               -> False
+    RequestRestoreAllTrash              -> False
+    CancelBulkTrash                     -> False
+    BulkTrashTargetsLoaded{}            -> True
+    BulkTrashStepCompleted{}            -> True
+    BulkRestoreAllTrashFinished{}       -> True
+    RequestEmptyTrash                   -> False
+    CancelEmptyTrash                    -> False
+    ConfirmEmptyTrash                   -> False
+    BulkEmptyTrashFinished{}            -> True
+    RunExtensionCommand{}               -> False
+    DraftsLoaded{}                      -> False
+    DraftStorageEventReceived{}         -> False
+    ApplyStaleDraft                     -> False
+    DiscardCurrentDraft                 -> False
+    RecoverOrphanedDraft{}              -> False
+    OrphanDraftRecovered{}              -> True
+    DiscardOrphanedDraft{}              -> False
+    PrintCurrentDocument                -> False
+    CopyPreviewCode{}                   -> False
+    PreviewCodeCopied{}                 -> False
+    TogglePreviewTaskCheckbox{}         -> False
+    OpenInternalDocumentLink{}          -> False
+    OpenWikiLinkTitle{}                 -> False
+    RefreshDocumentBacklinks            -> False
+    BacklinksLoaded{}                   -> True
+    RequestImportDocument               -> False
+    ImportFilePicked{}                  -> False
+    DocumentImported{}                  -> True
+    NetworkStatusChanged{}              -> False
+    OfflineStoreLoaded{}                -> True
+    OfflineSummariesLoaded{}            -> True
+    CursorPositionsLoaded{}             -> False
+    DocViewModesLoaded{}                -> False
+    CachedDocumentLoaded{}              -> True
+    OfflineWriteChecked{}               -> False
+    PendingSavePersisted{}              -> True
+    CachedDocWriteChecked{}             -> False
+    TriggerSyncQueue                    -> False
+    SyncLockAcquired{}                  -> False
+    TabEventReceived{}                  -> False
+    TabDocReloaded{}                    -> True
+    TabPendingReloaded{}                -> True
+    OfflineBodySearchFinished{}         -> False
+    StoredDraftProbed{}                 -> False
+    SyncConflictPersisted{}             -> False
+    OfflineImportCreated{}              -> True
+    SyncItemCompleted{}                 -> True
+    SyncRetryTimerFired{}               -> False
+    SyncReconnectProbed{}               -> False
+    ApplyConflictLocalCopy{}            -> False
+    ConflictLocalApplyLoaded{}          -> False
+    RecoverConflictAsNewDocument{}      -> False
+    ConflictRecoveredAsNew{}            -> True
+    DismissSyncConflict{}               -> False
+    ExpandPreviewBlocks{}               -> False
+    TabBecameVisible                    -> False
+    TabBecameHidden                     -> False
+    ServerUserPreferencesLoaded{}       -> True
+    ServerUserPreferencesSaved{}        -> True
+    ServerCursorPositionsLoaded{}       -> True
+    ServerCursorPositionsSaved{}        -> True
+    TriggerSyncPreferencesNow           -> False
+    BootCachedAuthScrubChecked{}        -> False
+    CursorPositionTimestamped{}         -> False
+    VisibilityAuthChecked{}             -> True
+    DismissError                        -> False
+    DismissNotice                       -> False
+    NoticeAutoDismissExpired{}          -> False
+    PauseNoticeAutoDismiss              -> False
+    ResumeNoticeAutoDismiss             -> False
+    ToggleStatsPopover                  -> False
+    CloseStatsPopover                   -> False
+    UpdateWritingGoalInput{}            -> False
+    ApplyWritingGoal                    -> False
+    SetWritingGoalPreset{}              -> False
+    ClearWritingGoal                    -> False
+    ShortcutsJsonExported{}             -> False
+    ShortcutsJsonFilePicked{}           -> False
+    TemplateAct{}                       -> False
+    TemplatePreviewTimeLoaded{}         -> False
+    TemplatesLoaded{}                   -> True
+    TemplateSaved{}                     -> True
+    TemplateDeleted{}                   -> True
+    TemplateDocReadyToCreate{}          -> False
+    SetIdleAutoSaveInterval{}           -> False
+    IdleAutoSaveTimerFired{}            -> False
+    ShareAct sub                        -> shareActionMayAffectWorkspace sub
+    VersionInfoAct sub                  -> versionInfoMayAffectWorkspace sub
+    ExportModalAct{}                    -> False
+    AccountSettingsAct sub              -> accountSettingsMayAffectDocLinkCandidates sub
+    MacroAct{}                          -> False
+    BackupZipAct sub                    -> backupZipMayAffectDocLinkCandidates sub
+    RevisionDiffAct sub                 -> revisionDiffMayAffectDocLinkCandidates sub
+    DraftCenterMergeAct sub             -> draftCenterMergeMayAffectDocLinkCandidates sub

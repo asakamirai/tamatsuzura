@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Editor
-    ( UpdateDispatch(..)
+    ( handleMacroAction
+    , UpdateDispatch(..)
     , handleEditorUndoClicked
     , handleEditorRedoClicked
     , handleEditorEventReceived
@@ -287,12 +288,19 @@ import           TamaTsuzura.ExtensionApi
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , MacroAction(..)
     , isAppCommandDisabled
     , isExtensionCommandDisabled
     , isMacroBasicCommandDisabled
     , isMacroSlotCommandDisabled
     , buildPaletteCommands
     , shouldCloseOverflowMenus
+    , VersionInfoAction(..)
+    , ExportModalAction(..)
+    , AccountSettingsAction(..)
+    , BackupZipAction(..)
+    , RevisionDiffAction(..)
+    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( ExtensionApplyResult(..)
@@ -326,6 +334,18 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , ShareAction(..)
     , ClientState(..)
+    , PreviewCacheState(..)
+    , OutlineState(..)
+    , WritingStatsState(..)
+    , setWritingGoals
+    , PrefsSyncState(..)
+    , setSavedSearches
+    , QuickPaletteState(..)
+    , ExtensionRuntimeState(..)
+    , setEnabledExtensions
+    , setExtensionParams
+    , setPinnedQuickCommands
+    , setSaveHookCommands
     )
 import           TamaTsuzura.Client.State.Helpers
     ( safeIndexList
@@ -503,7 +523,7 @@ handleEditorEventReceived dispatch env evt = case evt of
         when (isJust st.selectedDocument
                 && isEditorPaneVisible st
                 && not st.revisionHistory.isHistoryOpen
-                && not st.extensionsPanelOpen) $ do
+                && not st.extRuntime.extensionsPanelOpen) $ do
             let isNarrow :: Bool
                 isNarrow = st.isNarrowViewport || st.isCompactViewport
 
@@ -545,13 +565,15 @@ handleEditorEventReceived dispatch env evt = case evt of
         st <- get
         when (canToggleOutlinePanel st) $
             let nextOpen :: Bool
-                nextOpen = not st.outlinePanelOpen
+                nextOpen = not st.outline.outlinePanelOpen
             in  modify (\ s -> s
-                    { outlinePanelOpen        = nextOpen
-                    , hasCachedOutline        = nextOpen && s.hasCachedOutline
-                    , cachedOutlineSource     = if nextOpen then s.cachedOutlineSource else ""
-                    , cachedOutlineHeadings   = if nextOpen then s.cachedOutlineHeadings else []
-                    , cachedOutlineCharCounts = if nextOpen then s.cachedOutlineCharCounts else []
+                    { outline = s.outline
+                        { outlinePanelOpen        = nextOpen
+                        , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
+                        , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
+                        , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
+                        , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
+                        }
                     , headerMenuOpen          = False
                     , listBottomMenuOpen      = False
                     , toolbarMenuOpen         = False
@@ -577,8 +599,10 @@ handleEditorEventReceived dispatch env evt = case evt of
         when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
             modify $ \ s -> s
                 { shortcutsModalOpen  = opening
-                , commandPaletteOpen  = not opening && s.commandPaletteOpen
-                , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
+                , quickPalette = s.quickPalette
+                    { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
+                    , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
+                    }
                 , exportModalOpen     = not opening && s.exportModalOpen
                 , headerMenuOpen      = False
                 , listBottomMenuOpen  = False
@@ -590,7 +614,7 @@ handleEditorEventReceived dispatch env evt = case evt of
             isEligible = case st.selectedDocument of
                 Just doc
                     | not (isTrashed doc)
-                        && Set.member extId st.enabledExtensions ->
+                        && Set.member extId st.extRuntime.enabledExtensions ->
                         any
                             (\ entry ->
                                 entry.metadata.extensionId == extId
@@ -601,7 +625,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                                         )
                                         entry.commands
                             )
-                            st.extensionCatalog
+                            st.extRuntime.extensionCatalog
                 _ -> False
         when isEligible (dispatch.runActionCore (RunExtensionCommand extId cmdId))
     EvtShortcutKeyRecorded rawChord -> do
@@ -662,7 +686,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                                                 (OverrideChord chord)
                                         modify $ \ s -> s
                                             { customShortcuts      = nextCustom
-                                            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                                            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                                             , shortcutEditor       = s.shortcutEditor
                                                 { recordingTarget = Nothing
                                                 , pendingConflict = Nothing
@@ -709,13 +733,13 @@ handleEditorEventReceived dispatch env evt = case evt of
                 }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     EvtMacroToggleRecordShortcut ->
-        dispatch.runActionCore ToggleMacroRecording
+        dispatch.runActionCore (MacroAct ToggleMacroRecording)
     EvtMacroPlayOnceShortcut ->
-        dispatch.runActionCore PlayActiveMacroOnce
+        dispatch.runActionCore (MacroAct PlayActiveMacroOnce)
     EvtMacroPlayRepeatShortcut ->
-        dispatch.runActionCore (OpenMacroRepeatModal Nothing)
+        dispatch.runActionCore (MacroAct (OpenMacroRepeatModal Nothing))
     EvtMacroOpenManagerShortcut ->
-        dispatch.runActionCore OpenMacroManagerModal
+        dispatch.runActionCore (MacroAct OpenMacroManagerModal)
     EvtMacroPlaySlotShortcut sid ->
         startMacroReplayForSlot env sid (MacroPlayCount 1)
     EvtHardwareKeyboardDetected ->
@@ -726,7 +750,7 @@ handleEditorEventReceived dispatch env evt = case evt of
             ScNewDocument ->
                 dispatch.runAction RequestCreateDocument
             ScDiffBeforeSave ->
-                dispatch.runAction OpenDiffBeforeSaveModal
+                dispatch.runAction (RevisionDiffAct OpenDiffBeforeSaveModal)
             ScToggleVerticalPreview ->
                 let nextDir :: PreviewWritingDirection
                     nextDir = case st.displaySettings.previewWritingDirection of
@@ -740,7 +764,7 @@ handleEditorEventReceived dispatch env evt = case evt of
             ScUnfoldAll ->
                 dispatch.runAction UnfoldAllEditor
             ScToggleHistory ->
-                dispatch.runAction ToggleRevisionHistory
+                dispatch.runAction (RevisionDiffAct ToggleRevisionHistory)
             ScToggleMetadata ->
                 dispatch.runAction ToggleMetadataPanel
             _ -> pure ()
@@ -775,7 +799,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                         noticeMsg = formatMacroRecordStoppedNotice env.messages (length recordedSteps) truncated
                     modify $ \ s -> setAutoDismissNotice noticeMsg s
                         { macroStore           = nextStore
-                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                         , macroUiState         = s.macroUiState
                             { macroRecording      = False
                             , macroStepCount      = 0
@@ -817,11 +841,11 @@ handleEditorEventReceived dispatch env evt = case evt of
                         Nothing          -> cleared
                         Just (pers, msg) -> setStatusNotice pers msg cleared
     _ -> do
-        hadDiags <- not . null . (.lintDiagnostics) <$> get
+        hadDiags <- not . null . (.extRuntime.lintDiagnostics) <$> get
         modify (applyEditorEvent evt)
         case evt of
             EvtBodyChanged{} -> do
-                nowEmpty <- null . (.lintDiagnostics) <$> get
+                nowEmpty <- null . (.extRuntime.lintDiagnostics) <$> get
                 when (hadDiags && nowEmpty) $
                     io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                 syncLocalDraftForCurrentState env
@@ -846,10 +870,10 @@ handlePendingBodySynced ::
 handlePendingBodySynced dispatch env nextAction mPending = do
     case mPending of
         Just pending -> do
-            hadDiags <- not . null . (.lintDiagnostics) <$> get
+            hadDiags <- not . null . (.extRuntime.lintDiagnostics) <$> get
             modify (applyEditorEvent (EvtBodyChanged pending.body pending.stats pending.docId pending.syncVersion))
             modify (\ s -> s { hasPendingEditorBody = False })
-            nowEmpty <- null . (.lintDiagnostics) <$> get
+            nowEmpty <- null . (.extRuntime.lintDiagnostics) <$> get
             when (hadDiags && nowEmpty) $
                 io_ (env.sendEditorCmd (CmdSetDiagnostics []))
             syncLocalDraftForCurrentState env
@@ -863,13 +887,13 @@ handlePendingBodySynced dispatch env nextAction mPending = do
 handleFlushSplitPreview :: Int -> Effect () () ClientState ClientAction
 handleFlushSplitPreview seqNo = do
     st <- get
-    when (st.previewDebounceSeq == seqNo) (modify syncPreviewCache)
+    when (st.previewCache.previewDebounceSeq == seqNo) (modify syncPreviewCache)
 
 -- | 'FlushWritingStats' アクションを処理する: 非表示執筆統計のデバウンス完了通知 (世代番号)
 handleFlushWritingStats :: Int -> Effect () () ClientState ClientAction
 handleFlushWritingStats seqNo = do
     st <- get
-    when (st.writingStatsDebounceSeq == seqNo) (modify syncWritingStatsCache)
+    when (st.writingStats.writingStatsDebounceSeq == seqNo) (modify syncWritingStatsCache)
 
 -- | 'ToggleSearchPanel' アクションを処理する: 検索/置換パネルの開閉 (置換欄同時展開フラグ)
 -- プレビュー専用モード ('ModePreview') でも検索パネルの開閉・一致ハイライト移動を許可する（置換欄は非表示）。
@@ -1007,12 +1031,12 @@ handleUpdateExtensionParam env extId cmdId paramKey paramVal = do
             key :: (ExtensionId, CommandId)
             key = (extId, cmdId)
             prevMap :: Map Text Text
-            prevMap = Map.findWithDefault Map.empty key stBefore.extensionParams
+            prevMap = Map.findWithDefault Map.empty key stBefore.extRuntime.extensionParams
             nextMap :: Map Text Text
             nextMap = Map.insert paramKey cleanVal prevMap
             nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
-            nextParams = Map.insert key nextMap stBefore.extensionParams
-        modify (\ s -> s { extensionParams = nextParams, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+            nextParams = Map.insert key nextMap stBefore.extRuntime.extensionParams
+        modify (\ s -> s { extRuntime = setExtensionParams nextParams s.extRuntime, prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
         persistCurrentUserPrefs env
 
 -- | 'ToggleCommandPalette' アクションを処理する: 拡張コマンドパレットモーダルの開閉
@@ -1031,16 +1055,18 @@ handleOpenGoToLinePalette env = do
     st <- get
     when (isJust (currentUserProfile st) && isNothing st.publicShareView && isJust st.selectedDocument && not (hasBlockingModalOpen st)) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = True
-            , paletteMode         = PaletteModeQuickSwitcher
-            , commandPaletteQuery = ":"
-            , paletteActiveIndex  = 0
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = True
+                , paletteMode         = PaletteModeQuickSwitcher
+                , commandPaletteQuery = ":"
+                , paletteActiveIndex  = 0
+                }
             , exportModalOpen     = False
             , shortcutsModalOpen  = False
             , headerMenuOpen      = False
             , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
-            , statsPopoverOpen    = False
+            , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
             }
         when (shouldAutoFocusModalInput st) $
             io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
@@ -1051,10 +1077,12 @@ handleSetPaletteMode env nextMode = do
     st <- get
     when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = True
-            , paletteMode         = nextMode
-            , commandPaletteQuery = ""
-            , paletteActiveIndex  = 0
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = True
+                , paletteMode         = nextMode
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                }
             , exportModalOpen     = False
             , shortcutsModalOpen  = False
             }
@@ -1067,9 +1095,11 @@ handleSetPaletteMode env nextMode = do
 handleCloseCommandPalette :: Effect () () ClientState ClientAction
 handleCloseCommandPalette =
     modify $ \ s -> (resetQuickSwitcherSearchState s)
-        { commandPaletteOpen  = False
-        , commandPaletteQuery = ""
-        , paletteActiveIndex  = 0
+        { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+            { commandPaletteOpen  = False
+            , commandPaletteQuery = ""
+            , paletteActiveIndex  = 0
+            }
         }
 
 -- | 'UpdateCommandPaletteQuery' アクションを処理する: パレットの検索クエリを更新し選択インデックスを先頭へリセットする。
@@ -1078,39 +1108,45 @@ handleUpdateCommandPaletteQuery :: ClientEnv -> Text -> Effect () () ClientState
 handleUpdateCommandPaletteQuery env q = do
     st <- get
     let nextDebSeq :: Int
-        nextDebSeq = st.quickSwitcherDebSeq + 1
+        nextDebSeq = st.quickPalette.quickSwitcherDebSeq + 1
     modify $ \ s -> s
-        { commandPaletteQuery = q
-        , paletteActiveIndex  = 0
-        , quickSwitcherDebSeq = nextDebSeq
+        { quickPalette = s.quickPalette
+            { commandPaletteQuery = q
+            , paletteActiveIndex  = 0
+            , quickSwitcherDebSeq = nextDebSeq
+            }
         }
-    case resolveEffectivePaletteInput st.paletteMode q of
+    case resolveEffectivePaletteInput st.quickPalette.paletteMode q of
         PaletteInputDocs docQ ->
             let trimmed :: Text
                 trimmed = Txt.strip docQ
             in  if Txt.null trimmed
                     then
-                        if st.quickSwitcherLoading && Txt.null st.quickSwitcherSearchQuery && not (null st.quickSwitcherDocs)
+                        if st.quickPalette.quickSwitcherLoading && Txt.null st.quickPalette.quickSwitcherSearchQuery && not (null st.quickPalette.quickSwitcherDocs)
                             then modify $ \ s -> s
-                                { quickSwitcherLoading = False
-                                , quickSwitcherReqSeq  = s.quickSwitcherReqSeq + 1
+                                { quickPalette = s.quickPalette
+                                    { quickSwitcherLoading = False
+                                    , quickSwitcherReqSeq  = s.quickPalette.quickSwitcherReqSeq + 1
+                                    }
                                 }
-                            else when (not (Txt.null st.quickSwitcherSearchQuery) || (null st.quickSwitcherDocs && not st.quickSwitcherLoading)) $
+                            else when (not (Txt.null st.quickPalette.quickSwitcherSearchQuery) || (null st.quickPalette.quickSwitcherDocs && not st.quickPalette.quickSwitcherLoading)) $
                                 triggerQuickSwitcherFetch env ""
                     else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
                         io (env.delayMs quickSwitcherSearchDebounceMs >> pure (QuickSwitcherSearchDebounceFired st.authSessionSeq nextDebSeq))
         _ ->
             modify $ \ s -> s
-                { quickSwitcherLoading = False
-                , quickSwitcherReqSeq  = s.quickSwitcherReqSeq + 1
+                { quickPalette = s.quickPalette
+                    { quickSwitcherLoading = False
+                    , quickSwitcherReqSeq  = s.quickPalette.quickSwitcherReqSeq + 1
+                    }
                 }
 
 -- | 'QuickSwitcherSearchDebounceFired' アクションを処理する: クイックスイッチャー全件検索のデバウンス発火
 handleQuickSwitcherSearchDebounceFired :: ClientEnv -> Int -> Int -> Effect () () ClientState ClientAction
 handleQuickSwitcherSearchDebounceFired env authSeq debSeq = do
     st <- get
-    when (st.commandPaletteOpen && authSeq == st.authSessionSeq && debSeq == st.quickSwitcherDebSeq) $
-        case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+    when (st.quickPalette.commandPaletteOpen && authSeq == st.authSessionSeq && debSeq == st.quickPalette.quickSwitcherDebSeq) $
+        case resolveEffectivePaletteInput st.quickPalette.paletteMode st.quickPalette.commandPaletteQuery of
             PaletteInputDocs docQ -> triggerQuickSwitcherFetch env docQ
             _                     -> pure ()
 
@@ -1125,15 +1161,17 @@ handleQuickSwitcherDocsLoaded ::
 handleQuickSwitcherDocsLoaded env authSeq reqSeq qTxt eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
-        when (reqSeq == st.quickSwitcherReqSeq) $ case eRes of
+        when (reqSeq == st.quickPalette.quickSwitcherReqSeq) $ case eRes of
             Right res ->
                 modify $ \ s -> s
-                    { quickSwitcherDocs        = res.documents
-                    , quickSwitcherSearchQuery = Txt.strip qTxt
-                    , quickSwitcherLoading     = False
+                    { quickPalette = s.quickPalette
+                        { quickSwitcherDocs        = res.documents
+                        , quickSwitcherSearchQuery = Txt.strip qTxt
+                        , quickSwitcherLoading     = False
+                        }
                     }
             Left _ ->
-                modify (\ s -> s { quickSwitcherLoading = False })
+                modify (\ s -> s { quickPalette = s.quickPalette { quickSwitcherLoading = False } })
 
 -- | 'JumpToLineNumber' アクションを処理する: 指定 1 始まり行番号へエディタおよびプレビューをジャンプする。
 handleJumpToLineNumber :: ClientEnv -> Int -> Effect () () ClientState ClientAction
@@ -1158,12 +1196,14 @@ handleJumpToLineNumber env rawLine = do
         modify $ \ s ->
             let base :: ClientState
                 base = (resetQuickSwitcherSearchState s)
-                    { commandPaletteOpen  = False
-                    , commandPaletteQuery = ""
-                    , paletteActiveIndex  = 0
+                    { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                        { commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        }
                     , mobilePane          = PaneEditor
                     , revisionHistory     = resetRevisionHistory s.revisionHistory
-                    , extensionsPanelOpen = False
+                    , extRuntime = (resetQuickSwitcherSearchState s).extRuntime { extensionsPanelOpen = False }
                     , editorStats         = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
                     }
             in  if isPreviewVisible
@@ -1172,13 +1212,13 @@ handleJumpToLineNumber env rawLine = do
                             synced = syncPreviewCache base
 
                             mBlockIdx :: Maybe Int
-                            mBlockIdx = findBlockIndexForLine targetLine synced.cachedPreviewBlocks
+                            mBlockIdx = findBlockIndexForLine targetLine synced.previewCache.cachedPreviewBlocks
 
                             nextLimit :: Int
                             nextLimit = case mBlockIdx of
-                                Just blkIdx | blkIdx >= synced.previewRenderLimit -> maxBound
-                                _                                                 -> synced.previewRenderLimit
-                        in  synced { previewRenderLimit = nextLimit }
+                                Just blkIdx | blkIdx >= synced.previewCache.previewRenderLimit -> maxBound
+                                _                                                 -> synced.previewCache.previewRenderLimit
+                        in  synced { previewCache = synced.previewCache { previewRenderLimit = nextLimit } }
                     else base
         io_ (env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor))
   where
@@ -1195,28 +1235,28 @@ handleJumpToLineNumber env rawLine = do
 handlePaletteMoveSelection :: ClientEnv -> Int -> Effect () () ClientState ClientAction
 handlePaletteMoveSelection env delta = do
     st <- get
-    when st.commandPaletteOpen $ do
+    when st.quickPalette.commandPaletteOpen $ do
         let itemCount :: Int
-            itemCount = case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+            itemCount = case resolveEffectivePaletteInput st.quickPalette.paletteMode st.quickPalette.commandPaletteQuery of
                 PaletteInputDocs{}          -> length (buildQuickDocCandidates env.messages st)
                 PaletteInputCommands{}      -> length (buildPaletteCommands env.messages st)
                 PaletteInputHeadings hq     -> length (buildQuickHeadingCandidates st hq)
                 PaletteInputGoToLine _ mLn  -> if isJust st.selectedDocument && isJust mLn then 1 else 0
             nextIdx :: Int
-            nextIdx = moveActiveIndex itemCount st.paletteActiveIndex delta
-        modify (\ s -> s { paletteActiveIndex = nextIdx })
+            nextIdx = moveActiveIndex itemCount st.quickPalette.paletteActiveIndex delta
+        modify (\ s -> s { quickPalette = s.quickPalette { paletteActiveIndex = nextIdx } })
         when (itemCount > 0) (io_ (env.sendEditorCmd CmdScrollActivePaletteOption))
 
 -- | 'PaletteConfirmSelection' アクションを処理する: パレット内で現在ハイライト中の候補を確定実行する
 handlePaletteConfirmSelection :: UpdateDispatch -> ClientEnv -> Effect () () ClientState ClientAction
 handlePaletteConfirmSelection dispatch env = do
     st <- get
-    when st.commandPaletteOpen $ case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+    when st.quickPalette.commandPaletteOpen $ case resolveEffectivePaletteInput st.quickPalette.paletteMode st.quickPalette.commandPaletteQuery of
         PaletteInputDocs{} ->
             let docs :: [QuickDocCandidate]
                 docs = buildQuickDocCandidates env.messages st
                 idx :: Int
-                idx = clampActiveIndex (length docs) st.paletteActiveIndex
+                idx = clampActiveIndex (length docs) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx docs of
                     Nothing   -> pure ()
                     Just cand -> dispatch.runAction (SelectQuickSwitcherDocument cand.summary.id)
@@ -1224,7 +1264,7 @@ handlePaletteConfirmSelection dispatch env = do
             let cmds :: [QuickCommandCandidate ClientAction]
                 cmds = buildPaletteCommands env.messages st
                 idx :: Int
-                idx = clampActiveIndex (length cmds) st.paletteActiveIndex
+                idx = clampActiveIndex (length cmds) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx cmds of
                     Nothing -> pure ()
                     Just cand
@@ -1234,7 +1274,7 @@ handlePaletteConfirmSelection dispatch env = do
             let headings :: [QuickHeadingCandidate]
                 headings = buildQuickHeadingCandidates st hq
                 idx :: Int
-                idx = clampActiveIndex (length headings) st.paletteActiveIndex
+                idx = clampActiveIndex (length headings) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx headings of
                     Nothing   -> pure ()
                     Just cand ->
@@ -1247,9 +1287,11 @@ handlePaletteConfirmSelection dispatch env = do
 handleSelectQuickSwitcherDocument :: UpdateDispatch -> DocumentId -> Effect () () ClientState ClientAction
 handleSelectQuickSwitcherDocument dispatch docId = do
     modify $ \ s -> (resetQuickSwitcherSearchState s)
-        { commandPaletteOpen  = False
-        , commandPaletteQuery = ""
-        , paletteActiveIndex  = 0
+        { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+            { commandPaletteOpen  = False
+            , commandPaletteQuery = ""
+            , paletteActiveIndex  = 0
+            }
         }
     dispatch.runAction (RequestOpenDocument docId)
 
@@ -1263,35 +1305,41 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
     st <- get
     unless (isAppCommandDisabled st appCmdId) $ do
         let nextRecent :: [PaletteCommandKey]
-            nextRecent = recordMruItem maxRecentCommands (PalKeyApp appCmdId) st.recentCmdKeys
+            nextRecent = recordMruItem maxRecentCommands (PalKeyApp appCmdId) st.quickPalette.recentCmdKeys
         case appCmdId of
             AppCmdOpenQuickSwitcher -> do
                 modify $ \ s -> (resetQuickSwitcherSearchState s)
-                    { commandPaletteOpen  = True
-                    , paletteMode         = PaletteModeQuickSwitcher
-                    , commandPaletteQuery = ""
-                    , paletteActiveIndex  = 0
-                    , recentCmdKeys       = nextRecent
+                    { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                        { commandPaletteOpen  = True
+                        , paletteMode         = PaletteModeQuickSwitcher
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        , recentCmdKeys       = nextRecent
+                        }
                     }
                 triggerQuickSwitcherFetch env ""
                 when (shouldAutoFocusModalInput st) $
                     io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
             AppCmdGoToLine -> do
                 modify $ \ s -> (resetQuickSwitcherSearchState s)
-                    { commandPaletteOpen  = True
-                    , paletteMode         = PaletteModeQuickSwitcher
-                    , commandPaletteQuery = ":"
-                    , paletteActiveIndex  = 0
-                    , recentCmdKeys       = nextRecent
+                    { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                        { commandPaletteOpen  = True
+                        , paletteMode         = PaletteModeQuickSwitcher
+                        , commandPaletteQuery = ":"
+                        , paletteActiveIndex  = 0
+                        , recentCmdKeys       = nextRecent
+                        }
                     }
                 when (shouldAutoFocusModalInput st) $
                     io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
             _ -> do
                 modify $ \ s -> (resetQuickSwitcherSearchState s)
-                    { commandPaletteOpen  = False
-                    , commandPaletteQuery = ""
-                    , paletteActiveIndex  = 0
-                    , recentCmdKeys       = nextRecent
+                    { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                        { commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        , recentCmdKeys       = nextRecent
+                        }
                     }
                 case appCmdId of
                     AppCmdNewDocument ->
@@ -1301,7 +1349,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdSaveDocument ->
                         dispatch.runAction SaveCurrentDocument
                     AppCmdOpenDiffBeforeSave ->
-                        dispatch.runAction OpenDiffBeforeSaveModal
+                        dispatch.runAction (RevisionDiffAct OpenDiffBeforeSaveModal)
                     AppCmdTogglePinDocument ->
                         for_ st.selectedDocument (\ d -> dispatch.runAction (TogglePinDocument d.id))
                     AppCmdDuplicateDocument ->
@@ -1309,15 +1357,15 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdMoveToTrash ->
                         for_ st.selectedDocument (\ d -> dispatch.runAction (SoftDeleteDocument d.id))
                     AppCmdExportOriginal ->
-                        dispatch.runAction ExportCurrentDocument
+                        dispatch.runAction (ExportModalAct ExportCurrentDocument)
                     AppCmdOpenExportModal ->
-                        dispatch.runAction OpenExportModal
+                        dispatch.runAction (ExportModalAct OpenExportModal)
                     AppCmdImportDocument ->
                         dispatch.runAction RequestImportDocument
                     AppCmdOpenBackupZipModal ->
-                        dispatch.runAction OpenBackupZipModal
+                        dispatch.runAction (BackupZipAct OpenBackupZipModal)
                     AppCmdOpenDraftCenter ->
-                        dispatch.runAction OpenDraftCenter
+                        dispatch.runAction (DraftCenterMergeAct OpenDraftCenter)
                     AppCmdPrintDocument ->
                         dispatch.runAction PrintCurrentDocument
                     AppCmdToggleSearch -> do
@@ -1331,7 +1379,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction ToggleMetadataPanel
                     AppCmdToggleHistory -> do
                         modify (\ s -> s { mobilePane = PaneEditor })
-                        dispatch.runAction ToggleRevisionHistory
+                        dispatch.runAction (RevisionDiffAct ToggleRevisionHistory)
                     AppCmdToggleExtensions ->
                         dispatch.runAction ToggleExtensionsPanel
                     AppCmdToggleOutline -> do
@@ -1417,11 +1465,11 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdOpenShortcutsHelp ->
                         dispatch.runAction ToggleShortcutsModal
                     AppCmdOpenAccountSettings ->
-                        dispatch.runAction ToggleAccountSettings
+                        dispatch.runAction (AccountSettingsAct ToggleAccountSettings)
                     AppCmdOpenDocumentShare ->
                         dispatch.runAction (ShareAct ShareActOpenModal)
                     AppCmdOpenVersionInfo ->
-                        dispatch.runAction OpenVersionInfoModal
+                        dispatch.runAction (VersionInfoAct OpenVersionInfoModal)
 
 -- | 'ExecutePaletteExtensionCommand' アクションを処理する: コマンドパレットから同梱拡張コマンドを実行し MRU へ記録する
 handleExecutePaletteExtensionCommand ::
@@ -1433,10 +1481,12 @@ handleExecutePaletteExtensionCommand dispatch extId cmdId = do
     st <- get
     unless (isExtensionCommandDisabled st extId cmdId) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = False
-            , commandPaletteQuery = ""
-            , paletteActiveIndex  = 0
-            , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyExt extId cmdId) s.recentCmdKeys
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyExt extId cmdId) s.quickPalette.recentCmdKeys
+                }
             , mobilePane          = PaneEditor
             }
         dispatch.runAction (RunExtensionCommand extId cmdId)
@@ -1451,17 +1501,19 @@ handleExecutePaletteMacroBasic dispatch macroCmd = do
             switchToEditor :: Bool
             switchToEditor = macroCmd /= MacroBasicOpenManager && isJust st.selectedDocument
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = False
-            , commandPaletteQuery = ""
-            , paletteActiveIndex  = 0
-            , recentCmdKeys       = recordMruItem maxRecentCommands palKey s.recentCmdKeys
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands palKey s.quickPalette.recentCmdKeys
+                }
             , mobilePane          = if switchToEditor then PaneEditor else s.mobilePane
             }
         case macroCmd of
-            MacroBasicToggleRecord -> dispatch.runAction ToggleMacroRecording
-            MacroBasicPlayActive   -> dispatch.runAction PlayActiveMacroOnce
-            MacroBasicPlayRepeat   -> dispatch.runAction (OpenMacroRepeatModal Nothing)
-            MacroBasicOpenManager  -> dispatch.runAction OpenMacroManagerModal
+            MacroBasicToggleRecord -> dispatch.runAction (MacroAct ToggleMacroRecording)
+            MacroBasicPlayActive   -> dispatch.runAction (MacroAct PlayActiveMacroOnce)
+            MacroBasicPlayRepeat   -> dispatch.runAction (MacroAct (OpenMacroRepeatModal Nothing))
+            MacroBasicOpenManager  -> dispatch.runAction (MacroAct OpenMacroManagerModal)
 
 -- | 'ExecutePaletteMacroSlot' アクションを処理する: コマンドパレットから個別マクロスロットを直接 1 回再生し MRU へ記録する
 handleExecutePaletteMacroSlot :: UpdateDispatch -> MacroSlotId -> Effect () () ClientState ClientAction
@@ -1469,26 +1521,28 @@ handleExecutePaletteMacroSlot dispatch targetSlotId = do
     st <- get
     unless (isMacroSlotCommandDisabled st targetSlotId) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = False
-            , commandPaletteQuery = ""
-            , paletteActiveIndex  = 0
-            , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyMacroRunSlot targetSlotId) s.recentCmdKeys
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyMacroRunSlot targetSlotId) s.quickPalette.recentCmdKeys
+                }
             , mobilePane          = PaneEditor
             }
-        dispatch.runAction (PlayMacroSlotOnce targetSlotId)
+        dispatch.runAction (MacroAct (PlayMacroSlotOnce targetSlotId))
 
 -- | 'ToggleExtensionsPanel' アクションを処理する: 拡張機能管理パネルの開閉
 handleToggleExtensionsPanel :: Effect () () ClientState ClientAction
 handleToggleExtensionsPanel = do
     st <- get
     when (isJust (currentUserProfile st)) $
-        if st.extensionsPanelOpen
+        if st.extRuntime.extensionsPanelOpen
             then modify $ \ s -> s
-                { extensionsPanelOpen = False
+                { extRuntime = s.extRuntime { extensionsPanelOpen = False }
                 , mobilePane          = if isNothing s.selectedDocument then PaneList else s.mobilePane
                 }
             else modify $ \ s -> s
-                { extensionsPanelOpen = True
+                { extRuntime = s.extRuntime { extensionsPanelOpen = True }
                 , headerMenuOpen      = False
                 , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False
@@ -1501,15 +1555,15 @@ handleToggleExtensionEnabled :: ClientEnv -> ExtensionId -> Effect () () ClientS
 handleToggleExtensionEnabled env extId = do
     stBefore <- get
     let known :: Bool
-        known = any (\ entry -> entry.metadata.extensionId == extId) stBefore.extensionCatalog
+        known = any (\ entry -> entry.metadata.extensionId == extId) stBefore.extRuntime.extensionCatalog
 
         nextEnabled :: Set ExtensionId
         nextEnabled
-            | not known                                   = stBefore.enabledExtensions
-            | Set.member extId stBefore.enabledExtensions = Set.delete extId stBefore.enabledExtensions
-            | otherwise                                   = Set.insert extId stBefore.enabledExtensions
+            | not known                                   = stBefore.extRuntime.enabledExtensions
+            | Set.member extId stBefore.extRuntime.enabledExtensions = Set.delete extId stBefore.extRuntime.enabledExtensions
+            | otherwise                                   = Set.insert extId stBefore.extRuntime.enabledExtensions
     when known $ do
-        modify (\ s -> s { enabledExtensions = nextEnabled, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+        modify (\ s -> s { extRuntime = setEnabledExtensions nextEnabled s.extRuntime, prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
         persistCurrentUserPrefs env
         syncEditorShortcuts env
 
@@ -1525,7 +1579,7 @@ handleTogglePinQuickBarCommand env extId cmdId = do
         targetKey = (extId, cmdId)
     when (Set.member targetKey knownKeys) $ do
         let basePins :: [(ExtensionId, CommandId)]
-            basePins = case stBefore.pinnedQuickCommands of
+            basePins = case stBefore.extRuntime.pinnedQuickCommands of
                 Just existing -> existing
                 Nothing       ->
                     [ (entry.metadata.extensionId, cmd.commandId)
@@ -1539,8 +1593,8 @@ handleTogglePinQuickBarCommand env extId cmdId = do
                 let nextPins :: [(ExtensionId, CommandId)]
                     nextPins = filter (/= targetKey) basePins
                 modify $ \ s -> s
-                    { pinnedQuickCommands  = Just nextPins
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    { extRuntime = setPinnedQuickCommands (Just nextPins) s.extRuntime
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     , lastError            = Nothing
                     }
                 persistCurrentUserPrefs env
@@ -1550,8 +1604,8 @@ handleTogglePinQuickBarCommand env extId cmdId = do
                     let nextPins :: [(ExtensionId, CommandId)]
                         nextPins = basePins <> [targetKey]
                     modify $ \ s -> s
-                        { pinnedQuickCommands  = Just nextPins
-                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        { extRuntime = setPinnedQuickCommands (Just nextPins) s.extRuntime
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                         , lastError            = Nothing
                         }
                     persistCurrentUserPrefs env
@@ -1565,7 +1619,7 @@ handleMovePinQuickBarCommand env extId cmdId delta = do
         targetKey = (extId, cmdId)
 
         basePins :: [(ExtensionId, CommandId)]
-        basePins = case stBefore.pinnedQuickCommands of
+        basePins = case stBefore.extRuntime.pinnedQuickCommands of
             Just existing -> existing
             Nothing       ->
                 [ (entry.metadata.extensionId, cmd.commandId)
@@ -1576,7 +1630,7 @@ handleMovePinQuickBarCommand env extId cmdId delta = do
         enabledPositions =
             [ idx
             | (idx, (eId, _)) <- zip [0 :: Int ..] basePins
-            , Set.member eId stBefore.enabledExtensions
+            , Set.member eId stBefore.extRuntime.enabledExtensions
             ]
 
         mCurPos :: Maybe Int
@@ -1598,8 +1652,8 @@ handleMovePinQuickBarCommand env extId cmdId delta = do
             let nextPins :: [(ExtensionId, CommandId)]
                 nextPins = swapListIndices p1 p2 basePins
             modify $ \ s -> s
-                { pinnedQuickCommands  = Just nextPins
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                { extRuntime = setPinnedQuickCommands (Just nextPins) s.extRuntime
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 , lastError            = Nothing
                 }
             persistCurrentUserPrefs env
@@ -1621,10 +1675,10 @@ handleMovePinQuickBarCommand env extId cmdId delta = do
 handleResetQuickBarCommands :: ClientEnv -> Effect () () ClientState ClientAction
 handleResetQuickBarCommands env = do
     stBefore <- get
-    when (isJust stBefore.pinnedQuickCommands) $ do
+    when (isJust stBefore.extRuntime.pinnedQuickCommands) $ do
         modify $ \ s -> s
-            { pinnedQuickCommands  = Nothing
-            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            { extRuntime = setPinnedQuickCommands Nothing s.extRuntime
+            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
             , lastError            = Nothing
             }
         persistCurrentUserPrefs env
@@ -1639,38 +1693,38 @@ handleToggleSaveHookCommand env extId cmdId = do
         targetKey :: (ExtensionId, CommandId)
         targetKey = (extId, cmdId)
     when (Set.member targetKey eligibleKeys) $ do
-        if targetKey `elem` stBefore.saveHookCommands
+        if targetKey `elem` stBefore.extRuntime.saveHookCommands
             then do
                 let nextHooks :: [(ExtensionId, CommandId)]
-                    nextHooks = filter (/= targetKey) stBefore.saveHookCommands
+                    nextHooks = filter (/= targetKey) stBefore.extRuntime.saveHookCommands
                 modify $ \ s -> s
-                    { saveHookCommands     = nextHooks
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    { extRuntime = setSaveHookCommands nextHooks s.extRuntime
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     , lastError            = Nothing
                     }
                 persistCurrentUserPrefs env
-            else if length stBefore.saveHookCommands >= maxSaveHookCommandsCount
+            else if length stBefore.extRuntime.saveHookCommands >= maxSaveHookCommandsCount
                 then modify (\ s -> s { lastError = Just env.messages.editorToolsUi.extSaveHookMaxLimitErr })
                 else do
                     let nextHooks :: [(ExtensionId, CommandId)]
-                        nextHooks = stBefore.saveHookCommands <> [targetKey]
+                        nextHooks = stBefore.extRuntime.saveHookCommands <> [targetKey]
                     modify $ \ s -> s
-                        { saveHookCommands     = nextHooks
-                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        { extRuntime = setSaveHookCommands nextHooks s.extRuntime
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                         , lastError            = Nothing
                         }
                     persistCurrentUserPrefs env
 
 lookupCatalogCommandInfo :: ExtensionId -> CommandId -> ClientState -> Maybe ExtensionCommandInfo
 lookupCatalogCommandInfo extId cmdId st =
-    case find (\ e -> e.metadata.extensionId == extId) st.extensionCatalog of
+    case find (\ e -> e.metadata.extensionId == extId) st.extRuntime.extensionCatalog of
         Nothing    -> Nothing
         Just entry -> find (\ c -> c.commandId == cmdId) entry.commands
 
 buildInitialPromptValues :: ExtensionId -> CommandId -> ExtensionCommandInfo -> ClientState -> Map Text Text
 buildInitialPromptValues extId cmdId cmdInfo st =
     let stored :: Map Text Text
-        stored = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+        stored = Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams
     in  Map.fromList
             [ (spec.paramKey, Map.findWithDefault spec.defaultValue spec.paramKey stored)
             | spec <- cmdInfo.paramSpecs
@@ -1686,7 +1740,7 @@ handleOpenExtensionParamPrompt env extId cmdId = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
-                if not (Set.member extId st.enabledExtensions)
+                if not (Set.member extId st.extRuntime.enabledExtensions)
                     then modify $ \ s -> s
                         { lastError    = Just env.messages.errExtensionNotEnabled
                         , statusNotice = Nothing
@@ -1699,12 +1753,16 @@ handleOpenExtensionParamPrompt env extId cmdId = do
                                     , statusNotice = Nothing
                                     }
                                 else modify $ \ s -> s
-                                    { commandPaletteOpen  = False
-                                    , commandPaletteQuery = ""
-                                    , extParamPrompt      = Just ExtensionParamPromptState
+                                    { quickPalette = s.quickPalette
+                                        { commandPaletteOpen  = False
+                                        , commandPaletteQuery = ""
+                                        }
+                                    , extRuntime = s.extRuntime
+                                        { extParamPrompt      = Just ExtensionParamPromptState
                                         { promptExtId  = extId
                                         , promptCmdId  = cmdId
                                         , promptValues = buildInitialPromptValues extId cmdId cmdInfo s
+                                        }
                                         }
                                     , lastError           = Nothing
                                     }
@@ -1728,20 +1786,20 @@ sanitizeExtensionParamValue mSpec clampInt rawVal =
 -- | 'UpdateExtensionParamPromptValue' アクションを処理する: 対話パラメータモーダル内の入力値を更新する (M69 Phase 2)。
 handleUpdateExtensionParamPromptValue :: Text -> Text -> Effect () () ClientState ClientAction
 handleUpdateExtensionParamPromptValue pKey pVal =
-    modify $ \ s -> case s.extParamPrompt of
+    modify $ \ s -> case s.extRuntime.extParamPrompt of
         Nothing -> s
         Just pr ->
             let cleanVal :: Text
                 cleanVal = sanitizeExtensionParamValue Nothing False pVal
             in  s
-                    { extParamPrompt = Just pr { promptValues = Map.insert pKey cleanVal pr.promptValues }
+                    { extRuntime = s.extRuntime { extParamPrompt = Just pr { promptValues = Map.insert pKey cleanVal pr.promptValues } }
                     }
 
 -- | 'ConfirmExtensionParamPrompt' アクションを処理する: 対話パラメータを保存してコマンドを実行する (M69 Phase 2)。
 handleConfirmExtensionParamPrompt :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmExtensionParamPrompt env = do
     st <- get
-    case st.extParamPrompt of
+    case st.extRuntime.extParamPrompt of
         Nothing -> pure ()
         Just pr -> do
             let specsByKey :: Map Text ExtensionParamSpec
@@ -1751,11 +1809,13 @@ handleConfirmExtensionParamPrompt env = do
                 cleanValues :: Map Text Text
                 cleanValues = Map.mapWithKey (\ k v -> sanitizeExtensionParamValue (Map.lookup k specsByKey) True v) pr.promptValues
                 nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
-                nextParams = Map.insert (pr.promptExtId, pr.promptCmdId) cleanValues st.extensionParams
+                nextParams = Map.insert (pr.promptExtId, pr.promptCmdId) cleanValues st.extRuntime.extensionParams
             modify $ \ s -> s
-                { extParamPrompt       = Nothing
-                , extensionParams      = nextParams
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                { extRuntime = s.extRuntime
+                    { extParamPrompt       = Nothing
+                    , extensionParams      = nextParams
+                    }
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 }
             persistCurrentUserPrefs env
             executeExtensionCommandNow env pr.promptExtId pr.promptCmdId (Just cleanValues)
@@ -1763,17 +1823,19 @@ handleConfirmExtensionParamPrompt env = do
 -- | 'CancelExtensionParamPrompt' アクションを処理する: 対話パラメータモーダルを閉じる (M69 Phase 2)。
 handleCancelExtensionParamPrompt :: Effect () () ClientState ClientAction
 handleCancelExtensionParamPrompt =
-    modify (\ s -> s { extParamPrompt = Nothing })
+    modify (\ s -> s { extRuntime = s.extRuntime { extParamPrompt = Nothing } })
 
 -- | 'ToggleLintPanel' アクションを処理する: 校正・診断結果パネルの開閉を切り替える (M69 Phase 2)。
 handleToggleLintPanel :: Effect () () ClientState ClientAction
 handleToggleLintPanel =
     modify $ \ s ->
         let nextOpen :: Bool
-            nextOpen = not s.lintPanelOpen
+            nextOpen = not s.extRuntime.lintPanelOpen
         in  s
-                { lintPanelOpen       = nextOpen
-                , extensionsPanelOpen = not nextOpen && s.extensionsPanelOpen
+                { extRuntime = s.extRuntime
+                    { lintPanelOpen       = nextOpen
+                    , extensionsPanelOpen = not nextOpen && s.extRuntime.extensionsPanelOpen
+                    }
                 , revisionHistory     = if nextOpen then resetRevisionHistory s.revisionHistory else s.revisionHistory
                 }
 
@@ -1781,8 +1843,10 @@ handleToggleLintPanel =
 handleClearLintDiagnostics :: ClientEnv -> Effect () () ClientState ClientAction
 handleClearLintDiagnostics env = do
     modify $ \ s -> s
-        { lintDiagnostics = []
-        , lintPanelOpen   = False
+        { extRuntime = s.extRuntime
+            { lintDiagnostics = []
+            , lintPanelOpen   = False
+            }
         }
     io_ (env.sendEditorCmd (CmdSetDiagnostics []))
 
@@ -1790,7 +1854,7 @@ handleClearLintDiagnostics env = do
 handleJumpToDiagnostic :: ClientEnv -> Int -> Effect () () ClientState ClientAction
 handleJumpToDiagnostic env idx = do
     st <- get
-    case safeIndexList idx st.lintDiagnostics of
+    case safeIndexList idx st.extRuntime.lintDiagnostics of
         Nothing -> pure ()
         Just diag -> do
             let nextMode :: EditorViewMode
@@ -1806,7 +1870,7 @@ handleJumpToDiagnostic env idx = do
             modify $ \ s -> s
                 { mobilePane          = PaneEditor
                 , editorViewMode      = nextMode
-                , extensionsPanelOpen = False
+                , extRuntime = s.extRuntime { extensionsPanelOpen = False }
                 , revisionHistory     = resetRevisionHistory s.revisionHistory
                 , editorStats         = s.editorStats
                     { cursorLine     = diag.range.line
@@ -1827,7 +1891,7 @@ handleApplyDiagnosticQuickFix env idx = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
-                case applyDiagnosticQuickFixToBody idx st.lintDiagnostics st.draft.body of
+                case applyDiagnosticQuickFixToBody idx st.extRuntime.lintDiagnostics st.draft.body of
                     Nothing -> pure ()
                     Just (nextBody, nextSel) -> do
                         let nextBodyText :: Text
@@ -1853,7 +1917,7 @@ handleApplyAllDiagnosticQuickFixes env = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
-                case applyAllDiagnosticQuickFixesToBody st.lintDiagnostics st.draft.body of
+                case applyAllDiagnosticQuickFixesToBody st.extRuntime.lintDiagnostics st.draft.body of
                     Nothing -> pure ()
                     Just (nextBody, appliedCount) -> do
                         let nextBodyText :: Text
@@ -1875,24 +1939,24 @@ handleApplyAllDiagnosticQuickFixes env = do
 handleRerunLastLintCommand :: ClientEnv -> Effect () () ClientState ClientAction
 handleRerunLastLintCommand env = do
     st <- get
-    for_ st.lastLintCommand $ \ (extId, cmdId) ->
+    for_ st.extRuntime.lastLintCommand $ \ (extId, cmdId) ->
         executeExtensionCommandNow env extId cmdId Nothing
 
 refreshDiagnosticsAfterQuickFix :: ClientEnv -> Effect () () ClientState ClientAction
 refreshDiagnosticsAfterQuickFix env = do
     stNow <- get
-    case stNow.lastLintCommand of
+    case stNow.extRuntime.lastLintCommand of
         Just (extId, cmdId)
-            | Set.member extId stNow.enabledExtensions ->
+            | Set.member extId stNow.extRuntime.enabledExtensions ->
                 case applyExtensionCommandFull env.extensions extId cmdId Nothing stNow of
                     Right res -> do
-                        modify (\ s -> s { lintDiagnostics = res.diagnostics, lintPanelOpen = True })
+                        modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = res.diagnostics, lintPanelOpen = True } })
                         io_ (env.sendEditorCmd (CmdSetDiagnostics res.diagnostics))
                     Left _ -> do
-                        modify (\ s -> s { lintDiagnostics = [] })
+                        modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = [] } })
                         io_ (env.sendEditorCmd (CmdSetDiagnostics []))
         _ -> do
-            modify (\ s -> s { lintDiagnostics = [] })
+            modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = [] } })
             io_ (env.sendEditorCmd (CmdSetDiagnostics []))
 
 -- | 'UserExtensionPrefsLoaded' アクションを処理する: IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
@@ -1911,28 +1975,28 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                 && currentUserId stBefore == Just uid
 
         wasInitialBootLoad :: Bool
-        wasInitialBootLoad = not stBefore.prefsLocalLoaded
+        wasInitialBootLoad = not stBefore.prefsSync.prefsLocalLoaded
 
         canApply :: Bool
-        canApply = sameSession && not stBefore.prefsPushInFlight
+        canApply = sameSession && not stBefore.prefsSync.prefsPushInFlight
 
         mutatedDuringBoot :: Bool
         mutatedDuringBoot =
             canApply
                 && wasInitialBootLoad
-                && stBefore.prefsLocalLoading
-                && stBefore.prefsDirty
-                && stBefore.userPrefsMutationSeq > expectedMutSeq
+                && stBefore.prefsSync.prefsLocalLoading
+                && stBefore.prefsSync.prefsDirty
+                && stBefore.prefsSync.userPrefsMutationSeq > expectedMutSeq
 
         shouldApplyDirect :: Bool
         shouldApplyDirect =
             canApply
-                && stBefore.userPrefsMutationSeq == expectedMutSeq
+                && stBefore.prefsSync.userPrefsMutationSeq == expectedMutSeq
 
         prevDisplay :: DisplaySettings
         prevDisplay = stBefore.displaySettings
     when sameSession $
-        modify (\ s -> s { prefsLocalLoaded = True, prefsLocalLoading = False })
+        modify (\ s -> s { prefsSync = s.prefsSync { prefsLocalLoaded = True, prefsLocalLoading = False } })
     if mutatedDuringBoot
         then do
             case ePrefs of
@@ -1952,13 +2016,13 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
 
                             withLocalGoals :: ClientState
                             withLocalGoals = s
-                                { writingGoals      = Map.union s.writingGoals localOnlyLoadedGoals
-                                , recentDocIds      = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
+                                { writingStats = setWritingGoals (Map.union s.writingStats.writingGoals localOnlyLoadedGoals) s.writingStats
+                                , quickPalette = s.quickPalette { recentDocIds      = sanitizeRecentDocIds (s.quickPalette.recentDocIds <> loadedPrefs.savedRecentDocIds) }
                                 , templates         =
                                     if s.templateModal.tplServerLoaded
                                         then s.templates
                                         else loadedPrefs.cachedTemplates
-                                , prefsLocalLoading = False
+                                , prefsSync = s.prefsSync { prefsLocalLoading = False }
                                 }
                         in  (applyServerPayloadToState
                                 loadedPrefs.prefsVersion
@@ -1967,13 +2031,21 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 loadedPrefs.lastSyncedPayload
                                 mergedBootPayload
                                 withLocalGoals)
-                                { prefsServerLoaded              = s.prefsServerLoaded
-                                , prefsLocalBasePayload          = Just loadedPayload
-                                , prefsUserDisplayLoadedOrEdited =
-                                    s.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
+                                { prefsSync = (applyServerPayloadToState
+                                loadedPrefs.prefsVersion
+                                Nothing
+                                True
+                                loadedPrefs.lastSyncedPayload
+                                mergedBootPayload
+                                withLocalGoals).prefsSync
+                                    { prefsServerLoaded              = s.prefsSync.prefsServerLoaded
+                                    , prefsLocalBasePayload          = Just loadedPayload
+                                    , prefsUserDisplayLoadedOrEdited =
+                                    s.prefsSync.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
+                                    }
                                 }
                 _ ->
-                    modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
+                    modify (\ s -> s { prefsSync = s.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
             stMergedBoot <- get
             io_ $ do
                 env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stMergedBoot)
@@ -1981,16 +2053,16 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
             when (stMergedBoot.displaySettings /= prevDisplay) $
                 syncDisplaySettingsToDomAndEditor env
             syncEditorShortcuts env
-            case stMergedBoot.prefsPendingServerResp of
+            case stMergedBoot.prefsSync.prefsPendingServerResp of
                 Just srvResp -> do
-                    modify (\ s -> s { prefsPendingServerResp = Nothing })
+                    modify (\ s -> s { prefsSync = s.prefsSync { prefsPendingServerResp = Nothing } })
                     reconcileServerUserPreferences env uid srvResp
                 Nothing ->
                     when (isJust (currentAuthSession stMergedBoot)
                             && stMergedBoot.networkStatus == NetworkOnline
                             && not stMergedBoot.isLoggingOut
-                            && stMergedBoot.prefsServerLoaded
-                            && not stMergedBoot.prefsPushInFlight) $
+                            && stMergedBoot.prefsSync.prefsServerLoaded
+                            && not stMergedBoot.prefsSync.prefsPushInFlight) $
                         pushUserPreferencesToServer env
         else do
             when shouldApplyDirect $ case ePrefs of
@@ -1999,7 +2071,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                         loadedPayload = userExtensionPrefsToServerPayload loadedPrefs
                     modify $ \ s ->
                         let allCatalogIds :: Set ExtensionId
-                            allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
+                            allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extRuntime.extensionCatalog)
 
                             knownCmdKeys :: Set (ExtensionId, CommandId)
                             knownCmdKeys = knownExtensionCommandKeys s
@@ -2023,45 +2095,51 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             nextStatus :: PrefsSyncStatus
                             nextStatus
                                 | loadedPrefs.prefsDirty = PrefsSyncPending
-                                | loadedPrefs.prefsVersion > 0 = case s.prefsSyncStatus of
+                                | loadedPrefs.prefsVersion > 0 = case s.prefsSync.prefsSyncStatus of
                                     PrefsSyncSynced prevV prevAt | prevV == loadedPrefs.prefsVersion ->
                                         PrefsSyncSynced prevV prevAt
                                     _ ->
                                         PrefsSyncSynced loadedPrefs.prefsVersion Nothing
-                                | otherwise = case s.prefsSyncStatus of
+                                | otherwise = case s.prefsSync.prefsSyncStatus of
                                     PrefsSyncPending -> PrefsSyncIdle
                                     other            -> other
                         in  s
-                                { enabledExtensions              = Set.intersection loadedPrefs.enabledIds allCatalogIds
-                                , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
-                                , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) loadedPrefs.saveHookCommands
-                                , extensionParams                = sanitizedParams
+                                { extRuntime = s.extRuntime
+                                    { enabledExtensions              = Set.intersection loadedPrefs.enabledIds allCatalogIds
+                                    , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
+                                    , saveHookCommands               = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) loadedPrefs.saveHookCommands
+                                    , extensionParams                = sanitizedParams
+                                    }
                                 , customShortcuts                = sanitizedShortcuts
                                 , macroStore                     = sanitizeMacroStore loadedPrefs.keyboardMacros
-                                , writingGoals                   = sanitizedGoals
-                                , savedSearches                  = sanitizeSavedSearches loadedPrefs.savedSearches
-                                , recentDocIds                   = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
+                                , writingStats = s.writingStats
+                                    { writingGoals                   = sanitizedGoals
+                                    , goalInput                      =
+                                    if s.writingStats.statsPopoverOpen
+                                        then s.writingStats.goalInput
+                                        else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
+                                    }
+                                , savedSearch = setSavedSearches (sanitizeSavedSearches loadedPrefs.savedSearches) s.savedSearch
+                                , quickPalette = s.quickPalette { recentDocIds                   = sanitizeRecentDocIds (s.quickPalette.recentDocIds <> loadedPrefs.savedRecentDocIds) }
                                 , templates                      =
                                     if s.templateModal.tplServerLoaded
                                         then s.templates
                                         else loadedPrefs.cachedTemplates
                                 , displaySettings                = nextDisplay
-                                , prefsVersion                   = loadedPrefs.prefsVersion
-                                , prefsDirty                     = loadedPrefs.prefsDirty
-                                , prefsLastSyncedPayload         = loadedPrefs.lastSyncedPayload
-                                , prefsLocalBasePayload          = Just loadedPayload
-                                , prefsUserDisplayLoadedOrEdited =
-                                    s.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
-                                , prefsSyncStatus                = nextStatus
-                                , goalInput                      =
-                                    if s.statsPopoverOpen
-                                        then s.goalInput
-                                        else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
+                                , prefsSync = s.prefsSync
+                                    { prefsVersion                   = loadedPrefs.prefsVersion
+                                    , prefsDirty                     = loadedPrefs.prefsDirty
+                                    , prefsLastSyncedPayload         = loadedPrefs.lastSyncedPayload
+                                    , prefsLocalBasePayload          = Just loadedPayload
+                                    , prefsUserDisplayLoadedOrEdited =
+                                    s.prefsSync.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
+                                    , prefsSyncStatus                = nextStatus
+                                    }
                                 , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
                                 }
                     stAfterLocalApply <- get
                     when
-                        ( (not (null stBefore.recentDocIds) && stAfterLocalApply.recentDocIds /= loadedPrefs.savedRecentDocIds)
+                        ( (not (null stBefore.quickPalette.recentDocIds) && stAfterLocalApply.quickPalette.recentDocIds /= loadedPrefs.savedRecentDocIds)
                             || (stAfterLocalApply.templateModal.tplServerLoaded && stAfterLocalApply.templates /= loadedPrefs.cachedTemplates)
                         )
                         (persistLocalRecentDocIds env)
@@ -2070,19 +2148,19 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                     syncEditorShortcuts env
                 Right Nothing -> do
                     when wasInitialBootLoad $
-                        modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
-                    unless (null stBefore.recentDocIds && not stBefore.templateModal.tplServerLoaded) $
+                        modify (\ s -> s { prefsSync = s.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
+                    unless (null stBefore.quickPalette.recentDocIds && not stBefore.templateModal.tplServerLoaded) $
                         persistLocalRecentDocIds env
                     syncEditorShortcuts env
                 Left _ -> do
                     when wasInitialBootLoad $
-                        modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
+                        modify (\ s -> s { prefsSync = s.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
                     syncEditorShortcuts env
             when canApply $ do
                 stAfterLocal <- get
-                case stAfterLocal.prefsPendingServerResp of
+                case stAfterLocal.prefsSync.prefsPendingServerResp of
                     Just srvResp -> do
-                        modify (\ s -> s { prefsPendingServerResp = Nothing })
+                        modify (\ s -> s { prefsSync = s.prefsSync { prefsPendingServerResp = Nothing } })
                         reconcileServerUserPreferences env uid srvResp
                     Nothing -> pure ()
 
@@ -2097,7 +2175,7 @@ handleRunExtensionCommand env extId cmdId = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
-                if not (Set.member extId st.enabledExtensions)
+                if not (Set.member extId st.extRuntime.enabledExtensions)
                     then modify $ \ s -> s
                         { lastError    = Just env.messages.errExtensionNotEnabled
                         , statusNotice = Nothing
@@ -2123,7 +2201,7 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc ->
-                if not (Set.member extId st.enabledExtensions)
+                if not (Set.member extId st.extRuntime.enabledExtensions)
                     then modify $ \ s -> s
                         { lastError    = Just env.messages.errExtensionNotEnabled
                         , statusNotice = Nothing
@@ -2131,14 +2209,16 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                     else case applyExtensionCommandFull env.extensions extId cmdId mOverrideParams st of
                         Left err ->
                             modify $ \ s -> s
-                                { commandPaletteOpen  = False
-                                , commandPaletteQuery = ""
+                                { quickPalette = s.quickPalette
+                                    { commandPaletteOpen  = False
+                                    , commandPaletteQuery = ""
+                                    }
                                 , lastError           = Just (formatExtensionError env.messages err)
                                 , statusNotice        = Nothing
                                 }
                         Right res -> do
                             let cmdParams :: Map Text Text
-                                cmdParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams) mOverrideParams
+                                cmdParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams) mOverrideParams
 
                                 noticeMsg :: Text
                                 noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams res.summary
@@ -2150,20 +2230,24 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                                 isDiagResult = res.producesDiagnostics || not (null res.diagnostics)
 
                                 shouldClearStaleDiags :: Bool
-                                shouldClearStaleDiags = not isDiagResult && bodyChanged && not (null st.lintDiagnostics)
+                                shouldClearStaleDiags = not isDiagResult && bodyChanged && not (null st.extRuntime.lintDiagnostics)
                             modify $ const $ setAutoDismissNotice noticeMsg res.nextState
-                                { commandPaletteOpen  = False
-                                , commandPaletteQuery = ""
-                                , extensionsPanelOpen = not isDiagResult && res.nextState.extensionsPanelOpen
-                                , lintDiagnostics     =
+                                { quickPalette = res.nextState.quickPalette
+                                    { commandPaletteOpen  = False
+                                    , commandPaletteQuery = ""
+                                    }
+                                , extRuntime = res.nextState.extRuntime
+                                    { extensionsPanelOpen = not isDiagResult && res.nextState.extRuntime.extensionsPanelOpen
+                                    , lintDiagnostics     =
                                     if isDiagResult
                                         then res.diagnostics
-                                        else if shouldClearStaleDiags then [] else st.lintDiagnostics
-                                , lintPanelOpen       = isDiagResult || st.lintPanelOpen
-                                , lastLintCommand     =
+                                        else if shouldClearStaleDiags then [] else st.extRuntime.lintDiagnostics
+                                    , lintPanelOpen       = isDiagResult || st.extRuntime.lintPanelOpen
+                                    , lastLintCommand     =
                                     if isDiagResult
                                         then Just (extId, cmdId)
-                                        else st.lastLintCommand
+                                        else st.extRuntime.lastLintCommand
+                                    }
                                 , lastError           = Nothing
                                 }
                             when (bodyChanged || res.metaChanged) (syncLocalDraftForCurrentState env)
@@ -2175,7 +2259,7 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                             when (st.macroUiState.macroRecording && isNothing st.macroUiState.macroActiveReplayId && not isDiagResult) $
                                 let effectiveParams :: Map Text Text
-                                    effectiveParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams) mOverrideParams
+                                    effectiveParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams) mOverrideParams
                                     mSnapParams :: Maybe (Map Text Text)
                                     mSnapParams = if Map.null effectiveParams then Nothing else Just effectiveParams
                                 in  io_ (env.sendEditorCmd (CmdMacroAppendStep (MacroExtensionCmd extId cmdId mSnapParams)))
@@ -2210,18 +2294,18 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc
                 && not st.revisionHistory.isHistoryOpen
-                && not st.extensionsPanelOpen ->
+                && not st.extRuntime.extensionsPanelOpen ->
                 case toggleTaskListAtLine sourceLine (toText st.draft.body) of
                     Nothing -> pure ()
                     Just nextBody -> do
                         let hadDiags :: Bool
-                            hadDiags = not (null st.lintDiagnostics)
+                            hadDiags = not (null st.extRuntime.lintDiagnostics)
                         modify $ \ s -> clearAutoDismissNotice $ syncBodyDirtyFlag s
                             { draft              = setDraftBody (DocumentBody nextBody) s.draft
                             , editorSyncVersion  = s.editorSyncVersion + 1
                             , editorStats        = computeTextStats nextBody
-                            , previewDebounceSeq = s.previewDebounceSeq + 1
-                            , lintDiagnostics    = []
+                            , previewCache = s.previewCache { previewDebounceSeq = s.previewCache.previewDebounceSeq + 1 }
+                            , extRuntime = s.extRuntime { lintDiagnostics    = [] }
                             , lastError          = Nothing
                             }
                         when hadDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
@@ -2235,13 +2319,15 @@ handleToggleStatsPopover = do
     st <- get
     when (isJust st.selectedDocument && isEditorPaneVisible st) $ do
         let opening :: Bool
-            opening = not st.statsPopoverOpen
+            opening = not st.writingStats.statsPopoverOpen
             nextGoalTxt :: Text
             nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal st)
         modify $ \ s -> s
-            { statsPopoverOpen = opening
-            , goalInput        = if opening then nextGoalTxt else s.goalInput
-            , goalInputError   = Nothing
+            { writingStats = s.writingStats
+                { statsPopoverOpen = opening
+                , goalInput        = if opening then nextGoalTxt else s.writingStats.goalInput
+                , goalInputError   = Nothing
+                }
             , headerMenuOpen   = False
             , listBottomMenuOpen = False
             , toolbarMenuOpen  = False
@@ -2251,12 +2337,12 @@ handleToggleStatsPopover = do
 -- | 'CloseStatsPopover' アクションを処理する: 執筆統計詳細ポップオーバーを閉じる
 handleCloseStatsPopover :: Effect () () ClientState ClientAction
 handleCloseStatsPopover =
-    modify (\ s -> s { statsPopoverOpen = False, goalInputError = Nothing })
+    modify (\ s -> s { writingStats = s.writingStats { statsPopoverOpen = False, goalInputError = Nothing } })
 
 -- | 'UpdateWritingGoalInput' アクションを処理する: 目標文字数入力欄のテキストを更新する
 handleUpdateWritingGoalInput :: Text -> Effect () () ClientState ClientAction
 handleUpdateWritingGoalInput rawTxt =
-    modify (\ s -> s { goalInput = rawTxt, goalInputError = Nothing })
+    modify (\ s -> s { writingStats = s.writingStats { goalInput = rawTxt, goalInputError = Nothing } })
 
 -- | 'ApplyWritingGoal' アクションを処理する: 目標文字数入力欄の値を検証して現在文書へ保存または解除する
 handleApplyWritingGoal :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2264,23 +2350,27 @@ handleApplyWritingGoal env = do
     st <- get
     case st.selectedDocument of
         Nothing -> pure ()
-        Just doc -> case parseWritingGoalInput st.goalInput of
+        Just doc -> case parseWritingGoalInput st.writingStats.goalInput of
             Nothing ->
-                modify (\ s -> s { goalInputError = Just env.messages.writingStatsUi.statsGoalInvalidError })
+                modify (\ s -> s { writingStats = s.writingStats { goalInputError = Just env.messages.writingStatsUi.statsGoalInvalidError } })
             Just Nothing -> do
                 modify $ \ s -> s
-                    { writingGoals         = Map.delete doc.id s.writingGoals
-                    , goalInput            = ""
-                    , goalInputError       = Nothing
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    { writingStats = s.writingStats
+                        { writingGoals         = Map.delete doc.id s.writingStats.writingGoals
+                        , goalInput            = ""
+                        , goalInputError       = Nothing
+                        }
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     }
                 persistCurrentUserPrefs env
             Just (Just validGoal) -> do
                 modify $ \ s -> s
-                    { writingGoals         = upsertWritingGoal doc.id validGoal s.writingGoals
-                    , goalInput            = Txt.pack (show validGoal)
-                    , goalInputError       = Nothing
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    { writingStats = s.writingStats
+                        { writingGoals         = upsertWritingGoal doc.id validGoal s.writingStats.writingGoals
+                        , goalInput            = Txt.pack (show validGoal)
+                        , goalInputError       = Nothing
+                        }
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     }
                 persistCurrentUserPrefs env
 
@@ -2291,10 +2381,12 @@ handleSetWritingGoalPreset env presetVal = do
     case (st.selectedDocument, sanitizeWritingGoal presetVal) of
         (Just doc, Just validGoal) -> do
             modify $ \ s -> s
-                { writingGoals         = upsertWritingGoal doc.id validGoal s.writingGoals
-                , goalInput            = Txt.pack (show validGoal)
-                , goalInputError       = Nothing
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                { writingStats = s.writingStats
+                    { writingGoals         = upsertWritingGoal doc.id validGoal s.writingStats.writingGoals
+                    , goalInput            = Txt.pack (show validGoal)
+                    , goalInputError       = Nothing
+                    }
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 }
             persistCurrentUserPrefs env
         _ -> pure ()
@@ -2307,10 +2399,12 @@ handleClearWritingGoal env = do
         Nothing -> pure ()
         Just doc -> do
             modify $ \ s -> s
-                { writingGoals         = Map.delete doc.id s.writingGoals
-                , goalInput            = ""
-                , goalInputError       = Nothing
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                { writingStats = s.writingStats
+                    { writingGoals         = Map.delete doc.id s.writingStats.writingGoals
+                    , goalInput            = ""
+                    , goalInputError       = Nothing
+                    }
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 }
             persistCurrentUserPrefs env
 
@@ -2318,10 +2412,12 @@ handleClearWritingGoal env = do
 handleExpandPreviewBlocks :: Bool -> Effect () () ClientState ClientAction
 handleExpandPreviewBlocks showAll =
     modify $ \ s -> s
-        { previewRenderLimit =
-            if showAll || s.previewRenderLimit > maxBound - defaultPreviewRenderLimit
+        { previewCache = s.previewCache
+            { previewRenderLimit =
+            if showAll || s.previewCache.previewRenderLimit > maxBound - defaultPreviewRenderLimit
                 then maxBound
-                else s.previewRenderLimit + defaultPreviewRenderLimit
+                else s.previewCache.previewRenderLimit + defaultPreviewRenderLimit
+            }
         }
 
 -- | 'PrintCurrentDocument' アクションを処理する: 印刷ダイアログを起動する。
@@ -2345,8 +2441,10 @@ handlePrintCurrentDocument env = do
                 baseState = s
                     { mobilePane         = PaneEditor
                     , toolbarMenuOpen    = False
-                    , previewRenderLimit = if shouldExpandAll then maxBound else s.previewRenderLimit
-                    , previewDebounceSeq = if shouldExpandAll then s.previewDebounceSeq + 1 else s.previewDebounceSeq
+                    , previewCache = s.previewCache
+                        { previewRenderLimit = if shouldExpandAll then maxBound else s.previewCache.previewRenderLimit
+                        , previewDebounceSeq = if shouldExpandAll then s.previewCache.previewDebounceSeq + 1 else s.previewCache.previewDebounceSeq
+                        }
                     }
                 syncedState :: ClientState
                 syncedState = if shouldExpandAll then syncPreviewCache baseState else baseState
@@ -2359,7 +2457,7 @@ handlePrintCurrentDocument env = do
 handleToggleMacroRecording :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleMacroRecording env = do
     st <- get
-    modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
+    modify (\ s -> s { quickPalette = s.quickPalette { commandPaletteOpen = False, commandPaletteQuery = "" } })
     if st.macroUiState.macroRecording
         then do
             modify (\ s -> s { macroUiState = s.macroUiState { macroRecording = False, macroStepCount = 0 } })
@@ -2395,7 +2493,7 @@ handleStopMacroRecording env = do
 handlePlayActiveMacroOnce :: ClientEnv -> Effect () () ClientState ClientAction
 handlePlayActiveMacroOnce env = do
     st <- get
-    modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
+    modify (\ s -> s { quickPalette = s.quickPalette { commandPaletteOpen = False, commandPaletteQuery = "" } })
     startMacroReplayForSlot env st.macroStore.activeSlotId (MacroPlayCount 1)
 
 -- | 'PlayMacroSlotOnce' アクションを処理する: 指定マクロスロットを 1 回再生する
@@ -2428,8 +2526,10 @@ handleOpenMacroRepeatModal env mSlotId = do
                             (firstSlot : _) -> firstSlot.slotId
                             []              -> candidateSlot
             modify $ \ s -> s
-                { commandPaletteOpen  = False
-                , commandPaletteQuery = ""
+                { quickPalette = s.quickPalette
+                    { commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    }
                 , shortcutsModalOpen  = False
                 , exportModalOpen     = False
                 , macroUiState        = s.macroUiState
@@ -2503,7 +2603,7 @@ handleExecuteMacroRepeat env = do
                 savedCount = fromMaybe st.macroStore.lastRepeatCount mParsedCount
             modify $ \ s -> s
                 { macroStore           = updateLastRepeatPrefs savedCount True s.macroStore
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 , macroUiState         = s.macroUiState
                     { macroRepeatModalOpen = False
                     , macroRepeatError     = Nothing
@@ -2521,7 +2621,7 @@ handleExecuteMacroRepeat env = do
             Just cnt -> do
                 modify $ \ s -> s
                     { macroStore           = updateLastRepeatPrefs cnt False s.macroStore
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     , macroUiState         = s.macroUiState
                         { macroRepeatModalOpen = False
                         , macroRepeatError     = Nothing
@@ -2536,8 +2636,10 @@ handleOpenMacroManagerModal = do
     st <- get
     when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $
         modify $ \ s -> s
-            { commandPaletteOpen  = False
-            , commandPaletteQuery = ""
+            { quickPalette = s.quickPalette
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                }
             , shortcutsModalOpen  = False
             , exportModalOpen     = False
             , macroUiState       = s.macroUiState
@@ -2567,7 +2669,7 @@ handleSelectMacroSlot :: ClientEnv -> MacroSlotId -> Effect () () ClientState Cl
 handleSelectMacroSlot env sid = do
     modify $ \ s -> s
         { macroStore           = setActiveMacroSlot sid s.macroStore
-        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
         , macroUiState         = s.macroUiState { macroManagerError = Nothing }
         }
     persistCurrentUserPrefs env
@@ -2600,7 +2702,7 @@ handleSaveActiveMacroAsNewSlot env = do
         Right (_, nextStore) -> do
             modify $ \ s -> setAutoDismissNotice ui.noticeSlotSaved s
                 { macroStore           = nextStore
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 , macroUiState         = s.macroUiState
                     { macroNewSlotName  = ""
                     , macroManagerError = Nothing
@@ -2647,7 +2749,7 @@ handleConfirmRenameMacroSlot env = do
                 else do
                     modify $ \ s -> setAutoDismissNotice ui.noticeSlotRenamed s
                         { macroStore           = renameMacroSlot sid s.macroUiState.macroRenameInput s.macroStore
-                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                         , macroUiState         = s.macroUiState
                             { macroRenamingSlotId = Nothing
                             , macroRenameInput    = ""
@@ -2679,8 +2781,8 @@ handleDeleteMacroSlotAct env sid = do
     modify $ \ s -> setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted s
         { macroStore           = deleteMacroSlot sid s.macroStore
         , customShortcuts      = Map.delete (TargetMacroSlot sid) s.customShortcuts
-        , recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.recentCmdKeys
-        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+        , quickPalette = s.quickPalette { recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.quickPalette.recentCmdKeys }
+        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
         , macroUiState         = s.macroUiState
             { macroRecording           = not deletingRecordingSlot && s.macroUiState.macroRecording
             , macroStepCount           = if deletingRecordingSlot then 0 else s.macroUiState.macroStepCount
@@ -2731,7 +2833,7 @@ handleDuplicateMacroSlotAct env sid = do
         Right (_, nextStore) -> do
             modify $ \ s -> setAutoDismissNotice ui.noticeSlotDuplicated s
                 { macroStore           = nextStore
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 , macroUiState         = s.macroUiState
                     { macroConfirmDeleteSlotId = Nothing
                     , macroManagerError        = Nothing
@@ -2749,7 +2851,7 @@ handleDeleteMacroStepAct env sid idx = do
     when (nextStore /= st.macroStore) $ do
         modify $ \ s -> s
             { macroStore           = nextStore
-            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
             , macroUiState         = s.macroUiState { macroManagerError = Nothing }
             }
         persistCurrentUserPrefs env
@@ -2764,7 +2866,7 @@ handleMoveMacroStepAct env sid idx delta = do
     when (nextStore /= st.macroStore) $ do
         modify $ \ s -> s
             { macroStore           = nextStore
-            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
             , macroUiState         = s.macroUiState { macroManagerError = Nothing }
             }
         persistCurrentUserPrefs env
@@ -2794,7 +2896,7 @@ handleExportMacrosJson env = do
         modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Nothing } })
         io $ do
             now <- env.getCurrentUtcTime
-            MacrosJsonExported seqNo <$> env.fileTransfer.exportFile (buildMacrosExportSpec now storeSnapshot)
+            MacroAct . MacrosJsonExported seqNo <$> env.fileTransfer.exportFile (buildMacrosExportSpec now storeSnapshot)
 
 -- | 'MacrosJsonExported' アクションを処理する: マクロ定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
 handleMacrosJsonExported :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
@@ -2819,7 +2921,7 @@ handleRequestImportMacrosJson env = do
     when (st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && isNothing st.macroUiState.macroActiveReplayId) $ do
         let seqNo :: Int
             seqNo = st.authSessionSeq
-        io (MacrosJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+        io (MacroAct . MacrosJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
 
 -- | 'MacrosJsonFilePicked' アクションを処理する: マクロ定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
 handleMacrosJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
@@ -2890,21 +2992,23 @@ openOrTogglePalette :: ClientEnv -> PaletteMode -> Effect () () ClientState Clie
 openOrTogglePalette env targetMode = do
     st <- get
     let closing :: Bool
-        closing = st.commandPaletteOpen && st.paletteMode == targetMode
+        closing = st.quickPalette.commandPaletteOpen && st.quickPalette.paletteMode == targetMode
         opening :: Bool
         opening = not closing
     when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
         modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { commandPaletteOpen  = opening
-            , paletteMode         = if opening then targetMode else s.paletteMode
-            , commandPaletteQuery = ""
-            , paletteActiveIndex  = 0
+            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
+                { commandPaletteOpen  = opening
+                , paletteMode         = if opening then targetMode else s.quickPalette.paletteMode
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                }
             , exportModalOpen     = not opening && s.exportModalOpen
             , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
             , headerMenuOpen      = False
             , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
-            , statsPopoverOpen    = False
+            , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
             }
         when (opening && targetMode == PaletteModeQuickSwitcher) $
             triggerQuickSwitcherFetch env ""
@@ -2921,7 +3025,7 @@ triggerQuickSwitcherFetch env rawQ = do
         in  case (mkSearchQuery trimmed, mkListLimit maxListLimit) of
                 (Right mSearchQ, Right maxLim) -> do
                     let nextReqSeq :: Int
-                        nextReqSeq = st.quickSwitcherReqSeq + 1
+                        nextReqSeq = st.quickPalette.quickSwitcherReqSeq + 1
 
                         listQ :: DocumentListQuery
                         listQ = defaultDocumentListQuery
@@ -2930,12 +3034,14 @@ triggerQuickSwitcherFetch env rawQ = do
                             , limit  = maxLim
                             }
                     modify $ \ s -> s
-                        { quickSwitcherReqSeq  = nextReqSeq
-                        , quickSwitcherLoading = True
+                        { quickPalette = s.quickPalette
+                            { quickSwitcherReqSeq  = nextReqSeq
+                            , quickSwitcherLoading = True
+                            }
                         }
                     withAuthedApi env (\ api -> QuickSwitcherDocsLoaded st.authSessionSeq nextReqSeq trimmed <$> listDocuments api listQ)
                 _ ->
-                    modify (\ s -> s { quickSwitcherLoading = False })
+                    modify (\ s -> s { quickPalette = s.quickPalette { quickSwitcherLoading = False } })
 
 startMacroReplayForSlot :: ClientEnv -> MacroSlotId -> MacroPlayMode -> Effect () () ClientState ClientAction
 startMacroReplayForSlot env targetSlotId playMode = do
@@ -3027,7 +3133,7 @@ applyImportedMacrosFile env rawContent = do
                                     <> skippedNote
                         modify $ \ s -> setAutoDismissNotice noticeMsg s
                             { macroStore           = mergedStore
-                            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                             , macroUiState         = s.macroUiState
                                 { macroRecording      = False
                                 , macroStepCount      = 0
@@ -3077,7 +3183,7 @@ applyImportedShortcutsFile env rawContent = do
                             <> skippedNote
             modify $ \ s -> setAutoDismissNotice noticeMsg s
                 { customShortcuts        = res.importedShortcuts
-                , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
+                , prefsSync = s.prefsSync { userPrefsMutationSeq   = s.prefsSync.userPrefsMutationSeq + 1 }
                 , shortcutsTransferError = Nothing
                 , shortcutEditor         = s.shortcutEditor
                     { recordingTarget    = Nothing
@@ -3106,3 +3212,67 @@ dispatchCurrentSearch env = do
                 , useRegex      = sp.useRegex
                 }
             else io_ (env.sendEditorCmd CmdClearSearch)
+
+-- | キーボードマクロ録画・再生・繰り返し・スロット管理・JSON 入出力のサブアクションを処理する。
+handleMacroAction :: ClientEnv -> MacroAction -> Effect () () ClientState ClientAction
+handleMacroAction env action = case action of
+    ToggleMacroRecording ->
+        handleToggleMacroRecording env
+    StopMacroRecording ->
+        handleStopMacroRecording env
+    PlayActiveMacroOnce ->
+        handlePlayActiveMacroOnce env
+    PlayMacroSlotOnce a1 ->
+        handlePlayMacroSlotOnce env a1
+    OpenMacroRepeatModal a1 ->
+        handleOpenMacroRepeatModal env a1
+    CloseMacroRepeatModal ->
+        handleCloseMacroRepeatModal env
+    UpdateMacroRepeatSlot a1 ->
+        handleUpdateMacroRepeatSlot a1
+    UpdateMacroRepeatCountInput a1 ->
+        handleUpdateMacroRepeatCountInput a1
+    ToggleMacroRepeatUntilEnd ->
+        handleToggleMacroRepeatUntilEnd
+    ExecuteMacroRepeat ->
+        handleExecuteMacroRepeat env
+    OpenMacroManagerModal ->
+        handleOpenMacroManagerModal
+    CloseMacroManagerModal ->
+        handleCloseMacroManagerModal
+    SelectMacroSlot a1 ->
+        handleSelectMacroSlot env a1
+    UpdateMacroNewSlotName a1 ->
+        handleUpdateMacroNewSlotName a1
+    SaveActiveMacroAsNewSlot ->
+        handleSaveActiveMacroAsNewSlot env
+    StartRenameMacroSlot a1 ->
+        handleStartRenameMacroSlot a1
+    UpdateMacroRenameInput a1 ->
+        handleUpdateMacroRenameInput a1
+    ConfirmRenameMacroSlot ->
+        handleConfirmRenameMacroSlot env
+    CancelRenameMacroSlot ->
+        handleCancelRenameMacroSlot
+    DeleteMacroSlotAct a1 ->
+        handleDeleteMacroSlotAct env a1
+    RequestDeleteMacroSlot a1 ->
+        handleRequestDeleteMacroSlot a1
+    CancelDeleteMacroSlot ->
+        handleCancelDeleteMacroSlot
+    DuplicateMacroSlotAct a1 ->
+        handleDuplicateMacroSlotAct env a1
+    DeleteMacroStepAct a1 a2 ->
+        handleDeleteMacroStepAct env a1 a2
+    MoveMacroStepAct a1 a2 a3 ->
+        handleMoveMacroStepAct env a1 a2 a3
+    CancelMacroReplay ->
+        handleCancelMacroReplay env
+    ExportMacrosJson ->
+        handleExportMacrosJson env
+    MacrosJsonExported a1 a2 ->
+        handleMacrosJsonExported env a1 a2
+    RequestImportMacrosJson ->
+        handleRequestImportMacrosJson env
+    MacrosJsonFilePicked a1 a2 ->
+        handleMacrosJsonFilePicked env a1 a2

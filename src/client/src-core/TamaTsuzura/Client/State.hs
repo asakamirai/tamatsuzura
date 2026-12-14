@@ -117,6 +117,46 @@ module TamaTsuzura.Client.State
     , initialPublicShareViewState
     , notFoundPublicShareViewState
     , ShareAction(..)
+    , PreviewCacheState(..)
+    , emptyPreviewCacheState
+    , resetPreviewCacheState
+    , OutlineState(..)
+    , emptyOutlineState
+    , BridgeSyncState(..)
+    , emptyBridgeSyncState
+    , BulkExportState(..)
+    , emptyBulkExportState
+    , resetBulkExportState
+    , BulkTrashState(..)
+    , emptyBulkTrashState
+    , resetBulkTrashState
+    , DraftCenterState(..)
+    , emptyDraftCenterState
+    , resetDraftCenterState
+    , WritingStatsState(..)
+    , emptyWritingStatsState
+    , resetWritingStatsState
+    , setWritingGoals
+    , PrefsSyncState(..)
+    , emptyPrefsSyncState
+    , resetPrefsSyncState
+    , RoutingState(..)
+    , initialRoutingState
+    , resetRoutingTransientState
+    , SavedSearchState(..)
+    , emptySavedSearchState
+    , setSavedSearches
+    , QuickPaletteState(..)
+    , emptyQuickPaletteState
+    , resetQuickPaletteState
+    , setRecentDocIds
+    , ExtensionRuntimeState(..)
+    , initialExtensionRuntimeState
+    , resetExtensionRuntimeState
+    , setEnabledExtensions
+    , setExtensionParams
+    , setPinnedQuickCommands
+    , setSaveHookCommands
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -150,16 +190,12 @@ import           TamaTsuzura.Client.DraftStorage
     , browserDraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
-    ( DocLinkCandidate(..)
-    , EditorCommand(..)
+    ( EditorCommand(..)
     , EditorStats(..)
     , PendingEditorBody(..)
-    , WritingStats(..)
     , consumePendingEditorBody
-    , defaultReadingSpeedCpm
     , dispatchEditorCommand
     , emptyEditorStats
-    , emptyWritingStats
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
@@ -184,9 +220,54 @@ import           TamaTsuzura.Client.Macro
     , defaultMacroStore
     , quickSlotId
     )
-import           TamaTsuzura.Client.Markdown
-    ( LocatedMarkdownBlock(..)
-    , OutlineHeading(..)
+import           TamaTsuzura.Client.State.SubStates
+    ( BridgeSyncState(..)
+    , BulkExportState(..)
+    , BulkTrashState(..)
+    , DraftCenterState(..)
+    , ExtensionCatalogEntry(..)
+    , ExtensionParamPromptState(..)
+    , ExtensionRuntimeState(..)
+    , OutlineState(..)
+    , PendingSearchJump(..)
+    , PrefsSyncState(..)
+    , PrefsSyncStatus(..)
+    , PreviewCacheState(..)
+    , QuickPaletteState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
+    , WritingStatsState(..)
+    , defaultEnabledExtensions
+    , defaultPreviewRenderLimit
+    , emptyBridgeSyncState
+    , emptyBulkExportState
+    , emptyBulkTrashState
+    , emptyDraftCenterState
+    , emptyOutlineState
+    , emptyPrefsSyncState
+    , emptyPreviewCacheState
+    , emptyQuickPaletteState
+    , emptySavedSearchState
+    , emptyWritingStatsState
+    , initialExtensionRuntimeState
+    , initialRoutingState
+    , maxPrefsConflictRetries
+    , resetBulkExportState
+    , resetBulkTrashState
+    , resetDraftCenterState
+    , resetExtensionRuntimeState
+    , resetPrefsSyncState
+    , resetPreviewCacheState
+    , resetQuickPaletteState
+    , resetRoutingTransientState
+    , resetWritingStatsState
+    , setEnabledExtensions
+    , setExtensionParams
+    , setPinnedQuickCommands
+    , setRecentDocIds
+    , setSaveHookCommands
+    , setSavedSearches
+    , setWritingGoals
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -205,14 +286,9 @@ import           TamaTsuzura.Client.OfflineSync
     , browserOfflineStore
     , defaultDisplaySettings
     )
-import           TamaTsuzura.Client.QuickPalette
-    ( PaletteCommandKey(..)
-    , PaletteMode(..)
-    )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
-    , HistoryMode(..)
     , browserRouter
     )
 import           TamaTsuzura.Client.Shortcuts
@@ -282,9 +358,6 @@ import           TamaTsuzura.Common.Merge
 import           TamaTsuzura.Common.Preferences
     ( CursorPositionsResponse(..)
     , SavedSearch(..)
-    , SyncedDisplaySettings
-    , UserPreferencesPayload(..)
-    , UserPreferencesResponse(..)
     , maxSavedSearchIdLength
     , maxSavedSearchNameLength
     )
@@ -295,7 +368,6 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary(..)
     , SnapshotLabel
     )
-import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Template     (DocumentTemplate(..), TemplateId)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
@@ -304,12 +376,7 @@ import           TamaTsuzura.Common.Validation
     , maxTagsPerDocument
     )
 import           TamaTsuzura.ExtensionApi
-    ( CommandId
-    , Extension(..)
-    , ExtensionCommandInfo(..)
-    , ExtensionDiagnostic(..)
-    , ExtensionId
-    , ExtensionMetadata(..)
+    ( Extension(..)
     , toExtensionCommandInfo
     )
 
@@ -1109,16 +1176,6 @@ doesFilterMatchSavedSearch flt ss =
             && (case flt.folderSelection of FolderSelectPath{} -> flt.includeSubfolders == applied.includeSubfolders; _ -> True)
             && flt.sortOrder == applied.sortOrder
 
--- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
-data PendingSearchJump = PendingSearchJump
-    { psjDocId      :: !DocumentId
-      -- ^ 対象文書 ID
-    , psjSearchTerm :: !Text
-      -- ^ エディタ内検索へ自動投入する先頭肯定語
-    , psjTargetLine :: !(Maybe Int)
-      -- ^ 本文内の先頭一致行番号 (1 始まり、未確定時は文書オープン後に本文から再算出)
-    } deriving (Eq)
-
 -- | エディタで現在編集中の未確定ドラフト状態。
 -- タイトル・フォルダ・タグは入力途中の未完成文字列を壊さずに保持するため生 'Text' とし、
 -- 保存時および変更検出時に 'validateEditorDraft' でドメイン型へ厳格検証する。
@@ -1287,10 +1344,6 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 大容量差分の初期表示行数上限 (VDOM 負荷軽減用)
     } deriving (Eq)
 
--- | 大容量 Markdown プレビューの既定初期描画ブロック数上限。
-defaultPreviewRenderLimit :: Int
-defaultPreviewRenderLimit = 250
-
 -- | 大容量リビジョン本文の既定初期表示文字数上限。
 defaultRevBodyDisplayLimit :: Int
 defaultRevBodyDisplayLimit = 50000
@@ -1346,24 +1399,6 @@ resetRevisionHistory rh = emptyRevisionHistoryState
     , detailRequestSeq  = rh.detailRequestSeq + 1
     , compareRequestSeq = rh.compareRequestSeq + 1
     }
-
--- | ユーザー設定マルチ端末同期の現在ステータス (M54)。
-data PrefsSyncStatus
-    = PrefsSyncIdle
-      -- ^ 未ログインまたは同期未開始
-    | PrefsSyncSyncing
-      -- ^ サーバと設定を送受信中
-    | PrefsSyncSynced !Int !(Maybe UTCTime)
-      -- ^ 同期済み (サーババージョン, 最終同期日時)
-    | PrefsSyncPending
-      -- ^ オフライン等で未送信のローカル設定変更が待機中
-    | PrefsSyncError !Text
-      -- ^ 同期エラー (競合リトライ上限到達・サイズ上限超過・通信障害等)
-    deriving (Eq)
-
--- | ユーザー設定 @PUT@ の 409 競合時に自動プル→3-way マージ→再送信を行う最大回数。
-maxPrefsConflictRetries :: Int
-maxPrefsConflictRetries = 2
 
 -- | 保存前差分確認モーダルで選択可能なコンテキスト行数オプション (M53)。
 data DiffBeforeSaveContext
@@ -1590,34 +1625,6 @@ data ConflictMergeState
     | MergeReady !MergeSession
       -- ^ 3-way マージ結果を表示・手動解決中
     deriving (Eq)
-
--- | 拡張コマンド実行時の対話パラメータ入力モーダル状態 (M69 Phase 2)。
-data ExtensionParamPromptState = ExtensionParamPromptState
-    { promptExtId  :: !ExtensionId
-      -- ^ 実行対象の拡張機能 ID
-    , promptCmdId  :: !CommandId
-      -- ^ 実行対象のコマンド ID
-    , promptValues :: !(Map Text Text)
-      -- ^ モーダル内で編集中のパラメータ値マップ
-    } deriving (Eq)
-
--- | Miso Model 内で保持する拡張機能の純粋カタログエントリ (メタデータ＋コマンドメタデータ)。
--- 実行関数を含めないことで 'ClientState' の 'Eq' / 'Show' 導出を維持する。
-data ExtensionCatalogEntry = ExtensionCatalogEntry
-    { metadata :: !ExtensionMetadata
-      -- ^ 拡張機能の基本メタデータ
-    , commands :: ![ExtensionCommandInfo]
-      -- ^ 拡張機能が提供するコマンドメタデータ一覧
-    } deriving (Eq)
-
--- | カタログから既定有効 (@defaultEnabled == True@) な拡張 ID 集合を算出する。
-defaultEnabledExtensions :: [ExtensionCatalogEntry] -> Set ExtensionId
-defaultEnabledExtensions entries =
-    Set.fromList
-        [ entry.metadata.extensionId
-        | entry <- entries
-        , entry.metadata.defaultEnabled
-        ]
 
 -- | ショートカットキー録音または個別リセット時に検出された重複競合の保留状態。
 data PendingShortcutConflict = PendingShortcutConflict
@@ -1975,24 +1982,10 @@ data ClientState = ClientState
       -- ^ 新規文書作成中フラグ
     , isImportingDocument          :: !Bool
       -- ^ ローカルファイルインポート中フラグ
-    , isBulkExporting              :: !Bool
-      -- ^ 全文書一括エクスポート実行中フラグ
-    , bulkExportSeq                :: !Int
-      -- ^ 一括エクスポートのキャンセル・世代管理用単調増加番号
-    , bulkExportProgress           :: !(Maybe (Int, Int))
-      -- ^ 一括エクスポートの進捗 (完了件数, 総件数)
-    , bulkExportHandle             :: !(Maybe Int)
-      -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
-    , isBulkTrashMutating          :: !Bool
-      -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
-    , bulkTrashSeq                 :: !Int
-      -- ^ ゴミ箱一括操作のキャンセル・世代管理番号
-    , bulkTrashProgress            :: !(Maybe (Int, Int))
-      -- ^ ゴミ箱一括操作の進捗 (完了件数, 総件数)
-    , confirmEmptyTrash            :: !Bool
-      -- ^ 「ゴミ箱を空にする」二段階確認ダイアログ表示中か
-    , confirmSoftDelete            :: !(Maybe DocumentId)
-      -- ^ 未保存変更付き文書のゴミ箱移動確認ダイアログ対象文書 ID
+    , bulkExport                   :: !BulkExportState
+      -- ^ 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態
+    , bulkTrash                    :: !BulkTrashState
+      -- ^ ゴミ箱一括操作および削除確認モーダルの状態
     , pendingListReloadAfterCreate :: !Bool
       -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
     , pendingListReloadAfterImport :: !Bool
@@ -2025,38 +2018,12 @@ data ClientState = ClientState
       -- ^ 選択文書のメタデータと @draft@ のタイトル/形式/フォルダ/タグに差分があるか (増分管理キャッシュ)
     , hasPendingEditorBody         :: !Bool
       -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文変更があるか
-    , lastBeforeUnloadGuard        :: !Bool
-      -- ^ 直近ブラウザ側へ同期した @beforeunload@ 離脱確認ガード値
-    , lastSyncedDraftContextKey    :: !(Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime))
-      -- ^ 直近ブラウザ側ドラフトブリッジへ同期した軽量ドラフト文脈キー (本文コピーなしで離脱時 180ms 未送信分を同期フラッシュするため)
-    , lastSyncedCursorContextKey   :: !(Maybe (UserId, DocumentId))
-      -- ^ 直近ブラウザ側オフラインブリッジへ同期したカーソル回収文脈 @(ownerId, docId)@ (@pagehide@ / @visibilitychange@ 同期回収用)
-    , lastSyncedDocumentTitle      :: !(Maybe Text)
-      -- ^ 直近ブラウザ側へ同期したタブタイトル (@document.title@、変化時のみ更新して毎打鍵の DOM 書き換えを抑止)
-    , lastSyncedDocLinkCandidates  :: ![DocLinkCandidate]
-      -- ^ 直近 CodeMirror 補完ブリッジへ同期した @[[文書タイトル]]@ 候補一覧 (M67 Phase 3)
-    , previewDebounceSeq           :: !Int
-      -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
-    , hasCachedPreview             :: !Bool
-      -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
-    , cachedPreviewFormat          :: !DocumentFormat
-      -- ^ メモ化済みプレビュー AST の文書形式 (Markdown / PlainText 切替時のキャッシュ再構築判定用)
-    , cachedPreviewSource          :: !Text
-      -- ^ メモ化済みプレビューの元本文テキスト
-    , cachedPreviewBlocks          :: ![LocatedMarkdownBlock]
-      -- ^ メモ化済みソース行範囲付きプレビュー AST (プレビュー表示中かつ本文・形式変更時のみ再パース)
-    , previewRenderLimit           :: !Int
-      -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
-    , outlinePanelOpen             :: !Bool
-      -- ^ ライブアウトラインパネルを開いているか
-    , hasCachedOutline             :: !Bool
-      -- ^ ライブアウトライン見出しキャッシュが現在文書で 1 回以上同期済みか
-    , cachedOutlineSource          :: !Text
-      -- ^ メモ化済みライブアウトラインの元本文テキスト
-    , cachedOutlineHeadings        :: ![OutlineHeading]
-      -- ^ メモ化済みライブアウトライン見出し一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
-    , cachedOutlineCharCounts      :: ![Int]
-      -- ^ メモ化済みライブアウトラインの各見出しセクション配下の実本文文字数 (M67 Phase 3)
+    , bridgeSync                   :: !BridgeSyncState
+      -- ^ ブラウザ側 JSFFI ブリッジとの重複送信抑止用直近同期スナップショット群
+    , previewCache                 :: !PreviewCacheState
+      -- ^ Markdown／プレーンテキストプレビューのデバウンス・メモ化キャッシュ状態
+    , outline                      :: !OutlineState
+      -- ^ ライブアウトラインパネルの開閉および見出しキャッシュ状態
     , storedDrafts                 :: !(Map DocumentId StoredDraft)
       -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
     , draftSyncState               :: !DraftSyncState
@@ -2137,36 +2104,14 @@ data ClientState = ClientState
       -- ^ 競合解決用 3-way マージモーダルの現在状態
     , mergeRequestSeq              :: !Int
       -- ^ 3-way マージ読み込みリクエストの世代番号
-    , draftCenterOpen              :: !Bool
-      -- ^ 全フォルダ横断ドラフトセンターモーダルを開いているか (M68 Phase 2)
-    , confirmDiscardAllDrafts      :: !Bool
-      -- ^ ドラフトセンター内の「未保存ドラフトをすべて破棄」2 段階確認フラグ (M68 Phase 2)
-    , idleAutoSaveSeq              :: !Int
-      -- ^ オプトインのアイドル自動保存タイマー世代番号 (再入力・保存・切替で無効化; M68 Phase 2)
-    , bulkExportOptions            :: !(Bool, Bool)
-      -- ^ 実行中 JSON 一括エクスポート開始時に確定した @(includeTrashed, includeRevisions)@ オプション (M68 Phase 2)
+    , draftCenter                  :: !DraftCenterState
+      -- ^ ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)
     , editorSyncVersion            :: !Int
       -- ^ CodeMirror 6 へ外部変更を同期するたびにインクリメントされるバージョン番号
     , editorStats                  :: !EditorStats
       -- ^ エディタの行数・文字数・カーソル位置
-    , writingGoals                 :: !(Map DocumentId Int)
-      -- ^ 文書別の目標文字数マップ (IndexedDB @user_ext_prefs@ へユーザー別永続化)
-    , statsPopoverOpen             :: !Bool
-      -- ^ ステータスバーの執筆統計詳細ポップオーバーが開いているか
-    , goalInput                    :: !Text
-      -- ^ 執筆統計ポップオーバー内の目標文字数入力欄の文字列
-    , goalInputError               :: !(Maybe Text)
-      -- ^ 目標文字数入力の検証エラー文言
-    , cachedWritingStatsSource     :: !Text
-      -- ^ 'cachedWritingStats' の算出元となった本文スナップショット (同一本文での再計算を回避)
-    , cachedWritingStatsFormat     :: !DocumentFormat
-      -- ^ 'cachedWritingStats' の算出元となった文書形式 (Markdown / PlainText 切替時の再計算判定用, M67 Phase 3)
-    , cachedWritingStatsSpeed      :: !Int
-      -- ^ 'cachedWritingStats' の算出元となった読了速度 (字/分, M67 Phase 3)
-    , cachedWritingStats           :: !WritingStats
-      -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
-    , writingStatsDebounceSeq      :: !Int
-      -- ^ 非表示時の目標文字数向け執筆統計デバウンス世代番号 (古い遅延応答の破棄用)
+    , writingStats                 :: !WritingStatsState
+      -- ^ 執筆統計ポップオーバー・文書別目標文字数・遅延メモ化キャッシュ状態
     , canUndo                      :: !Bool
       -- ^ エディタで Undo 可能か
     , canRedo                      :: !Bool
@@ -2177,46 +2122,10 @@ data ClientState = ClientState
       -- ^ エディタ内検索・置換パネルの状態
     , revisionHistory              :: !RevisionHistoryState
       -- ^ 過去リビジョン履歴閲覧・復元パネルの状態
-    , extensionsPanelOpen          :: !Bool
-      -- ^ 拡張機能管理・コマンド実行パネルを開いているか
-    , enabledExtensions            :: !(Set ExtensionId)
-      -- ^ 現在有効化されている拡張機能 ID の集合
-    , pinnedQuickCommands          :: !(Maybe [(ExtensionId, CommandId)])
-      -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
-    , saveHookCommands             :: ![(ExtensionId, CommandId)]
-      -- ^ オプトインの保存前自動整形 (Format on Save) コマンド順 (M69 Phase 2)
-    , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
-      -- ^ 拡張コマンドごとのユーザー設定パラメータ値
-    , lintDiagnostics              :: ![ExtensionDiagnostic]
-      -- ^ 直近の校正・診断コマンドが返した診断結果一覧 (M69 Phase 2)
-    , lintPanelOpen                :: !Bool
-      -- ^ 校正・診断結果パネルを展開しているか (M69 Phase 2)
-    , lastLintCommand              :: !(Maybe (ExtensionId, CommandId))
-      -- ^ Quick Fix 後や再チェック時に再実行する直近の診断コマンド (M69 Phase 2)
-    , extParamPrompt               :: !(Maybe ExtensionParamPromptState)
-      -- ^ 実行時対話パラメータ入力モーダルの状態 (M69 Phase 2)
-    , commandPaletteOpen           :: !Bool
-      -- ^ 統合コマンドパレット／文書クイックスイッチャーモーダルを開いているか
-    , commandPaletteQuery          :: !Text
-      -- ^ パレットの絞り込みクエリ
-    , paletteMode                  :: !PaletteMode
-      -- ^ パレットの表示モード (コマンドパレット / 文書クイックスイッチャー)
-    , paletteActiveIndex           :: !Int
-      -- ^ パレット内のキーボード選択中候補インデックス (0 始まり)
-    , recentDocIds                 :: ![DocumentId]
-      -- ^ 最近開いた文書 ID の MRU リスト (先頭が最新、最大 'maxRecentDocuments' 件)
-    , recentCmdKeys                :: ![PaletteCommandKey]
-      -- ^ 最近実行したコマンドキーの MRU リスト (先頭が最新、最大 'maxRecentCommands' 件)
-    , quickSwitcherDocs            :: ![DocumentSummary]
-      -- ^ クイックスイッチャー全件検索用にサーバから取得したアクティブ文書サマリ一覧
-    , quickSwitcherSearchQuery     :: !Text
-      -- ^ 'quickSwitcherDocs' を取得した際の検索クエリ（本文一致候補の保持判定に使用）
-    , quickSwitcherLoading         :: !Bool
-      -- ^ クイックスイッチャー全件検索リクエスト実行中フラグ
-    , quickSwitcherReqSeq          :: !Int
-      -- ^ クイックスイッチャー全件検索リクエスト世代番号 (遅延応答の破棄用)
-    , quickSwitcherDebSeq          :: !Int
-      -- ^ クイックスイッチャー検索入力デバウンス世代番号
+    , extRuntime                   :: !ExtensionRuntimeState
+      -- ^ 拡張機能パネル・有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69)
+    , quickPalette                 :: !QuickPaletteState
+      -- ^ 統合コマンドパレット・文書クイックスイッチャーおよび MRU 履歴状態 (M50 / M65)
     , pendingNavigation            :: !(Maybe PendingNavigation)
       -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
     , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
@@ -2231,8 +2140,6 @@ data ClientState = ClientState
       -- ^ フローティング・トーストとして表示中の通知 (自動消去またはスティッキー)
     , noticeSeqCounter             :: !Int
       -- ^ 通知トースト発行ごとに単調増加する世代カウンタ (セッション横断で単調増加し旧タイマー誤消去を防ぐ)
-    , extensionCatalog             :: ![ExtensionCatalogEntry]
-      -- ^ 結線層から登録された拡張機能のカタログ (メタデータ＋コマンド一覧)
     , tzOffsetMinutes              :: !Int
       -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
     , displaySettings              :: !DisplaySettings
@@ -2273,36 +2180,8 @@ data ClientState = ClientState
       -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , macroUiState                 :: !MacroUiState
       -- ^ キーボードマクロ録画・再生・モーダルの実行時状態
-    , userPrefsMutationSeq         :: !Int
-      -- ^ 拡張設定・カスタムショートカット・同期表示設定のローカル更新世代番号 (非同期読込の遅延到着による巻き戻し防止用)
-    , prefsVersion                 :: !Int
-      -- ^ サーバ側ユーザー設定同期の最終確定バージョン (0 は未保存)
-    , prefsDirty                   :: !Bool
-      -- ^ サーバ未送信のローカル設定変更があるか
-    , prefsLastSyncedPayload       :: !(Maybe UserPreferencesPayload)
-      -- ^ 直近同期確定時の共通祖先ペイロード (409 競合・オフライン復帰時の 3-way マージ用)
-    , prefsLocalLoaded             :: !Bool
-      -- ^ 現認証セッションで IndexedDB @user_ext_prefs@ 読込が完了したか
-    , prefsLocalLoading            :: !Bool
-      -- ^ 起動時の IndexedDB @user_ext_prefs@ 読込が現在進行中か (未完了中の上書き破壊を防止)
-    , prefsLocalBasePayload        :: !(Maybe UserPreferencesPayload)
-      -- ^ 初回サーバ同期前の 3-way マージ基準となるローカル初期スナップショット
-    , prefsPreEditDisplay          :: !(Maybe SyncedDisplaySettings)
-      -- ^ セッション内で初回表示設定編集を行う直前の 11 項目スナップショット (未編集項目のサーバ値保護用)
-    , prefsUserDisplayLoadedOrEdited :: !Bool
-      -- ^ 現認証セッションでユーザー固有表示設定が読込または明示編集済みか (ゲスト設定の誤同期防止)
-    , prefsServerLoaded            :: !Bool
-      -- ^ 現認証セッションで @GET /api/auth/preferences@ 読込が完了したか
-    , prefsPendingServerResp       :: !(Maybe UserPreferencesResponse)
-      -- ^ IndexedDB 読込完了前に到着したサーバ設定応答の保留バッファ
-    , prefsPushInFlight            :: !Bool
-      -- ^ @PUT /api/auth/preferences@ 実行中フラグ (単一直列化・連打集約ゲート)
-    , prefsNeedPullAfterPush       :: !Bool
-      -- ^ 進行中の設定 @PUT@ 完了後にサーバ設定再取得を行うべきか (表示設定同期の再有効化時)
-    , prefsConflictRetries         :: !Int
-      -- ^ 連続 409 競合に対する自動マージ再試行カウンタ (上限 'maxPrefsConflictRetries')
-    , prefsSyncStatus              :: !PrefsSyncStatus
-      -- ^ マルチ端末ユーザー設定同期の現在ステータス
+    , prefsSync                    :: !PrefsSyncState
+      -- ^ マルチ端末ユーザー設定同期 (M54) の状態機械および 3-way マージ用ベースライン保持状態
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -2321,20 +2200,8 @@ data ClientState = ClientState
       -- ^ ショートカット定義 JSON エクスポート／インポート時のエラー文言 (モバイルタッチ端末でも表示維持)
     , exportOptions                :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
-    , initialRoutePending          :: !Bool
-      -- ^ 'Initialize' で発行した初期 URL パス読み取り ('InitialRouteLoaded') の到着待ちか
-    , pendingDeepLinkDocId         :: !(Maybe DocumentId)
-      -- ^ 起動時 URL (@/documents/<docId>@) から指定された保留中のディープリンク文書 ID
-    , pendingRouteError            :: !(Maybe Text)
-      -- ^ 起動時 URL 解析で検出したエラー文言 (認証ブートストラップ完了直後のリセットで消えないよう保持)
-    , suppressInitialDraftAutoOpen :: !Bool
-      -- ^ 起動時の不正 URL 復帰直後に既存ドラフト自動復元がエラーを打ち消して別文書へ遷移するのを抑止するフラグ
-    , openingHistoryMode           :: !(Maybe HistoryMode)
-      -- ^ 現在読み込み中 ('openingDocumentId') の文書オープン成功時に適用する History API 更新モード
-    , openingFromDeepLink          :: !Bool
-      -- ^ 現在読み込み中の文書オープンがディープリンクまたは @popstate@ 由来か (失敗時にルート URL へ復帰)
-    , appBasePath                  :: !AppBasePath
-      -- ^ 同一オリジンのアプリベースパス (文書一覧リンクの @href@ 生成に利用)
+    , routing                      :: !RoutingState
+      -- ^ URL ディープリンク・History API 同期・アプリベースパスのルーティング状態
     , versionInfo                  :: !VersionInfoModalState
       -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
     , backupZip                    :: !BackupZipModalState
@@ -2347,16 +2214,8 @@ data ClientState = ClientState
       -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
     , diffBeforeSave               :: !DiffBeforeSaveState
       -- ^ 保存前差分確認モーダルの状態
-    , listSearchMatches            :: !(Map DocumentId SearchMatchInfo)
-      -- ^ サイドバー検索クエリ (@q@) 指定時の文書別本文一致スニペット・一致件数・先頭ヒット行マップ
-    , pendingSearchJump            :: !(Maybe PendingSearchJump)
-      -- ^ 検索結果クリック経由で文書を開いた際のエディタ内検索自動連携・先頭一致行ジャンプ保留状態
-    , savedSearches                :: ![SavedSearch]
-      -- ^ 保存済み検索（スマートビュー）一覧 (M54 同期＋IndexedDB 永続化対象)
-    , savedSearchFormOpen          :: !Bool
-      -- ^ サイドバー詳細フィルタ内の保存済み検索作成入力欄が開いているか
-    , savedSearchNameInput         :: !Text
-      -- ^ 保存済み検索の名前入力欄の現在値
+    , savedSearch                  :: !SavedSearchState
+      -- ^ サイドバー横断検索のスニペット・ジャンプ保留および保存済み検索（スマートビュー）状態 (M65)
     , templates                    :: ![DocumentTemplate]
       -- ^ ユーザーの文書テンプレート一覧 (サーバ正本＋IndexedDB オフラインキャッシュ, M66 Phase 3)
     , templateModal                :: !TemplateModalState
@@ -2407,15 +2266,8 @@ initialClientStateWithBase initBasePath exts =
             , isLoadingMoreDocuments       = False
             , isCreatingDocument           = False
             , isImportingDocument          = False
-            , isBulkExporting              = False
-            , bulkExportSeq                = 0
-            , bulkExportProgress           = Nothing
-            , bulkExportHandle             = Nothing
-            , isBulkTrashMutating          = False
-            , bulkTrashSeq                 = 0
-            , bulkTrashProgress            = Nothing
-            , confirmEmptyTrash            = False
-            , confirmSoftDelete            = Nothing
+            , bulkExport                   = emptyBulkExportState
+            , bulkTrash                    = emptyBulkTrashState
             , pendingListReloadAfterCreate = False
             , pendingListReloadAfterImport = False
             , openingDocumentId            = Nothing
@@ -2432,22 +2284,9 @@ initialClientStateWithBase initBasePath exts =
             , draftBodyDirty               = False
             , draftMetaDirty               = False
             , hasPendingEditorBody         = False
-            , lastBeforeUnloadGuard        = False
-            , lastSyncedDraftContextKey    = Nothing
-            , lastSyncedCursorContextKey   = Nothing
-            , lastSyncedDocumentTitle      = Nothing
-            , lastSyncedDocLinkCandidates  = []
-            , previewDebounceSeq           = 0
-            , hasCachedPreview             = False
-            , cachedPreviewFormat          = FormatMarkdown
-            , cachedPreviewSource          = ""
-            , cachedPreviewBlocks          = []
-            , previewRenderLimit           = defaultPreviewRenderLimit
-            , outlinePanelOpen             = False
-            , hasCachedOutline             = False
-            , cachedOutlineSource          = ""
-            , cachedOutlineHeadings        = []
-            , cachedOutlineCharCounts      = []
+            , bridgeSync                   = emptyBridgeSyncState
+            , previewCache                 = emptyPreviewCacheState
+            , outline                      = emptyOutlineState
             , storedDrafts                 = Map.empty
             , draftSyncState               = DraftSyncIdle
             , restoredDraftDocId           = Nothing
@@ -2490,40 +2329,14 @@ initialClientStateWithBase initBasePath exts =
             , mergeRequestSeq              = 0
             , editorSyncVersion            = 0
             , editorStats                  = emptyEditorStats
-            , writingGoals                 = Map.empty
-            , statsPopoverOpen             = False
-            , goalInput                    = ""
-            , goalInputError               = Nothing
-            , cachedWritingStatsSource     = ""
-            , cachedWritingStatsFormat     = FormatMarkdown
-            , cachedWritingStatsSpeed      = defaultReadingSpeedCpm
-            , cachedWritingStats           = emptyWritingStats
-            , writingStatsDebounceSeq      = 0
+            , writingStats                 = emptyWritingStatsState
             , canUndo                      = False
             , canRedo                      = False
             , metadataPanelOpen            = False
             , searchPanel                  = emptySearchPanelState
             , revisionHistory              = emptyRevisionHistoryState
-            , extensionsPanelOpen          = False
-            , enabledExtensions            = defaultEnabledExtensions catalog
-            , pinnedQuickCommands          = Nothing
-            , saveHookCommands             = []
-            , extensionParams              = Map.empty
-            , lintDiagnostics              = []
-            , lintPanelOpen                = False
-            , lastLintCommand              = Nothing
-            , extParamPrompt               = Nothing
-            , commandPaletteOpen           = False
-            , commandPaletteQuery          = ""
-            , paletteMode                  = PaletteModeCommands
-            , paletteActiveIndex           = 0
-            , recentDocIds                 = []
-            , recentCmdKeys                = []
-            , quickSwitcherDocs            = []
-            , quickSwitcherSearchQuery     = ""
-            , quickSwitcherLoading         = False
-            , quickSwitcherReqSeq          = 0
-            , quickSwitcherDebSeq          = 0
+            , extRuntime                   = initialExtensionRuntimeState catalog
+            , quickPalette                 = emptyQuickPaletteState
             , pendingNavigation            = Nothing
             , pendingNavAfterSave          = Nothing
             , pendingImportDiscardDocId    = Nothing
@@ -2531,7 +2344,6 @@ initialClientStateWithBase initBasePath exts =
             , lastError                    = Nothing
             , statusNotice                 = Nothing
             , noticeSeqCounter             = 0
-            , extensionCatalog             = catalog
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , guestDisplaySettings         = defaultDisplaySettings
@@ -2552,21 +2364,7 @@ initialClientStateWithBase initBasePath exts =
             , customShortcuts              = Map.empty
             , macroStore                   = defaultMacroStore
             , macroUiState                 = emptyMacroUiState
-            , userPrefsMutationSeq         = 0
-            , prefsVersion                 = 0
-            , prefsDirty                   = False
-            , prefsLastSyncedPayload       = Nothing
-            , prefsLocalLoaded             = False
-            , prefsLocalLoading            = False
-            , prefsLocalBasePayload        = Nothing
-            , prefsPreEditDisplay          = Nothing
-            , prefsUserDisplayLoadedOrEdited = False
-            , prefsServerLoaded            = False
-            , prefsPendingServerResp       = Nothing
-            , prefsPushInFlight            = False
-            , prefsNeedPullAfterPush       = False
-            , prefsConflictRetries         = 0
-            , prefsSyncStatus              = PrefsSyncIdle
+            , prefsSync                    = emptyPrefsSyncState
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , trashRetentionDays           = Nothing
@@ -2576,33 +2374,20 @@ initialClientStateWithBase initBasePath exts =
             , shortcutEditor               = emptyShortcutEditorState
             , shortcutsTransferError       = Nothing
             , exportOptions                = defaultExportConversionOptions
-            , initialRoutePending          = False
-            , pendingDeepLinkDocId         = Nothing
-            , pendingRouteError            = Nothing
-            , suppressInitialDraftAutoOpen = False
-            , openingHistoryMode           = Nothing
-            , openingFromDeepLink          = False
-            , appBasePath                  = initBasePath
+            , routing                      = initialRoutingState initBasePath
             , versionInfo                  = emptyVersionInfoModalState
             , backupZip                    = initialBackupZipModalState
             , importParseFrontmatter       = False
             , multiImport                  = emptyMultiImportState
             , diffViewMode                 = DiffModeUnified
             , diffBeforeSave               = initialDiffBeforeSaveState
-            , listSearchMatches            = Map.empty
-            , pendingSearchJump            = Nothing
-            , savedSearches                = []
-            , savedSearchFormOpen          = False
-            , savedSearchNameInput         = ""
+            , savedSearch                  = emptySavedSearchState
             , templates                    = []
             , templateModal                = emptyTemplateModalState
             , backlinksState               = emptyBacklinksState
             , shareModal                   = emptyDocumentShareModalState
             , publicShareView              = Nothing
-            , draftCenterOpen              = False
-            , confirmDiscardAllDrafts      = False
-            , idleAutoSaveSeq              = 0
-            , bulkExportOptions            = (False, False)
+            , draftCenter                  = emptyDraftCenterState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -3122,13 +2907,11 @@ deriving instance Show AuthState
 deriving instance Show MobilePane
 deriving instance Show PendingNavigation
 deriving instance Show FilterState
-deriving instance Show PendingSearchJump
 deriving instance Show EditorDraft
 deriving instance Show DraftReconcileResult
 deriving instance Show SearchPanelState
 deriving instance Show RevisionDetailTab
 deriving instance Show RevisionHistoryState
-deriving instance Show PrefsSyncStatus
 deriving instance Show DiffBeforeSaveContext
 deriving instance Show DiffBeforeSaveState
 deriving instance Show MetadataField
@@ -3138,8 +2921,6 @@ deriving instance Show MergeCompareBaseline
 deriving instance Show MergePreviewBaseline
 deriving instance Show MergeSession
 deriving instance Show ConflictMergeState
-deriving instance Show ExtensionCatalogEntry
-deriving instance Show ExtensionParamPromptState
 deriving instance Show PendingShortcutConflict
 deriving instance Show ShortcutEditorOp
 deriving instance Show ShortcutEditorState
