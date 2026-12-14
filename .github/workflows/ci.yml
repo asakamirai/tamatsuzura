@@ -7,7 +7,15 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly full cross-browser smoke + core matrix run (Sunday 03:00 UTC)
+    - cron: '0 3 * * 0'
   workflow_dispatch:
+    inputs:
+      full_cross_browser:
+        description: 'Run extended Firefox/WebKit E2E suite in addition to cross-browser smoke'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,6 +41,36 @@ env:
   WASM_BR_MAX_BYTES: "2621440"
 
 jobs:
+  static-lint:
+    name: ShellCheck, JS/CSS Static & OpenAPI Schema Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install ShellCheck and PyYAML
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
+
+      - name: Run ShellCheck, JS syntax, CSS, JSON & OpenAPI validation
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+          SKIP_HLINT: "1"
+          STRICT_LINT: "1"
+        run: scripts/lint.sh
+
   js-unit-tests:
     name: Client JS Unit Tests
     runs-on: ubuntu-24.04
@@ -89,11 +127,6 @@ jobs:
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
-
-      - name: Setup Node.js (for scripts/test.sh JS unit test phase)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
 
       - name: Install native system dependencies
         shell: bash
@@ -181,16 +214,18 @@ jobs:
           SKIP_WASM: "1"
         run: scripts/build.sh
 
-      - name: Run Haskell and JS unit test suites
+      - name: Run Haskell unit test suites (JS tests run in js-unit-tests job)
         shell: bash
         env:
           USE_DOCKER: "0"
+          SKIP_JS_TESTS: "1"
         run: scripts/test.sh
 
-      - name: Run HLint static analysis
+      - name: Run HLint static analysis (Shell/JS/CSS/OpenAPI run in static-lint job)
         shell: bash
         env:
           USE_DOCKER: "0"
+          SKIP_STATIC_LINT: "1"
         run: scripts/lint.sh
 
       - name: Stage Warp server binary and build deployable CGI/Admin binaries (verify GLIBC <= 2.34)
@@ -440,19 +475,19 @@ jobs:
         shell: bash
         run: chmod 0755 dist/warp-ci/tamatsuzura-server
 
-      - name: Cache Playwright browsers
+      - name: Cache Playwright Chromium browser
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/package.json') }}
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('e2e/package-lock.json') }}
 
-      - name: Install Playwright test dependencies and Chromium
+      - name: Install locked Playwright dependencies and Chromium
         shell: bash
         run: |
           set -euo pipefail
           (
             cd e2e
-            npm install --no-audit --no-fund --no-package-lock
+            npm ci --no-audit --no-fund
             ./node_modules/.bin/playwright install --with-deps chromium
           )
 
@@ -548,6 +583,181 @@ jobs:
             e2e/playwright-report
           if-no-files-found: ignore
           retention-days: 7
+
+  cross-browser-smoke-e2e:
+    name: Cross-Browser Smoke E2E (Firefox & WebKit)
+    runs-on: ubuntu-24.04
+    needs:
+      - native-check
+      - wasm-client
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download Warp server binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: warp-server-bin
+          path: dist/warp-ci
+
+      - name: Download dist/web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-web
+          path: dist/web
+
+      - name: Restore executable permission on Warp binary
+        shell: bash
+        run: chmod 0755 dist/warp-ci/tamatsuzura-server
+
+      - name: Cache Playwright Firefox & WebKit browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-ff-wk-${{ runner.os }}-${{ hashFiles('e2e/package-lock.json') }}
+
+      - name: Install locked Playwright dependencies, Firefox & WebKit
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd e2e
+            npm ci --no-audit --no-fund
+            ./node_modules/.bin/playwright install --with-deps firefox webkit
+          )
+
+      - name: Run Firefox & WebKit cross-browser smoke E2E against local Warp server
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+          RUN_EXTENDED_XB: ${{ (github.event_name == 'schedule' || inputs.full_cross_browser == true) && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          active_server_pid=""
+          active_db_path=""
+          active_server_log=""
+
+          stop_warp() {
+            local rc="$1"
+            if [ -n "${active_server_pid}" ]; then
+              kill "${active_server_pid}" 2>/dev/null || true
+              wait "${active_server_pid}" 2>/dev/null || true
+              active_server_pid=""
+            fi
+            if [ "${rc}" -ne 0 ] && [ -n "${active_server_log}" ] && [ -f "${active_server_log}" ]; then
+              echo "::group::Warp server log (${active_server_log})"
+              tail -n 60 "${active_server_log}" || true
+              echo "::endgroup::"
+            fi
+            if [ -n "${active_db_path}" ]; then
+              rm -f "${active_db_path}" "${active_db_path}-wal" "${active_db_path}-shm"
+              active_db_path=""
+            fi
+          }
+
+          cleanup() {
+            stop_warp $?
+          }
+          trap cleanup EXIT
+
+          run_xb_phase() {
+            local label="$1"
+            local port="$2"
+            shift 2
+            active_db_path="${RUNNER_TEMP}/tt-ci-xb-${label}.sqlite3"
+            active_server_log="${RUNNER_TEMP}/warp-xb-${label}.log"
+            rm -f "${active_db_path}" "${active_db_path}-wal" "${active_db_path}-shm"
+            TAMATSUZURA_COOKIE_SECURE=never \
+              dist/warp-ci/tamatsuzura-server \
+                --host 127.0.0.1 \
+                --port "${port}" \
+                --db-path "${active_db_path}" \
+                --static-dir dist/web \
+                >"${active_server_log}" 2>&1 &
+            active_server_pid=$!
+            for _ in $(seq 1 30); do
+              if ! kill -0 "${active_server_pid}" 2>/dev/null; then
+                echo "Error: Warp server (${label}) exited prematurely before becoming healthy." >&2
+                return 1
+              fi
+              if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+            curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null
+            scripts/test-live-e2e.sh "http://127.0.0.1:${port}" "$@"
+            stop_warp 0
+          }
+
+          run_xb_phase "smoke" 18571 --cross-browser-smoke
+          if [ "${RUN_EXTENDED_XB}" = "1" ]; then
+            echo "==> Running extended scheduled/manual Firefox & WebKit cross-browser E2E specs (isolated DB per engine)..."
+            run_xb_phase "ext-firefox" 18572 -- --project=firefox tests/49-m72-cross-browser-extended.spec.mjs
+            run_xb_phase "ext-webkit" 18573 -- --project=webkit tests/49-m72-cross-browser-extended.spec.mjs
+          fi
+
+      - name: Upload cross-browser Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cross-browser-playwright-failure-artifacts
+          path: |
+            e2e/test-results
+            e2e/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  cgi-apache-verify:
+    name: Real CGI/1.1 & Apache 2.4 .htaccess Verification
+    runs-on: ubuntu-24.04
+    needs:
+      - native-check
+      - wasm-client
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Install Apache 2.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apache2 curl
+
+      - name: Download CGI and Admin server binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cgi-server-bins
+          path: dist/server
+
+      - name: Download dist/web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-web
+          path: dist/web
+
+      - name: Restore executable permissions and run CGI + Apache 2.4 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/server/tamatsuzura-cgi dist/server/tamatsuzura-admin
+          scripts/verify-cgi-apache.sh \
+            --require-apache \
+            --cgi-bin dist/server/tamatsuzura-cgi \
+            --admin-bin dist/server/tamatsuzura-admin \
+            --web-dir dist/web
 
   deploy-bundle:
     name: Deploy Bundle Packaging & setup.sh --dry-run

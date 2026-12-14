@@ -16,6 +16,7 @@ TEST_USERNAME="${TT_TEST_USERNAME:-}"
 TEST_PASSWORD="${TT_TEST_PASSWORD:-}"
 INSECURE=0
 USE_DOCKER="${USE_DOCKER:-0}"
+CROSS_BROWSER_SMOKE=0
 PLAYWRIGHT_IMAGE="${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}"
 EXTRA_HEADERS=()
 EXTRA_PW_ARGS=()
@@ -34,6 +35,7 @@ Options:
   --header "Name: Value"   Extra HTTP header sent on all requests (repeatable;
                            default includes Accept-Language: ja,ja-JP;q=0.9,en;q=0.8)
   --insecure               Ignore TLS certificate errors (staging/self-signed only)
+  --cross-browser-smoke    Run Firefox + WebKit cross-browser smoke suite (MT-102)
   --docker                 Force running inside the official Playwright Docker image
   --help, -h               Show this help message
 
@@ -73,6 +75,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --insecure)
       INSECURE=1
+      shift
+      ;;
+    --cross-browser-smoke)
+      CROSS_BROWSER_SMOKE=1
       shift
       ;;
     --docker)
@@ -177,11 +183,27 @@ if [ -n "${TEST_PASSWORD}" ]; then
   export TT_TEST_PASSWORD="${TEST_PASSWORD}"
 fi
 
+has_project_arg=0
+for arg in ${EXTRA_PW_ARGS[@]+"${EXTRA_PW_ARGS[@]}"}; do
+  case "${arg}" in
+    --project | --project=* | -p)
+      has_project_arg=1
+      break
+      ;;
+  esac
+done
+
+if [ "${CROSS_BROWSER_SMOKE}" = "1" ]; then
+  EXTRA_PW_ARGS=(--project=firefox-smoke --project=webkit-smoke ${EXTRA_PW_ARGS[@]+"${EXTRA_PW_ARGS[@]}"})
+elif [ "${has_project_arg}" = "0" ]; then
+  EXTRA_PW_ARGS=(--project=chromium ${EXTRA_PW_ARGS[@]+"${EXTRA_PW_ARGS[@]}"})
+fi
+
 run_local() {
   cd "${E2E_DIR}"
   if [ ! -d "node_modules/@playwright/test" ]; then
-    echo "Installing Playwright dependencies in e2e/..."
-    npm install --no-audit --no-fund --no-package-lock
+    echo "Installing Playwright dependencies in e2e/ (locked)..."
+    npm ci --no-audit --no-fund
   fi
   npx playwright test ${EXTRA_PW_ARGS[@]+"${EXTRA_PW_ARGS[@]}"}
 }
@@ -208,7 +230,7 @@ run_docker() {
     docker_env+=(-e TT_TEST_PASSWORD)
   fi
 
-  local pw_cmd="if [ ! -d node_modules/@playwright/test ]; then npm install --no-audit --no-fund --no-package-lock; fi && npx playwright test"
+  local pw_cmd="if [ ! -d node_modules/@playwright/test ]; then npm ci --no-audit --no-fund; fi && npx playwright test"
   local arg
   for arg in ${EXTRA_PW_ARGS[@]+"${EXTRA_PW_ARGS[@]}"}; do
     local escaped=""

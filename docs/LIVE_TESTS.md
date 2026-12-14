@@ -11,7 +11,7 @@
 | ツール | 役割 | 必要なランタイム |
 | --- | --- | --- |
 | `scripts/test-live-api.sh` (`scripts/test-live-api.py`) | **API 自動テスト**: HTTP / REST API・認証・CSRF・所有者分離・CRUD・履歴/比較/復元・楽観ロック・ページネーション・セキュリティヘッダ・DB 遮断を検証 | Python 3（標準ライブラリのみ、追加依存ゼロ） |
-| `scripts/test-live-e2e.sh` (`e2e/`) | **ブラウザ E2E 自動テスト**: Playwright (Chromium) で実ブラウザ上の Wasm 起動・編集・プレビュー・検索/置換・IndexedDB・拡張機能・PWA/SW・オフライン同期・3-way マージ・マルチタブ・モバイル UI を検証 | Node.js + Playwright（または Playwright Docker イメージ） |
+| `scripts/test-live-e2e.sh` (`e2e/`) | **ブラウザ E2E 自動テスト**: Playwright (Chromium / Firefox / WebKit) で実ブラウザ上の Wasm 起動・編集・プレビュー・検索/置換・IndexedDB・拡張機能・PWA/SW・オフライン同期・3-way マージ・マルチタブ・モバイル UI・公開共有を検証 | Node.js + Playwright（または Playwright Docker イメージ） |
 | `scripts/cleanup-live-test-users.sh` | **テストユーザー一括削除ツール**: 既存 `tamatsuzura-admin`（`list-users` / `delete-user`）を用いてプレフィックス一致のテストユーザーと全所有データ（文書・タグ・リビジョン・セッション・レート制限）を安全に削除 | bash + 既存 `tamatsuzura-admin`（SSH 経由リモート実行対応・サーバ再デプロイ不要） |
 
 ---
@@ -44,11 +44,14 @@ scripts/test-live-api.sh https://example.com/editor --include-rate-limit
 
 ## 1-2. ブラウザ E2E 自動テストの実行手順
 
-Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。Docker 実行時は `TT_TEST_PASSWORD` および `TT_EXTRA_HEADERS` を `argv` 非露出形式（`-e VAR`）でコンテナへ引き継ぎます。既定で `Accept-Language: ja,ja-JP;q=0.9,en;q=0.8` を送出します（`--header "Name: Value"` で上書き・追加可能）。また `e2e/helpers/live.mjs` は共有テストユーザーの有効セッション Cookie を再利用し、連続テスト実行時でもサーバ側のユーザー単位 Argon2id バースト上限（15 回/分）を超過しないよう最適化されています。
+Node.js がローカルにあればそのまま（`e2e/package-lock.json` に基づく `npm ci` で依存固定）、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。既定では Chromium 全スイート（`--project=chromium`）を実行し、`--cross-browser-smoke` 指定時は Firefox + WebKit の主要スモークスイート（`48-m72-cross-browser-smoke.spec.mjs`）を実行します。Docker 実行時は `TT_TEST_PASSWORD` および `TT_EXTRA_HEADERS` を `argv` 非露出形式（`-e VAR`）でコンテナへ引き継ぎます。既定で `Accept-Language: ja,ja-JP;q=0.9,en;q=0.8` を送出します（`--header "Name: Value"` で上書き・追加可能）。また `e2e/helpers/live.mjs` は共有テストユーザーの有効セッション Cookie を再利用し、連続テスト実行時でもサーバ側のユーザー単位 Argon2id バースト上限（15 回/分）を超過しないよう最適化されています。
 
 ```bash
-# 基本実行
+# 基本実行 (Chromium 全スイート)
 scripts/test-live-e2e.sh https://example.com/editor
+
+# Firefox / WebKit クロスブラウザ主要スモーク実行 (MT-102)
+scripts/test-live-e2e.sh https://example.com/editor --cross-browser-smoke
 
 # 特定テストのみ絞り込んで実行
 scripts/test-live-e2e.sh https://example.com/editor -- --grep "MT-4"
@@ -116,7 +119,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-101）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-102）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -200,6 +203,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-95 / MT-96 / MT-97 | M70 モバイル片手操作・テーマ拡充・多言語化 (i18n) 統合検証：`PUT/GET /api/auth/preferences` での `theme: "sepia" | "high-contrast"`・`font_size: "xlarge"`・`locale: "en" | "ja" | "auto"` 往復同期および不正 `locale` 400 拒否、狭幅モバイル 360×640 タッチ環境での文書一覧片手下部操作バー（`.tt-list-bottom-dock`・右手／左手ミラー配置・ゼロ横溢れ・エディタ遷移時のサイドバー非表示維持）、構造化エディタオーバーフローメニュー（カテゴリ見出し）、モバイル詳細設定ボトムシート開閉、キーボードアクセサリバーのクイック検索／閲覧ボタン存在、タッチ端末コマンドパレット自動フォーカス抑止、セピア（`#7a4419`）／ハイコントラスト（`#000000`）テーマ＋XL（20px）文字サイズ切替、日英動的切替（`<html lang>`・`data-locale`・表示バー・Markdown プレビュー TOC／脚注／未解決 WikiLink・リロード永続化）、および新規未認証 `en-US` コンテキストでの自動英語起動（API + `46-m70-mobile-themes-i18n.spec.mjs`・回帰 `08`/`17`/`32`/`37` 確認含む） | API + E2E | 実機 Android Chrome / iOS Safari のソフトキーボード展開時挙動・320×568 標準 44px 密度視覚確認、OS `prefers-color-scheme: dark`／`forced-colors: active`／実ブラウザ印刷プレビュー、および全 8 拡張の英語実行サマリ・診断メッセージは単体テスト（`common`・`extensions`・`client`・`browser-bridge.test.mjs` WCAG AA/AAA 70+ ペア・`boot-recovery.test.mjs`・`editor-assist.test.mjs`）および一部手動で補完 |
 | MT-98 / MT-99 / MT-100 | M71 アカウント・ストレージ可視化・ゴミ箱自動期限削除・アクティブセッション管理・セルフサービス退会・読み取り専用公開リンク共有統合検証：`GET /api/auth/storage-usage`・`PUT /api/auth/trash-retention`・アカウントモーダルのストレージ使用量＆ゴミ箱保持期間設定＋残り日数バッジ（`あと30日`）、`GET /api/auth/sessions`・`DELETE /api/auth/sessions/{sessionId}`・`POST /api/auth/sessions/revoke-others`（2 端末一覧・現在の端末バッジ・他端末即時失効）、`DELETE /api/auth/account`（誤パスワード 401 インライン維持→正パスワード 204 退会・再ログイン拒否）、および `GET/POST/DELETE /api/documents/{id}/share`・`GET /api/public/shared/{token}`・`POST /api/public/shared/{token}/unlock`・`/shared/<token>`（`X-Robots-Tag: noindex, nofollow`・非公開メタデータ非露出・パスコード 401/200 解除・ルビ描画・横書き／縦書き切替・トークン再発行による旧 URL 404・公開停止 404）（API + `47-m71-account-storage-trash-share.spec.mjs`） | API + E2E | 既存 v14〜v16 SQLite DB 実機移行、`tamatsuzura-admin purge-trash --user-retention` 実機実行、オフライン時アカウント設定モーダル閲覧モード・IndexedDB ローカルキャッシュ手動クリア体感、共有パスコード 429 ブルートフォース上限、Apache CGI サブディレクトリ `.htaccess` 実機展開、および 4 テーマ／`forced-colors: active`／モバイル 360px 視覚確認は単体テスト（`common`・`AuthStorageSpec`・`AuthApiSpec`・`StaticSpec`・`client/test/Spec.hs`・`sw.test.mjs`）および一部手動で補完 |
 | MT-101 | M72 Phase 1 セキュリティヘッダ＆キャッシュ制御検証：API（`/api/health`）および Web アプリ（`/`）双方の `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` と `/icons/icon.svg` の `Cache-Control: public, max-age=86400` を Live API で自動検証 | API | `tamatsuzura-admin` の `wal-checkpoint` / `vacuum` / `integrity-check` / `db-info` / `revoke-sessions`、Warp 接続プール・JSONL ログ・`SIGTERM` グレースフルシャットダウン、`setup.sh` の `TRUSTED_PROXIES` リダイレクト整合および `MAX_GLIBC_VERSION=2.34` 検証は単体テスト（`AuthStorageSpec`・`ApiSpec`・`StaticSpec`・`sw.test.mjs`）・ローカル検証および一部手動で補完 |
+| MT-102 | M72 Phase 2 クロスブラウザ主要スモーク E2E（Firefox & WebKit）：Wasm ストリーミング起動・認証・Markdown 編集＆保存・ディープリンク再オープン・縦書き（`writing-mode: vertical-rl`）＋ルビ／縦中横＋ホイール補助・オフライン IndexedDB ドラフト＆オンライン復帰同期・モバイル 390px ビューポート＆`pagehide`＆クリップボードブリッジ・未認証 `/shared/<token>` 閲覧を Firefox / WebKit 双方で自動検証（`48-m72-cross-browser-smoke.spec.mjs`、`--cross-browser-smoke`） | E2E | 実 Apache 2.4＋`tamatsuzura-cgi` 検証（`scripts/verify-cgi-apache.sh`）・ShellCheck・OpenAPI／CSS／JS 静的 Lint（`scripts/lint.sh`）は CI ジョブ（`cgi-apache-verify` / `static-lint`）およびローカルスクリプトで検証 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

@@ -5,6 +5,8 @@ const baseURL = (process.env.TT_BASE_URL || '').trim().replace(/\/+$/, '');
 const insecure = process.env.TT_INSECURE === '1';
 const extraHTTPHeaders = getExtraHeaders();
 
+const crossBrowserSmokePattern = /48-m72-cross-browser-smoke\.spec\.mjs/;
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: false,
@@ -40,6 +42,32 @@ export default defineConfig({
             ...(insecure ? ['--ignore-certificate-errors'] : []),
           ],
         },
+      },
+    },
+    {
+      name: 'firefox-smoke',
+      testMatch: crossBrowserSmokePattern,
+      use: {
+        browserName: 'firefox',
+      },
+    },
+    {
+      name: 'webkit-smoke',
+      testMatch: crossBrowserSmokePattern,
+      use: {
+        browserName: 'webkit',
+      },
+    },
+    {
+      name: 'firefox',
+      use: {
+        browserName: 'firefox',
+      },
+    },
+    {
+      name: 'webkit',
+      use: {
+        browserName: 'webkit',
       },
     },
   ],

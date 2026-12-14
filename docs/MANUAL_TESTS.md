@@ -2941,6 +2941,26 @@
 
 ---
 
+### MT-102: 実 CGI＋Apache 2.4 `.htaccess` 検証・Firefox／WebKit クロスブラウザ E2E・追加静的 Lint（M72 Phase 2）
+
+**確認したいこと**: （1）`scripts/verify-cgi-apache.sh` による `tamatsuzura-cgi` 実起動（CGI/1.1 環境変数・`ScriptAlias /api`・`POST /api/auth/register`・未認証 401・不正設定 500 JSON）および実 Apache 2.4 (`AllowOverride FileInfo Limit`) での `.htaccess` ルーティング・`.br`/`.gz` サイドカー無二重圧縮配信・秘匿ファイル＆`api.cgi` 直アクセス 403 遮断・COOP/CORP・`icons/*` キャッシュ・`TRUSTED_PROXIES` 未信頼ピア 301 リダイレクトがすべて成功すること、（2）Playwright の Firefox / WebKit クロスブラウザ主要スモーク（`48-m72-cross-browser-smoke.spec.mjs`）が Wasm 起動・認証・縦書き（`vertical-rl`）＋ルビ／縦中横・オフライン同期・Safari/iOS 既知回避策・公開共有閲覧をエラーゼロで通過し、`e2e/package-lock.json` による `npm ci` 再現性が保たれていること、ならびに（3）`scripts/lint.sh`（および CI `static-lint` ジョブ）が HLint・ShellCheck・JS 構文・CSS モジュール／`--tt-*` カスタムプロパティ・OpenAPI 3.x スキーマ・JSON・CI YAML を一貫して検証し、`native-check` での JS 単体テスト二重実行が解消されていること。
+
+**手順**:
+1. **実 CGI / Apache 2.4 自動検証**:
+   - `apache2` 導入環境（または GitHub Actions `cgi-apache-verify` ジョブ）で `scripts/verify-cgi-apache.sh --require-apache` を実行する（`apache2` 未導入のローカル環境では `--require-apache` なしで実行し、Direct CGI/1.1 5/5 パスを確認する）。
+   - 確認項目: 全チェック（Direct CGI/1.1 5/5、Apache 2.4 ルーティング・サイドカー byte 一致・403 遮断・`/shared/<token>` `X-Robots-Tag`・未信頼ピア 301 リダイレクト）が終了コード 0 で通過すること。
+2. **Firefox / WebKit クロスブラウザスモーク＆拡張 E2E**:
+   - ローカル Warp サーバ起動状態で `scripts/test-live-e2e.sh http://127.0.0.1:<port> --cross-browser-smoke`（または `--docker` 併用）を実行する。
+   - 確認項目: `[firefox-smoke]` と `[webkit-smoke]` の 2/2 がパスし、コンソールエラー／ページエラーゼロで完了すること。
+   - 必要に応じてエンジンごとに新規 DB・Warp を起動し `scripts/test-live-e2e.sh http://127.0.0.1:<port> -- --project=firefox tests/49-m72-cross-browser-extended.spec.mjs`（および `--project=webkit`）を実行し、所有者分離・履歴・ゴミ箱・アカウント／セッション・パスコード公開共有・テーマ／i18n がエラーゼロで通過すること。
+3. **統合静的 Lint と CI ワークフロー確認**:
+   - `scripts/lint.sh`（`shellcheck` / `python3-yaml` 導入環境では `STRICT_LINT=1 scripts/lint.sh`）を実行する。
+   - 確認項目: HLint 0 件・ShellCheck 警告 0 件・OpenAPI 3.x 参照整合 OK・CSS 未定義カスタムプロパティ 0 件・全 `.js`/`.mjs` 構文 OK・CI ワークフロー YAML OK で終了コード 0 となること。
+
+**再実施が必要になる変更**: `scripts/{verify-cgi-apache.sh,lint-static.py,lint.sh,test.sh,test-live-e2e.sh}`、`e2e/{package.json,package-lock.json,playwright.config.mjs,helpers/live.mjs,tests/48-m72-cross-browser-smoke.spec.mjs,tests/49-m72-cross-browser-extended.spec.mjs}`、`.github/workflows/ci.yml`、`.gitignore` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

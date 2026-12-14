@@ -42,8 +42,9 @@
 | `scripts/build-server.sh` | 共有ホスティング CGI 用 `tamatsuzura-cgi` バイナリをビルドし `dist/server/tamatsuzura-cgi` へ出力（glibc 互換性確保のため Docker 利用可能時は Docker を優先。`USE_DOCKER=0` でホスト `stack` を強制可） |
 | `scripts/build-client.sh` | 本番・デプロイ向け Wasm クライアントビルド（既定で `WASM_OPT=1` を有効化して `scripts/build-wasm.sh` を呼び出し、`wasm-opt -Oz` 最適化・ハッシュ化・最高圧縮事前サイドカー [br q11/gz 9、単独指定は `PRECOMPRESS_MAX=1`] 付きアセット一式を `dist/web/` へ出力） |
 | `scripts/package-deploy.sh` | `deploy_assets/` とビルド済みサーバ・クライアント資産から `dist/tamatsuzura-deploy.tar.gz` を生成 |
-| `scripts/test.sh` | テストスイートの実行（Haskell `hspec`/`QuickCheck` および `src/client/web/` 配下の再帰的 `*.test.mjs` 探索） |
-| `scripts/lint.sh` | 静的解析 (Lint) の実行 |
+| `scripts/test.sh` | テストスイートの実行（Haskell `hspec`/`QuickCheck` および `src/client/web/` 配下の再帰的 `*.test.mjs` 探索。`SKIP_JS_TESTS=1` で JS 省略可） |
+| `scripts/lint.sh` | 静的解析の実行（HLint＋シェルスクリプト構文／ShellCheck＋`scripts/lint-static.py`［OpenAPI 3.x スキーマ・CSS モジュール／カスタムプロパティ・JSON・CI YAML］＋JS 構文検証。`SKIP_HLINT=1` / `SKIP_STATIC_LINT=1` / `STRICT_LINT=1` 対応） |
+| `scripts/verify-cgi-apache.sh` | `tamatsuzura-cgi` 実起動（CGI/1.1 環境変数）および Apache 2.4＋`setup.sh`＋`.htaccess` ルーティング／サイドカー圧縮／秘匿ファイル遮断／`TRUSTED_PROXIES` HTTPS リダイレクトの統合検証（`--require-apache` 対応） |
 | `scripts/run-server.sh` | ローカル開発用サーバの起動 (ポート 8080、`dist/web/index.html` 存在時は自動的に静的アセット配信を有効化) |
 
 ---
@@ -58,7 +59,10 @@ Warp サーバ (`tamatsuzura-server`) および CGI バイナリ (`tamatsuzura-c
 | 待受ポート | `PORT` | `--port PORT` | `8080` |
 | SQLite DB パス | `TAMATSUZURA_DB_PATH` | `--db-path PATH` | `data/tamatsuzura.sqlite3` |
 | SQLite `busy_timeout` (ms) | `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` | `--busy-timeout-ms MS` | `5000` (範囲: `0..300000`) |
+| SQLite 接続プール上限 (Warp 専用) | `TAMATSUZURA_DB_POOL_SIZE` | `--db-pool-size N` | `8` (範囲: `1..64`) |
 | SQLite ジャーナルモード | `TAMATSUZURA_SQLITE_JOURNAL_MODE` | — | `wal` (`wal` / `delete`) |
+| グレースフルシャットダウン待機秒数 (Warp 専用) | `TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS` | `--graceful-shutdown-seconds SEC` | `15` (範囲: `0..300`) |
+| 構造化 JSONL アクセスログ (Warp 専用) | `TAMATSUZURA_ACCESS_LOG` | `--no-access-log` | `true` (`--no-access-log` または `false` で抑止) |
 | 静的アセット配信ディレクトリ (Warp 専用) | `TAMATSUZURA_STATIC_DIR` | `--static-dir DIR` | 未指定 (`scripts/run-server.sh` は `dist/web/index.html` 存在時に `dist/web` を自動設定) |
 | 新規ユーザー登録許可 | `TAMATSUZURA_ALLOW_REGISTRATION` | — | `true` (`false` で新規登録 API を `403` に制限) |
 | セッション有効期間 (秒) | `TAMATSUZURA_SESSION_TTL_SECONDS` | — | `604800` (7 日、範囲: `60..31536000`) |
@@ -91,20 +95,23 @@ M56 で大規模ファイルを責務別の非循環モジュール群へ分割�
 
 ## 6. GitHub Actions CI パイプライン
 
-`.github/workflows/ci.yml` は `main` ブランチへの `push`・`pull_request` および手動実行 (`workflow_dispatch`) ごとに、既存スクリプト群（`scripts/*`）を単一ソースとして呼び出す 5 ジョブ構成の自動検証を実行します。
+`.github/workflows/ci.yml` は `main` ブランチへの `push`・`pull_request`・週次スケジュール（`schedule`）・手動実行（`workflow_dispatch`、任意入力 `full_cross_browser`）ごとに、既存スクリプト群（`scripts/*`）を単一ソースとして呼び出す 8 ジョブ構成の自動検証を実行します。
 
 - **セキュリティ・再現性ポリシー**:
   - ワークフロー権限は最小限の `permissions: { contents: read }` のみとし、すべての `actions/checkout` で `persist-credentials: false` を設定します。
-  - 利用する外部アクションはすべて 40 桁コミット SHA で固定し、Node.js (`20.20.2`) はバージョンを、Stack (`3.11.1`)・HLint (`3.8`)・スタンドアロン `pnpm` (`12.21.0`)・`ghc-wasm-meta`（GHC 9.12、コミット固定）はバージョンおよび SHA-256 チェックサムを `docker/Dockerfile` と完全同期します。
+  - 利用する外部アクションはすべて 40 桁コミット SHA で固定し、Node.js (`20.20.2`) はバージョンを、Stack (`3.11.1`)・HLint (`3.8`)・スタンドアロン `pnpm` (`12.21.0`)・`ghc-wasm-meta`（GHC 9.12、コミット固定）はバージョンおよび SHA-256 チェックサムを `docker/Dockerfile` と完全同期します。また `e2e/package-lock.json` による `npm ci` で Playwright 依存を固定しています。
   - `main` 以外のブランチ／PR では `concurrency` により旧実行を自動キャンセルし、全ジョブへ `timeout-minutes` を設定しています。
 
 | ジョブ | 依存 | 主な実行内容・使用スクリプト | キャッシュ・成果物・ガード |
 | --- | --- | --- | --- |
+| `static-lint` | なし | `SKIP_HLINT=1 STRICT_LINT=1 USE_DOCKER=0 scripts/lint.sh`（ShellCheck・JS 構文・CSS モジュール／`--tt-*` 変数・OpenAPI 3.x スキーマ・JSON・CI YAML 検証） | 厳格モード（欠損ツールを黙殺しない） |
 | `js-unit-tests` | なし | `pnpm --dir src/client/web install --frozen-lockfile --prefer-offline` → `pnpm --dir src/client/web test` | `~/.pnpm-store` キャッシュ（`pnpm_config_store_dir`） |
-| `native-check` | なし | `SKIP_WASM=1 USE_DOCKER=0 scripts/build.sh` → `USE_DOCKER=0 scripts/test.sh` → `USE_DOCKER=0 scripts/lint.sh` → Warp バイナリ退避 → `STACK_WORK=.stack-work-release USE_DOCKER=0 scripts/build-server.sh` | Stack/HLint バイナリ・`~/.stack`・`.stack-work`／`.stack-work-release` キャッシュ、成果物 `cgi-server-bins` / `warp-server-bin` |
+| `native-check` | なし | Ubuntu 22.04 上で `SKIP_WASM=1 USE_DOCKER=0 scripts/build.sh` → `SKIP_JS_TESTS=1 USE_DOCKER=0 scripts/test.sh`（JS 二重実行解消）→ `SKIP_STATIC_LINT=1 USE_DOCKER=0 scripts/lint.sh`（HLint）→ Warp バイナリ退避 → `MAX_GLIBC_VERSION=2.34 STACK_WORK=.stack-work-release USE_DOCKER=0 scripts/build-server.sh` | Ubuntu 22.04 用 Stack/HLint・`~/.stack`・`.stack-work` キャッシュ、`GLIBC <= 2.34` 上限検証、成果物 `cgi-server-bins` / `warp-server-bin` |
 | `wasm-client` | なし | `USE_DOCKER=0 WASM_OPT=1 scripts/build-client.sh`（`wasm-opt -Oz`・`esbuild`・ハッシュ・事前圧縮 br11/gz9・Wasm import/export 検証） | `~/.ghc-wasm`・`dist-newstyle`・`~/.pnpm-store` キャッシュ、`$GITHUB_STEP_SUMMARY` サイズ表出力、Wasm 上限ガード（raw 16 MiB / Brotli 2.5 MiB）、成果物 `dist-web` |
-| `live-api-and-e2e` | `native-check`, `wasm-client` | ローカル Warp サーバ（`TAMATSUZURA_COOKIE_SECURE=never`）を**別々の新規 SQLite DB** で起動し `scripts/test-live-api.sh` と `USE_DOCKER=0 scripts/test-live-e2e.sh` を順に実行（IP 登録レート制限の干渉を防止） | `~/.cache/ms-playwright` キャッシュ、失敗時に Warp サーバログ末尾をステップログ出力し、Playwright 失敗アーティファクト（`playwright-failure-artifacts`）をアップロード |
-| `deploy-bundle` | `native-check`, `wasm-client` | `scripts/package-deploy.sh` で `dist/tamatsuzura-deploy.tar.gz` を生成し、一時ディレクトリへ展開・`deploy.conf` 非同梱確認・`deploy.conf.example` から仮設定を生成してサブディレクトリ（`/editor`）およびオリジンルート（`""`）双方で `./setup.sh --dry-run` を検証 | 一時展開ディレクトリを `trap` で自動掃除 |
+| `live-api-and-e2e` | `native-check`, `wasm-client` | ローカル Warp サーバ（`TAMATSUZURA_COOKIE_SECURE=never`）を**別々の新規 SQLite DB** で起動し `scripts/test-live-api.sh` と `USE_DOCKER=0 scripts/test-live-e2e.sh`（`npm ci` + Chromium 全スイート）を順に実行 | `~/.cache/ms-playwright` キャッシュ（`e2e/package-lock.json` キー）、失敗時に Warp ログ出力＆`playwright-failure-artifacts` アップロード |
+| `cross-browser-smoke-e2e` | `native-check`, `wasm-client` | ローカル Warp サーバ上で `USE_DOCKER=0 scripts/test-live-e2e.sh ... --cross-browser-smoke`（Firefox & WebKit スモーク `48-m72-cross-browser-smoke.spec.mjs`）を実行。週次 `schedule` または `workflow_dispatch` (`full_cross_browser=true`) 時はエンジンごとに独立した新規 SQLite DB・Warp プロセスで拡張スイート `49-m72-cross-browser-extended.spec.mjs`（所有者分離・履歴・ゴミ箱・アカウント／セッション・パスコード公開共有・テーマ／i18n）も Firefox / WebKit 双方で実行 | `~/.cache/ms-playwright`（Firefox/WebKit）キャッシュ、失敗時 `cross-browser-playwright-failure-artifacts` アップロード |
+| `cgi-apache-verify` | `native-check`, `wasm-client` | Apache 2.4 (`apache2`) を導入し `scripts/verify-cgi-apache.sh --require-apache` で実 `tamatsuzura-cgi`（CGI/1.1）および実 Apache + `setup.sh` + `.htaccess`（ルーティング・`.br`/`.gz` サイドカー・秘匿ファイル／`api.cgi` 遮断・COOP/CORP・`icons/*` キャッシュ・`TRUSTED_PROXIES` フェイルクローズリダイレクト）を検証 | `AllowOverride FileInfo Limit` 制約下で実機検証 |
+| `deploy-bundle` | `native-check`, `wasm-client` | `scripts/package-deploy.sh` で `dist/tamatsuzura-deploy.tar.gz` を生成し、一時ディレクトリへ展開・`deploy.conf` 非同梱確認・サブディレクトリ（`/editor`）およびオリジンルート（`""`）双方で `./setup.sh --dry-run` を検証 | 一時展開ディレクトリを `trap` で自動掃除 |
 
 ### ローカルでの CI 再現手順
 

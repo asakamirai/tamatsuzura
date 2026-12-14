@@ -471,11 +471,13 @@ export function attachErrorCollectors(page) {
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       const text = msg.text();
-      // Expected offline/401/404/409 network errors and intentional external-image CSP block in MT-30;
+      // Expected offline/401/404/409 network errors, intentional external-image CSP block in MT-30,
+      // and Safari/WebKit's benign notice for progressive-enhancement viewport interactive-widget (BROWSER_COMPATIBILITY.md §2-1);
       // filter only those expected entries while catching JS/Wasm/LinkError faults.
       if (
-        !/Failed to load resource: (net::ERR_INTERNET_DISCONNECTED|the server responded with a status of (401|403|404|409))/.test(text) &&
-        !/Refused to load the image 'https:\/\/example\.com\/logo\.png' because it violates/.test(text)
+        !/Failed to load resource: (net::ERR_INTERNET_DISCONNECTED|The Internet connection appears to be offline\.|the server responded with a status of (401|403|404|409))/.test(text) &&
+        !/Refused to load the image 'https:\/\/example\.com\/logo\.png' because it violates/.test(text) &&
+        !/Viewport argument key "interactive-widget" not recognized and ignored\./.test(text)
       ) {
         consoleErrors.push(text);
       }

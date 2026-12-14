@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 USE_DOCKER="${USE_DOCKER:-0}"
+SKIP_JS_TESTS="${SKIP_JS_TESTS:-0}"
 
 cd "${ROOT_DIR}"
 
@@ -50,22 +51,26 @@ else
   echo "Notice: Test suites not yet initialized (M0 pending). Test check passed as initial state."
 fi
 
-JS_TEST_FILES=()
-while IFS= read -r f; do
-  JS_TEST_FILES+=("$f")
-done < <(find src/client/web -path '*/node_modules' -prune -o -name '*.test.mjs' -print | sort)
+if [ "${SKIP_JS_TESTS}" = "1" ]; then
+  echo "Skipping client JS unit tests (SKIP_JS_TESTS=1)."
+else
+  JS_TEST_FILES=()
+  while IFS= read -r f; do
+    JS_TEST_FILES+=("$f")
+  done < <(find src/client/web -path '*/node_modules' -prune -o -name '*.test.mjs' -print | sort)
 
-if [ "${#JS_TEST_FILES[@]}" -gt 0 ]; then
-  echo "Running client JS unit tests (${JS_TEST_FILES[*]})..."
-  if [ "${USE_DOCKER}" = "1" ]; then
-    run_in_docker node --test "${JS_TEST_FILES[@]}"
-  elif command -v node >/dev/null 2>&1; then
-    node --test "${JS_TEST_FILES[@]}"
-  elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
-    run_in_docker node --test "${JS_TEST_FILES[@]}"
-  else
-    echo "Error: Neither node nor docker is available to run JS unit tests." >&2
-    exit 1
+  if [ "${#JS_TEST_FILES[@]}" -gt 0 ]; then
+    echo "Running client JS unit tests (${JS_TEST_FILES[*]})..."
+    if [ "${USE_DOCKER}" = "1" ]; then
+      run_in_docker node --test "${JS_TEST_FILES[@]}"
+    elif command -v node >/dev/null 2>&1; then
+      node --test "${JS_TEST_FILES[@]}"
+    elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
+      run_in_docker node --test "${JS_TEST_FILES[@]}"
+    else
+      echo "Error: Neither node nor docker is available to run JS unit tests." >&2
+      exit 1
+    fi
   fi
 fi
 

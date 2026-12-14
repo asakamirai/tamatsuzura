@@ -77,7 +77,13 @@ bundle_wasm_assets() {
   rm -rf "${wasm_stage_dir}"
   mkdir -p "${wasm_stage_dir}" "${dist_dir}"
   _BUNDLE_WASM_STAGE_DIR="${wasm_stage_dir}"
-  trap 'if [ -n "${_BUNDLE_WASM_STAGE_DIR:-}" ]; then rm -rf "${_BUNDLE_WASM_STAGE_DIR}"; _BUNDLE_WASM_STAGE_DIR=""; fi' EXIT RETURN
+  cleanup_wasm_stage() {
+    if [ -n "${_BUNDLE_WASM_STAGE_DIR:-}" ]; then
+      rm -rf "${_BUNDLE_WASM_STAGE_DIR}"
+      _BUNDLE_WASM_STAGE_DIR=""
+    fi
+  }
+  trap cleanup_wasm_stage EXIT RETURN
 
   local staged_wasm="${wasm_stage_dir}/tamatsuzura-client.wasm"
   local tmp_wasm="${staged_wasm}.tmp"

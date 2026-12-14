@@ -5,7 +5,8 @@
   "description": "External browser E2E test suite for a live TamaTsuzura server using Playwright",
   "type": "module",
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test --project=chromium",
+    "test:cross-browser": "playwright test --project=firefox-smoke --project=webkit-smoke"
   },
   "devDependencies": {
     "@playwright/test": "1.52.0"

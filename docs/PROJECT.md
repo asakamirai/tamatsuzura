@@ -15,7 +15,7 @@ M0〜M71 完了済み。現在は **M72（セルフホスト運用強化・CI �
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
 | M0〜M71 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・パスワード表示切替・品質修正＆印刷対応・執筆統計＆形式変換コピー・ライブアウトライン＆折りたたみ＆不可視文字・執筆表示カスタマイズ＆Zen＆分割ペイン強化・縦書きプレビュー＆縦書き HTML 出力・文書クイックスイッチャー＆拡張コマンドパレット・ピン留め＆フォルダ階層ツリー＆文書複製・JSON バックアップ復元＆フォルダ階層 ZIP 一括出力・保存前差分確認＆インライン差分＆Side-by-Side 比較・ユーザー設定／ショートカット／マクロ／カーソル位置のマルチ端末サーバ同期・フロントエンド事前圧縮＆ハッシュキャッシュバスティング＆Wasm 起動・復旧体験改善・クライアント／CSS／サーバストレージのモジュール分割リファクタリング・GitHub Actions CI ワークフロー整備・ブラウザタブタイトルへの文書タイトル表示・Markdown タスクリストのチェックボックス状態視認性向上・サイドバー文書行のピン留めアイコン化＆行メニュー導入・サイドバー上部フィルタ＆フォルダ階層ツリー折りたたみと一覧表示領域の拡張・文書ごとの Markdown プレビュー状態ローカル記憶・エディタ品質／既存不具合修正とアクセシビリティ改善・クライアント描画／IndexedDB／Wasm 起動とサーバ書き込みの性能最適化・全文検索（FTS5）と高度な横断検索／文書クイックジャンプ強化・文書一括操作／フォルダ・タグ管理／ZIP・Frontmatter・D&D インポート／文書テンプレート・Markdown プレビュー／日本語小説執筆／縦書き／執筆統計／文書間リンク深化・リビジョン履歴／ドラフトセンター／3-way マージ高度化・Haskell 拡張機構 v2／同梱拡張拡充／マクロ＆ショートカット強化・モバイル片手操作／テーマ拡充／多言語化 (i18n)・アカウント／ストレージ可視化／ゴミ箱自動削除／アクティブセッション管理／セルフサービス退会／読み取り専用公開共有（全 72 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
-| M72 | セルフホスト運用強化・CI クロスブラウザ／実 CGI 検証・テスト／状態管理リファクタリング | **進行中** (Phase 1 完了 → Phase 2 へ) | - |
+| M72 | セルフホスト運用強化・CI クロスブラウザ／実 CGI 検証・テスト／状態管理リファクタリング | **進行中** (Phase 2 完了 → Phase 3 へ) | - |
 
 ※ 各マイルストーンの詳細は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -26,7 +26,7 @@ M0〜M71 完了済み。現在は **M72（セルフホスト運用強化・CI �
 **M72: セルフホスト運用強化・CI クロスブラウザ／実 CGI 検証・テスト／状態管理リファクタリング**
 
 - [x] **Phase 1**: セルフホスト運用・管理 CLI（`wal-checkpoint` / `vacuum` / `integrity-check` / `db-info` / `revoke-sessions --username <name>`・定期メンテ cron サンプル）、`setup.sh` `.htaccess` HTTPS リダイレクト `TRUSTED_PROXIES` 整合、COOP/CORP ヘッダ＆`icons/*` キャッシュ制御、CI glibc 整合確認、および Warp SQLite 接続プール・構造化ログ・グレースフルシャットダウン
-- [ ] **Phase 2**: CI での実 `tamatsuzura-cgi`＋Apache `.htaccess` 自動検証、Playwright WebKit / Firefox 主要スモーク E2E、`e2e/` ロックファイル整備・CI の JS テスト二重実行解消、および `scripts/lint.sh` / CI への ShellCheck・JS・CSS・OpenAPI スキーマ検証統合
+- [x] **Phase 2**: CI での実 `tamatsuzura-cgi`＋Apache `.htaccess` 自動検証、Playwright WebKit / Firefox 主要スモーク E2E、`e2e/` ロックファイル整備・CI の JS テスト二重実行解消、および `scripts/lint.sh` / CI への ShellCheck・JS・CSS・OpenAPI スキーマ検証統合
 - [ ] **Phase 3**: `src/client/test/Spec.hs` のドメイン別テストモジュール分割、`ClientState`・`ClientAction` のドメイン別サブステート／サブアクション段階再編、全テスト＆E2E 回帰検証、ドキュメント同期・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。
