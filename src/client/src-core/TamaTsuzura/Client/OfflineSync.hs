@@ -54,6 +54,7 @@ module TamaTsuzura.Client.OfflineSync
     , userExtensionPrefsToServerPayload
     , serverPayloadToUserExtensionPrefs
     , sanitizeSavedSearches
+    , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
@@ -260,6 +261,7 @@ import           TamaTsuzura.Common.Preferences
     , SyncedWritingDirection(..)
     , UserPreferencesPayload(..)
     , maxCursorOffsetValue
+    , maxQuickBarCommandsCount
     , maxSavedSearchIdLength
     , maxSavedSearchNameLength
     , maxSavedSearchesCount
@@ -1262,6 +1264,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 文書別の目標文字数マップ (正整数・最大 'maxStoredWritingGoals' 件)
     , savedSearches     :: ![SavedSearch]
       -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
+    , pinnedQuickCommands :: !(Maybe [(ExtensionId, CommandId)])
+      -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
     , savedRecentDocIds :: ![DocumentId]
       -- ^ 端末ローカルの最近開いた文書 ID 履歴 (MRU、最大 'maxRecentDocuments' 件、サーバ同期対象外)
     , cachedTemplates   :: ![DocumentTemplate]
@@ -1285,6 +1289,7 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , keyboardMacros    = defaultMacroStore
     , writingGoals      = Map.empty
     , savedSearches     = []
+    , pinnedQuickCommands = Nothing
     , savedRecentDocIds = []
     , cachedTemplates   = []
     , syncedDisplay     = Nothing
@@ -1313,6 +1318,7 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
     , writingGoals      = sanitizeWritingGoalsMap
         (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) prefs.writingGoals)
     , savedSearches     = sanitizeSavedSearches prefs.savedSearches
+    , quickBarCommands  = fmap (take maxQuickBarCommandsCount . map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId)) prefs.pinnedQuickCommands
     }
   where
     encodeOverrideMaybe :: ShortcutTarget -> ShortcutOverride -> Maybe (Maybe Text)
@@ -1350,6 +1356,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
             , keyboardMacros    = parseMacroStoreValue payload.keyboardMacros
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
+            , pinnedQuickCommands = fmap decodeQuickBarKeys payload.quickBarCommands
             , savedRecentDocIds = []
             , cachedTemplates   = []
             , syncedDisplay     = payload.display
@@ -1362,6 +1369,40 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
     decodeMaybeChord TargetBuiltin{}   Nothing     = Just OverrideDisabled
     decodeMaybeChord TargetExtension{} Nothing     = Nothing
     decodeMaybeChord _                 (Just rawC) = OverrideChord <$> parseKeyChord rawC
+
+-- | ピン留めクイックバーコマンド一覧を既知コマンド集合と件数上限 ('maxQuickBarCommandsCount') 内へ順序保持・重複除去で正規化する。
+sanitizePinnedQuickCommands ::
+       Set (ExtensionId, CommandId)
+    -> Maybe [(ExtensionId, CommandId)]
+    -> Maybe [(ExtensionId, CommandId)]
+sanitizePinnedQuickCommands _         Nothing     = Nothing
+sanitizePinnedQuickCommands knownKeys (Just cmds) =
+    Just (take maxQuickBarCommandsCount (go Set.empty cmds))
+  where
+    go :: Set (ExtensionId, CommandId) -> [(ExtensionId, CommandId)] -> [(ExtensionId, CommandId)]
+    go _    []       = []
+    go seen (k : ks)
+        | not (Set.member k knownKeys) || Set.member k seen = go seen ks
+        | otherwise = k : go (Set.insert k seen) ks
+
+decodeQuickBarKeys :: [Text] -> [(ExtensionId, CommandId)]
+decodeQuickBarKeys = take maxQuickBarCommandsCount . go Set.empty
+  where
+    go :: Set (ExtensionId, CommandId) -> [Text] -> [(ExtensionId, CommandId)]
+    go _    []             = []
+    go seen (rawKey : rest) =
+        let (extRaw, afterSlash) = Txt.breakOn "/" (Txt.strip rawKey)
+        in  case Txt.stripPrefix "/" afterSlash of
+                Just cmdRaw
+                    | not (Txt.null extRaw)
+                        && not (Txt.null cmdRaw)
+                        && not (Txt.isInfixOf "/" cmdRaw) ->
+                            let pair :: (ExtensionId, CommandId)
+                                pair = (ExtensionId extRaw, CommandId cmdRaw)
+                            in  if Set.member pair seen
+                                    then go seen rest
+                                    else pair : go (Set.insert pair seen) rest
+                _ -> go seen rest
 
 -- | 保存済み検索一覧の重複 ID を排除し、サーバ検証 ('validateUserPreferencesPayload') と同一の不変条件
 -- （ID/名前/クエリ長・非制御文字・タグ/フォルダ妥当性・上限件数 'maxSavedSearchesCount'）へ安全に正規化する。
@@ -1487,6 +1528,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
+            <> maybe [] (\ pins -> ["pinnedQuickCommands" Aeson..= map (\ (extId, cmdId) -> toText extId <> "/" <> toText cmdId) (take maxQuickBarCommandsCount pins)]) prefs.pinnedQuickCommands
             <> maybe [] (\ sd -> ["syncedDisplay" Aeson..= sd]) prefs.syncedDisplay
             <> maybe [] (\ bp -> ["lastSyncedPayload" Aeson..= bp]) prefs.lastSyncedPayload
   where
@@ -1522,6 +1564,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , macrosRaw         :: !(Maybe Aeson.Value)
     , goalsRaw          :: !(Maybe Aeson.Value)
     , savedSearchesRaw  :: !(Maybe Aeson.Value)
+    , pinnedQuickRaw    :: !(Maybe Aeson.Value)
     , recentDocIdsRaw   :: !(Maybe Aeson.Value)
     , templatesRaw      :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
@@ -1539,6 +1582,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "keyboardMacros"
             <*> obj Aeson..:? "writingGoals"
             <*> obj Aeson..:? "savedSearches"
+            <*> obj Aeson..:? "pinnedQuickCommands"
             <*> obj Aeson..:? "recentDocIds"
             <*> obj Aeson..:? "cachedTemplates"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
@@ -1592,6 +1636,7 @@ decodeUserExtensionPrefsJson rawJson =
         , keyboardMacros    = parseMacroStoreValue rec.macrosRaw
         , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
         , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
+        , pinnedQuickCommands = decodePinnedQuickValue rec.pinnedQuickRaw
         , savedRecentDocIds = decodeRecentDocIdsValue rec.recentDocIdsRaw
         , cachedTemplates   = decodeCachedTemplatesValue rec.templatesRaw
         , syncedDisplay     = rec.syncedDisplayRaw
@@ -1626,6 +1671,12 @@ decodeUserExtensionPrefsJson rawJson =
         Just rawIds -> sanitizeRecentDocIds [ did | rawId <- rawIds, Right did <- [mkDocumentId rawId] ]
         Nothing     -> []
     decodeRecentDocIdsValue Nothing = []
+
+    decodePinnedQuickValue :: Maybe Aeson.Value -> Maybe [(ExtensionId, CommandId)]
+    decodePinnedQuickValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
+        Just xs -> Just (decodeQuickBarKeys [ s | Aeson.String s <- xs ])
+        Nothing -> Nothing
+    decodePinnedQuickValue Nothing = Nothing
 
     decodeCachedTemplatesValue :: Maybe Aeson.Value -> [DocumentTemplate]
     decodeCachedTemplatesValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of

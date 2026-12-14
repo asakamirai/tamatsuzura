@@ -163,6 +163,7 @@ import           TamaTsuzura.Client.App
     , TagSuggestionItem(..)
     , TemplateAction(..)
     , TemplateModalState(..)
+    , ExtensionCatalogEntry(..)
     , doesFilterMatchSavedSearch
     , emptyShortcutEditorState
     , applyAuthSessionChecked
@@ -251,6 +252,7 @@ import           TamaTsuzura.Client.App
     , lookupClampedCursorPosition
     , shouldAutoFocusEditorOnOpen
     , isExtQuickBarExpanded
+    , effectiveQuickBarCommands
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
@@ -883,7 +885,7 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxBatchDocumentIds, maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
-import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionCommandInfo(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
 
@@ -1328,9 +1330,9 @@ spec = do
             state.mobilePane `shouldBe` PaneList
             state.editorViewMode `shouldBe` ModeEdit
             state.draft `shouldBe` emptyEditorDraft
-            length state.extensionCatalog `shouldBe` 4
+            length state.extensionCatalog `shouldBe` 7
             Set.size state.enabledExtensions `shouldBe` 3
-            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 4
+            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 7
 
         it "applies a bundled extension command, bumps sync version, and rejects unknown ids" $ do
             doc <- mkSampleDocument "doc-ext" "拡張テスト"
@@ -3098,6 +3100,7 @@ spec = do
                         , keyboardMacros    = defaultMacroStore
                         , writingGoals      = Map.empty
                         , savedSearches     = []
+                        , pinnedQuickCommands = Nothing
                         , savedRecentDocIds = []
                         , cachedTemplates   = []
                         , syncedDisplay     = Nothing
@@ -4940,7 +4943,7 @@ spec = do
             let htmlPanel :: Text
                 htmlPanel = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sEnabled (viewClient jaMessages sEnabled)))
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsPanelHeading
-            htmlPanel `shouldSatisfy` Txt.isInfixOf "4 / 4件"
+            htmlPanel `shouldSatisfy` Txt.isInfixOf "4 / 7件"
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsMarkdownOnly
             htmlPanel `shouldSatisfy` Txt.isInfixOf "行をソート"
 
@@ -19444,6 +19447,7 @@ spec = do
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "abc"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
                     , savedSearches     = []
+                    , pinnedQuickCommands = Nothing
                     , savedRecentDocIds = []
                     , cachedTemplates   = []
                     , syncedDisplay     = Just remoteSynced
@@ -19495,6 +19499,7 @@ spec = do
                     , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "srv"] defaultMacroStore))
                     , Prefs.writingGoals      = Map.singleton doc1.id 4000
                     , Prefs.savedSearches     = []
+                    , Prefs.quickBarCommands  = Nothing
                     }
                 remoteRespV2 :: Prefs.UserPreferencesResponse
                 remoteRespV2 = Prefs.UserPreferencesResponse
@@ -19590,6 +19595,7 @@ spec = do
                     , Prefs.keyboardMacros    = Just (encodeMacroStoreValue defaultMacroStore)
                     , Prefs.writingGoals      = Map.empty
                     , Prefs.savedSearches     = []
+                    , Prefs.quickBarCommands  = Nothing
                     }
                 stOfflineBase :: ClientState
                 stOfflineBase = authBase
@@ -19618,6 +19624,7 @@ spec = do
                         , Prefs.keyboardMacros    = basePayloadV1.keyboardMacros
                         , Prefs.writingGoals      = basePayloadV1.writingGoals
                         , Prefs.savedSearches     = basePayloadV1.savedSearches
+                        , Prefs.quickBarCommands  = basePayloadV1.quickBarCommands
                         }
                     }
             (stMerged, _) <- runActionQueue env
@@ -19926,6 +19933,7 @@ spec = do
                         , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
+                        , Prefs.quickBarCommands  = Nothing
                         }
                     }
             serverPrefsRespRef <- newIORef defaultServerPrefsV5
@@ -20082,6 +20090,7 @@ spec = do
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "keep-me"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
                     , savedSearches     = []
+                    , pinnedQuickCommands = Nothing
                     , savedRecentDocIds = []
                     , cachedTemplates   = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
@@ -20134,6 +20143,7 @@ spec = do
                         , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
+                        , Prefs.quickBarCommands  = Nothing
                         }
                     }
             (stPreSrvMerged, _) <- runActionQueue env
@@ -27343,6 +27353,149 @@ spec = do
             stAfterRevErr.isBulkExporting `shouldBe` False
             stAfterRevErr.lastError `shouldSatisfy` isJust
             readIORef abortedHandlesRef `shouldReturn` [42]
+
+    describe "M69 Phase 1: New bundled extensions and customizable Extension Quick Bar" $ do
+        it "runs japanese-manuscript-formatter, markdown-table-tools, and markdown-structure-tools through MVU" $ do
+            doc <- mkSampleDocument "doc-m69-p1" "M69拡張検証"
+            authInit <- mkAuthenticatedState
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unused"))
+            let authBase :: ClientState
+                authBase = authInit
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "地の文。\n「会話！すごい…」\n\n| 項目 | 値 |\n| --- | ---: |\n| 日本語 | 10 |\n\n# 章タイトル\n") (draftFromDocument doc)
+                    }
+                extMs = ExtensionId "japanese-manuscript-formatter"
+                extTbl = ExtensionId "markdown-table-tools"
+                extStr = ExtensionId "markdown-structure-tools"
+            -- All 3 new extensions default to opt-in (disabled)
+            Set.member extMs authBase.enabledExtensions `shouldBe` False
+            Set.member extTbl authBase.enabledExtensions `shouldBe` False
+            Set.member extStr authBase.enabledExtensions `shouldBe` False
+
+            -- Enable all 3 and execute one command from each
+            (stAfter, _) <- runActionQueue env
+                [ ToggleExtensionEnabled extMs
+                , ToggleExtensionEnabled extTbl
+                , ToggleExtensionEnabled extStr
+                , RunExtensionCommand extMs (CommandId "normalize-novel-symbols")
+                , RunExtensionCommand extTbl (CommandId "align-tables")
+                , RunExtensionCommand extStr (CommandId "shift-headings")
+                ]
+                authBase
+            let outBody :: Text
+                outBody = toText stAfter.draft.body
+            outBody `shouldSatisfy` Txt.isInfixOf "「会話！　すごい……」"
+            outBody `shouldSatisfy` Txt.isInfixOf "| 日本語 |   10 |"
+            outBody `shouldSatisfy` Txt.isInfixOf "## 章タイトル"
+            stAfter.lastError `shouldBe` Nothing
+
+        it "pins arbitrary non-first extension commands to Quick Bar, reorders across disabled gaps, resets to default, and syncs via IndexedDB & M54" $ do
+            doc <- mkSampleDocument "doc-m69-qb" "クイックバー検証"
+            authInit <- mkAuthenticatedState
+            ownerUid <- maybe (fail "missing user id") pure (currentUserId authInit)
+            prefsWrittenRef <- newIORef ([] :: [UserExtensionPrefs])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unused"))
+            let recStore :: OfflineStore
+                recStore = noopOfflineStore
+                    { putUserExtensionPrefs = \ _ p ->
+                        modifyIORef' prefsWrittenRef (p :)
+                    }
+                env :: ClientEnv
+                env = baseEnv { offlineStore = recStore }
+                authBase :: ClientState
+                authBase = authInit
+                    { selectedDocument    = Just doc
+                    , draft               = draftFromDocument doc
+                    , extensionsPanelOpen = True
+                    , displaySettings     = defaultDisplaySettings { extQuickBarMode = ExtQuickBarExpanded }
+                    }
+                extTrim = ExtensionId "trim-trailing-spaces"
+                extMd   = ExtensionId "markdown-formatter"
+                extRuby = ExtensionId "ruby-tools"
+                cmdTrim = CommandId "trim"
+                cmdFmt  = CommandId "format-markdown"
+                cmdToc  = CommandId "insert-toc"
+                cmdNorm = CommandId "normalize-ruby"
+
+            -- Default mode (Nothing) shows first command per enabled extension (3 items)
+            authBase.pinnedQuickCommands `shouldBe` Nothing
+            map (\ (e, c) -> (e.metadata.extensionId, c.commandId)) (effectiveQuickBarCommands authBase)
+                `shouldBe` [(extTrim, cmdTrim), (extMd, cmdFmt), (extRuby, cmdNorm)]
+
+            -- Pinning a 2nd command (insert-toc) materializes custom pins and removes take 1 restriction
+            (stPinned, _) <- runActionQueue env [TogglePinQuickBarCommand extMd cmdToc] authBase
+            stPinned.pinnedQuickCommands
+                `shouldBe` Just [(extTrim, cmdTrim), (extMd, cmdFmt), (extRuby, cmdNorm), (extMd, cmdToc)]
+            let stBarView :: ClientState
+                stBarView = stPinned { extensionsPanelOpen = False }
+                htmlWithBoth :: Text
+                htmlWithBoth = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBarView (viewClient jaMessages stBarView)))
+            htmlWithBoth `shouldSatisfy` Txt.isInfixOf "Markdown 書式整形"
+            htmlWithBoth `shouldSatisfy` Txt.isInfixOf "目次 (TOC) を生成・更新"
+
+            -- Move insert-toc up once -> swaps with normalize-ruby
+            (stMoved, _) <- runActionQueue env [MovePinQuickBarCommand extMd cmdToc (-1)] stPinned
+            stMoved.pinnedQuickCommands
+                `shouldBe` Just [(extTrim, cmdTrim), (extMd, cmdFmt), (extMd, cmdToc), (extRuby, cmdNorm)]
+
+            -- Disable markdown-formatter -> hidden from effectiveQuickBarCommands, yet Move up on normalize-ruby skips disabled items without deleting them
+            (stSkipDisabled, _) <- runActionQueue env
+                [ ToggleExtensionEnabled extMd
+                , MovePinQuickBarCommand extRuby cmdNorm (-1)
+                ]
+                stMoved
+            stSkipDisabled.pinnedQuickCommands
+                `shouldBe` Just [(extRuby, cmdNorm), (extMd, cmdFmt), (extMd, cmdToc), (extTrim, cmdTrim)]
+            map (\ (e, c) -> (e.metadata.extensionId, c.commandId)) (effectiveQuickBarCommands stSkipDisabled)
+                `shouldBe` [(extRuby, cmdNorm), (extTrim, cmdTrim)]
+
+            -- Explicit empty pins (Just []) hides quick bar actions and ResetQuickBarCommands restores Nothing
+            (stEmptyQb, _) <- runActionQueue env
+                [ TogglePinQuickBarCommand extRuby cmdNorm
+                , TogglePinQuickBarCommand extTrim cmdTrim
+                ]
+                stSkipDisabled
+            effectiveQuickBarCommands stEmptyQb `shouldBe` []
+            let htmlPanelEmpty :: Text
+                htmlPanelEmpty = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stEmptyQb (viewClient jaMessages stEmptyQb)))
+            htmlPanelEmpty `shouldSatisfy` Txt.isInfixOf "tt-ext-qb-empty"
+            htmlPanelEmpty `shouldSatisfy` Txt.isInfixOf "tt-ext-qb-reset-btn"
+
+            (stReset, _) <- runActionQueue env [ResetQuickBarCommands] stEmptyQb
+            stReset.pinnedQuickCommands `shouldBe` Nothing
+
+            -- IndexedDB JSON & M54 server payload round-trip
+            written <- readIORef prefsWrittenRef
+            length written `shouldSatisfy` (>= 4)
+            let samplePrefs :: UserExtensionPrefs
+                samplePrefs = defaultUserExtensionPrefs
+                    { enabledIds          = Set.fromList [extMd, extRuby]
+                    , pinnedQuickCommands = Just [(extMd, cmdToc), (extRuby, cmdNorm)]
+                    }
+                encodedIdb :: Text
+                encodedIdb = encodeUserExtensionPrefsJson ownerUid samplePrefs
+                wrappedIdb :: Text
+                wrappedIdb = "{\"ok\":true,\"prefs\":" <> encodedIdb <> "}"
+            case decodeUserExtensionPrefsJson wrappedIdb of
+                Right (Just decoded) ->
+                    decoded.pinnedQuickCommands `shouldBe` Just [(extMd, cmdToc), (extRuby, cmdNorm)]
+                other -> expectationFailure ("Expected decoded pinnedQuickCommands, got: " <> show other)
+            let srvPayload :: Prefs.UserPreferencesPayload
+                srvPayload = userExtensionPrefsToServerPayload samplePrefs
+            srvPayload.quickBarCommands `shouldBe` Just ["markdown-formatter/insert-toc", "ruby-tools/normalize-ruby"]
+            let roundTripped :: UserExtensionPrefs
+                roundTripped = serverPayloadToUserExtensionPrefs 1 srvPayload Map.empty
+            roundTripped.pinnedQuickCommands `shouldBe` Just [(extMd, cmdToc), (extRuby, cmdNorm)]
+
+            -- Fault-isolated decode: corrupted pinnedQuickCommands does not break sibling prefs
+            let corruptQbJson :: Text
+                corruptQbJson =
+                    "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"ruby-tools\"],\"pinnedQuickCommands\":123}}"
+            case decodeUserExtensionPrefsJson corruptQbJson of
+                Right (Just decCorrupt) -> do
+                    decCorrupt.enabledIds `shouldBe` Set.singleton extRuby
+                    decCorrupt.pinnedQuickCommands `shouldBe` Nothing
+                other -> expectationFailure ("Expected fault-isolated decode, got: " <> show other)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

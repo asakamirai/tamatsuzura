@@ -242,9 +242,11 @@ import           TamaTsuzura.Common.Preferences
     , UserPreferencesResponse(..)
     , defaultSyncedDisplaySettings
     , emptyUserPreferencesPayload
+    , encodeUserPreferencesCanonicalText
     , maxCursorSyncBatchSize
     , maxEnabledExtensionsCount
     , maxMacroSlotsCount
+    , maxQuickBarCommandsCount
     , maxSavedSearchesCount
     , maxUserPreferencesBytes
     , maxWritingGoalsCount
@@ -344,7 +346,7 @@ import           TamaTsuzura.Common.Validation
     , validationErrorField
     )
 import           Test.Hspec                    (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
-import           Test.QuickCheck               (Gen, arbitrary, chooseInt, counterexample, elements, forAll, listOf, listOf1, property, vectorOf, withMaxSuccess)
+import           Test.QuickCheck               (Gen, arbitrary, chooseInt, counterexample, elements, forAll, listOf, listOf1, oneof, property, sublistOf, vectorOf, withMaxSuccess)
 
 main :: IO ()
 main = hspec spec
@@ -3266,6 +3268,7 @@ spec = do
                     , keyboardMacros    = Just macroJson
                     , writingGoals      = Map.singleton doc1 4000
                     , savedSearches     = [sampleSaved]
+                    , quickBarCommands  = Just ["markdown-formatter/insert-toc", "ruby-tools/normalize-ruby"]
                     }
                 resp :: UserPreferencesResponse
                 resp = UserPreferencesResponse
@@ -3432,6 +3435,7 @@ spec = do
                         ]
                     , writingGoals      = Map.singleton doc1 1000
                     , savedSearches     = []
+                    , quickBarCommands  = Nothing
                     }
                 serverP :: UserPreferencesPayload
                 serverP = baseP
@@ -3557,6 +3561,12 @@ spec = do
                             , ssSort              = Nothing
                             }) sids
 
+                genQuickBar :: Gen (Maybe [Text])
+                genQuickBar = oneof
+                    [ pure Nothing
+                    , Just <$> sublistOf ["a/1", "b/2", "c/3"]
+                    ]
+
                 genPayload :: Gen UserPreferencesPayload
                 genPayload = UserPreferencesPayload . Just
                     <$> genDisp
@@ -3566,6 +3576,7 @@ spec = do
                     <*> genMacros
                     <*> genGoals
                     <*> genSavedSearches
+                    <*> genQuickBar
             in  forAll ((,,) <$> genPayload <*> genPayload <*> genPayload) $ \ (b, s, l) ->
                     let mSame = mergeUserPreferencesPayload (Just b) b b
                         mSrv  = mergeUserPreferencesPayload (Just b) s b
@@ -3577,6 +3588,7 @@ spec = do
                             && length mBoth.enabledExtensions <= maxEnabledExtensionsCount
                             && Map.size mBoth.writingGoals <= maxWritingGoalsCount
                             && length mBoth.savedSearches <= maxSavedSearchesCount
+                            && maybe True (\ xs -> length xs <= maxQuickBarCommandsCount) mBoth.quickBarCommands
                             && maybe True (\ (bd, sd, ld) -> mergeSyncedDisplaySettings (Just bd) sd bd == sd && mergeSyncedDisplaySettings (Just bd) bd ld == ld)
                                 ((,,) <$> b.display <*> s.display <*> l.display)
 
@@ -3815,6 +3827,36 @@ spec = do
                 locP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssDelSrv, ssAddLoc] }
                 merged = mergeUserPreferencesPayload (Just baseP) srvP locP
             map (.ssId) merged.savedSearches `shouldBe` ["ss-common", "ss-add-loc", "ss-add-srv"]
+
+        it "validates, omits when Nothing, and 3-way merges quick_bar_commands (M69 Phase 1)" $ do
+            -- Omitted when Nothing for JSON backward compatibility
+            Txt.isInfixOf "quick_bar_commands" (encodeUserPreferencesCanonicalText emptyUserPreferencesPayload) `shouldBe` False
+            -- Valid deduplicated order-preserving normalization
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just ["markdown-formatter/insert-toc", "ruby-tools/strip-ruby", "markdown-formatter/insert-toc"] }) of
+                Left err -> fail ("Expected valid quick_bar_commands, got: " <> show err)
+                Right (norm, _, _) ->
+                    norm.quickBarCommands `shouldBe` Just ["markdown-formatter/insert-toc", "ruby-tools/strip-ruby"]
+            -- Empty list Just [] is distinct from Nothing (explicitly empty quick bar)
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just [] }) of
+                Left err -> fail ("Expected valid empty quick_bar_commands, got: " <> show err)
+                Right (norm, jsonTxt, _) -> do
+                    norm.quickBarCommands `shouldBe` Just []
+                    Txt.isInfixOf "\"quick_bar_commands\":[]" jsonTxt `shouldBe` True
+            -- Reject malformed entries, control chars, > maxQuickBarCommandsCount
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just ["missing-slash"] }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just ["ext / cmd"] }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just ["a/b/c"] }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just ["ext/\ncmd"] }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { quickBarCommands = Just [Txt.pack ("ext/cmd-" <> show i) | i <- [1 .. maxQuickBarCommandsCount + 1]] }) `shouldSatisfy` isLeft
+            -- 3-way merge: concurrent pin additions preserve local order and keep server addition
+            let baseQ = emptyUserPreferencesPayload { quickBarCommands = Just ["a/1"] }
+                srvQ  = emptyUserPreferencesPayload { quickBarCommands = Just ["a/1", "s/2"] }
+                locQ  = emptyUserPreferencesPayload { quickBarCommands = Just ["l/3", "a/1"] }
+                mBoth = mergeUserPreferencesPayload (Just baseQ) srvQ locQ
+            mBoth.quickBarCommands `shouldBe` Just ["l/3", "a/1", "s/2"]
+            -- Local explicit reset to Nothing beats unchanged server, and untouched local adopts server pins
+            (mergeUserPreferencesPayload (Just baseQ) baseQ emptyUserPreferencesPayload).quickBarCommands `shouldBe` Nothing
+            (mergeUserPreferencesPayload (Just emptyUserPreferencesPayload) srvQ emptyUserPreferencesPayload).quickBarCommands `shouldBe` Just ["a/1", "s/2"]
 
     describe "M66 Phase 3: Document templates & variable expansion" $ do
         it "validates template fields, JSON DTOs, and maps TemplateBodyTooLarge to ErrPayloadTooLarge" $ do

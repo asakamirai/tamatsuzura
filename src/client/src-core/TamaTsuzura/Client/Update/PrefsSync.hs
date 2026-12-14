@@ -76,6 +76,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isNetworkError
     , mergeServerCursorPositions
     , normalizeScrollTop
+    , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
@@ -264,6 +265,7 @@ currentUserExtensionPrefs stNow =
             , keyboardMacros    = stNow.macroStore
             , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
             , savedSearches     = sanitizeSavedSearches stNow.savedSearches
+            , pinnedQuickCommands = stNow.pinnedQuickCommands
             , savedRecentDocIds = sanitizeRecentDocIds stNow.recentDocIds
             , cachedTemplates   = stNow.templates
             , syncedDisplay     = syncedDisp
@@ -289,6 +291,7 @@ defaultSessionBaselinePayload stNow =
             , keyboardMacros    = defaultMacroStore
             , writingGoals      = Map.empty
             , savedSearches     = []
+            , pinnedQuickCommands = Nothing
             , savedRecentDocIds = []
             , cachedTemplates   = []
             , syncedDisplay     = baseDisplay
@@ -306,6 +309,7 @@ hasLocalPrefCustomizations stNow =
         || stNow.macroStore /= defaultMacroStore
         || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingGoals))
         || not (null stNow.savedSearches)
+        || isJust stNow.pinnedQuickCommands
         || (stNow.displaySettings.syncDisplaySettings
                 && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
 
@@ -372,6 +376,7 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
             _ -> s.displaySettings
     in  s
             { enabledExtensions              = Set.intersection converted.enabledIds allCatalogIds
+            , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys converted.pinnedQuickCommands
             , extensionParams                = sanitizedParams
             , customShortcuts                = sanitizedShortcuts
             , macroStore                     = sanitizeMacroStore converted.keyboardMacros
@@ -470,6 +475,7 @@ reconcileServerUserPreferences env uid srvResp = do
                                     , keyboardMacros    = base0.keyboardMacros
                                     , writingGoals      = base0.writingGoals
                                     , savedSearches     = base0.savedSearches
+                                    , quickBarCommands  = base0.quickBarCommands
                                     }
 
                     mergedPayload :: UserPreferencesPayload

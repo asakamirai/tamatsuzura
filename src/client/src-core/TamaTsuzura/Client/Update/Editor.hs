@@ -42,6 +42,9 @@ module TamaTsuzura.Client.Update.Editor
     , handleExecutePaletteMacroSlot
     , handleToggleExtensionsPanel
     , handleToggleExtensionEnabled
+    , handleTogglePinQuickBarCommand
+    , handleMovePinQuickBarCommand
+    , handleResetQuickBarCommands
     , handleUserExtensionPrefsLoaded
     , handleRunExtensionCommand
     , handleCopyPreviewCode
@@ -170,6 +173,7 @@ import           TamaTsuzura.Client.OfflineSync
     , clampSplitRatioPercent
     , isLocalDocumentId
     , normalizeScrollTop
+    , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
@@ -235,6 +239,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Preferences
     ( UserPreferencesPayload(..)
+    , maxQuickBarCommandsCount
     , mergeUserPreferencesPayload
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
@@ -286,6 +291,7 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( safeIndexList
+    , effectiveQuickBarCommands
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
     , resetQuickSwitcherSearchState
@@ -1390,6 +1396,122 @@ handleToggleExtensionEnabled env extId = do
         persistCurrentUserPrefs env
         syncEditorShortcuts env
 
+-- | 'TogglePinQuickBarCommand' アクションを処理する: 指定した拡張コマンドをクイックバーへピン留め／解除する (M69 Phase 1)。
+-- 既定表示 (@Nothing@) の状態で最初にトグルされた場合は、現在の有効拡張の先頭コマンド列を実体化したうえで追加／解除する。
+handleTogglePinQuickBarCommand :: ClientEnv -> ExtensionId -> CommandId -> Effect () () ClientState ClientAction
+handleTogglePinQuickBarCommand env extId cmdId = do
+    stBefore <- get
+    let knownKeys :: Set (ExtensionId, CommandId)
+        knownKeys = knownExtensionCommandKeys stBefore
+
+        targetKey :: (ExtensionId, CommandId)
+        targetKey = (extId, cmdId)
+    when (Set.member targetKey knownKeys) $ do
+        let basePins :: [(ExtensionId, CommandId)]
+            basePins = case stBefore.pinnedQuickCommands of
+                Just existing -> existing
+                Nothing       ->
+                    [ (entry.metadata.extensionId, cmd.commandId)
+                    | (entry, cmd) <- effectiveQuickBarCommands stBefore
+                    ]
+
+            isPinned :: Bool
+            isPinned = targetKey `elem` basePins
+        if isPinned
+            then do
+                let nextPins :: [(ExtensionId, CommandId)]
+                    nextPins = filter (/= targetKey) basePins
+                modify $ \ s -> s
+                    { pinnedQuickCommands  = Just nextPins
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    , lastError            = Nothing
+                    }
+                persistCurrentUserPrefs env
+            else if length basePins >= maxQuickBarCommandsCount
+                then modify (\ s -> s { lastError = Just env.messages.editorToolsUi.extQuickBarMaxLimitErr })
+                else do
+                    let nextPins :: [(ExtensionId, CommandId)]
+                        nextPins = basePins <> [targetKey]
+                    modify $ \ s -> s
+                        { pinnedQuickCommands  = Just nextPins
+                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        , lastError            = Nothing
+                        }
+                    persistCurrentUserPrefs env
+
+-- | 'MovePinQuickBarCommand' アクションを処理する: クイックバー配置のコマンド順を前後へ移動する (M69 Phase 1)。
+-- 無効化中の拡張のピンを誤消去せず、現在表示中の有効なピン同士で位置を入れ替える。
+handleMovePinQuickBarCommand :: ClientEnv -> ExtensionId -> CommandId -> Int -> Effect () () ClientState ClientAction
+handleMovePinQuickBarCommand env extId cmdId delta = do
+    stBefore <- get
+    let targetKey :: (ExtensionId, CommandId)
+        targetKey = (extId, cmdId)
+
+        basePins :: [(ExtensionId, CommandId)]
+        basePins = case stBefore.pinnedQuickCommands of
+            Just existing -> existing
+            Nothing       ->
+                [ (entry.metadata.extensionId, cmd.commandId)
+                | (entry, cmd) <- effectiveQuickBarCommands stBefore
+                ]
+
+        enabledPositions :: [Int]
+        enabledPositions =
+            [ idx
+            | (idx, (eId, _)) <- zip [0 :: Int ..] basePins
+            , Set.member eId stBefore.enabledExtensions
+            ]
+
+        mCurPos :: Maybe Int
+        mCurPos = case filter (\ (idx, k) -> k == targetKey && idx `elem` enabledPositions) (zip [0 :: Int ..] basePins) of
+            ((idx, _) : _) -> Just idx
+            []             -> Nothing
+
+        mNeighborPos :: Maybe Int
+        mNeighborPos = do
+            curPos <- mCurPos
+            posInEnabled <- case filter (\ (_, p) -> p == curPos) (zip [0 :: Int ..] enabledPositions) of
+                ((k, _) : _) -> Just k
+                []           -> Nothing
+            let nextIdx :: Int
+                nextIdx = posInEnabled + (if delta < 0 then -1 else 1)
+            safeIndexList nextIdx enabledPositions
+    case (mCurPos, mNeighborPos) of
+        (Just p1, Just p2) | p1 /= p2 -> do
+            let nextPins :: [(ExtensionId, CommandId)]
+                nextPins = swapListIndices p1 p2 basePins
+            modify $ \ s -> s
+                { pinnedQuickCommands  = Just nextPins
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , lastError            = Nothing
+                }
+            persistCurrentUserPrefs env
+        _ -> pure ()
+  where
+    swapListIndices :: Int -> Int -> [a] -> [a]
+    swapListIndices i j xs = case (safeIndexList i xs, safeIndexList j xs) of
+        (Just vi, Just vj) ->
+            [ if idx == i
+                then vj
+                else if idx == j
+                    then vi
+                    else v
+            | (idx, v) <- zip [0 :: Int ..] xs
+            ]
+        _ -> xs
+
+-- | 'ResetQuickBarCommands' アクションを処理する: クイックバー配置を既定 (@Nothing@) へ戻す (M69 Phase 1)。
+handleResetQuickBarCommands :: ClientEnv -> Effect () () ClientState ClientAction
+handleResetQuickBarCommands env = do
+    stBefore <- get
+    when (isJust stBefore.pinnedQuickCommands) $ do
+        modify $ \ s -> s
+            { pinnedQuickCommands  = Nothing
+            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            , lastError            = Nothing
+            }
+        persistCurrentUserPrefs env
+
 -- | 'UserExtensionPrefsLoaded' アクションを処理する: IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
 handleUserExtensionPrefsLoaded ::
        ClientEnv
@@ -1528,6 +1650,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                     other            -> other
                         in  s
                                 { enabledExtensions              = Set.intersection loadedPrefs.enabledIds allCatalogIds
+                                , pinnedQuickCommands            = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
                                 , extensionParams                = sanitizedParams
                                 , customShortcuts                = sanitizedShortcuts
                                 , macroStore                     = sanitizeMacroStore loadedPrefs.keyboardMacros

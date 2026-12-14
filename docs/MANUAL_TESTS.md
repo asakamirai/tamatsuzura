@@ -2696,6 +2696,26 @@
 
 ---
 
+### MT-92: 新規同梱拡張 3 種・拡張クイックバー任意コマンドピン留め＆並び替え（M69 Phase 1）
+
+**確認したいこと**: （1）拡張機能パネルに新規同梱拡張 3 種（**日本語原稿整形** `japanese-manuscript-formatter`・**Markdown テーブルツール** `markdown-table-tools`・**Markdown 構造ツール** `markdown-structure-tools`、いずれも既定無効オプトイン）が表示され、有効化して各コマンド（行頭一字下げ付与／解除・三点リーダー／ダッシュ偶数化・！？後全角アキ・句読点統一、全角幅考慮 GFM テーブル列揃え・CSV/TSV 相互変換、見出しレベル一括昇降・参照リンク一括変換・Markdown 記法除去）をコードブロック／YAML Frontmatter 保護付きで実行できること、（2）拡張機能パネル上部の **拡張クイックバー配置** セクションおよび各コマンド行の **バーへ追加 / バー固定中** ボタンにより、従来の「各拡張先頭 1 コマンド固定（`take 1`）」制約を超えて同一拡張の複数コマンドを含む任意のコマンドをピン留め・`↑`/`↓` 並び替え・個別解除・**既定に戻す** できること、ならびに（3）クイックバー配置がリロード後および M54 マルチ端末設定同期（`quick_bar_commands`）を通じて保持されること。
+
+**手順**:
+1. **新規同梱拡張 3 種の有効化・実行**:
+   - エディタツールバーの **拡張機能** を開き、**日本語原稿整形**・**Markdown テーブルツール**・**Markdown 構造ツール** の 3 種を有効化する。
+   - 地の文・会話文・`…`・`―`・`！すごい`・`，`・GFM テーブル（全角混在）・見出し・インラインリンクを含む Markdown 文書で各コマンドを実行し、期待通り変換されフェンスドコードブロックと Frontmatter が保護されること、および動的件数入りトーストが表示されることを確認する。
+   - 選択範囲を指定した状態で CSV / TSV → Markdown テーブル、および Markdown テーブル → CSV / TSV の往復変換が正しく動作することを確認する。
+2. **拡張クイックバーのピン留め・並び替え・既定復元**:
+   - **拡張機能** パネル内で **Markdown 整形** の 2 番目コマンド（**目次 (TOC) を生成・更新**）の **バーへ追加** を押す。
+   - 確認項目: 上部 **拡張クイックバー配置** が `カスタム配置` へ切り替わり、**既定に戻す** ボタンが表示されること。パネルを閉じると下段拡張クイックバーに **Markdown 書式整形** と **目次 (TOC) を生成・更新** の両方が表示されること。
+   - 配置一覧で `↑` / `↓` を押して順序を入れ替え、エディタ下段クイックバーのボタン順が即座に追従し、リロード後も維持されることを確認する。
+   - **既定に戻す** を押して `既定（各拡張の先頭コマンド）` に戻ることを確認する。
+   - 360×640 モバイル幅・コンパクト表示・ダークモードで拡張機能パネル（クイックバー配置セクションおよびピン留めボタン）に横溢れや文字潰れがないことを確認する。
+
+**再実施が必要になる変更**: `src/extensions/src/TamaTsuzura/Extensions/{Internal,JapaneseManuscriptFormatter,MarkdownTableTools,MarkdownStructureTools}.hs`、`src/extensions/src/TamaTsuzura/Extensions.hs`、`src/common/src/TamaTsuzura/Common/Preferences.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{OfflineSync,State,State/Helpers,Action,I18n,App,Update/Editor,Update/PrefsSync,View/Editor}.hs`、`src/client/web/styles/{revisions,compact-panels-modals}.css` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

@@ -556,6 +556,12 @@ data ClientAction
       -- ^ 指定した拡張機能の有効・無効を切り替える
     | UpdateExtensionParam !ExtensionId !CommandId !Text !Text
       -- ^ 拡張コマンドの設定パラメータを更新する (拡張 ID, コマンド ID, キー, 値)
+    | TogglePinQuickBarCommand !ExtensionId !CommandId
+      -- ^ 指定した拡張コマンドのクイックバーピン留めをトグルする (M69 Phase 1)
+    | MovePinQuickBarCommand !ExtensionId !CommandId !Int
+      -- ^ ピン留め済みクイックバーコマンドの表示順を移動する (@-1@: 前へ, @+1@: 後へ、M69 Phase 1)
+    | ResetQuickBarCommands
+      -- ^ クイックバー配置を既定（各有効拡張の先頭 1 件）へ戻す (M69 Phase 1)
     | ToggleCommandPalette
       -- ^ 拡張コマンドパレットモーダルの開閉
     | OpenQuickSwitcher
@@ -1725,6 +1731,9 @@ mayAffectPreview action = case action of
     ToggleMetadataPanel                   -> False
     ToggleExtensionsPanel                 -> False
     UpdateExtensionParam{}                -> False
+    TogglePinQuickBarCommand{}            -> False
+    MovePinQuickBarCommand{}              -> False
+    ResetQuickBarCommands                 -> False
     ToggleCommandPalette                  -> False
     OpenQuickSwitcher                     -> False
     OpenGoToLinePalette                   -> False
@@ -2346,6 +2355,9 @@ mayChangeSelectedDocument action = case action of
     ToggleMetadataPanel                       -> False
     ToggleExtensionsPanel                     -> False
     UpdateExtensionParam{}                    -> False
+    TogglePinQuickBarCommand{}                -> False
+    MovePinQuickBarCommand{}                  -> False
+    ResetQuickBarCommands                     -> False
     ToggleCommandPalette                      -> False
     OpenQuickSwitcher                         -> False
     SetPaletteMode{}                          -> False

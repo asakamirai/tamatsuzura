@@ -1976,6 +1976,8 @@ data ClientState = ClientState
       -- ^ 拡張機能管理・コマンド実行パネルを開いているか
     , enabledExtensions            :: !(Set ExtensionId)
       -- ^ 現在有効化されている拡張機能 ID の集合
+    , pinnedQuickCommands          :: !(Maybe [(ExtensionId, CommandId)])
+      -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
     , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ 拡張コマンドごとのユーザー設定パラメータ値
     , commandPaletteOpen           :: !Bool
@@ -2275,6 +2277,7 @@ initialClientStateWithBase initBasePath exts =
             , revisionHistory              = emptyRevisionHistoryState
             , extensionsPanelOpen          = False
             , enabledExtensions            = defaultEnabledExtensions catalog
+            , pinnedQuickCommands          = Nothing
             , extensionParams              = Map.empty
             , commandPaletteOpen           = False
             , commandPaletteQuery          = ""

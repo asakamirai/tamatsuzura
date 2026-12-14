@@ -1809,6 +1809,30 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ スタンドアロン HTML 出力時の HTML ソースコピーボタンラベル (M67 Phase 3)
     , noticeRichHtmlCopied            :: !Text
       -- ^ リッチテキスト (HTML) コピー完了通知 (M67 Phase 3)
+    , extQuickBarConfigTitle          :: !Text
+      -- ^ 拡張機能パネル: クイックバー配置セクション見出し (M69 Phase 1)
+    , extQuickBarConfigHint           :: !Text
+      -- ^ 拡張機能パネル: クイックバー配置の説明 (M69 Phase 1)
+    , extQuickBarDefaultBadge         :: !Text
+      -- ^ 拡張機能パネル: 既定表示中を示すバッジ (M69 Phase 1)
+    , extQuickBarCustomBadge          :: !Text
+      -- ^ 拡張機能パネル: カスタム配置中を示すバッジ (M69 Phase 1)
+    , extQuickBarEmptyHint            :: !Text
+      -- ^ 拡張機能パネル: クイックバーにピン留め済みコマンドがないときの案内 (M69 Phase 1)
+    , extQuickBarResetLabel           :: !Text
+      -- ^ 拡張機能パネル: クイックバー配置を既定に戻すボタンラベル (M69 Phase 1)
+    , extQuickBarPinLabel             :: !Text
+      -- ^ 拡張コマンド行: クイックバーへピン留めするボタンラベル (M69 Phase 1)
+    , extQuickBarPinnedLabel          :: !Text
+      -- ^ 拡張コマンド行: クイックバーへピン留め済みを示すボタンラベル (M69 Phase 1)
+    , extQuickBarMoveUpAria           :: !Text
+      -- ^ クイックバー配置: コマンドを前へ移動するボタンの aria-label (M69 Phase 1)
+    , extQuickBarMoveDownAria         :: !Text
+      -- ^ クイックバー配置: コマンドを後ろへ移動するボタンの aria-label (M69 Phase 1)
+    , extQuickBarUnpinAria            :: !Text
+      -- ^ クイックバー配置: ピン留めを解除するボタンの aria-label (M69 Phase 1)
+    , extQuickBarMaxLimitErr          :: !Text
+      -- ^ クイックバーのピン留め上限超過エラー (M69 Phase 1)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -3817,6 +3841,18 @@ jaMessages = UiMessages
         , actionCopyRichHtml              = "リッチテキストをコピー (HTML)"
         , actionCopyHtmlSource            = "HTML ソースをコピー"
         , noticeRichHtmlCopied            = "リッチテキスト (HTML) をクリップボードへコピーしました。"
+        , extQuickBarConfigTitle          = "拡張クイックバー配置"
+        , extQuickBarConfigHint           = "有効な拡張の任意のコマンドをクイックバーへピン留め・並び替えできます。"
+        , extQuickBarDefaultBadge         = "既定（各拡張の先頭コマンド）"
+        , extQuickBarCustomBadge          = "カスタム配置"
+        , extQuickBarEmptyHint            = "ピン留めされたコマンドがありません。下の拡張コマンドから「バーへ追加」を押すか、「既定に戻す」で復元できます。"
+        , extQuickBarResetLabel           = "既定に戻す"
+        , extQuickBarPinLabel             = "バーへ追加"
+        , extQuickBarPinnedLabel          = "バー固定中"
+        , extQuickBarMoveUpAria           = "クイックバーで左（先頭側）へ移動"
+        , extQuickBarMoveDownAria         = "クイックバーで右（末尾側）へ移動"
+        , extQuickBarUnpinAria            = "クイックバーから外す"
+        , extQuickBarMaxLimitErr          = "クイックバーにピン留めできるコマンドは最大 32 件までです。"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"

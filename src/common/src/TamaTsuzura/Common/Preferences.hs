@@ -42,6 +42,7 @@ module TamaTsuzura.Common.Preferences
     , maxSavedSearchesCount
     , maxSavedSearchIdLength
     , maxSavedSearchNameLength
+    , maxQuickBarCommandsCount
     , minWritingGoalValue
     , maxWritingGoalValue
     , maxCursorSyncBatchSize
@@ -69,7 +70,7 @@ import qualified Data.Aeson.Types            as AesonTypes
 import qualified Data.Char                   as Char
 import           Data.Map.Strict             (Map)
 import qualified Data.Map.Strict             as Map
-import           Data.Maybe                  (fromMaybe, mapMaybe)
+import           Data.Maybe                  (fromMaybe, isJust, mapMaybe)
 import           Data.Set                    (Set)
 import qualified Data.Set                    as Set
 import           Data.Text                   (Text)
@@ -374,6 +375,8 @@ data UserPreferencesPayload = UserPreferencesPayload
       -- ^ 文書別目標文字数マップ (@1..maxWritingGoalValue@、最大 'maxWritingGoalsCount' 件)
     , savedSearches     :: ![SavedSearch]
       -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
+    , quickBarCommands  :: !(Maybe [Text])
+      -- ^ 拡張クイックバーのピン留めコマンド順 (@"<extId>/<cmdId>"@、'Nothing' は既定表示、最大 'maxQuickBarCommandsCount' 件)
     } deriving (Eq, Show)
 
 -- | 初期状態 (未設定) のユーザー設定ペイロード。
@@ -386,6 +389,7 @@ emptyUserPreferencesPayload = UserPreferencesPayload
     , keyboardMacros    = Nothing
     , writingGoals      = Map.empty
     , savedSearches     = []
+    , quickBarCommands  = Nothing
     }
 
 instance ToJSON UserPreferencesPayload where
@@ -396,7 +400,7 @@ instance ToJSON UserPreferencesPayload where
         , "custom_shortcuts"   Aeson..= p.customShortcuts
         , "keyboard_macros"    Aeson..= p.keyboardMacros
         , "writing_goals"      Aeson..= encodedGoals
-        ] <> savedSearchesPair
+        ] <> savedSearchesPair <> quickBarPair
       where
         encodedGoals :: Aeson.Value
         encodedGoals = Aeson.Object $ AesonKeyMap.fromList
@@ -409,6 +413,11 @@ instance ToJSON UserPreferencesPayload where
             | null p.savedSearches = []
             | otherwise            = ["saved_searches" Aeson..= p.savedSearches]
 
+        quickBarPair :: [Pair]
+        quickBarPair = case p.quickBarCommands of
+            Nothing   -> []
+            Just cmds -> ["quick_bar_commands" Aeson..= cmds]
+
 instance FromJSON UserPreferencesPayload where
     parseJSON = Aeson.withObject "UserPreferencesPayload" $ \ obj -> do
         mDisp    <- obj Aeson..:? "display"
@@ -419,6 +428,7 @@ instance FromJSON UserPreferencesPayload where
         rawGoals <- obj Aeson..:! "writing_goals"      Aeson..!= (Map.empty :: Map Text Int)
         goals    <- parseGoalsMap rawGoals
         saved    <- obj Aeson..:! "saved_searches"     Aeson..!= []
+        mQb      <- obj Aeson..:? "quick_bar_commands"
         pure UserPreferencesPayload
             { display           = mDisp
             , enabledExtensions = exts
@@ -427,6 +437,7 @@ instance FromJSON UserPreferencesPayload where
             , keyboardMacros    = mMacros
             , writingGoals      = goals
             , savedSearches     = saved
+            , quickBarCommands  = mQb
             }
       where
         parseGoalsMap :: Map Text Int -> AesonTypes.Parser (Map DocumentId Int)
@@ -624,6 +635,10 @@ maxSavedSearchIdLength = 64
 maxSavedSearchNameLength :: Int
 maxSavedSearchNameLength = 64
 
+-- | 拡張クイックバーにピン留めできるコマンドの最大件数。
+maxQuickBarCommandsCount :: Int
+maxQuickBarCommandsCount = 32
+
 -- | 文書別目標文字数の最小値。
 minWritingGoalValue :: Int
 minWritingGoalValue = 1
@@ -666,6 +681,7 @@ validateUserPreferencesPayload raw = do
     validMacros <- validateKeyboardMacros raw.keyboardMacros
     validGoals  <- validateWritingGoals raw.writingGoals
     validSaved  <- validateSavedSearches raw.savedSearches
+    validQb     <- validateQuickBarCommands raw.quickBarCommands
     let normalized :: UserPreferencesPayload
         normalized = UserPreferencesPayload
             { display           = raw.display
@@ -675,6 +691,7 @@ validateUserPreferencesPayload raw = do
             , keyboardMacros    = validMacros
             , writingGoals      = validGoals
             , savedSearches     = validSaved
+            , quickBarCommands  = validQb
             }
 
         canonicalText :: Text
@@ -712,6 +729,36 @@ validateUserPreferencesPayload raw = do
       where
         stripped :: Text
         stripped = Txt.strip eid
+
+    validateQuickBarCommands :: Maybe [Text] -> Either ApiError (Maybe [Text])
+    validateQuickBarCommands Nothing = Right Nothing
+    validateQuickBarCommands (Just cmds)
+        | length cmds > maxQuickBarCommandsCount =
+            Left (validationErr "quick_bar_commands" ("Too many quick bar commands (max " <> showInt maxQuickBarCommandsCount <> ")"))
+        | otherwise = do
+            validated <- traverse validateQuickBarCmd cmds
+            Right (Just (dedupPreserveOrder validated))
+      where
+        validateQuickBarCmd :: Text -> Either ApiError Text
+        validateQuickBarCmd rawKey
+            | Txt.any Char.isControl rawKey =
+                Left (validationErr "quick_bar_commands" "Quick bar command key must not contain control characters")
+            | otherwise =
+                let strippedKey :: Text
+                    strippedKey = Txt.strip rawKey
+                    (extPart, rest) = Txt.breakOn "/" strippedKey
+                in  if Txt.any Char.isSpace strippedKey
+                        then Left (validationErr "quick_bar_commands" "Quick bar command key must not contain whitespace")
+                        else case Txt.stripPrefix "/" rest of
+                            Just cmdPart
+                                | not (Txt.null extPart)
+                                    && Txt.length extPart <= maxExtensionIdLength
+                                    && not (Txt.null cmdPart)
+                                    && Txt.length cmdPart <= maxExtensionIdLength
+                                    && not (Txt.isInfixOf "/" cmdPart) ->
+                                        Right (extPart <> "/" <> cmdPart)
+                            _ ->
+                                Left (validationErr "quick_bar_commands" "Quick bar command key must have '<extId>/<cmdId>' format")
 
     validateExtensionParams :: Map Text (Map Text Text) -> Either ApiError (Map Text (Map Text Text))
     validateExtensionParams paramsMap
@@ -909,14 +956,14 @@ validateUserPreferencesPayload raw = do
             then Left (validationErr "saved_searches" ("Too many tags in saved search (max " <> showInt maxTagsPerDocument <> ")"))
             else Right deduped
 
-    dedupPreserveOrder :: Ord a => [a] -> [a]
-    dedupPreserveOrder = go Set.empty
-      where
-        go :: Ord a => Set a -> [a] -> [a]
-        go _ [] = []
-        go seen (x : xs)
-            | Set.member x seen = go seen xs
-            | otherwise         = x : go (Set.insert x seen) xs
+dedupPreserveOrder :: Ord a => [a] -> [a]
+dedupPreserveOrder = go Set.empty
+  where
+    go :: Ord a => Set a -> [a] -> [a]
+    go _ [] = []
+    go seen (x : xs)
+        | Set.member x seen = go seen xs
+        | otherwise         = x : go (Set.insert x seen) xs
 
 -- | @PUT /api/auth/preferences@ リクエスト全体を検証し、
 -- 正規化済みリクエスト・正規 JSON テキスト・UTF-8 バイト長を返す。
@@ -1018,8 +1065,30 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
     , keyboardMacros    = mergeMacrosValue (mBase >>= (.keyboardMacros)) serverP.keyboardMacros localP.keyboardMacros
     , writingGoals      = clampMap maxWritingGoalsCount (mergeMap3Way (fmap (.writingGoals) mBase) serverP.writingGoals localP.writingGoals)
     , savedSearches     = mergeSavedSearches (fmap (.savedSearches) mBase) serverP.savedSearches localP.savedSearches
+    , quickBarCommands  = mergeQuickBarCommands (fmap (.quickBarCommands) mBase) serverP.quickBarCommands localP.quickBarCommands
     }
   where
+    mergeQuickBarCommands :: Maybe (Maybe [Text]) -> Maybe [Text] -> Maybe [Text] -> Maybe [Text]
+    mergeQuickBarCommands mB srv loc = case mB of
+        Just base
+            | loc == base -> srv
+            | srv == base -> loc
+            | otherwise   -> mergeBoth base srv loc
+        Nothing -> mergeBoth Nothing srv loc
+      where
+        mergeBoth :: Maybe [Text] -> Maybe [Text] -> Maybe [Text] -> Maybe [Text]
+        mergeBoth mBaseList mSrv mLoc = case (mSrv, mLoc) of
+            (Just s, Just l) ->
+                let baseSet :: Set Text
+                    baseSet = Set.fromList (fromMaybe [] mBaseList)
+                    srvAdded :: [Text]
+                    srvAdded = filter (\ x -> not (Set.member x baseSet)) s
+                in  Just (take maxQuickBarCommandsCount (dedupPreserveOrder (l <> srvAdded)))
+            (Just s, Nothing)
+                | isJust mBaseList -> Nothing
+                | otherwise        -> Just s
+            (Nothing, Just l)  -> Just l
+            (Nothing, Nothing) -> Nothing
     clampMap :: Int -> Map k v -> Map k v
     clampMap maxCount m
         | Map.size m <= maxCount = m

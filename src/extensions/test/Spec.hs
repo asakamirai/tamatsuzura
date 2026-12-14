@@ -5,6 +5,7 @@ module Main
     ( main
     ) where
 
+import           Data.Either                               (isLeft)
 import           Data.List                                 (sort)
 import qualified Data.Map.Strict                           as Map
 import qualified Data.Set                                  as Set
@@ -25,10 +26,32 @@ import           TamaTsuzura.ExtensionApi
     , validateExtensionRegistry
     )
 import           TamaTsuzura.Extensions                    (allBundledExtensions)
+import           TamaTsuzura.Extensions.JapaneseManuscriptFormatter
+    ( PunctuationStyle(..)
+    , addParagraphIndentBody
+    , japaneseManuscriptFormatterExtension
+    , normalizeNovelSymbolsBody
+    , removeParagraphIndentBody
+    , unifyPunctuationBody
+    )
 import           TamaTsuzura.Extensions.MarkdownFormatter
     ( formatMarkdownBody
     , insertOrUpdateToc
     , markdownFormatterExtension
+    )
+import           TamaTsuzura.Extensions.MarkdownStructureTools
+    ( convertInlineLinksToRefsBody
+    , markdownStructureToolsExtension
+    , shiftMarkdownHeadingsBody
+    , stripMarkdownBody
+    )
+import           TamaTsuzura.Extensions.MarkdownTableTools
+    ( TableDelimiter(..)
+    , alignMarkdownTablesBody
+    , csvTsvToMarkdownTable
+    , eastAsianTextWidth
+    , markdownTableToCsvTsv
+    , markdownTableToolsExtension
     )
 import           TamaTsuzura.Extensions.RubyTools
     ( normalizeRubyBody
@@ -57,7 +80,7 @@ spec :: Spec
 spec = do
     describe "allBundledExtensions registry invariants" $
         it "passes validateExtensionRegistry with unique IDs and non-empty commands" $
-            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 4
+            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 7
 
     describe "trimTrailingSpacesExtension" $ do
         it "removes trailing spaces and tabs, normalizes CRLF, and handles empty/newline boundaries" $ do
@@ -594,6 +617,320 @@ spec = do
             fst (stripRubyBody True Nothing input) `shouldBe` DocumentBody "漢字と東京と強調と`{保護|ほご}`"
             fst (normalizeRubyBody defaultRubyConvertOptions Nothing (DocumentBody "{東京|とうきょう}"))
                 `shouldBe` DocumentBody "東京《とうきょう》"
+
+    describe "japaneseManuscriptFormatterExtension (M69 Phase 1)" $ do
+        it "adds and removes paragraph fullwidth indentation while protecting dialogue, frontmatter, headings, lists, and code blocks" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: 短編"
+                    , "---"
+                    , "# 第一章"
+                    , ""
+                    , "これは地の文である。"
+                    , "「会話文は字下げしない」"
+                    , "　すでに字下げ済みの段落。"
+                    , "- 箇条書き"
+                    , "```"
+                    , "code line"
+                    , "```"
+                    ]
+                expectedAdded :: DocumentBody
+                expectedAdded = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: 短編"
+                    , "---"
+                    , "# 第一章"
+                    , ""
+                    , "　これは地の文である。"
+                    , "「会話文は字下げしない」"
+                    , "　すでに字下げ済みの段落。"
+                    , "- 箇条書き"
+                    , "```"
+                    , "code line"
+                    , "```"
+                    ]
+            fst (addParagraphIndentBody True True input) `shouldBe` expectedAdded
+            fst (addParagraphIndentBody True True expectedAdded) `shouldBe` expectedAdded
+            fmap (.nextBody) (runExtensionCommand japaneseManuscriptFormatterExtension (CommandId "add-paragraph-indent") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right expectedAdded
+
+            -- skip_dialogue=false indents dialogue lines too
+            let ctxIncDialogue :: ExtensionContext
+                ctxIncDialogue = (defaultExtensionContext (DocumentBody "「会話」\n地の文\n") FormatPlainText)
+                    { params = Map.singleton "skip_dialogue" "false" }
+            fmap (.nextBody) (runExtensionCommand japaneseManuscriptFormatterExtension (CommandId "add-paragraph-indent") ctxIncDialogue)
+                `shouldBe` Right (DocumentBody "　「会話」\n　地の文\n")
+
+            -- remove-paragraph-indent single vs all
+            let indented :: DocumentBody
+                indented = DocumentBody "　段落1\n　　段落2\n"
+            fst (removeParagraphIndentBody False False indented) `shouldBe` DocumentBody "段落1\n　段落2\n"
+            fst (removeParagraphIndentBody False True indented) `shouldBe` DocumentBody "段落1\n段落2\n"
+
+        it "normalizes ellipses/dashes to even counts and inserts fullwidth space after !/? while protecting code and URLs" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "静寂…そして...さらに・・・と―と―――。"
+                    , "「本当か！すごいな！？待て」"
+                    , "`...` と https://example.com/a...b!c は保護。"
+                    , "```"
+                    , "…と―と！あ"
+                    , "```"
+                    ]
+                expected :: DocumentBody
+                expected = DocumentBody $ Txt.unlines
+                    [ "静寂……そして……さらに……と――と――――。"
+                    , "「本当か！　すごいな！？　待て」"
+                    , "`...` と https://example.com/a...b!c は保護。"
+                    , "```"
+                    , "…と―と！あ"
+                    , "```"
+                    ]
+            fst (normalizeNovelSymbolsBody True True "―" input) `shouldBe` expected
+            -- Idempotent on second run
+            fst (normalizeNovelSymbolsBody True True "―" expected) `shouldBe` expected
+            fmap (.nextBody) (runExtensionCommand japaneseManuscriptFormatterExtension (CommandId "normalize-novel-symbols") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right expected
+
+        it "unifies Japanese punctuation styles while protecting code spans and URLs" $ do
+            let input :: DocumentBody
+                input = DocumentBody "これは，テストです．`keep，code．` https://example.com/a"
+            fst (unifyPunctuationBody True PunctToutenKuten input)
+                `shouldBe` DocumentBody "これは、テストです。`keep，code．` https://example.com/a"
+            fst (unifyPunctuationBody True PunctCommaPeriod (DocumentBody "あ、い。"))
+                `shouldBe` DocumentBody "あ，い．"
+            fst (unifyPunctuationBody True PunctCommaKuten (DocumentBody "あ、い．"))
+                `shouldBe` DocumentBody "あ，い。"
+
+        it "is idempotent for arbitrary text on paragraph indent and novel symbol normalization" $
+            property $ \ str ->
+                let body :: DocumentBody
+                    body = DocumentBody (Txt.pack str)
+                    added1 :: DocumentBody
+                    added1 = fst (addParagraphIndentBody True True body)
+                    norm1 :: DocumentBody
+                    norm1 = fst (normalizeNovelSymbolsBody True True "―" body)
+                    punct1 :: DocumentBody
+                    punct1 = fst (unifyPunctuationBody True PunctToutenKuten body)
+                in  fst (addParagraphIndentBody True True added1) == added1
+                        && fst (normalizeNovelSymbolsBody True True "―" norm1) == norm1
+                        && fst (unifyPunctuationBody True PunctToutenKuten punct1) == punct1
+
+    describe "markdownTableToolsExtension (M69 Phase 1)" $ do
+        it "aligns GFM tables using East-Asian display widths, preserves alignment markers, and protects escaped pipes & code blocks" $ do
+            eastAsianTextWidth "ABC" `shouldBe` 3
+            eastAsianTextWidth "日本語" `shouldBe` 6
+            eastAsianTextWidth "A日本1" `shouldBe` 6
+
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "| 項目 | 値 | 備考 |"
+                    , "| :--- | :---: | ---: |"
+                    , "| a | 12 | `x|y` |"
+                    , "| 日本語 | 1000 | a\\|b |"
+                    , ""
+                    , "```"
+                    , "| raw | table |"
+                    , "| --- | --- |"
+                    , "| 1 | 2 |"
+                    , "```"
+                    ]
+                expected :: DocumentBody
+                expected = DocumentBody $ Txt.unlines
+                    [ "| 項目   |  値   |  備考 |"
+                    , "| :----- | :---: | ----: |"
+                    , "| a      |  12   | `x|y` |"
+                    , "| 日本語 | 1000  |  a\\|b |"
+                    , ""
+                    , "```"
+                    , "| raw | table |"
+                    , "| --- | --- |"
+                    , "| 1 | 2 |"
+                    , "```"
+                    ]
+            alignMarkdownTablesBody input `shouldBe` expected
+            -- Idempotent
+            alignMarkdownTablesBody expected `shouldBe` expected
+            fmap (.nextBody) (runExtensionCommand markdownTableToolsExtension (CommandId "align-tables") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right expected
+
+        it "converts CSV / TSV to aligned GFM tables and back while escaping quotes, commas, and pipes" $ do
+            let csvInput :: DocumentBody
+                csvInput = DocumentBody "名前,説明,備考\n\"山田, 太郎\",A|B,\"\"\"引用\"\"\"\n"
+            case csvTsvToMarkdownTable DelimAuto csvInput of
+                Left err -> fail ("Expected CSV->table success, got: " <> Txt.unpack err)
+                Right tbl -> do
+                    toText tbl `shouldSatisfy` Txt.isInfixOf "山田, 太郎"
+                    toText tbl `shouldSatisfy` Txt.isInfixOf "A\\|B"
+                    case markdownTableToCsvTsv DelimCsv tbl of
+                        Left err2 -> fail ("Expected table->CSV success, got: " <> Txt.unpack err2)
+                        Right backCsv -> do
+                            toText backCsv `shouldSatisfy` Txt.isInfixOf "\"山田, 太郎\""
+                            toText backCsv `shouldSatisfy` Txt.isInfixOf "A|B"
+                            toText backCsv `shouldSatisfy` Txt.isInfixOf "\"\"\"引用\"\"\""
+
+            let tsvInput :: DocumentBody
+                tsvInput = DocumentBody "Col1\tCol2\nval1\tval2\n"
+            case csvTsvToMarkdownTable DelimAuto tsvInput of
+                Left err -> fail ("Expected TSV->table success, got: " <> Txt.unpack err)
+                Right tbl ->
+                    markdownTableToCsvTsv DelimTsv tbl `shouldBe` Right tsvInput
+
+            runExtensionCommand markdownTableToolsExtension (CommandId "table-to-csv-tsv") (defaultExtensionContext (DocumentBody "テーブルなし") FormatMarkdown)
+                `shouldSatisfy` isCommandFailed
+
+    describe "markdownStructureToolsExtension (M69 Phase 1)" $ do
+        it "shifts ATX heading levels up/down with H1..H6 clamping while protecting tags, frontmatter, and code fences" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: demo"
+                    , "---"
+                    , "# 第一章"
+                    , "## 節"
+                    , "###### 最深"
+                    , "#タグ保護"
+                    , "```"
+                    , "# code comment"
+                    , "```"
+                    ]
+                demoted :: DocumentBody
+                demoted = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: demo"
+                    , "---"
+                    , "## 第一章"
+                    , "### 節"
+                    , "###### 最深"
+                    , "#タグ保護"
+                    , "```"
+                    , "# code comment"
+                    , "```"
+                    ]
+            shiftMarkdownHeadingsBody 1 input `shouldBe` demoted
+            shiftMarkdownHeadingsBody (-1) (DocumentBody "# H1\n## H2\n")
+                `shouldBe` DocumentBody "# H1\n# H2\n"
+            fmap (.nextBody) (runExtensionCommand markdownStructureToolsExtension (CommandId "shift-headings") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right demoted
+            runExtensionCommand markdownStructureToolsExtension (CommandId "shift-headings") (defaultExtensionContext (DocumentBody "# H1") FormatPlainText)
+                `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
+
+        it "converts inline links to deduplicated reference links avoiding existing numeric IDs and protecting code & images by default" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "参照 [公式](https://example.com) と [再掲](https://example.com) と [別](https://other.test \"T\")。"
+                    , "画像 ![図](https://img.test/a.png) と `[code](https://code.test)`。"
+                    , ""
+                    , "[1]: https://already-used.test"
+                    ]
+                (out1, linkCnt, defCnt) = convertInlineLinksToRefsBody False input
+            linkCnt `shouldBe` 3
+            defCnt `shouldBe` 2
+            toText out1 `shouldSatisfy` Txt.isInfixOf "[公式][2]"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "[再掲][2]"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "[別][3]"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "![図](https://img.test/a.png)"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "`[code](https://code.test)`"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "[2]: https://example.com"
+            toText out1 `shouldSatisfy` Txt.isInfixOf "[3]: https://other.test \"T\""
+            -- Idempotent on second pass
+            convertInlineLinksToRefsBody False out1 `shouldBe` (out1, 0, 0)
+
+        it "strips Markdown syntax cleanly while keeping snake_case and optionally keeping or stripping ruby/bouten" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: meta"
+                    , "---"
+                    , "# **見出し** _強調_"
+                    , "- [x] タスクと [リンク](https://example.com) と `inline_code`"
+                    , "> snake_case_name と ｜漢字《かんじ》と《《傍点》》"
+                    , "---"
+                    , "<!-- comment -->本文"
+                    ]
+                keepRubyOut :: Text
+                keepRubyOut = toText (stripMarkdownBody True True input)
+                stripRubyOut :: Text
+                stripRubyOut = toText (stripMarkdownBody True False input)
+            keepRubyOut `shouldBe` Txt.unlines
+                [ "見出し 強調"
+                , "タスクと リンク と inline_code"
+                , "snake_case_name と ｜漢字《かんじ》と《《傍点》》"
+                , "本文"
+                ]
+            stripRubyOut `shouldBe` Txt.unlines
+                [ "見出し 強調"
+                , "タスクと リンク と inline_code"
+                , "snake_case_name と 漢字と傍点"
+                , "本文"
+                ]
+
+        it "handles review edge cases: brackets/colons, brace ruby in tables, blockquotes, exact backticks, selection fence/BOL, emphasis/code, CSV backslash-pipe & multiline quotes" $ do
+            -- 1. Unescaped brackets & mid-line colons are NOT misclassified as ref links/defs
+            toText (stripMarkdownBody True True (DocumentBody "[配列] と [リンク][1]\n[用語A] について [補足]: 説明\n[1]: https://example.com\n"))
+                `shouldBe` "[配列] と リンク\n[用語A] について [補足]: 説明\n"
+            fst (addParagraphIndentBody True False (DocumentBody "[用語A] について [補足]: 説明\n[1]: https://example.com\n"))
+                `shouldBe` DocumentBody "　[用語A] について [補足]: 説明\n[1]: https://example.com\n"
+
+            -- 2. Brace ruby {親文字|ルビ} and trailing blockquotes in GFM tables
+            let rubyTableInput :: DocumentBody
+                rubyTableInput = DocumentBody $ Txt.unlines
+                    [ "| 語句 | 説明 |"
+                    , "| --- | --- |"
+                    , "| {東京|とうきょう} | 首都 |"
+                    , "> a | b"
+                    , "{東京|とうきょう}です"
+                    ]
+                rubyTableOut :: Text
+                rubyTableOut = toText (alignMarkdownTablesBody rubyTableInput)
+            rubyTableOut `shouldSatisfy` Txt.isInfixOf "| {東京|とうきょう} | 首都 |"
+            rubyTableOut `shouldSatisfy` Txt.isInfixOf "\n> a | b\n"
+            rubyTableOut `shouldSatisfy` Txt.isInfixOf "\n{東京|とうきょう}です\n"
+
+            -- 3. Exact backtick run-length protection (`a `` b`) & emphasis/code after !/?
+            let symEdge :: DocumentBody
+                symEdge = DocumentBody "**すごい！** (本当？) すごい！`code` `a `` ... `` b` `x``y`…\n"
+            fst (normalizeNovelSymbolsBody True True "―" symEdge)
+                `shouldBe` DocumentBody "**すごい！** (本当？) すごい！　`code` `a `` ... `` b` `x``y`……\n"
+
+            -- 4. Selection inside fenced code block and mid-line selection (startsAtBol=False)
+            let fencedDoc :: DocumentBody
+                fencedDoc = DocumentBody "```\n# keep\n地の文\n```\n普通の文\n"
+                -- Select inside fence: "```\n" is 4 UTF-16 units; "# keep\n地の文" is 10 units
+                selInFence :: Maybe TextSelection
+                selInFence = Just (TextSelection 4 14)
+            fmap (.nextBody) (runExtensionCommand japaneseManuscriptFormatterExtension (CommandId "add-paragraph-indent") ((defaultExtensionContext fencedDoc FormatMarkdown) { selection = selInFence }))
+                `shouldBe` Right fencedDoc
+            fmap (.nextBody) (runExtensionCommand markdownStructureToolsExtension (CommandId "shift-headings") ((defaultExtensionContext fencedDoc FormatMarkdown) { selection = selInFence }))
+                `shouldBe` Right fencedDoc
+
+            -- Mid-line selection must not insert fullwidth indent mid-line
+            let midLineDoc :: DocumentBody
+                midLineDoc = DocumentBody "これはすごい\n"
+                midLineCtx :: ExtensionContext
+                midLineCtx = (defaultExtensionContext midLineDoc FormatPlainText) { selection = Just (TextSelection 3 6) }
+            fmap (.nextBody) (runExtensionCommand japaneseManuscriptFormatterExtension (CommandId "add-paragraph-indent") midLineCtx)
+                `shouldBe` Right midLineDoc
+
+            -- 5. Spaced '*', '***...***', inline code inside emphasis, and code-block ruby protection in strip-markdown
+            toText (stripMarkdownBody True False (DocumentBody "2 * 3 と 4 * 5\n***太字斜体*** と **a `b**c` d**\n```\n｜例示《れいじ》と《《傍点》》\n```\n"))
+                `shouldBe` "2 * 3 と 4 * 5\n太字斜体 と a b**c d\n｜例示《れいじ》と《《傍点》》\n"
+
+            -- 6. CSV backslash-pipe lossless round-trip, quoted multiline blank lines, and malformed quote error
+            let csvBsPipe :: DocumentBody
+                csvBsPipe = DocumentBody "K,V\n\"a\\|b\",\"line1\n\nline2\"\n"
+            case csvTsvToMarkdownTable DelimCsv csvBsPipe of
+                Left err -> fail ("Expected CSV backslash-pipe success, got: " <> Txt.unpack err)
+                Right tbl -> do
+                    -- Must stay 2 columns (not split on a\\|b)
+                    toText tbl `shouldSatisfy` Txt.isInfixOf "a\\\\\\|b"
+                    case markdownTableToCsvTsv DelimCsv tbl of
+                        Left err2 -> fail ("Expected table->CSV round-trip success, got: " <> Txt.unpack err2)
+                        Right back ->
+                            toText back `shouldSatisfy` Txt.isInfixOf "a\\|b,line1  line2"
+            csvTsvToMarkdownTable DelimCsv (DocumentBody "\"foo\"bar,baz\nnext,row\n")
+                `shouldSatisfy` isLeft
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
 isCommandFailed (Left ExtensionCommandFailed{}) = True

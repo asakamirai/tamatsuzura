@@ -137,6 +137,7 @@ module TamaTsuzura.Client.App
     , computeBrowserTitle
     , isNarrowCompactActive
     , isExtQuickBarExpanded
+    , effectiveQuickBarCommands
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
@@ -445,6 +446,7 @@ import           TamaTsuzura.Client.State.Helpers
     , canUseSideBySideDiff
     , effectiveDiffDisplayMode
     , isExtQuickBarExpanded
+    , effectiveQuickBarCommands
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
@@ -1058,6 +1060,12 @@ updateClientCore env action = case action of
         UpdateEditor.handleToggleExtensionEnabled env a1
     UpdateExtensionParam a1 a2 a3 a4 ->
         UpdateEditor.handleUpdateExtensionParam env a1 a2 a3 a4
+    TogglePinQuickBarCommand a1 a2 ->
+        UpdateEditor.handleTogglePinQuickBarCommand env a1 a2
+    MovePinQuickBarCommand a1 a2 a3 ->
+        UpdateEditor.handleMovePinQuickBarCommand env a1 a2 a3
+    ResetQuickBarCommands ->
+        UpdateEditor.handleResetQuickBarCommands env
     ToggleCommandPalette ->
         UpdateEditor.handleToggleCommandPalette env
     OpenQuickSwitcher ->

@@ -22,7 +22,10 @@ library
   hs-source-dirs:  src
   exposed-modules:
     TamaTsuzura.Extensions
+    TamaTsuzura.Extensions.JapaneseManuscriptFormatter
     TamaTsuzura.Extensions.MarkdownFormatter
+    TamaTsuzura.Extensions.MarkdownStructureTools
+    TamaTsuzura.Extensions.MarkdownTableTools
     TamaTsuzura.Extensions.RubyTools
     TamaTsuzura.Extensions.TextTransform
     TamaTsuzura.Extensions.TrimTrailingSpaces

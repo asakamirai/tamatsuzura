@@ -59,6 +59,7 @@ module TamaTsuzura.Client.State.Helpers
     , canUseSideBySideDiff
     , effectiveDiffDisplayMode
     , isExtQuickBarExpanded
+    , effectiveQuickBarCommands
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
@@ -723,6 +724,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , pinnedQuickCommands          = Nothing
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
@@ -1267,6 +1269,32 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
     ExtQuickBarExpanded  -> True
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
+
+-- | 現在の有効化済み拡張とピン留め設定 ('pinnedQuickCommands') から、拡張クイックバーの表示対象コマンド列を順序通りに解決する。
+-- 'pinnedQuickCommands' が 'Nothing' の場合は各有効拡張の先頭 1 コマンド（既定挙動）を返す。
+effectiveQuickBarCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+effectiveQuickBarCommands state = case state.pinnedQuickCommands of
+    Nothing ->
+        [ (entry, cmd)
+        | entry <- state.extensionCatalog
+        , Set.member entry.metadata.extensionId state.enabledExtensions
+        , cmd <- take 1 entry.commands
+        ]
+    Just pins ->
+        [ (entry, cmd)
+        | (extId, cmdId) <- pins
+        , Set.member extId state.enabledExtensions
+        , Just (entry, cmd) <- [lookupCatalogCmd extId cmdId]
+        ]
+  where
+    lookupCatalogCmd :: ExtensionId -> CommandId -> Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
+    lookupCatalogCmd extId cmdId =
+        case filter (\ e -> e.metadata.extensionId == extId) state.extensionCatalog of
+            (entry : _) ->
+                case filter (\ c -> c.commandId == cmdId) entry.commands of
+                    (cmd : _) -> Just (entry, cmd)
+                    []        -> Nothing
+            [] -> Nothing
 
 -- | 文書一覧サイドバーの詳細フィルタ（タグ・並び順・フォルダ階層ツリー）を展開表示すべきかを判定する。
 -- PC ブラウザ広幅・モバイル狭幅・標準／コンパクトを問わず既定で折りたたみとし、
@@ -2149,6 +2177,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , pinnedQuickCommands          = Nothing
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
@@ -2350,6 +2379,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , pinnedQuickCommands          = Nothing
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore

@@ -44,6 +44,7 @@ import           TamaTsuzura.Client.App
     , currentDocWritingGoal
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
+    , effectiveQuickBarCommands
     , isMobileBottomToolbarActive
     , resolveWikiLinkTitleInState
     )
@@ -126,7 +127,8 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( ExtensionCommandInfo(..)
+    ( CommandId
+    , ExtensionCommandInfo(..)
     , ExtensionId
     , ExtensionMetadata(..)
     , ExtensionParamOption(..)
@@ -1262,16 +1264,101 @@ viewExtensionsPanel msgs state readOnly =
                     [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsTrashedHint) ] ]
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , H.div_ [ HP.class_ "tt-ext-panel-body" ]
-            [ H.ul_ [ HP.class_ "tt-ext-list" ]
+            [ viewQuickBarConfigSection
+            , H.ul_ [ HP.class_ "tt-ext-list" ]
                 (map viewExtensionCard state.extensionCatalog)
             ]
         ]
   where
+    eUi :: EditorToolsMessages
+    eUi = msgs.editorToolsUi
+
     enabledCount :: Int
     enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId state.enabledExtensions) state.extensionCatalog)
 
     isBusy :: Bool
     isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
+
+    effectiveQb :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+    effectiveQb = effectiveQuickBarCommands state
+
+    pinnedSet :: Set.Set (ExtensionId, CommandId)
+    pinnedSet = Set.fromList [ (e.metadata.extensionId, c.commandId) | (e, c) <- effectiveQb ]
+
+    isCustomQuickBar :: Bool
+    isCustomQuickBar = isJust state.pinnedQuickCommands
+
+    viewQuickBarConfigSection :: View () () ClientState ClientAction
+    viewQuickBarConfigSection =
+        H.section_ [ HP.class_ "tt-ext-qb-section", HP.aria_ "label" (ms eUi.extQuickBarConfigTitle) ]
+            [ H.div_ [ HP.class_ "tt-ext-qb-head" ]
+                [ H.div_ [ HP.class_ "tt-ext-qb-title-group" ]
+                    [ H.h3_ [ HP.class_ "tt-ext-qb-title" ] [ text (ms eUi.extQuickBarConfigTitle) ]
+                    , H.span_ [ HP.class_ "tt-doc-format tt-ext-qb-mode-badge" ]
+                        [ text (ms (if isCustomQuickBar then eUi.extQuickBarCustomBadge else eUi.extQuickBarDefaultBadge)) ]
+                    ]
+                , if isCustomQuickBar
+                    then H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-reset-btn"
+                        , HE.onClick ResetQuickBarCommands
+                        ]
+                        [ text (ms eUi.extQuickBarResetLabel) ]
+                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                ]
+            , H.p_ [ HP.class_ "tt-ext-qb-hint" ] [ text (ms eUi.extQuickBarConfigHint) ]
+            , case effectiveQb of
+                [] ->
+                    H.p_ [ HP.class_ "tt-ext-qb-empty" ] [ text (ms eUi.extQuickBarEmptyHint) ]
+                items ->
+                    let totalItems :: Int
+                        totalItems = length items
+                    in  H.ol_ [ HP.class_ "tt-ext-qb-list" ]
+                            (zipWith (viewQuickBarItem totalItems) [0 :: Int ..] items)
+            ]
+
+    viewQuickBarItem :: Int -> Int -> (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
+    viewQuickBarItem totalItems idx (entry, cmd) =
+        let extId :: ExtensionId
+            extId = entry.metadata.extensionId
+            cmdLbl :: Text
+            cmdLbl = localizeCommandLabel msgs extId cmd
+            extLbl :: Text
+            extLbl = localizeExtensionName msgs entry.metadata
+        in  H.li_ [ HP.class_ "tt-ext-qb-item" ]
+                [ H.span_ [ HP.class_ "tt-ext-qb-item-label" ]
+                    [ H.span_ [ HP.class_ "tt-ext-qb-item-cmd" ] [ text (ms cmdLbl) ]
+                    , H.span_ [ HP.class_ "tt-ext-qb-item-ext" ] [ text (ms (" / " <> extLbl)) ]
+                    ]
+                , H.div_ [ HP.class_ "tt-ext-qb-item-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-move-up"
+                          , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarMoveUpAria))
+                          , HP.title_ (ms eUi.extQuickBarMoveUpAria)
+                          , HE.onClick (MovePinQuickBarCommand extId cmd.commandId (-1))
+                          ] <> disabledAttr (idx <= 0)
+                        )
+                        [ text "↑" ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-move-down"
+                          , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarMoveDownAria))
+                          , HP.title_ (ms eUi.extQuickBarMoveDownAria)
+                          , HE.onClick (MovePinQuickBarCommand extId cmd.commandId 1)
+                          ] <> disabledAttr (idx >= totalItems - 1)
+                        )
+                        [ text "↓" ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-unpin"
+                        , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarUnpinAria))
+                        , HP.title_ (ms eUi.extQuickBarUnpinAria)
+                        , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
+                        ]
+                        [ text "×" ]
+                    ]
+                ]
 
     viewExtensionCard :: ExtensionCatalogEntry -> View () () ClientState ClientAction
     viewExtensionCard entry =
@@ -1358,6 +1445,15 @@ viewExtensionsPanel msgs state readOnly =
 
             cmdDesc :: Text
             cmdDesc = localizeCommandDescription msgs extId cmd
+
+            isPinnedInBar :: Bool
+            isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
+
+            pinBtnClass :: Text
+            pinBtnClass =
+                if isPinnedInBar
+                    then "tt-btn tt-btn-secondary tt-btn-xs tt-ext-cmd-pin-btn tt-ext-cmd-pin-active"
+                    else "tt-btn tt-btn-ghost tt-btn-xs tt-ext-cmd-pin-btn"
         in  H.div_ [ HP.class_ "tt-ext-cmd-row" ]
                 [ H.div_ [ HP.class_ "tt-ext-cmd-meta" ]
                     ( [ H.div_ [ HP.class_ "tt-ext-cmd-title-row" ]
@@ -1372,13 +1468,22 @@ viewExtensionsPanel msgs state readOnly =
                            | not (null cmd.paramSpecs)
                            ]
                     )
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                      , HE.onClick (RunExtensionCommand extId cmd.commandId)
-                      ] <> disabledAttr isDisabled
-                    )
-                    [ text (ms cmdLabel) ]
+                , H.div_ [ HP.class_ "tt-ext-cmd-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (ms pinBtnClass)
+                        , HP.aria_ "pressed" (if isPinnedInBar then "true" else "false")
+                        , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
+                        ]
+                        [ text (ms (if isPinnedInBar then eUi.extQuickBarPinnedLabel else eUi.extQuickBarPinLabel)) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                          , HE.onClick (RunExtensionCommand extId cmd.commandId)
+                          ] <> disabledAttr isDisabled
+                        )
+                        [ text (ms cmdLabel) ]
+                    ]
                 ]
 
 viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> CustomShortcutMap -> View () () ClientState ClientAction
@@ -2170,9 +2275,7 @@ formatDecimalCount n
 visibleExtensionQuickCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
 visibleExtensionQuickCommands state =
     [ (entry, cmd)
-    | entry <- state.extensionCatalog
-    , Set.member entry.metadata.extensionId state.enabledExtensions
-    , cmd <- take 1 entry.commands
+    | (entry, cmd) <- effectiveQuickBarCommands state
     , not cmd.markdownOnly || state.draft.format == FormatMarkdown
     ]
 

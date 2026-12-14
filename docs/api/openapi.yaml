@@ -2741,6 +2741,15 @@ components:
           description: Saved search (smart view) filter presets synced across devices (max 32 unique IDs)
           items:
             $ref: '#/components/schemas/SavedSearch'
+        quick_bar_commands:
+          type: array
+          nullable: true
+          maxItems: 32
+          description: Ordered pinned extension commands (`<extId>/<cmdId>`) for the Extension Quick Bar (`null` or omitted uses default first-command-per-enabled-extension mode; max 32 unique entries)
+          items:
+            type: string
+            minLength: 3
+            maxLength: 129
 
     SavedSearch:
       type: object

@@ -15,7 +15,6 @@ module TamaTsuzura.Extensions.MarkdownFormatter
     ) where
 
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -48,8 +47,10 @@ import           TamaTsuzura.Extensions.Internal
     , hasLeadingHorizontalSpace
     , isClosingFence
     , isHorizontalSpace
+    , isThematicBreak
     , mapLinesPreservingEnd
     , parseOpeningFence
+    , splitLeadingFrontmatter
     , splitLinesPreservingEnd
     )
 
@@ -188,20 +189,6 @@ formatMarkdownBodyWithMarker listMarker = mapLinesPreservingEnd (collapseOutside
                             indent <> targetMarker <> " " <> Txt.dropWhile isHorizontalSpace afterMarker
                     _ -> line
 
-    -- CommonMark 水平区切り線 (先頭空白 0〜3 個に続き、同一の '*', '-', '_' が 3 個以上と空白のみ) を保護する。
-    isThematicBreak :: Text -> Bool
-    isThematicBreak line =
-        let (leading, rest) = Txt.span (== ' ') line
-            stripped :: Text
-            stripped = Txt.filter (not . isHorizontalSpace) rest
-        in  Txt.length leading <= 3
-                && Txt.length stripped >= 3
-                && case Txt.uncons stripped of
-                    Just (ch, _) ->
-                        (ch == '*' || ch == '-' || ch == '_')
-                            && Txt.all (== ch) stripped
-                    Nothing -> False
-
     trimTrailing :: Text -> Text
     trimTrailing = Txt.dropWhileEnd isHorizontalSpace
 
@@ -300,42 +287,6 @@ insertOrUpdateTocWithDepth maxDepth body =
                 case dropWhile (Txt.null . Txt.strip) ls of
                     []    -> tocLines
                     body' -> tocLines <> [""] <> body'
-
-    -- 先頭 YAML Frontmatter (行頭の "---" から始まり、コードフェンスや Markdown 見出しを跨がず
-    -- YAML キー値 / リスト / インデント行のみで構成され、行頭の "---" または "..." で閉じるブロック)
-    -- のみを厳密に認識する。水平区切り線や未閉鎖フェンスを誤認識してべき等性を壊さない。
-    splitLeadingFrontmatter :: [Text] -> Maybe ([Text], [Text])
-    splitLeadingFrontmatter (firstLine : rest)
-        | firstLine == "---" =
-            case break isFrontmatterClose rest of
-                (fmBody, closeLine : afterFm)
-                    | not (null fmBody)
-                        && any hasYamlKeyValue fmBody
-                        && all isYamlFrontmatterLine fmBody ->
-                            Just (firstLine : fmBody <> [closeLine], afterFm)
-                _ -> Nothing
-    splitLeadingFrontmatter _ = Nothing
-
-    isFrontmatterClose :: Text -> Bool
-    isFrontmatterClose l = l == "---" || l == "..."
-
-    hasYamlKeyValue :: Text -> Bool
-    hasYamlKeyValue l =
-        let trimmed :: Text
-            trimmed = Txt.stripStart l
-        in  not (Txt.null trimmed)
-                && not (Txt.isPrefixOf "#" trimmed)
-                && not (Txt.isPrefixOf "-" trimmed)
-                && Txt.isInfixOf ":" trimmed
-
-    isYamlFrontmatterLine :: Text -> Bool
-    isYamlFrontmatterLine l =
-        isNothing (parseOpeningFence l)
-            && ( Txt.null (Txt.strip l)
-                    || hasLeadingHorizontalSpace l
-                    || Txt.isPrefixOf "- " l
-                    || hasYamlKeyValue l
-               )
 
     stripExistingToc :: Maybe FenceState -> [Text] -> [Text]
     stripExistingToc _      []            = []
