@@ -23,6 +23,7 @@ module TamaTsuzura.Client.Update.Auth
     , handleSubmitAuthForm
     , handleAuthSubmitted
     , handleRequestLogout
+    , handleLogoutProtectedDataChecked
     , handleLoggedOut
     , handleToggleAccountSettings
     , handleInputAccountDisplayName
@@ -72,6 +73,7 @@ module TamaTsuzura.Client.Update.Auth
 
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
+import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
@@ -114,9 +116,11 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , LocalCacheUsage(..)
+    , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , TabSyncEvent(..)
+    , hasAnyProtectedLocalCount
     , isCachedAuthProfileExpired
     , isNetworkError
     , resetSyncedDisplayToBaseline
@@ -191,6 +195,8 @@ import           TamaTsuzura.Client.State
     , ClientState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
+    , resetWorkspaceLoadForSession
     )
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
@@ -229,6 +235,10 @@ import           TamaTsuzura.Client.Update.Core
     , executeLogout
     , releaseSyncLockIfHeld
     , triggerSyncNext
+    , ensureSidebarWorkspaceLoaded
+    , ensureFullOfflineStoreLoaded
+    , ensureHealthFetchedForUnauth
+    , checkProtectedLocalDataWithFallback
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( triggerPreferencesAndCursorsSync
@@ -238,7 +248,8 @@ import           TamaTsuzura.Client.Update.PrefsSync
     )
 import           TamaTsuzura.Client.Update.Nav
     ( triggerSessionBootstrap
-    , loadOfflineWorkspace
+    , bootstrapAuthenticatedWorkspace
+    , bootstrapOfflineWorkspace
     , reconcileFailedDeepLinkRoute
     , openDocumentWithMode
     , maybeOpenInitialDocument
@@ -248,7 +259,13 @@ import           TamaTsuzura.Client.Update.Nav
 -- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
-    modify (\ s -> s { routing = s.routing { initialRoutePending = True, appBasePath = env.router.appBasePath } })
+    modify $ \ s -> s
+        { routing       = s.routing { initialRoutePending = True, appBasePath = env.router.appBasePath }
+        , workspaceLoad = s.workspaceLoad
+            { viewportNarrowResolved  = False
+            , displaySettingsResolved = False
+            }
+        }
     io $
         ClientPreferencesLoaded
             <$> env.offlineStore.getTimezoneOffsetMinutes
@@ -280,28 +297,72 @@ handleInitialRouteLoaded env rawPath = do
                 , lastError                    = Just env.messages.errInvalidDocumentUrl
                 }
             syncBrowserUrl env HistoryReplace RouteHome
+            stNow <- get
+            when (not stNow.workspaceLoad.bootAuthScrubPending
+                    && not stNow.workspaceLoad.workspaceBootstrapped
+                    && not stNow.offlineStoreLoading
+                    && not stNow.draftsLoading
+                    && not stNow.cursorPositionsLoading
+                    && not stNow.docViewModesLoading
+                    && isNothing stNow.openingDocumentId
+                    && isNothing stNow.selectedDocument) $
+                case stNow.authState of
+                    AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
+                    AuthOfflineCached{} -> bootstrapOfflineWorkspace env
+                    _                   -> pure ()
         InvalidSharedRoute{} ->
             enterInvalidPublicShareRoute
         ParsedRoute (RouteShared tok) ->
             enterPublicShareRoute env tok
         ParsedRoute (RouteDocument docId) -> do
-            modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False } })
+            modify $ \ s -> s
+                { routing    = s.routing { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False }
+                , mobilePane = PaneEditor
+                }
             stNow <- get
-            when (isJust (currentUserProfile stNow)
-                    && not stNow.offlineStoreLoading
-                    && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading
-                    && not stNow.docViewModesLoading) $
-                maybeOpenInitialDocument env stNow.authSessionSeq
+            if isJust (currentUserProfile stNow)
+                && not stNow.workspaceLoad.bootAuthScrubPending
+                && not stNow.workspaceLoad.workspaceBootstrapped
+                && not stNow.offlineStoreLoading
+                && not stNow.draftsLoading
+                && not stNow.cursorPositionsLoading
+                && not stNow.docViewModesLoading
+                && isNothing stNow.openingDocumentId
+                && isNothing stNow.selectedDocument
+                then case stNow.authState of
+                    AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
+                    AuthOfflineCached{} -> bootstrapOfflineWorkspace env
+                    _                   -> pure ()
+                else when (isJust (currentUserProfile stNow)
+                        && not stNow.workspaceLoad.bootAuthScrubPending
+                        && not stNow.offlineStoreLoading
+                        && not stNow.draftsLoading
+                        && not stNow.cursorPositionsLoading
+                        && not stNow.docViewModesLoading) $
+                    maybeOpenInitialDocument env stNow.authSessionSeq
         ParsedRoute RouteHome -> do
             modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False } })
             stNow <- get
-            when (isJust (currentUserProfile stNow)
-                    && not stNow.offlineStoreLoading
-                    && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading
-                    && not stNow.docViewModesLoading) $
-                maybeOpenInitialDocument env stNow.authSessionSeq
+            if isJust (currentUserProfile stNow)
+                && not stNow.workspaceLoad.bootAuthScrubPending
+                && not stNow.workspaceLoad.workspaceBootstrapped
+                && not stNow.offlineStoreLoading
+                && not stNow.draftsLoading
+                && not stNow.cursorPositionsLoading
+                && not stNow.docViewModesLoading
+                && isNothing stNow.openingDocumentId
+                && isNothing stNow.selectedDocument
+                then case stNow.authState of
+                    AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
+                    AuthOfflineCached{} -> bootstrapOfflineWorkspace env
+                    _                   -> pure ()
+                else when (isJust (currentUserProfile stNow)
+                        && not stNow.workspaceLoad.bootAuthScrubPending
+                        && not stNow.offlineStoreLoading
+                        && not stNow.draftsLoading
+                        && not stNow.cursorPositionsLoading
+                        && not stNow.docViewModesLoading) $
+                    maybeOpenInitialDocument env stNow.authSessionSeq
 
 -- | 'BrowserPopState' アクションを処理する: ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス
 handleBrowserPopState :: ClientEnv -> Text -> Effect () () ClientState ClientAction
@@ -365,11 +426,12 @@ handleBrowserPopState env rawPath = do
                     { pendingDeepLinkDocId         = mTargetDoc
                     , suppressInitialDraftAutoOpen = False
                     }
+                , workspaceLoad                = resetWorkspaceLoadForSession s.workspaceLoad
                 , lastError                    = Nothing
                 }
             case st.authState of
-                AuthAuthenticated{} -> loadAuthenticatedWorkspace env
-                AuthOfflineCached{} -> loadOfflineWorkspace env
+                AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
+                AuthOfflineCached{} -> bootstrapOfflineWorkspace env
                 AuthChecking        -> triggerSessionBootstrap env
                 AuthUnauthenticated{} -> pure ()
         ParsedRoute targetRoute -> case currentUserProfile st of
@@ -439,6 +501,7 @@ handleBrowserPopState env rawPath = do
                                         , mobilePane          = PaneList
                                         }
                                     resetEditorForDocumentLeave env
+                                    ensureSidebarWorkspaceLoaded env
                                 RouteDocument docId ->
                                     openDocumentWithMode env Nothing True docId
 
@@ -473,6 +536,7 @@ handleHealthChecked env eHealth = do
                     { syncSkippedDocIds = Set.empty
                     , syncRetryAttempt  = 0
                     , syncRetrySeq      = base.syncRetrySeq + 1
+                    , workspaceLoad     = base.workspaceLoad { healthFetched = True }
                     }
                 Left _ -> base
     case eHealth of
@@ -498,7 +562,10 @@ handleAuthSessionChecked env seqNo eSession = do
     stBefore <- get
     when (seqNo == stBefore.authSessionSeq) $ case eSession of
         Right session -> do
-            modify (applyAuthSessionChecked env.messages seqNo (Right session))
+            modify $ \ s ->
+                let authed :: ClientState
+                    authed = applyAuthSessionChecked env.messages seqNo (Right session) s
+                in  authed { workspaceLoad = authed.workspaceLoad { bootAuthScrubPending = True } }
             stAfterAuth <- get
             let nextAuthSeq :: Int
                 nextAuthSeq = stAfterAuth.authSessionSeq
@@ -533,6 +600,7 @@ handleAuthSessionChecked env seqNo eSession = do
                             pure (BootCachedAuthScrubChecked nextAuthSeq Nothing)
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                 syncEditorShortcuts env
+                ensureHealthFetchedForUnauth env
             | isNetworkError err ->
                 io $ do
                     now <- env.getCurrentUtcTime
@@ -541,6 +609,7 @@ handleAuthSessionChecked env seqNo eSession = do
                 modify (applyAuthSessionChecked env.messages seqNo (Left err))
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                 syncEditorShortcuts env
+                ensureHealthFetchedForUnauth env
 
 -- | 'OfflineAuthProfileLoaded' アクションを処理する: オフライン起動時の IndexedDB キャッシュ済み認証プロフィール読み込み結果 (世代番号, 検証時刻, 結果)
 handleOfflineAuthProfileLoaded ::
@@ -574,7 +643,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                     modify (resetWorkspaceForOfflineCached cached.user (Just (NoticeSticky, env.messages.noticeOfflineAuthRestored)))
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
-                    loadOfflineWorkspace env
+                    bootstrapOfflineWorkspace env
             _ -> do
                 modify $ resetWorkspaceForUnauthenticated
                     emptyAuthFormState
@@ -777,16 +846,18 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
                     syncBrowserUrl env HistoryReplace RouteHome
                 cacheAuthProfileLocally env session.user session.sessionExpiresAt
                 io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
-                loadAuthenticatedWorkspace env
+                bootstrapAuthenticatedWorkspace env
             Left _  -> pure ()
 
 -- | 'RequestLogout' アクションを処理する: ログアウト要求 (未保存変更があれば確認ダイアログ)
+-- 全オフラインストア未読込状態でメモリ上のブロッカーが空の場合は、他文書の未保存ドラフト・未同期キュー・競合を
+-- 警告なしに消失させないよう、軽量 IDB カウント確認 ('checkProtectedLocalDataWithFallback') を経てから実行する (M73 Phase 1)。
 handleRequestLogout :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestLogout env = do
     st <- get
     case st.authState of
         AuthAuthenticated{}
-            | not st.isLoggingOut ->
+            | not st.isLoggingOut && not st.workspaceLoad.pendingLogoutAfterCheck ->
                 if st.networkStatus == NetworkOffline
                     then modify (\ s -> s { pendingNavigation = Just NavLogout })
                     else
@@ -799,11 +870,56 @@ handleRequestLogout env = do
                                     || not (Map.null st.orphanedDrafts)
                         in  if hasLogoutBlockers
                                 then modify (\ s -> s { pendingNavigation = Just NavLogout })
-                                else executeLogout env
+                                else if not st.workspaceLoad.isDocumentFirstBoot || st.workspaceLoad.fullOfflineStoreLoaded
+                                    then executeLogout env
+                                    else for_ (currentUserId st) $ \ uid -> do
+                                        let seqNo :: Int
+                                            seqNo = st.authSessionSeq
+                                        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingLogoutAfterCheck = True } })
+                                        io (LogoutProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
         AuthOfflineCached{}
             | not st.isLoggingOut ->
                 modify (\ s -> s { pendingNavigation = Just NavLogout })
         _ -> pure ()
+
+-- | 'LogoutProtectedDataChecked' アクションを処理する: 未読込ログアウト前の軽量保護データ件数確認結果 (M73 Phase 1)。
+-- 保護対象データが 1 件以上存在する、または IDB 確認に失敗した場合はフェイルセーフで確認ダイアログを出し、
+-- 確実に 0 件かつ現在文書もクリーンな場合のみログアウトを実行する。
+handleLogoutProtectedDataChecked ::
+       ClientEnv
+    -> Int
+    -> Either Text LocalProtectedDataSummary
+    -> Effect () () ClientState ClientAction
+handleLogoutProtectedDataChecked env seqNo eSummary = do
+    st <- get
+    when (seqNo == st.authSessionSeq && st.workspaceLoad.pendingLogoutAfterCheck) $ do
+        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingLogoutAfterCheck = False } })
+        case st.authState of
+            AuthAuthenticated{}
+                | not st.isLoggingOut ->
+                    let hasMemBlockers :: Bool
+                        hasMemBlockers =
+                            st.networkStatus == NetworkOffline
+                                || isCurrentDocumentDirty st
+                                || not (Map.null st.pendingSaves)
+                                || not (Map.null st.syncConflicts)
+                                || not (Map.null st.storedDrafts)
+                                || not (Map.null st.orphanedDrafts)
+                    in  case eSummary of
+                            Right summary
+                                | not hasMemBlockers && not (hasAnyProtectedLocalCount summary) ->
+                                    executeLogout env
+                            _ -> do
+                                let needsProtectedWarn :: Bool
+                                    needsProtectedWarn = case eSummary of
+                                        Left _        -> True
+                                        Right summary -> hasAnyProtectedLocalCount summary
+                                modify $ \ s -> s
+                                    { pendingNavigation = Just NavLogout
+                                    , workspaceLoad     = s.workspaceLoad { logoutProtectedWarning = needsProtectedWarn }
+                                    }
+                                ensureFullOfflineStoreLoaded env
+            _ -> pure ()
 
 -- | 'LoggedOut' アクションを処理する: @POST /api/auth/logout@ の結果受信 (認証セッション世代番号, 結果)
 handleLoggedOut :: ClientEnv -> Int -> Either ApiClientError () -> Effect () () ClientState ClientAction
@@ -1765,18 +1881,21 @@ handleTabBecameHidden env = do
 handleBootCachedAuthScrubChecked :: ClientEnv -> Int -> Maybe UserId -> Effect () () ClientState ClientAction
 handleBootCachedAuthScrubChecked env seqNo mPrevUid = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case (st.authState, mPrevUid) of
-        (AuthUnauthenticated{}, Just _) -> do
-            modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
-            syncDisplaySettingsToDomAndEditor env
-        (AuthAuthenticated session, Just prevUid) -> do
-            when (prevUid /= session.user.id && not st.prefsSync.prefsUserDisplayLoadedOrEdited) $ do
+    when (seqNo == st.authSessionSeq) $ do
+        modify (\ s -> s { workspaceLoad = s.workspaceLoad { bootAuthScrubPending = False } })
+        stCleared <- get
+        case (stCleared.authState, mPrevUid) of
+            (AuthUnauthenticated{}, Just _) -> do
                 modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
                 syncDisplaySettingsToDomAndEditor env
-            when (isNothing st.publicShareView) (loadAuthenticatedWorkspace env)
-        (AuthAuthenticated{}, Nothing) ->
-            when (isNothing st.publicShareView) (loadAuthenticatedWorkspace env)
-        _ -> pure ()
+            (AuthAuthenticated session, Just prevUid) -> do
+                when (prevUid /= session.user.id && not stCleared.prefsSync.prefsUserDisplayLoadedOrEdited) $ do
+                    modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
+                    syncDisplaySettingsToDomAndEditor env
+                when (isNothing stCleared.publicShareView) (bootstrapAuthenticatedWorkspace env)
+            (AuthAuthenticated{}, Nothing) ->
+                when (isNothing stCleared.publicShareView) (bootstrapAuthenticatedWorkspace env)
+            _ -> pure ()
 
 updateAuthFormField :: (AuthFormState -> AuthFormState) -> Effect () () ClientState ClientAction
 updateAuthFormField fn =

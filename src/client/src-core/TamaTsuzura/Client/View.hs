@@ -28,6 +28,7 @@ import           TamaTsuzura.Client.App
     , ClientAction(..)
     , ClientState(..)
     , MobilePane(..)
+    , shouldRenderListPane
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
@@ -116,13 +117,17 @@ viewMainBody msgs state = case state.authState of
         viewAuthScreen msgs state.registrationEnabled form
     AuthAuthenticated{} ->
         H.div_ [ HP.class_ "tt-shell" ]
-            [ viewListPane msgs state
+            [ if shouldRenderListPane state
+                then viewListPane msgs state
+                else H.div_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-slot-empty", HP.aria_ "hidden" "true" ] []
             , viewEditorPane msgs state
             , viewFileDropOverlay msgs
             ]
     AuthOfflineCached{} ->
         H.div_ [ HP.class_ "tt-shell" ]
-            [ viewListPane msgs state
+            [ if shouldRenderListPane state
+                then viewListPane msgs state
+                else H.div_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-slot-empty", HP.aria_ "hidden" "true" ] []
             , viewEditorPane msgs state
             , viewFileDropOverlay msgs
             ]

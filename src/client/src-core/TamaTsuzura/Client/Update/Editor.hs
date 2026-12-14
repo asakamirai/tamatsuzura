@@ -339,6 +339,7 @@ import           TamaTsuzura.Client.State
     , WritingStatsState(..)
     , setWritingGoals
     , PrefsSyncState(..)
+    , WorkspaceLoadState(..)
     , setSavedSearches
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
@@ -390,6 +391,9 @@ import           TamaTsuzura.Client.Update.Core
     , persistExplicitDocViewMode
     , withAuthedApi
     , guardAuthResponse
+    , ensureDocumentsListLoaded
+    , ensureTemplatesLoaded
+    , ensureFullOfflineStoreLoaded
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -844,11 +848,14 @@ handleEditorEventReceived dispatch env evt = case evt of
         hadDiags <- not . null . (.extRuntime.lintDiagnostics) <$> get
         modify (applyEditorEvent evt)
         case evt of
-            EvtBodyChanged{} -> do
+            EvtBodyChanged bodyTxt _ _ _ -> do
                 nowEmpty <- null . (.extRuntime.lintDiagnostics) <$> get
                 when (hadDiags && nowEmpty) $
                     io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                 syncLocalDraftForCurrentState env
+                stAfterBody <- get
+                when (not stAfterBody.workspaceLoad.listDataRequested && Txt.isInfixOf "[[" bodyTxt) $
+                    ensureDocumentsListLoaded env
             EvtOpenSearch{}  -> do
                 dispatchCurrentSearch env
                 io_ (env.sendEditorCmd CmdFocusSearchInput)
@@ -1086,8 +1093,12 @@ handleSetPaletteMode env nextMode = do
             , exportModalOpen     = False
             , shortcutsModalOpen  = False
             }
-        when (nextMode == PaletteModeQuickSwitcher) $
+        when (nextMode == PaletteModeQuickSwitcher) $ do
             triggerQuickSwitcherFetch env ""
+            when (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st)) $
+                ensureFullOfflineStoreLoaded env
+        when (nextMode == PaletteModeCommands) $
+            ensureTemplatesLoaded env
         when (shouldAutoFocusModalInput st) $
             io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
@@ -1117,22 +1128,32 @@ handleUpdateCommandPaletteQuery env q = do
             }
         }
     case resolveEffectivePaletteInput st.quickPalette.paletteMode q of
-        PaletteInputDocs docQ ->
+        PaletteInputDocs docQ -> do
+            when (isNothing (currentAuthSession st) || st.networkStatus == NetworkOffline) $
+                ensureFullOfflineStoreLoaded env
             let trimmed :: Text
                 trimmed = Txt.strip docQ
-            in  if Txt.null trimmed
-                    then
-                        if st.quickPalette.quickSwitcherLoading && Txt.null st.quickPalette.quickSwitcherSearchQuery && not (null st.quickPalette.quickSwitcherDocs)
-                            then modify $ \ s -> s
-                                { quickPalette = s.quickPalette
-                                    { quickSwitcherLoading = False
-                                    , quickSwitcherReqSeq  = s.quickPalette.quickSwitcherReqSeq + 1
-                                    }
+            if Txt.null trimmed
+                then
+                    if st.quickPalette.quickSwitcherLoading && Txt.null st.quickPalette.quickSwitcherSearchQuery && not (null st.quickPalette.quickSwitcherDocs)
+                        then modify $ \ s -> s
+                            { quickPalette = s.quickPalette
+                                { quickSwitcherLoading = False
+                                , quickSwitcherReqSeq  = s.quickPalette.quickSwitcherReqSeq + 1
                                 }
-                            else when (not (Txt.null st.quickPalette.quickSwitcherSearchQuery) || (null st.quickPalette.quickSwitcherDocs && not st.quickPalette.quickSwitcherLoading)) $
-                                triggerQuickSwitcherFetch env ""
-                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
-                        io (env.delayMs quickSwitcherSearchDebounceMs >> pure (QuickSwitcherSearchDebounceFired st.authSessionSeq nextDebSeq))
+                            }
+                        else when (not (Txt.null st.quickPalette.quickSwitcherSearchQuery) || (null st.quickPalette.quickSwitcherDocs && not st.quickPalette.quickSwitcherLoading)) $
+                            triggerQuickSwitcherFetch env ""
+                else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
+                    io (env.delayMs quickSwitcherSearchDebounceMs >> pure (QuickSwitcherSearchDebounceFired st.authSessionSeq nextDebSeq))
+        PaletteInputCommands{} -> do
+            modify $ \ s -> s
+                { quickPalette = s.quickPalette
+                    { quickSwitcherLoading = False
+                    , quickSwitcherReqSeq  = s.quickPalette.quickSwitcherReqSeq + 1
+                    }
+                }
+            ensureTemplatesLoaded env
         _ ->
             modify $ \ s -> s
                 { quickPalette = s.quickPalette
@@ -3010,8 +3031,12 @@ openOrTogglePalette env targetMode = do
             , toolbarMenuOpen     = False
             , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
             }
-        when (opening && targetMode == PaletteModeQuickSwitcher) $
+        when (opening && targetMode == PaletteModeQuickSwitcher) $ do
             triggerQuickSwitcherFetch env ""
+            when (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st)) $
+                ensureFullOfflineStoreLoaded env
+        when (opening && targetMode == PaletteModeCommands) $
+            ensureTemplatesLoaded env
         when (opening && shouldAutoFocusModalInput st) $
             io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 

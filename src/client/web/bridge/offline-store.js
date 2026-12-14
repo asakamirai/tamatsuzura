@@ -2365,6 +2365,221 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
+  async loadDocumentLocalBootstrap(ownerId, docId) {
+    const emptyPayload = {
+      ok: true,
+      cachedDocument: null,
+      storedDraft: null,
+      pendingSave: null,
+      syncConflict: null,
+      cursorPosition: null,
+      docViewMode: null,
+      userExtPrefs: null,
+    };
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return JSON.stringify(emptyPayload);
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const wantedStores = [
+        CACHED_DOCS_STORE,
+        CACHED_DOC_BODIES_STORE,
+        DRAFTS_STORE,
+        PENDING_SAVES_STORE,
+        SYNC_CONFLICTS_STORE,
+        CURSOR_POSITIONS_STORE,
+        DOC_VIEW_MODES_STORE,
+        USER_EXT_PREFS_STORE,
+      ];
+      const availableStores = wantedStores.filter(
+        (name) => db.objectStoreNames && db.objectStoreNames.contains(name)
+      );
+      if (availableStores.length === 0) {
+        return JSON.stringify(emptyPayload);
+      }
+      const hasStore = (name) => availableStores.includes(name);
+      const data = await new Promise((resolve, reject) => {
+        const tx = db.transaction(availableStores, "readonly");
+        const compositeKey = [ownerId, docId];
+        let rawMeta = null;
+        let rawBody = null;
+        let storedDraft = null;
+        let pendingSave = null;
+        let syncConflict = null;
+        let cursorPosition = null;
+        let docViewMode = null;
+        let userExtPrefs = null;
+
+        const issueGet = (storeName, key, onVal) => {
+          if (!hasStore(storeName)) {
+            return;
+          }
+          const req = tx.objectStore(storeName).get(key);
+          req.onsuccess = () => onVal(req.result || null);
+          req.onerror = () =>
+            reject(req.error || new Error(`IndexedDB point read failed (${storeName})`));
+        };
+
+        issueGet(CACHED_DOCS_STORE, compositeKey, (val) => {
+          const matchesDoc =
+            val && (val.docId === docId || (val.document && val.document.id === docId));
+          if (matchesDoc && val.ownerId === ownerId) {
+            rawMeta = val;
+          }
+        });
+        issueGet(CACHED_DOC_BODIES_STORE, compositeKey, (val) => {
+          if (val && val.ownerId === ownerId && val.docId === docId) {
+            rawBody = val;
+          }
+        });
+        issueGet(DRAFTS_STORE, compositeKey, (val) => {
+          if (val && val.ownerId === ownerId && val.docId === docId) {
+            storedDraft = val;
+          }
+        });
+        issueGet(PENDING_SAVES_STORE, compositeKey, (val) => {
+          if (val && val.ownerId === ownerId && val.docId === docId) {
+            pendingSave = val;
+          }
+        });
+        issueGet(SYNC_CONFLICTS_STORE, compositeKey, (val) => {
+          if (val && val.ownerId === ownerId && val.docId === docId) {
+            syncConflict = val;
+          }
+        });
+        issueGet(CURSOR_POSITIONS_STORE, compositeKey, (val) => {
+          const norm = normalizeCursorRecord(val);
+          if (norm && norm.ownerId === ownerId && norm.docId === docId) {
+            cursorPosition = norm;
+          }
+        });
+        issueGet(DOC_VIEW_MODES_STORE, compositeKey, (val) => {
+          const norm = normalizeDocViewModeRecord(val);
+          if (norm && norm.ownerId === ownerId && norm.docId === docId) {
+            docViewMode = norm;
+          }
+        });
+        issueGet(USER_EXT_PREFS_STORE, ownerId, (val) => {
+          if (val && val.ownerId === ownerId) {
+            userExtPrefs = val;
+          }
+        });
+
+        tx.oncomplete = () => {
+          let cachedDocument = null;
+          if (rawMeta) {
+            if (rawMeta.document && typeof rawMeta.document === "object") {
+              cachedDocument = rawMeta;
+            } else {
+              cachedDocument = reconstructCachedDocument(rawMeta, rawBody);
+            }
+          }
+          resolve({
+            ok: true,
+            cachedDocument,
+            storedDraft,
+            pendingSave,
+            syncConflict,
+            cursorPosition,
+            docViewMode,
+            userExtPrefs,
+          });
+        };
+        tx.onerror = () =>
+          reject(tx.error || new Error("IndexedDB read failed (document local bootstrap)"));
+        tx.onabort = () =>
+          reject(tx.error || new Error("IndexedDB read aborted (document local bootstrap)"));
+      });
+      return JSON.stringify(data);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async hasAnyProtectedLocalData(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return JSON.stringify({
+        ok: false,
+        error: "Invalid ownerId for protected local data check",
+      });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
+      const stores = [DRAFTS_STORE, PENDING_SAVES_STORE, SYNC_CONFLICTS_STORE].filter(
+        (name) => db.objectStoreNames && db.objectStoreNames.contains(name)
+      );
+      if (stores.length === 0) {
+        return JSON.stringify({
+          ok: true,
+          draftCount: 0,
+          pendingSaveCount: 0,
+          conflictCount: 0,
+        });
+      }
+      const counts = await new Promise((resolve, reject) => {
+        const tx = db.transaction(stores, "readonly");
+        const result = {
+          draftCount: 0,
+          pendingSaveCount: 0,
+          conflictCount: 0,
+        };
+        const countStore = (storeName, keyName) => {
+          if (!stores.includes(storeName)) {
+            return;
+          }
+          const store = tx.objectStore(storeName);
+          if (range !== undefined && typeof store.count === "function") {
+            const req = store.count(range);
+            req.onsuccess = () => {
+              result[keyName] = typeof req.result === "number" ? req.result : 0;
+            };
+            req.onerror = () =>
+              reject(req.error || new Error(`IndexedDB count failed (${storeName})`));
+            return;
+          }
+          const req = range !== undefined ? store.openCursor(range) : store.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              return;
+            }
+            const val = cursor.value;
+            const matchesOwner =
+              (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
+              (val && val.ownerId === ownerId);
+            if (matchesOwner) {
+              result[keyName] += 1;
+            }
+            cursor.continue();
+          };
+          req.onerror = () =>
+            reject(req.error || new Error(`IndexedDB cursor count failed (${storeName})`));
+        };
+
+        countStore(DRAFTS_STORE, "draftCount");
+        countStore(PENDING_SAVES_STORE, "pendingSaveCount");
+        countStore(SYNC_CONFLICTS_STORE, "conflictCount");
+
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () =>
+          reject(tx.error || new Error("IndexedDB read failed (protected local data check)"));
+        tx.onabort = () =>
+          reject(tx.error || new Error("IndexedDB read aborted (protected local data check)"));
+      });
+      return JSON.stringify({
+        ok: true,
+        draftCount: counts.draftCount,
+        pendingSaveCount: counts.pendingSaveCount,
+        conflictCount: counts.conflictCount,
+      });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
   async renameDocViewMode(ownerId, oldDocId, newDocId) {
     if (
       typeof ownerId !== "string" ||

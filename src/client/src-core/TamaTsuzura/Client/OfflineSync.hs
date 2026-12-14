@@ -80,6 +80,11 @@ module TamaTsuzura.Client.OfflineSync
     , OfflineBodySearchResult(..)
     , LocalCacheUsage(..)
     , emptyLocalCacheUsage
+    , DocumentLocalBootstrap(..)
+    , emptyDocumentLocalBootstrap
+    , LocalProtectedDataSummary(..)
+    , emptyLocalProtectedDataSummary
+    , hasAnyProtectedLocalCount
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
@@ -106,6 +111,8 @@ module TamaTsuzura.Client.OfflineSync
     , decodeTabSyncEventJson
     , decodeStoreWriteJson
     , decodeLocalCacheUsageJson
+    , decodeDocumentLocalBootstrapJson
+    , decodeLocalProtectedDataSummaryJson
       -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
     , localDocumentIdPrefix
     , isLocalDocumentId
@@ -178,6 +185,7 @@ import           Data.Time.Clock               (NominalDiffTime, UTCTime, addUTC
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
+import           TamaTsuzura.Client.DraftStorage (StoredDraft)
 import           TamaTsuzura.Client.EditorBridge
     ( defaultReadingSpeedCpm
     , maxStoredWritingGoals
@@ -1716,39 +1724,39 @@ decodeUserExtensionPrefsJson rawJson =
             Left ("Malformed IndexedDB user_ext_prefs payload: " <> Txt.pack parseErr)
         Right payload
             | payload.ok ->
-                Right (fmap toPrefs payload.prefs)
+                Right (fmap userExtPrefsRecordToPrefs payload.prefs)
             | otherwise ->
                 Left (fromMaybe "Failed to read user_ext_prefs" payload.errMsg)
   where
     ePayload :: Either String UserExtPrefsPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
-    toPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
-    toPrefs rec = UserExtensionPrefs
-        { enabledIds        = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
-        , commandParams     = Map.fromList
-            [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
-            | (keyTxt, pMap) <- Map.toList rec.paramsRaw
-            , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
-            , not (Txt.null (Txt.strip extRaw))
-            , Just cmdRaw <- [Txt.stripPrefix "/" afterSlash]
-            , not (Txt.null (Txt.strip cmdRaw))
-            , not (Map.null pMap)
-            ]
-        , customShortcuts   = decodeCustomShortcutsValue rec.shortcutsRaw
-        , keyboardMacros    = parseMacroStoreValue rec.macrosRaw
-        , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
-        , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
-        , pinnedQuickCommands = decodePinnedQuickValue rec.pinnedQuickRaw
-        , saveHookCommands    = decodeSaveHooksValue rec.saveHooksRaw
-        , savedRecentDocIds = decodeRecentDocIdsValue rec.recentDocIdsRaw
-        , cachedTemplates   = decodeCachedTemplatesValue rec.templatesRaw
-        , syncedDisplay     = rec.syncedDisplayRaw
-        , prefsVersion      = rec.prefsVersionRaw
-        , prefsDirty        = rec.prefsDirtyRaw
-        , lastSyncedPayload = rec.lastSyncedRaw
-        }
-
+userExtPrefsRecordToPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
+userExtPrefsRecordToPrefs rec = UserExtensionPrefs
+    { enabledIds          = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+    , commandParams       = Map.fromList
+        [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
+        | (keyTxt, pMap) <- Map.toList rec.paramsRaw
+        , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
+        , not (Txt.null (Txt.strip extRaw))
+        , Just cmdRaw <- [Txt.stripPrefix "/" afterSlash]
+        , not (Txt.null (Txt.strip cmdRaw))
+        , not (Map.null pMap)
+        ]
+    , customShortcuts     = decodeCustomShortcutsValue rec.shortcutsRaw
+    , keyboardMacros      = parseMacroStoreValue rec.macrosRaw
+    , writingGoals        = decodeWritingGoalsValue rec.goalsRaw
+    , savedSearches       = decodeSavedSearchesValue rec.savedSearchesRaw
+    , pinnedQuickCommands = decodePinnedQuickValue rec.pinnedQuickRaw
+    , saveHookCommands    = decodeSaveHooksValue rec.saveHooksRaw
+    , savedRecentDocIds   = decodeRecentDocIdsValue rec.recentDocIdsRaw
+    , cachedTemplates     = decodeCachedTemplatesValue rec.templatesRaw
+    , syncedDisplay       = rec.syncedDisplayRaw
+    , prefsVersion        = rec.prefsVersionRaw
+    , prefsDirty          = rec.prefsDirtyRaw
+    , lastSyncedPayload   = rec.lastSyncedRaw
+    }
+  where
     decodeWritingGoalsValue :: Maybe Aeson.Value -> Map DocumentId Int
     decodeWritingGoalsValue (Just (Aeson.Object km)) =
         sanitizeWritingGoalsMap $ Map.fromList
@@ -2090,6 +2098,144 @@ encodeDocumentViewModeJson =
 decodeDocumentViewModeListJson :: Text -> Either Text [DocumentViewMode]
 decodeDocumentViewModeListJson = decodeStoreListJson "doc_view_modes"
 
+-- | 単一文書のダイレクト起動時に 1 トランザクションの O(log N) ポイント読込で取得するローカル状態 (M73 Phase 1)。
+-- 全件走査を行わず、対象文書 1 件分のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モードおよびユーザー設定のみを読み込む。
+data DocumentLocalBootstrap = DocumentLocalBootstrap
+    { cachedDocument :: !(Maybe CachedDocument)
+      -- ^ 対象文書のキャッシュ済み本体 (本文含む)
+    , storedDraft    :: !(Maybe StoredDraft)
+      -- ^ 対象文書の未保存ローカルドラフト
+    , pendingSave    :: !(Maybe PendingSyncSave)
+      -- ^ 対象文書の未同期保存キュー項目
+    , syncConflict   :: !(Maybe SyncConflict)
+      -- ^ 対象文書の競合退避レコード
+    , cursorPosition :: !(Maybe DocumentCursorPosition)
+      -- ^ 対象文書のカーソル・スクロール位置
+    , docViewMode    :: !(Maybe DocumentViewMode)
+      -- ^ 対象文書の表示モード記憶
+    , userExtPrefs   :: !(Maybe UserExtensionPrefs)
+      -- ^ 当該ユーザーのローカル拡張・表示・ショートカット設定
+    } deriving (Eq)
+
+-- | 空の 'DocumentLocalBootstrap'。
+emptyDocumentLocalBootstrap :: DocumentLocalBootstrap
+emptyDocumentLocalBootstrap = DocumentLocalBootstrap
+    { cachedDocument = Nothing
+    , storedDraft    = Nothing
+    , pendingSave    = Nothing
+    , syncConflict   = Nothing
+    , cursorPosition = Nothing
+    , docViewMode    = Nothing
+    , userExtPrefs   = Nothing
+    }
+
+data DocumentLocalBootstrapPayload = DocumentLocalBootstrapPayload
+    { ok             :: !Bool
+    , cachedDocument :: !(Maybe CachedDocument)
+    , storedDraft    :: !(Maybe StoredDraft)
+    , pendingSave    :: !(Maybe PendingSyncSave)
+    , syncConflict   :: !(Maybe SyncConflict)
+    , cursorPosition :: !(Maybe DocumentCursorPosition)
+    , docViewMode    :: !(Maybe DocumentViewMode)
+    , userExtPrefs   :: !(Maybe UserExtPrefsRecord)
+    , errMsg         :: !(Maybe Text)
+    } deriving (Eq)
+
+instance FromJSON DocumentLocalBootstrapPayload where
+    parseJSON = Aeson.withObject "DocumentLocalBootstrapPayload" $ \ obj ->
+        DocumentLocalBootstrapPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "cachedDocument"
+            <*> obj Aeson..:? "storedDraft"
+            <*> obj Aeson..:? "pendingSave"
+            <*> obj Aeson..:? "syncConflict"
+            <*> obj Aeson..:? "cursorPosition"
+            <*> obj Aeson..:? "docViewMode"
+            <*> obj Aeson..:? "userExtPrefs"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @loadDocumentLocalBootstrap(ownerId, docId)@ 応答 JSON をデコードする。
+decodeDocumentLocalBootstrapJson :: Text -> Either Text DocumentLocalBootstrap
+decodeDocumentLocalBootstrapJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB document local bootstrap payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok ->
+                Right DocumentLocalBootstrap
+                    { cachedDocument = payload.cachedDocument
+                    , storedDraft    = payload.storedDraft
+                    , pendingSave    = payload.pendingSave
+                    , syncConflict   = payload.syncConflict
+                    , cursorPosition = payload.cursorPosition
+                    , docViewMode    = payload.docViewMode
+                    , userExtPrefs   = fmap userExtPrefsRecordToPrefs payload.userExtPrefs
+                    }
+            | otherwise ->
+                Left (fromMaybe "Failed to read document local bootstrap" payload.errMsg)
+  where
+    ePayload :: Either String DocumentLocalBootstrapPayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+-- | ログアウト前安全確認およびアイドル時バックグラウンド同期判定のための保護対象ローカル件数サマリ (M73 Phase 1)。
+data LocalProtectedDataSummary = LocalProtectedDataSummary
+    { draftCount       :: !Int
+      -- ^ ユーザー所有の未保存ドラフト件数
+    , pendingSaveCount :: !Int
+      -- ^ ユーザー所有の未同期保存キュー件数
+    , conflictCount    :: !Int
+      -- ^ ユーザー所有の競合退避レコード件数
+    } deriving (Eq)
+
+-- | 空 (保護対象 0 件) の 'LocalProtectedDataSummary'。
+emptyLocalProtectedDataSummary :: LocalProtectedDataSummary
+emptyLocalProtectedDataSummary = LocalProtectedDataSummary
+    { draftCount       = 0
+    , pendingSaveCount = 0
+    , conflictCount    = 0
+    }
+
+-- | 保護対象ローカルデータ (未保存ドラフト・未同期保存キュー・競合退避) が 1 件以上存在するか判定する。
+hasAnyProtectedLocalCount :: LocalProtectedDataSummary -> Bool
+hasAnyProtectedLocalCount s =
+    s.draftCount > 0 || s.pendingSaveCount > 0 || s.conflictCount > 0
+
+data LocalProtectedDataPayload = LocalProtectedDataPayload
+    { ok               :: !Bool
+    , draftCount       :: !Int
+    , pendingSaveCount :: !Int
+    , conflictCount    :: !Int
+    , errMsg           :: !(Maybe Text)
+    } deriving (Eq)
+
+instance FromJSON LocalProtectedDataPayload where
+    parseJSON = Aeson.withObject "LocalProtectedDataPayload" $ \ obj ->
+        LocalProtectedDataPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "draftCount"       Aeson..!= 0
+            <*> obj Aeson..:? "pendingSaveCount" Aeson..!= 0
+            <*> obj Aeson..:? "conflictCount"    Aeson..!= 0
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @hasAnyProtectedLocalData(ownerId)@ 応答 JSON をデコードする。
+decodeLocalProtectedDataSummaryJson :: Text -> Either Text LocalProtectedDataSummary
+decodeLocalProtectedDataSummaryJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB protected local data payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok ->
+                Right LocalProtectedDataSummary
+                    { draftCount       = max 0 payload.draftCount
+                    , pendingSaveCount = max 0 payload.pendingSaveCount
+                    , conflictCount    = max 0 payload.conflictCount
+                    }
+            | otherwise ->
+                Left (fromMaybe "Failed to check protected local data" payload.errMsg)
+  where
+    ePayload :: Either String LocalProtectedDataPayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
@@ -2192,6 +2338,10 @@ data OfflineStore = OfflineStore
       -- ^ 指定文書の Markdown 表示モード記憶レコードを削除する (完全削除時)
     , renameDocViewMode           :: !(UserId -> DocumentId -> DocumentId -> IO ())
       -- ^ オフライン作成文書の ID 昇格時に文書別 Markdown 表示モード記憶のキーを付け替える
+    , loadDocumentLocalBootstrap  :: !(Maybe (UserId -> DocumentId -> IO (Either Text DocumentLocalBootstrap)))
+      -- ^ 対象文書 1 件のローカル起動状態 (キャッシュ・ドラフト・未同期保存・競合・カーソル・表示モード・ユーザー設定) を単一トランザクションで取得する ('Nothing' のテストモック時は各リスト API からフォールバック)
+    , checkLocalProtectedData     :: !(Maybe (UserId -> IO (Either Text LocalProtectedDataSummary)))
+      -- ^ ユーザー所有の保護対象ローカル件数 (ドラフト・未同期保存・競合) を軽量カウント集計する ('Nothing' のテストモック時は各リスト API からフォールバック)
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -3101,6 +3251,8 @@ noopOfflineStore = OfflineStore
     , putDocViewMode              = \ _ -> pure ()
     , deleteDocViewMode           = \ _ _ -> pure ()
     , renameDocViewMode           = \ _ _ _ -> pure ()
+    , loadDocumentLocalBootstrap  = Nothing
+    , checkLocalProtectedData     = Nothing
     }
 
 #ifdef WASM
@@ -3319,6 +3471,14 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.readLocalCacheUsage === 'function') { return await globalThis.__tamatsuzuraOffline.readLocalCacheUsage($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsReadLocalCacheUsage :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDocumentLocalBootstrap === 'function') { return await globalThis.__tamatsuzuraOffline.loadDocumentLocalBootstrap($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsLoadDocumentLocalBootstrap :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData === 'function') { return await globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsHasAnyProtectedLocalData :: JSVal -> IO JSVal
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -3375,6 +3535,8 @@ browserOfflineStore = OfflineStore
     , putDocViewMode              = putDocViewModeBrowser
     , deleteDocViewMode           = deleteDocViewModeBrowser
     , renameDocViewMode           = renameDocViewModeBrowser
+    , loadDocumentLocalBootstrap  = Just loadDocumentLocalBootstrapBrowser
+    , checkLocalProtectedData     = Just checkLocalProtectedDataBrowser
     }
   where
     readBrowserLocaleBrowser :: IO Text
@@ -3672,6 +3834,25 @@ browserOfflineStore = OfflineStore
     cancelPendingLocalWritesBrowser uid = do
         uidVal <- toJSVal (toText uid)
         jsCancelPendingLocalWrites uidVal
+
+    loadDocumentLocalBootstrapBrowser :: UserId -> DocumentId -> IO (Either Text DocumentLocalBootstrap)
+    loadDocumentLocalBootstrapBrowser uid docId = do
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        rawVal   <- jsLoadDocumentLocalBootstrap uidVal docIdVal
+        mRawTxt  <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI loadDocumentLocalBootstrap returned a non-string value"
+            Just rawTxt -> decodeDocumentLocalBootstrapJson rawTxt
+
+    checkLocalProtectedDataBrowser :: UserId -> IO (Either Text LocalProtectedDataSummary)
+    checkLocalProtectedDataBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsHasAnyProtectedLocalData uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI hasAnyProtectedLocalData returned a non-string value"
+            Just rawTxt -> decodeLocalProtectedDataSummaryJson rawTxt
 #else
 browserOfflineStore = noopOfflineStore
 #endif
@@ -3799,4 +3980,6 @@ deriving instance Show DocumentCursorPosition
 deriving instance Show DocumentViewMode
 deriving instance Show OfflineBodySearchResult
 deriving instance Show LocalCacheUsage
+deriving instance Show DocumentLocalBootstrap
+deriving instance Show LocalProtectedDataSummary
 #endif

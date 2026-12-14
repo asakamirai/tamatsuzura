@@ -2961,6 +2961,30 @@
 
 ---
 
+### MT-103: 文書ダイレクト起動高速化・一覧完全遅延ロード・非表示時 VDOM 未構築・未読込ログアウト保護（M73 Phase 1）
+
+**確認したいこと**: （1）モバイル幅（`< 900px`）で個別文書 URL（`/documents/<id>`）を直接開いた際、初期クリティカルパスで `GET /api/auth/me` と `GET /api/documents/<id>` のみが発行され、`GET /api/documents`・`/api/tags`・`/api/folders`・`/api/templates`・`/api/health` が未発行のまま最速でエディタ表示・編集可能になること、（2）非表示状態のサイドバー（モバイル編集画面・PC サイドバー折りたたみ・Zen モード）では `.tt-sidebar` DOM が構築されず `<div id="tt-doc-sidebar" class="tt-slot-empty" aria-hidden="true"></div>` プレースホルダで `.tt-shell` 子インデックスが維持され、PC サイドバー開閉やリサイズで CodeMirror 6 の Undo 履歴や IME 変換状態が破棄されないこと、（3）「一覧へ戻る」・PC サイドバー展開・メタデータ整理パネル・コマンドパレット・`[[Wiki リンク]]` 入力／クリック・ZIP バックアップモーダル・ドラフトセンターの各導線で不足データが遅延取得されること、ならびに（4）全オフラインストア未読込状態で他文書に未保存ドラフト／未同期保存が残存している際にログアウトを押下すると確認モーダルで保護され、未認証（`401`）時は `GET /api/health` で新規登録無効化設定（`registrationEnabled`）が正しく反映されること。
+
+**手順**:
+1. **モバイル `/documents/<id>` ダイレクト起動と一覧遅延ロード**:
+   - サーバ起動・ログイン済みの状態で文書を複数件作成し、うち 1 件の URL（`<base>/documents/<id>`）を控える。
+   - DevTools をモバイル幅（例: 390×844）にし、Network タブを「Fetch/XHR」で絞り込んだ状態で `<base>/documents/<id>` を新規タブまたはリロードで開く。
+   - 確認項目: 文書が開くまでの間に発行される API が `/api/auth/me` と `/api/documents/<id>` のみであり、`/api/documents` 一覧・`/api/tags`・`/api/folders`・`/api/templates`・`/api/health` が初期表示前に発行されないこと。Elements タブで `.tt-sidebar` が存在せず `<div id="tt-doc-sidebar" class="tt-slot-empty" aria-hidden="true"></div>` が配置されていること。
+   - 続いてツールバーの **一覧へ** をタップする。
+   - 確認項目: このタイミングで初めて `/api/documents`・`/api/tags`・`/api/folders` が取得され、文書一覧が表示されること。
+2. **PC 2 ペイン展開・折りたたみ起動と CodeMirror Undo 維持**:
+   - PC 幅（`>= 900px`）でサイドバーを折りたたんだ状態にし、`<base>/documents/<id>` をリロードする。
+   - 確認項目: 一覧 API 未発行のまま対象文書が開き、本文へ数文字追記した直後にサイドバー展開ボタンをクリックすると一覧が遅延取得され、そのまま `Ctrl+Z` / `Cmd+Z` で追記直前の Undo 履歴が維持されていること。
+   - サイドバーを展開状態のまま `<base>/documents/<id>` をリロードし、対象文書が先頭で取得・表示された直後に一覧系 API が遅延取得されることを確認する。
+3. **依存導線・未読込ログアウト保護・未認証 `registrationEnabled`**:
+   - モバイル `/documents/<id>` 直接起動直後に **整理** パネル（タグ・フォルダ補完）、コマンドパレット（テンプレート）、プレビュー内 `[[文書タイトル]]` リンク、**ドラフトセンター**、**バックアップ / ZIP** モーダルが欠落なく遅延取得・動作することを確認する。
+   - 別文書に未保存ドラフトを残した状態で `<base>/documents/<id>` を直接開き、一覧へ戻らず即座に **ログアウト** を押下した際、未保存／未同期警告ダイアログ（危険ボタン）が表示されることを確認する。
+   - `ALLOW_REGISTRATION=false` 環境で未ログイン状態でトップまたは `/documents/<id>` を開いた際、`401` 後に `/api/health` が取得されて新規登録タブが非表示となることを確認する。
+
+**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{Action,App,Logic,OfflineSync,State,State/{Helpers,SubStates},Update/{Auth,BackupExport,Core,Display,Documents,Editor,Nav,OfflineSync},View,View/Modals}.hs`、`src/client/web/bridge/{draft-storage,offline-store}.js` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

@@ -4621,4 +4621,242 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
       }
     }
   });
+
+  it("M73 Phase 1 loadDocumentLocalBootstrap, getDraft, and hasAnyProtectedLocalData perform strict per-owner single-key lookups", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = createFakeIndexedDb();
+    const draftBridge = new TamaTsuzuraDraftStorageBridge();
+    const bridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+    try {
+      const mkDoc = (id, title, body) => ({
+        id,
+        title,
+        body,
+        format: "markdown",
+        folder: null,
+        tags: [],
+        is_pinned: false,
+        revision: 3,
+        created_at: "2026-12-14T00:00:00Z",
+        updated_at: "2026-12-14T00:01:00Z",
+        deleted_at: null,
+      });
+
+      assert.equal(
+        JSON.parse(
+          await bridge.putCachedDocument(
+            JSON.stringify({
+              docId: "doc-target",
+              ownerId: "user-alice",
+              document: mkDoc("doc-target", "Target", "Alice target body"),
+              cachedAt: "2026-12-14T00:01:00Z",
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putCachedDocument(
+            JSON.stringify({
+              docId: "doc-other",
+              ownerId: "user-alice",
+              document: mkDoc("doc-other", "Other", "Alice other body"),
+              cachedAt: "2026-12-14T00:01:00Z",
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putCachedDocument(
+            JSON.stringify({
+              docId: "doc-target",
+              ownerId: "user-bob",
+              document: mkDoc("doc-target", "Bob Target", "Bob secret body"),
+              cachedAt: "2026-12-14T00:01:00Z",
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putPendingSave(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-target",
+              title: "Pending Title",
+              body: "Pending Body",
+              format: "markdown",
+              folder: null,
+              tags: [],
+              parentRevision: 3,
+              queuedAt: "2026-12-14T00:02:00Z",
+              isLocalCreate: false,
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putSyncConflict(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-target",
+              kind: "revision_conflict",
+              localTitle: "Pending Title",
+              localBody: "Pending Body",
+              localFormat: "markdown",
+              localFolder: null,
+              localTags: [],
+              parentRevision: 3,
+              detectedAt: "2026-12-14T00:03:00Z",
+              message: "Conflict",
+            })
+          )
+        ).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(
+          await bridge.putUserExtPrefs(
+            JSON.stringify({
+              ownerId: "user-alice",
+              enabledExtensions: ["sample-ext"],
+              extensionParams: {},
+            })
+          )
+        ).ok,
+        true
+      );
+      await bridge.flushCursorPosition(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-target",
+          cursorOffset: 42,
+          scrollTop: 120,
+          updatedAt: "2026-12-14T00:04:00Z",
+        })
+      );
+      await bridge.putDocViewMode(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-target",
+          viewMode: "preview",
+          updatedAt: "2026-12-14T00:05:00Z",
+        })
+      );
+
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([DRAFTS_STORE], "readwrite");
+        tx.objectStore(DRAFTS_STORE).put({
+          ownerId: "user-alice",
+          docId: "doc-target",
+          titleInput: "Draft Title",
+          body: "Draft Body",
+          format: "markdown",
+          folderInput: "",
+          tagsInput: "",
+          baseUpdatedAt: "2026-12-14T00:01:00Z",
+          savedAt: "2026-12-14T00:06:00Z",
+        });
+        tx.objectStore(DRAFTS_STORE).put({
+          ownerId: "user-bob",
+          docId: "doc-target",
+          titleInput: "Bob Draft",
+          body: "Bob Draft Body",
+          format: "markdown",
+          folderInput: "",
+          tagsInput: "",
+          baseUpdatedAt: "2026-12-14T00:01:00Z",
+          savedAt: "2026-12-14T00:06:00Z",
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      // DraftStorage single-key lookup isolates owner
+      const aliceDraft = JSON.parse(await draftBridge.getDraft("user-alice", "doc-target"));
+      assert.equal(aliceDraft.ok, true);
+      assert.equal(aliceDraft.draft.titleInput, "Draft Title");
+      const missingDraft = JSON.parse(await draftBridge.getDraft("user-alice", "doc-other"));
+      assert.equal(missingDraft.ok, true);
+      assert.equal(missingDraft.draft, null);
+      const invalidDraft = JSON.parse(await draftBridge.getDraft("", "doc-target"));
+      assert.equal(invalidDraft.ok, true);
+      assert.equal(invalidDraft.draft, null);
+
+      // Single-transaction document bootstrap returns all 8-store records for (ownerId, docId) only
+      const bootAlice = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-target"));
+      assert.equal(bootAlice.ok, true);
+      assert.equal(bootAlice.cachedDocument.document.body, "Alice target body");
+      assert.equal(bootAlice.storedDraft.body, "Draft Body");
+      assert.equal(bootAlice.pendingSave.title, "Pending Title");
+      assert.equal(bootAlice.syncConflict.kind, "revision_conflict");
+      assert.equal(bootAlice.cursorPosition.cursorOffset, 42);
+      assert.equal(bootAlice.cursorPosition.scrollTop, 120);
+      assert.equal(bootAlice.docViewMode.viewMode, "preview");
+      assert.deepEqual(bootAlice.userExtPrefs.enabledExtensions, ["sample-ext"]);
+
+      // Non-target document returns only its own records (no cross-doc leakage)
+      const bootOther = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-other"));
+      assert.equal(bootOther.ok, true);
+      assert.equal(bootOther.cachedDocument.document.body, "Alice other body");
+      assert.equal(bootOther.storedDraft, null);
+      assert.equal(bootOther.pendingSave, null);
+      assert.equal(bootOther.syncConflict, null);
+      assert.equal(bootOther.cursorPosition, null);
+      assert.equal(bootOther.docViewMode, null);
+      assert.deepEqual(bootOther.userExtPrefs.enabledExtensions, ["sample-ext"]);
+
+      // Foreign owner never sees Alice's pending/conflict/cursor/viewMode/prefs
+      const bootBob = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-bob", "doc-target"));
+      assert.equal(bootBob.ok, true);
+      assert.equal(bootBob.cachedDocument.document.body, "Bob secret body");
+      assert.equal(bootBob.storedDraft.titleInput, "Bob Draft");
+      assert.equal(bootBob.pendingSave, null);
+      assert.equal(bootBob.syncConflict, null);
+      assert.equal(bootBob.cursorPosition, null);
+      assert.equal(bootBob.docViewMode, null);
+      assert.equal(bootBob.userExtPrefs, null);
+
+      // Fail-closed on invalid owner/docId
+      const bootInvalid = JSON.parse(await bridge.loadDocumentLocalBootstrap("", "doc-target"));
+      assert.equal(bootInvalid.ok, true);
+      assert.equal(bootInvalid.cachedDocument, null);
+
+      // Fast protected-data count check per owner
+      const protAlice = JSON.parse(await bridge.hasAnyProtectedLocalData("user-alice"));
+      assert.equal(protAlice.ok, true);
+      assert.equal(protAlice.draftCount, 1);
+      assert.equal(protAlice.pendingSaveCount, 1);
+      assert.equal(protAlice.conflictCount, 1);
+
+      const protBob = JSON.parse(await bridge.hasAnyProtectedLocalData("user-bob"));
+      assert.equal(protBob.ok, true);
+      assert.equal(protBob.draftCount, 1);
+      assert.equal(protBob.pendingSaveCount, 0);
+      assert.equal(protBob.conflictCount, 0);
+
+      const protEmpty = JSON.parse(await bridge.hasAnyProtectedLocalData("user-carol"));
+      assert.equal(protEmpty.ok, true);
+      assert.equal(protEmpty.draftCount, 0);
+      assert.equal(protEmpty.pendingSaveCount, 0);
+      assert.equal(protEmpty.conflictCount, 0);
+
+      // Fail-closed on invalid ownerId for security-sensitive logout check
+      const protInvalid = JSON.parse(await bridge.hasAnyProtectedLocalData(""));
+      assert.equal(protInvalid.ok, false);
+      assert.equal(typeof protInvalid.error, "string");
+    } finally {
+      bridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+    }
+  });
 });

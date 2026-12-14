@@ -243,7 +243,10 @@ applyAuthSessionChecked msgs seqNo result state
                 }
         Left err
             | isUnauthorizedError err ->
-                resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing state
+                (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing state)
+                    { connectionStatus = ConnOnline
+                    , networkStatus    = NetworkOnline
+                    }
             | otherwise ->
                 resetWorkspaceForUnauthenticated
                     emptyAuthFormState
@@ -753,6 +756,7 @@ applyHealthResult msgs (Left err) state =
         suppressErrorBanner :: Bool
         suppressErrorBanner = case state.authState of
             AuthOfflineCached{} -> True
+            AuthUnauthenticated{} | isJust state.lastError -> True
             _                   -> state.networkStatus == NetworkOffline && isNetworkError err
     in  state
             { connectionStatus = ConnError formatted

@@ -80,6 +80,7 @@ import           TamaTsuzura.Client.App
     , DraftCenterState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
     , VersionInfoAction(..)
@@ -424,6 +425,9 @@ viewModals msgs state =
                             not (Map.null state.storedDrafts)
                                 || not (Map.null state.orphanedDrafts)
 
+                        hasUnverifiedProtected :: Bool
+                        hasUnverifiedProtected = state.workspaceLoad.logoutProtectedWarning
+
                         isDirty :: Bool
                         isDirty = isCurrentDocumentDirty state
 
@@ -436,7 +440,7 @@ viewModals msgs state =
                     in  if isOfflineLogout
                             then viewConfirmModal
                                 msgs.confirmOfflineLogoutTitle
-                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
                                     then msgs.confirmOfflineLogoutUnsyncedBody
                                     else msgs.confirmOfflineLogoutBody)
                                 msgs.actionOfflineLocalLogout
@@ -447,11 +451,11 @@ viewModals msgs state =
                             else if isDirty
                                 then viewUnsavedNavModal
                                     msgs.confirmUnsavedTitle
-                                    (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
+                                    (if hasPendingOrConflicts || hasUnverifiedProtected then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
                                     msgs.actionSaveAndLogout
                                     msgs.actionDiscardAndLogout
                                     msgs.actionCancel
-                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
                                     then viewConfirmModal
                                         msgs.confirmLogoutPendingTitle
                                         msgs.confirmLogoutPendingOnlyBody

@@ -368,15 +368,20 @@ spec = do
                     (pure (Right []))
                     (pure FilePickCancelled)
 
-            -- Initialize only calls /api/health and /api/auth/me (no document/draft fetches before auth)
+            -- M73 Phase 1: Initialize skips /api/health on the critical path and fetches only /api/auth/me;
+            -- upon 401 unauthenticated transition it lazily fetches /api/health to populate registrationEnabled.
             (sBoot, bootActs) <- runUpdateStep env Initialize (initialClientState bundledExtensions)
             sBoot.authState `shouldBe` AuthChecking
             bootReqs <- readIORef reqRef
             map (\ r -> (r.method, r.url)) bootReqs
-                `shouldBe` [(MethodGet, "/api/health"), (MethodGet, "/api/auth/me")]
+                `shouldBe` [(MethodGet, "/api/auth/me")]
 
             -- Receiving 401 from /api/auth/me transitions cleanly to login screen without error banner
+            -- and lazily calls /api/health once so registrationEnabled is synchronized.
             (sAfterBoot, _) <- runActionQueue env bootActs sBoot
+            afterBootReqs <- readIORef reqRef
+            map (\ r -> (r.method, r.url)) afterBootReqs
+                `shouldBe` [(MethodGet, "/api/auth/me"), (MethodGet, "/api/health")]
             case sAfterBoot.authState of
                 AuthUnauthenticated form -> do
                     form.mode `shouldBe` AuthModeLogin

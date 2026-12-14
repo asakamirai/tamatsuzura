@@ -280,6 +280,8 @@ import           TamaTsuzura.Client.Update.Core
     , cacheDocumentLocally
     , refreshOfflineSummariesInState
     , syncEditorFromCurrentState
+    , ensureDocumentsListLoaded
+    , ensureFullOfflineStoreLoaded
     )
 import           TamaTsuzura.Client.Update.Nav
     ( executeNavigation
@@ -804,8 +806,10 @@ handleOpenBackupZipModal env = do
             , listBottomMenuOpen  = False
             , toolbarMenuOpen     = False
             }
-        when shouldRefreshExisting $
-            refreshBackupRestoreExistingSummaries env st.authSessionSeq
+        ensureFullOfflineStoreLoaded env
+        if shouldRefreshExisting
+            then refreshBackupRestoreExistingSummaries env st.authSessionSeq
+            else ensureDocumentsListLoaded env
 
 -- | 'CloseBackupZipModal' アクションを処理する: バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを閉じる
 handleCloseBackupZipModal :: Effect () () ClientState ClientAction

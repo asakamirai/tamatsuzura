@@ -42,6 +42,9 @@ module TamaTsuzura.Client.State.SubStates
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , WorkspaceLoadState(..)
+    , initialWorkspaceLoadState
+    , resetWorkspaceLoadForSession
       -- * 保存済み検索・クイックパレット・拡張ランタイム
     , PendingSearchJump(..)
     , SavedSearchState(..)
@@ -70,7 +73,8 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import           Data.Time.Clock                 (UTCTime)
 import           TamaTsuzura.Client.Api
-    ( AppBasePath
+    ( ApiClientError
+    , AppBasePath
     )
 import           TamaTsuzura.Client.EditorBridge
     ( DocLinkCandidate(..)
@@ -93,7 +97,8 @@ import           TamaTsuzura.Common.Auth
     ( UserId
     )
 import           TamaTsuzura.Common.Document
-    ( DocumentFormat(..)
+    ( Document
+    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     )
@@ -446,6 +451,88 @@ resetRoutingTransientState rt = rt
     , pendingRouteError   = Nothing
     }
 
+-- | 文書ダイレクト起動時のオンデマンド遅延ロードおよび初期化確定状態 (M73 Phase 1)。
+-- モバイル表示・PC サイドバー折りたたみ時の不要な一覧取得・VDOM 構築を抑止しつつ、
+-- 必要な導線でのオンデマンド読込・未読込ログアウト保護・未認証時の @registrationEnabled@ 反映を制御する。
+data WorkspaceLoadState = WorkspaceLoadState
+    { viewportNarrowResolved   :: !Bool
+      -- ^ 初回の 'ViewportNarrowChanged' が到着済みか ('Initialize' 時のみ @False@ とし、純粋ビューテスト互換を維持)
+    , displaySettingsResolved  :: !Bool
+      -- ^ 初回の 'ClientPreferencesLoaded' が到着済みか (PC サイドバー折りたたみ状態の確定待ち)
+    , healthFetched            :: !Bool
+      -- ^ アプリ実行中に @GET /api/health@ の成功応答を 1 回以上受信済みか (未認証遷移時の @registrationEnabled@ 取得制御用)
+    , bootAuthScrubPending     :: !Bool
+      -- ^ 起動時 @GET /api/auth/me@ 成功後の別ユーザーキャッシュ・表示設定スクラブ ('BootCachedAuthScrubChecked') 待ち中か
+    , workspaceBootstrapped    :: !Bool
+      -- ^ 現認証セッションで初回ワークスペースブートストラップ (文書ファーストまたは一覧起動) を既に開始済みか
+    , isDocumentFirstBoot      :: !Bool
+      -- ^ 現認証セッションが文書ファースト起動 ('loadDocumentFirstWorkspace') で開始し、一覧・全件 IDB を遅延中か
+    , pendingDocBootstrapId    :: !(Maybe DocumentId)
+      -- ^ 文書ファースト起動で単一キー IDB 読込 ('DocumentLocalBootstrapLoaded') 完了待ち中の対象文書 ID
+    , deferredDocLoadResp      :: !(Maybe (Int, DocumentId, Either ApiClientError Document))
+      -- ^ 単一キー IDB 読込完了より先に到着した @GET /api/documents/\<id\>@ 応答の一時バッファ (到着順逆転レース防止)
+    , listDataRequested        :: !Bool
+      -- ^ 現認証セッションで文書一覧 ('documentSummaries') の初回取得を要求済みか
+    , listDataLoaded           :: !Bool
+      -- ^ 現認証セッションで文書一覧の初回取得が完了したか
+    , tagsFoldersRequested     :: !Bool
+      -- ^ 現認証セッションでタグ・フォルダ一覧の初回取得を要求済みか
+    , templatesRequested       :: !Bool
+      -- ^ 現認証セッションでテンプレート一覧の初回取得を要求済みか
+    , fullOfflineStoreLoading  :: !Bool
+      -- ^ 現認証セッションで全件オフラインストアの読込が進行中か
+    , fullOfflineStoreLoaded   :: !Bool
+      -- ^ 現認証セッションで全件オフラインストア (サマリ・ドラフト・カーソル・表示モード) の読込が完了したか
+    , serverPrefsSyncRequested :: !Bool
+      -- ^ 現認証セッションでサーバ設定 (@GET /api/auth/preferences@) 等のバックグラウンド同期を開始済みか
+    , bgHydrationScheduled     :: !Bool
+      -- ^ 文書ダイレクト起動後のアイドル／バックグラウンド補完が予約済みか
+    , pendingLogoutAfterCheck  :: !Bool
+      -- ^ 全オフラインストア未読込状態での 'RequestLogout' により、保護対象ローカルデータの IDB 確認待ち中か
+    , logoutProtectedWarning   :: !Bool
+      -- ^ 未読込ログアウト保護確認で保護対象データ検出または IDB 確認失敗となり、危険警告モーダル表示を強制中か
+    , pendingWikiLinkTitle     :: !(Maybe Text)
+      -- ^ 一覧未読込状態でプレビュー内 @[[文書タイトル]]@ がクリックされた際の解決待ち生タイトル
+    , wikiLinkLookupSeq        :: !Int
+      -- ^ オンデマンド @[[文書タイトル]]@ 検索リクエストの世代番号
+    } deriving (Eq)
+
+-- | 既定の初期 'WorkspaceLoadState'。
+-- ビューポート・表示設定確定フラグは純粋ビュー単体テスト互換のため @True@ とし、'Initialize' 開始時のみ @False@ へ倒す。
+initialWorkspaceLoadState :: WorkspaceLoadState
+initialWorkspaceLoadState = WorkspaceLoadState
+    { viewportNarrowResolved   = True
+    , displaySettingsResolved  = True
+    , healthFetched            = False
+    , bootAuthScrubPending     = False
+    , workspaceBootstrapped    = False
+    , isDocumentFirstBoot      = False
+    , pendingDocBootstrapId    = Nothing
+    , deferredDocLoadResp      = Nothing
+    , listDataRequested        = False
+    , listDataLoaded           = False
+    , tagsFoldersRequested     = False
+    , templatesRequested       = False
+    , fullOfflineStoreLoading  = False
+    , fullOfflineStoreLoaded   = False
+    , serverPrefsSyncRequested = False
+    , bgHydrationScheduled     = False
+    , pendingLogoutAfterCheck  = False
+    , logoutProtectedWarning   = False
+    , pendingWikiLinkTitle     = Nothing
+    , wikiLinkLookupSeq        = 0
+    }
+
+-- | 認証セッション切替・ログアウト時に、端末／アプリ単位の確定フラグ ('viewportNarrowResolved' /
+-- 'displaySettingsResolved' / 'healthFetched') を保持したままセッション固有の遅延ロード状態を初期化する。
+resetWorkspaceLoadForSession :: WorkspaceLoadState -> WorkspaceLoadState
+resetWorkspaceLoadForSession wl = initialWorkspaceLoadState
+    { viewportNarrowResolved  = wl.viewportNarrowResolved
+    , displaySettingsResolved = wl.displaySettingsResolved
+    , healthFetched           = wl.healthFetched
+    , wikiLinkLookupSeq       = wl.wikiLinkLookupSeq + 1
+    }
+
 -- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
 data PendingSearchJump = PendingSearchJump
     { psjDocId      :: !DocumentId
@@ -635,6 +722,7 @@ deriving instance Show WritingStatsState
 deriving instance Show PrefsSyncStatus
 deriving instance Show PrefsSyncState
 deriving instance Show RoutingState
+deriving instance Show WorkspaceLoadState
 deriving instance Show PendingSearchJump
 deriving instance Show SavedSearchState
 deriving instance Show QuickPaletteState

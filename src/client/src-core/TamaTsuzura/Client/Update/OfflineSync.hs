@@ -310,6 +310,8 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorForOpen
     , loadRevisionListForDocument
     , executeSaveMergedAsNew
+    , ensureFullOfflineStoreLoaded
+    , schedulePostOpenIdleHydration
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -321,8 +323,8 @@ import           TamaTsuzura.Client.Update.PrefsSync
     )
 import           TamaTsuzura.Client.Update.Nav
     ( reconcileFailedDeepLinkRoute
-    , maybeOpenInitialDocument
     , postOfflineStoreLoaded
+    , finalizeFullOfflineStoreConvergence
     , executeNavigation
     )
 
@@ -353,18 +355,10 @@ handleDraftsLoaded env seqNo eDrafts = do
             stAfterDrafts <- get
             -- ドラフト読込が成功・失敗のいずれであっても、OfflineSummariesLoaded・
             -- CursorPositionsLoaded・DocViewModesLoaded 完了後かつ未選択であれば初期文書オープンを決定的に実行する。
-            when (isNothing stAfterDrafts.selectedDocument
-                    && not stAfterDrafts.offlineStoreLoading
+            when (not stAfterDrafts.offlineStoreLoading
                     && not stAfterDrafts.cursorPositionsLoading
                     && not stAfterDrafts.docViewModesLoading) $
-                maybeOpenInitialDocument env seqNo
-            stAfterInit <- get
-            when (not stAfterInit.offlineStoreLoading
-                    && not stAfterInit.cursorPositionsLoading
-                    && not stAfterInit.docViewModesLoading
-                    && stAfterInit.networkStatus == NetworkOnline
-                    && not (Map.null stAfterInit.pendingSaves)) $
-                triggerSyncNext env
+                finalizeFullOfflineStoreConvergence env seqNo
         _ -> pure ()
 
 -- | 'DraftStorageEventReceived' アクションを処理する: IndexedDB ドラフト自動退避の完了/失敗通知
@@ -513,6 +507,7 @@ handleDiscardOrphanedDraft env docId = do
 -- | 'NetworkStatusChanged' アクションを処理する: ブラウザのオンライン / オフライン状態変化通知
 handleNetworkStatusChanged :: ClientEnv -> NetworkStatus -> Effect () () ClientState ClientAction
 handleNetworkStatusChanged env nextStatus = do
+    stBefore <- get
     modify $ \ s -> (applyNetworkStatusChanged nextStatus s)
         { syncRetryAttempt = 0
         , syncRetrySeq     = s.syncRetrySeq + 1
@@ -521,16 +516,26 @@ handleNetworkStatusChanged env nextStatus = do
         NetworkOffline -> releaseSyncLockIfHeld env
         NetworkOnline -> do
             modify (\ s -> s { syncSkippedDocIds = Set.empty })
-            io (HealthChecked <$> fetchHealth env.apiClient)
-            st <- get
-            case st.authState of
-                AuthAuthenticated{} -> do
-                    unless (Map.null st.pendingSaves) (triggerSyncNext env)
-                    triggerPreferencesAndCursorsSync env
-                    loadUserTemplatesFromServer env
-                AuthOfflineCached{} ->
-                    triggerRevalidateOfflineAuth env False
-                _ -> pure ()
+            let isRedundantOnlineEvent :: Bool
+                isRedundantOnlineEvent =
+                    stBefore.networkStatus == NetworkOnline
+                        && (case stBefore.connectionStatus of
+                                ConnError{} -> False
+                                _           -> True)
+                        && (case stBefore.authState of
+                                AuthOfflineCached{} -> False
+                                _                   -> True)
+            unless isRedundantOnlineEvent $ do
+                io (HealthChecked <$> fetchHealth env.apiClient)
+                st <- get
+                case st.authState of
+                    AuthAuthenticated{} -> do
+                        unless (Map.null st.pendingSaves) (triggerSyncNext env)
+                        triggerPreferencesAndCursorsSync env
+                        loadUserTemplatesFromServer env
+                    AuthOfflineCached{} ->
+                        triggerRevalidateOfflineAuth env False
+                    _ -> pure ()
 
 -- | 'OfflineStoreLoaded' アクションを処理する: IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
 handleOfflineStoreLoaded ::
@@ -584,12 +589,8 @@ handleCursorPositionsLoaded env seqNo uid ePositions = do
             modify (\ s -> s { cursorPendingServerResp = Nothing })
             reconcileServerCursorPositions env uid pendingSrv
         stAfter <- get
-        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.docViewModesLoading) $ do
-            when (isNothing stAfter.selectedDocument) $
-                maybeOpenInitialDocument env seqNo
-            stFinal <- get
-            when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves)) $
-                triggerSyncNext env
+        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.docViewModesLoading) $
+            finalizeFullOfflineStoreConvergence env seqNo
 
 -- | 'DocViewModesLoaded' アクションを処理する: 起動時のユーザー別 Markdown 表示モード記憶一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
 -- 読込完了前に手動オープンされた未操作の Markdown 文書がある場合は記憶値を安全に遅延適用し、
@@ -667,12 +668,8 @@ handleDocViewModesLoaded env seqNo uid eModes = do
                 , useRegex      = sp.useRegex
                 }
         stAfter <- get
-        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.cursorPositionsLoading) $ do
-            when (isNothing stAfter.selectedDocument) $
-                maybeOpenInitialDocument env seqNo
-            stFinal <- get
-            when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves)) $
-                triggerSyncNext env
+        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.cursorPositionsLoading) $
+            finalizeFullOfflineStoreConvergence env seqNo
 
 -- | 'CachedDocumentLoaded' アクションを処理する: IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
 handleCachedDocumentLoaded ::
@@ -709,6 +706,7 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
                                 else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
                     syncEditorForOpen env False
+                    schedulePostOpenIdleHydration env
                 (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
                     let fallbackDoc :: Document
                         fallbackDoc = documentFromPendingSave ps
@@ -720,6 +718,7 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
                                 else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument fallbackDoc.id))
                     syncEditorForOpen env False
+                    schedulePostOpenIdleHydration env
                 _ -> case mFallbackErr of
                     Just apiErr -> do
                         modify (applyDocumentLoaded env.messages docId (Left apiErr))
@@ -2465,13 +2464,14 @@ handleJumpToNextUnresolvedConflict = do
                             io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
         _ -> pure ()
 
--- | 'OpenDraftCenter' アクションを処理する: 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)
-handleOpenDraftCenter :: Effect () () ClientState ClientAction
-handleOpenDraftCenter = do
+-- | 'OpenDraftCenter' アクションを処理する: 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)。
+-- M73 Phase 1 の文書ダイレクト起動後で全オフラインストアが未読込の場合は、ここでオンデマンド読込を開始する。
+handleOpenDraftCenter :: ClientEnv -> Effect () () ClientState ClientAction
+handleOpenDraftCenter env = do
     st <- get
     when (isJust (currentUserProfile st)
             && not st.isLoggingOut
-            && (not (hasBlockingModalOpen st) || st.draftCenter.draftCenterOpen)) $
+            && (not (hasBlockingModalOpen st) || st.draftCenter.draftCenterOpen)) $ do
         modify $ \ s -> s
             { draftCenter = s.draftCenter
                 { draftCenterOpen         = True
@@ -2488,6 +2488,7 @@ handleOpenDraftCenter = do
             , toolbarMenuOpen         = False
             , openDocRowMenuId        = Nothing
             }
+        ensureFullOfflineStoreLoaded env
 
 -- | 'CloseDraftCenter' アクションを処理する: ドラフトセンターモーダルを閉じる (M68 Phase 2)
 handleCloseDraftCenter :: Effect () () ClientState ClientAction
@@ -2840,7 +2841,7 @@ handleDraftCenterMergeAction env action = case action of
     CloseConflictMerge ->
         handleCloseConflictMerge
     OpenDraftCenter ->
-        handleOpenDraftCenter
+        handleOpenDraftCenter env
     CloseDraftCenter ->
         handleCloseDraftCenter
     DraftCenterOpenDocument _ ->

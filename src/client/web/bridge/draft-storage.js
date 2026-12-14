@@ -690,6 +690,33 @@ class TamaTsuzuraDraftStorageBridge {
       });
   }
 
+  async getDraft(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return JSON.stringify({ ok: true, draft: null });
+    }
+    try {
+      const db = await this.openDb();
+      const draft = await new Promise((resolve, reject) => {
+        const tx = db.transaction(DRAFTS_STORE, "readonly");
+        const store = tx.objectStore(DRAFTS_STORE);
+        const req = store.get([ownerId, docId]);
+        req.onsuccess = () => {
+          const row = req.result || null;
+          if (row && row.ownerId === ownerId && row.docId === docId) {
+            resolve(row);
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB read failed (drafts)"));
+      });
+      return JSON.stringify({ ok: true, draft });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
   async listDrafts(ownerId) {
     if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
       return JSON.stringify({ ok: true, drafts: [] });

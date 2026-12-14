@@ -216,6 +216,8 @@ import           TamaTsuzura.Client.State
     , DraftCenterState(..)
     , BulkTrashState(..)
     , PrefsSyncState(..)
+    , RoutingState(..)
+    , WorkspaceLoadState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
     )
@@ -223,6 +225,7 @@ import           TamaTsuzura.Client.State.Helpers
     ( canCustomizeShortcuts
     , isExtQuickBarExpanded
     , isListFiltersExpanded
+    , shouldRenderListPane
     , resetQuickSwitcherSearchState
     , dismissError
     , dismissNotice
@@ -247,6 +250,7 @@ import           TamaTsuzura.Client.Update.Core
     , guardAuthResponse
     , closeVersionInfoState
     , triggerSaveCurrentDocumentWithRevisionMeta
+    , ensureSidebarWorkspaceLoaded
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -268,6 +272,7 @@ handleClientPreferencesLoaded env tzOff ds = do
                 { tzOffsetMinutes = tzOff
                 , displaySettings = effectiveDs
                 , exportOptions   = effectiveDs.lastExportOptions
+                , workspaceLoad   = st.workspaceLoad { displaySettingsResolved = True }
                 }
     stAfter <- get
     let effDs :: DisplaySettings
@@ -275,6 +280,8 @@ handleClientPreferencesLoaded env tzOff ds = do
     io_ $ do
         env.sendEditorCmd (CmdSetShowInvisibles effDs.showInvisibles)
         env.sendEditorCmd (CmdSetEditorOptions effDs.showLineNumbers effDs.lineWrapping effDs.typewriterScroll)
+    when (isJust stAfter.selectedDocument && shouldRenderListPane stAfter) $
+        ensureSidebarWorkspaceLoaded env
 
 -- | 'GuestDisplaySettingsLoaded' アクションを処理する: 起動時の未ログイン用ゲスト基準表示設定の読み込み完了
 handleGuestDisplaySettingsLoaded :: DisplaySettings -> Effect () () ClientState ClientAction
@@ -400,8 +407,8 @@ handleCloseDocRowMenu =
 -- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
 -- 狭幅縮小時の 'ModeSplit' → 'ModeEdit' フォールバックでは記憶済み 'docViewModes' を上書きせず、
 -- 手動切替なしで広幅へ戻った場合に 'ModeSplit' を復元する。
-handleViewportNarrowChanged :: Bool -> Effect () () ClientState ClientAction
-handleViewportNarrowChanged isNarrow =
+handleViewportNarrowChanged :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleViewportNarrowChanged env isNarrow = do
     modify $ \ st ->
         let (nextMode, nextSplitSuppressed)
                 | isNarrow && st.editorViewMode == ModeSplit =
@@ -424,7 +431,15 @@ handleViewportNarrowChanged isNarrow =
                 , listBottomMenuOpen      = isNarrow && st.listBottomMenuOpen
                 , toolbarMenuOpen         = isNarrow && st.toolbarMenuOpen
                 , openDocRowMenuId        = Nothing
+                , workspaceLoad           = st.workspaceLoad { viewportNarrowResolved = True }
                 }
+    stAfter <- get
+    when (not isNarrow
+            && not stAfter.routing.initialRoutePending
+            && isNothing stAfter.routing.pendingDeepLinkDocId
+            && (isJust stAfter.selectedDocument || isNothing stAfter.openingDocumentId)
+            && shouldRenderListPane stAfter) $
+        ensureSidebarWorkspaceLoaded env
 
 -- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
 handleViewportCompactChanged :: Bool -> Effect () () ClientState ClientAction
@@ -545,6 +560,9 @@ handleToggleDesktopSidebar :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleDesktopSidebar env = do
     modify (\ st -> st { openDocRowMenuId = Nothing })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { sidebarCollapsed = not ds.sidebarCollapsed })
+    stAfter <- get
+    when (shouldRenderListPane stAfter) $
+        ensureSidebarWorkspaceLoaded env
 
 -- | 'SetSplitRatioPercent' アクションを処理する: 分割ペイン幅比率 (%) の設定 (20〜80 へクランプしてローカル永続化)
 handleSetSplitRatioPercent :: ClientEnv -> Int -> Effect () () ClientState ClientAction
@@ -653,16 +671,22 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
             _ -> pure ()
 
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
-handleToggleZenMode :: Effect () () ClientState ClientAction
-handleToggleZenMode = do
+handleToggleZenMode :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleZenMode env = do
     st <- get
-    when (canToggleZenMode st) $
+    when (canToggleZenMode st) $ do
         modify toggleZenModeState
+        stAfter <- get
+        when (shouldRenderListPane stAfter) $
+            ensureSidebarWorkspaceLoaded env
 
 -- | 'ExitZenMode' アクションを処理する: 集中（Zen）モードの解除
-handleExitZenMode :: Effect () () ClientState ClientAction
-handleExitZenMode =
+handleExitZenMode :: ClientEnv -> Effect () () ClientState ClientAction
+handleExitZenMode env = do
     modify (\ s -> s { zenModeActive = False })
+    stAfter <- get
+    when (shouldRenderListPane stAfter) $
+        ensureSidebarWorkspaceLoaded env
 
 -- | 'FoldAllEditor' アクションを処理する: Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
 handleFoldAllEditor :: ClientEnv -> Effect () () ClientState ClientAction

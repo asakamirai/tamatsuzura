@@ -153,6 +153,9 @@ module TamaTsuzura.Client.App
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , WorkspaceLoadState(..)
+    , initialWorkspaceLoadState
+    , resetWorkspaceLoadForSession
     , SavedSearchState(..)
     , emptySavedSearchState
     , setSavedSearches
@@ -199,6 +202,7 @@ module TamaTsuzura.Client.App
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldRenderListPane
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -531,6 +535,9 @@ import           TamaTsuzura.Client.State
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , WorkspaceLoadState(..)
+    , initialWorkspaceLoadState
+    , resetWorkspaceLoadForSession
     , SavedSearchState(..)
     , emptySavedSearchState
     , setSavedSearches
@@ -587,6 +594,7 @@ import           TamaTsuzura.Client.State.Helpers
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldRenderListPane
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -637,6 +645,7 @@ import qualified TamaTsuzura.Client.Update.Core         as UpdateCore
 import qualified TamaTsuzura.Client.Update.Display      as UpdateDisplay
 import qualified TamaTsuzura.Client.Update.Documents    as UpdateDocs
 import qualified TamaTsuzura.Client.Update.Editor       as UpdateEditor
+import qualified TamaTsuzura.Client.Update.Nav          as UpdateNav
 import qualified TamaTsuzura.Client.Update.OfflineSync  as UpdateOffline
 import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
@@ -786,6 +795,14 @@ updateClient rawEnv action = do
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
+    stAfterAutoZen <- get
+    when (not (shouldRenderListPane st0)
+            && shouldRenderListPane stAfterAutoZen
+            && not stAfterAutoZen.routing.initialRoutePending
+            && isNothing stAfterAutoZen.openingDocumentId
+            && stAfterAutoZen.workspaceLoad.isDocumentFirstBoot
+            && (not stAfterAutoZen.workspaceLoad.listDataRequested || not stAfterAutoZen.workspaceLoad.tagsFoldersRequested)) $
+        UpdateCore.ensureSidebarWorkspaceLoaded env
     when (isJust stFinal0.openDocRowMenuId) $ do
         let keepDocRowMenu :: Bool
             keepDocRowMenu = case stFinal0.openDocRowMenuId of
@@ -938,7 +955,7 @@ updateClientCore env action = case action of
     CloseDocRowMenu ->
         UpdateDisplay.handleCloseDocRowMenu
     ViewportNarrowChanged a1 ->
-        UpdateDisplay.handleViewportNarrowChanged a1
+        UpdateDisplay.handleViewportNarrowChanged env a1
     ViewportCompactChanged a1 ->
         UpdateDisplay.handleViewportCompactChanged a1
     CoarsePointerChanged a1 ->
@@ -990,9 +1007,9 @@ updateClientCore env action = case action of
     SetReadingSpeedCpm a1 ->
         UpdateDisplay.handleSetReadingSpeedCpm env a1
     ToggleZenMode ->
-        UpdateDisplay.handleToggleZenMode
+        UpdateDisplay.handleToggleZenMode env
     ExitZenMode ->
-        UpdateDisplay.handleExitZenMode
+        UpdateDisplay.handleExitZenMode env
     FoldAllEditor ->
         UpdateDisplay.handleFoldAllEditor env
     UnfoldAllEditor ->
@@ -1470,6 +1487,16 @@ updateClientCore env action = case action of
         UpdatePrefs.handleTriggerSyncPreferencesNow env
     BootCachedAuthScrubChecked a1 a2 ->
         UpdateAuth.handleBootCachedAuthScrubChecked env a1 a2
+    DocumentLocalBootstrapLoaded a1 a2 a3 a4 ->
+        UpdateNav.handleDocumentLocalBootstrapLoaded env a1 a2 a3 a4
+    PostOpenIdleHydrationFired a1 ->
+        UpdateNav.handlePostOpenIdleHydrationFired env a1
+    LogoutProtectedDataChecked a1 a2 ->
+        UpdateAuth.handleLogoutProtectedDataChecked env a1 a2
+    BackgroundProtectedDataChecked a1 a2 ->
+        UpdateNav.handleBackgroundProtectedDataChecked env a1 a2
+    WikiLinkLookupLoaded a1 a2 a3 a4 ->
+        UpdateDocs.handleWikiLinkLookupLoaded env a1 a2 a3 a4
     CursorPositionTimestamped a1 a2 a3 a4 a5 a6 ->
         UpdatePrefs.handleCursorPositionTimestamped a1 a2 a3 a4 a5 a6
     VisibilityAuthChecked a1 a2 ->

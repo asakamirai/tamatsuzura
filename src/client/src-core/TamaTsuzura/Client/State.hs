@@ -143,6 +143,9 @@ module TamaTsuzura.Client.State
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
+    , WorkspaceLoadState(..)
+    , initialWorkspaceLoadState
+    , resetWorkspaceLoadForSession
     , SavedSearchState(..)
     , emptySavedSearchState
     , setSavedSearches
@@ -236,6 +239,7 @@ import           TamaTsuzura.Client.State.SubStates
     , QuickPaletteState(..)
     , RoutingState(..)
     , SavedSearchState(..)
+    , WorkspaceLoadState(..)
     , WritingStatsState(..)
     , defaultEnabledExtensions
     , defaultPreviewRenderLimit
@@ -251,6 +255,7 @@ import           TamaTsuzura.Client.State.SubStates
     , emptyWritingStatsState
     , initialExtensionRuntimeState
     , initialRoutingState
+    , initialWorkspaceLoadState
     , maxPrefsConflictRetries
     , resetBulkExportState
     , resetBulkTrashState
@@ -260,6 +265,7 @@ import           TamaTsuzura.Client.State.SubStates
     , resetPreviewCacheState
     , resetQuickPaletteState
     , resetRoutingTransientState
+    , resetWorkspaceLoadForSession
     , resetWritingStatsState
     , setEnabledExtensions
     , setExtensionParams
@@ -2202,6 +2208,8 @@ data ClientState = ClientState
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
     , routing                      :: !RoutingState
       -- ^ URL ディープリンク・History API 同期・アプリベースパスのルーティング状態
+    , workspaceLoad                :: !WorkspaceLoadState
+      -- ^ 文書ダイレクト起動時のオンデマンド遅延ロードおよび初期化確定状態 (M73 Phase 1)
     , versionInfo                  :: !VersionInfoModalState
       -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
     , backupZip                    :: !BackupZipModalState
@@ -2375,6 +2383,7 @@ initialClientStateWithBase initBasePath exts =
             , shortcutsTransferError       = Nothing
             , exportOptions                = defaultExportConversionOptions
             , routing                      = initialRoutingState initBasePath
+            , workspaceLoad                = initialWorkspaceLoadState
             , versionInfo                  = emptyVersionInfoModalState
             , backupZip                    = initialBackupZipModalState
             , importParseFrontmatter       = False

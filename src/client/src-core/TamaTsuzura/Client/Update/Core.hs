@@ -66,14 +66,25 @@ module TamaTsuzura.Client.Update.Core
     , requestDocumentBacklinks
     , enterPublicShareRoute
     , enterInvalidPublicShareRoute
+    , postOpenIdleHydrationDelayMs
+    , ensureDocumentsListLoaded
+    , ensureTagsAndFoldersLoaded
+    , ensureTemplatesLoaded
+    , ensureFullOfflineStoreLoaded
+    , ensureSidebarWorkspaceLoaded
+    , ensureHealthFetchedForUnauth
+    , schedulePostOpenIdleHydration
+    , loadDocLocalBootstrapWithFallback
+    , checkProtectedLocalDataWithFallback
     ) where
 
 import           Control.Applicative             ((<|>))
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
-import           Data.Either                     (isRight)
+import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
+import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
@@ -139,19 +150,24 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
     , EditorViewMode(..)
+    , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , PreviewWritingDirection(..)
     , SyncConflict(..)
     , TabSyncEvent(..)
+    , UserExtensionPrefs(..)
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , clampCursorOffsetToBody
     , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
+    , emptyDocumentLocalBootstrap
+    , emptyLocalProtectedDataSummary
     , enqueuePendingSave
     , isLocalDocumentId
     , maxSyncRetryAttempts
@@ -261,7 +277,9 @@ import           TamaTsuzura.Client.State
     , ClientState(..)
     , BulkExportState(..)
     , BulkTrashState(..)
+    , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
@@ -282,6 +300,8 @@ import           TamaTsuzura.Client.State.Helpers
     , filterOfflineSummariesForState
     , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
+    , shouldRenderListPane
+    , filterDraftsForOwner
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
     , overlayPendingSaveOnDocument
@@ -437,6 +457,7 @@ loadUserTemplatesFromServer env = do
                 { tplLoading    = True
                 , tplRequestSeq = nextTplSeq
                 }
+            , workspaceLoad = s.workspaceLoad { templatesRequested = True }
             }
         withAuthedApi env (fmap (TemplatesLoaded authSeq nextTplSeq) . listTemplates)
 
@@ -741,6 +762,11 @@ triggerRefreshWorkspace env = do
                     , syncRetrySeq           = s.syncRetrySeq + 1
                     , isLoadingDocuments     = True
                     , isLoadingMoreDocuments = False
+                    , workspaceLoad          = s.workspaceLoad
+                        { listDataRequested    = True
+                        , tagsFoldersRequested = True
+                        , templatesRequested   = True
+                        }
                     , lastError              = Nothing
                     }
                 io (HealthChecked <$> fetchHealth env.apiClient)
@@ -782,6 +808,7 @@ reloadTagsAndFolders env = do
     st <- get
     let targetStatus :: DocumentStatusFilter
         targetStatus = st.filterState.status
+    modify (\ s -> s { workspaceLoad = s.workspaceLoad { tagsFoldersRequested = True } })
     withAuthedApi env (\ api -> TagsLoaded st.authSessionSeq targetStatus <$> listTagsWithStatus api targetStatus)
     withAuthedApi env (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
@@ -811,6 +838,7 @@ reloadDocumentsForCurrentFilter env = do
                         { listRequestSeq         = nextSeq
                         , isLoadingDocuments     = True
                         , isLoadingMoreDocuments = False
+                        , workspaceLoad          = s.workspaceLoad { listDataRequested = True }
                         , lastError              = if isStickyRouteError env.messages s.lastError then s.lastError else Nothing
                         }
                     withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
@@ -917,6 +945,7 @@ handleSessionExpired env = do
                 env.sendEditorCmd (CmdSetShortcutRecording False)
             syncDisplaySettingsToDomAndEditor env
             syncEditorShortcuts env
+            ensureHealthFetchedForUnauth env
         _ -> do
             io_ $ do
                 env.draftStorage.setActiveDraftContext Nothing
@@ -928,6 +957,7 @@ handleSessionExpired env = do
                 env.sendEditorCmd (CmdSetShortcutRecording False)
             syncDisplaySettingsToDomAndEditor env
             syncEditorShortcuts env
+            ensureHealthFetchedForUnauth env
 
 -- | 他タブでのアカウント切替によるユーザー不一致を検知し、表示中データを即座に破棄して再認証を促す。
 handleAuthUserMismatch :: ClientEnv -> Effect () () ClientState ClientAction
@@ -960,6 +990,7 @@ handleAuthUserMismatch env = do
     stAfter <- get
     when (isNothing stAfter.publicShareView) $
         syncBrowserUrl env HistoryReplace RouteHome
+    ensureHealthFetchedForUnauth env
 
 authedApiClient :: ClientEnv -> ClientState -> ApiClient
 authedApiClient env st = withExpectedUserId (currentUserId st) env.apiClient
@@ -1050,6 +1081,7 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
     stAfter <- get
     when (isNothing stAfter.publicShareView) $
         syncBrowserUrl env HistoryReplace RouteHome
+    ensureHealthFetchedForUnauth env
 
 -- | サーバへログアウト API を送信し（オフライン時は即時ローカル終了）、セッションを破棄する。
 executeLogout :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1989,3 +2021,196 @@ enterInvalidPublicShareRoute = do
         , backupZip                    = closeBackupZipIfIdle s.backupZip
         , shareModal                   = resetDocumentShareModalState s.shareModal
         }
+
+-- | 文書ダイレクト起動完了後にアイドル補完を発火させるまでの猶予時間 (ミリ秒)。
+-- 編集開始直後の初期クリティカルパスと競合させずに設定同期や軽量キュー確認を行うための遅延値。
+postOpenIdleHydrationDelayMs :: Int
+postOpenIdleHydrationDelayMs = 1500
+
+-- | 未認証画面遷移時に @GET /api/health@ が未取得であれば 1 回だけ遅延取得し、
+-- @ALLOW_REGISTRATION=false@ 環境での @registrationEnabled@ 反映漏れを防ぐ (M73 Phase 1)。
+ensureHealthFetchedForUnauth :: ClientEnv -> Effect () () ClientState ClientAction
+ensureHealthFetchedForUnauth env = do
+    st <- get
+    when (not st.workspaceLoad.healthFetched && st.networkStatus == NetworkOnline) $
+        io (HealthChecked <$> fetchHealth env.apiClient)
+
+-- | 全件オフラインストア (サマリ・ドラフト・未同期キュー・競合・カーソル・表示モード・ユーザー設定) が
+-- 未読込であればオンデマンドで読み込みを開始する。
+ensureFullOfflineStoreLoaded :: ClientEnv -> Effect () () ClientState ClientAction
+ensureFullOfflineStoreLoaded env = do
+    st <- get
+    when (st.workspaceLoad.isDocumentFirstBoot
+            && not st.workspaceLoad.fullOfflineStoreLoaded
+            && not st.workspaceLoad.fullOfflineStoreLoading) $
+        for_ (currentUserId st) $ \ uid -> do
+            let authSeq :: Int
+                authSeq = st.authSessionSeq
+
+                needPrefs :: Bool
+                needPrefs = not st.prefsSync.prefsLocalLoaded && not st.prefsSync.prefsLocalLoading
+            modify $ \ s -> s
+                { offlineStoreLoading    = True
+                , draftsLoading          = True
+                , cursorPositionsLoading = True
+                , docViewModesLoading    = True
+                , prefsSync              =
+                    if needPrefs
+                        then s.prefsSync { prefsLocalLoading = True }
+                        else s.prefsSync
+                , workspaceLoad          = s.workspaceLoad { fullOfflineStoreLoading = True }
+                }
+            io $ do
+                eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
+                ePending   <- env.offlineStore.listPendingSaves uid
+                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+            io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
+            io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+            io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
+            when needPrefs $
+                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+
+-- | 文書一覧 ('documentSummaries') が未要求であればオンデマンドで取得を開始する。
+ensureDocumentsListLoaded :: ClientEnv -> Effect () () ClientState ClientAction
+ensureDocumentsListLoaded env = do
+    st <- get
+    when (st.workspaceLoad.isDocumentFirstBoot
+            && isJust (currentUserProfile st)
+            && not st.workspaceLoad.listDataRequested
+            && not st.isLoadingDocuments) $
+        case currentAuthSession st of
+            Just _ | st.networkStatus == NetworkOnline ->
+                reloadDocumentsForCurrentFilter env
+            _ -> do
+                modify (\ s -> s { workspaceLoad = s.workspaceLoad { listDataRequested = True } })
+                if st.workspaceLoad.fullOfflineStoreLoaded
+                    then reloadDocumentsForCurrentFilter env
+                    else ensureFullOfflineStoreLoaded env
+
+-- | タグ・フォルダ一覧が未要求であればオンデマンドで取得を開始する。
+ensureTagsAndFoldersLoaded :: ClientEnv -> Effect () () ClientState ClientAction
+ensureTagsAndFoldersLoaded env = do
+    st <- get
+    when (st.workspaceLoad.isDocumentFirstBoot
+            && isJust (currentUserProfile st)
+            && not st.workspaceLoad.tagsFoldersRequested) $
+        case currentAuthSession st of
+            Just _ | st.networkStatus == NetworkOnline ->
+                reloadTagsAndFolders env
+            _ -> do
+                modify (\ s -> s { workspaceLoad = s.workspaceLoad { tagsFoldersRequested = True } })
+                unless st.workspaceLoad.fullOfflineStoreLoaded $
+                    ensureFullOfflineStoreLoaded env
+
+-- | 文書テンプレート一覧が未要求であればオンデマンドで取得を開始する。
+ensureTemplatesLoaded :: ClientEnv -> Effect () () ClientState ClientAction
+ensureTemplatesLoaded env = do
+    st <- get
+    when (st.workspaceLoad.isDocumentFirstBoot
+            && isJust (currentAuthSession st)
+            && st.networkStatus == NetworkOnline
+            && not st.workspaceLoad.templatesRequested
+            && not st.templateModal.tplLoading) $
+        loadUserTemplatesFromServer env
+
+-- | サイドバー可視化時 (一覧画面遷移・PC サイドバー展開・Zen 解除・広幅リサイズ等) に
+-- 未読込の文書一覧・タグ・フォルダをオンデマンドで取得開始する。
+ensureSidebarWorkspaceLoaded :: ClientEnv -> Effect () () ClientState ClientAction
+ensureSidebarWorkspaceLoaded env = do
+    ensureDocumentsListLoaded env
+    ensureTagsAndFoldersLoaded env
+
+-- | 対象文書が画面に表示・編集開始可能になった直後に、PC 2 ペイン展開時の一覧遅延取得と
+-- バックグラウンドアイドル補完 (設定同期・軽量他文書未同期キュー確認) を予約する。
+schedulePostOpenIdleHydration :: ClientEnv -> Effect () () ClientState ClientAction
+schedulePostOpenIdleHydration env = do
+    st <- get
+    when st.workspaceLoad.isDocumentFirstBoot $ do
+        when (shouldRenderListPane st) $
+            ensureSidebarWorkspaceLoaded env
+        stAfter <- get
+        when (isJust (currentUserProfile stAfter) && not stAfter.workspaceLoad.bgHydrationScheduled) $ do
+            let seqNo :: Int
+                seqNo = stAfter.authSessionSeq
+            modify (\ s -> s { workspaceLoad = s.workspaceLoad { bgHydrationScheduled = True } })
+            io $ do
+                env.delayMs postOpenIdleHydrationDelayMs
+                pure (PostOpenIdleHydrationFired seqNo)
+
+-- | 対象文書 1 件のローカル起動状態を取得する。
+-- 本番 ('browserOfflineStore') では単一トランザクションの O(log N) ポイント読込を実行し、
+-- 単一キーモック未指定 ('Nothing') の既存テストモックでは各リスト API から対象文書分を抽出する。
+loadDocLocalBootstrapWithFallback ::
+       ClientEnv
+    -> UserId
+    -> DocumentId
+    -> IO (Either Text DocumentLocalBootstrap)
+loadDocLocalBootstrapWithFallback env uid docId =
+    case env.offlineStore.loadDocumentLocalBootstrap of
+        Just fastLoader -> fastLoader uid docId
+        Nothing -> do
+            eCached    <- env.offlineStore.getCachedDocument uid docId
+            ePending   <- env.offlineStore.listPendingSaves uid
+            eConflicts <- env.offlineStore.listSyncConflicts uid
+            eDrafts    <- env.draftStorage.listStoredDrafts uid
+            eCursors   <- env.offlineStore.listCursorPositions uid
+            eModes     <- env.offlineStore.listDocViewModes uid
+            ePrefs     <- env.offlineStore.loadUserExtensionPrefs uid
+            let mCached :: Maybe CachedDocument
+                mCached = case eCached of
+                    Right (Just c) | c.ownerId == uid -> Just c
+                    _                                 -> Nothing
+
+                mPending :: Maybe PendingSyncSave
+                mPending = find (\ p -> p.ownerId == uid && p.docId == docId) (fromRight [] ePending)
+
+                mConflict :: Maybe SyncConflict
+                mConflict = find (\ c -> c.ownerId == uid && c.docId == docId) (fromRight [] eConflicts)
+
+                mDraft :: Maybe StoredDraft
+                mDraft = find (\ sd -> sd.docId == docId) (filterDraftsForOwner uid (fromRight [] eDrafts))
+
+                mCursor :: Maybe DocumentCursorPosition
+                mCursor = find (\ p -> p.ownerId == uid && p.docId == docId) (fromRight [] eCursors)
+
+                mMode :: Maybe DocumentViewMode
+                mMode = find (\ m -> m.ownerId == uid && m.docId == docId) (fromRight [] eModes)
+
+                mPrefs :: Maybe UserExtensionPrefs
+                mPrefs = fromRight Nothing ePrefs
+            case eCached of
+                Left errMsg -> pure (Left errMsg)
+                Right _ -> pure $ Right emptyDocumentLocalBootstrap
+                    { cachedDocument = mCached
+                    , storedDraft    = mDraft
+                    , pendingSave    = mPending
+                    , syncConflict   = mConflict
+                    , cursorPosition = mCursor
+                    , docViewMode    = mMode
+                    , userExtPrefs   = mPrefs
+                    }
+
+-- | ユーザー所有の保護対象ローカルデータ件数 (ドラフト・未同期保存・競合) を軽量取得する。
+-- 本番 ('browserOfflineStore') では IDB @count()@ による O(log N) 集計を実行し、
+-- モック未指定 ('Nothing') のテストでは各リスト API から所有者一致件数を算出する。
+checkProtectedLocalDataWithFallback ::
+       ClientEnv
+    -> UserId
+    -> IO (Either Text LocalProtectedDataSummary)
+checkProtectedLocalDataWithFallback env uid =
+    case env.offlineStore.checkLocalProtectedData of
+        Just fastCheck -> fastCheck uid
+        Nothing -> do
+            eDrafts    <- env.draftStorage.listStoredDrafts uid
+            ePending   <- env.offlineStore.listPendingSaves uid
+            eConflicts <- env.offlineStore.listSyncConflicts uid
+            case (eDrafts, ePending, eConflicts) of
+                (Left err, _, _) -> pure (Left err)
+                (_, Left err, _) -> pure (Left err)
+                (_, _, Left err) -> pure (Left err)
+                (Right ds, Right ps, Right cs) ->
+                    pure $ Right emptyLocalProtectedDataSummary
+                        { draftCount       = length (filterDraftsForOwner uid ds)
+                        , pendingSaveCount = length (filter (\ p -> p.ownerId == uid) ps)
+                        , conflictCount    = length (filter (\ c -> c.ownerId == uid) cs)
+                        }

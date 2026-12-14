@@ -81,8 +81,11 @@ import           TamaTsuzura.Client.App
     , ClientEnv(..)
     , ClientState(..)
     , EditorDraft(..)
+    , EditorViewMode(..)
     , MobilePane(..)
     , PendingNavigation(..)
+    , WorkspaceLoadState(..)
+    , shouldRenderListPane
     , applyAuthSessionChecked
     , applyDocumentCreated
     , computeBrowserTitle
@@ -164,12 +167,23 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , DocumentLocalBootstrap(..)
+    , DocumentViewMode(..)
+    , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , TabSyncEvent(..)
+    , decodeDocumentLocalBootstrapJson
+    , decodeLocalProtectedDataSummaryJson
+    , defaultDisplaySettings
+    , emptyDocumentLocalBootstrap
+    , emptyLocalProtectedDataSummary
     , noopOfflineStore
+    , toCachedDocumentSummary
     )
 import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..))
 import           TamaTsuzura.Client.Routing
@@ -192,6 +206,7 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , HealthStatus(..)
     , SystemVersionInfo(..)
     , TagFilter(..)
     , TagFilterMode(..)
@@ -255,6 +270,7 @@ import           TestHelpers
     , sampleLaterUtcTime
     , mkSampleDocument
     , expectRight
+    , isLeftEither
     , withDocDeletedAt
     , expectPureTagSet
     , withDraftTitle
@@ -2223,4 +2239,683 @@ spec = do
             stReset.lastError `shouldBe` Just "stale route err"
             stReset.extRuntime.extensionCatalog `shouldBe` stDirty.extRuntime.extensionCatalog
             stReset.extRuntime.extensionsPanelOpen `shouldBe` False
+
+    describe "M73 Phase 1: Document-first launch, lazy list loading, single-key IDB bootstrap, and hidden list VDOM omission" $ do
+        it "decodes DocumentLocalBootstrap and LocalProtectedDataSummary JSON payloads defensively" $ do
+            let emptyBootJson :: Text
+                emptyBootJson = "{\"ok\":true,\"cachedDocument\":null,\"storedDraft\":null,\"pendingSave\":null,\"syncConflict\":null,\"cursorPosition\":null,\"docViewMode\":null,\"userExtPrefs\":null}"
+            decodeDocumentLocalBootstrapJson emptyBootJson `shouldBe` Right emptyDocumentLocalBootstrap
+            decodeDocumentLocalBootstrapJson "{\"ok\":false,\"error\":\"boom\"}" `shouldBe` Left "boom"
+            isLeftEither (decodeDocumentLocalBootstrapJson "not-json") `shouldBe` True
+
+            decodeLocalProtectedDataSummaryJson "{\"ok\":true,\"draftCount\":2,\"pendingSaveCount\":1,\"conflictCount\":0}"
+                `shouldBe` Right (LocalProtectedDataSummary 2 1 0)
+            decodeLocalProtectedDataSummaryJson "{\"ok\":true,\"draftCount\":-3,\"pendingSaveCount\":0,\"conflictCount\":0}"
+                `shouldBe` Right emptyLocalProtectedDataSummary
+            decodeLocalProtectedDataSummaryJson "{\"ok\":false,\"error\":\"idb failed\"}" `shouldBe` Left "idb failed"
+            isLeftEither (decodeLocalProtectedDataSummaryJson "{") `shouldBe` True
+
+        it "opens /documents/<id> on mobile without list APIs, full IDB scans, or .tt-sidebar VDOM, then lazily loads on demand" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docFast <- mkSampleDocument "doc-fast" "高速起動文書"
+            docLinked <- mkSampleDocument "doc-linked" "リンク先文書"
+            fullScanCountRef <- newIORef (0 :: Int)
+            pointLookupCountRef <- newIORef (0 :: Int)
+            protectedCountRef <- newIORef emptyLocalProtectedDataSummary
+            let bumpFullScan :: IO ()
+                bumpFullScan = modifyIORef' fullScanCountRef (+ 1)
+
+                savedCursor :: DocumentCursorPosition
+                savedCursor = DocumentCursorPosition session.user.id docFast.id 7 45 sampleUtcTime
+
+                savedVm :: DocumentViewMode
+                savedVm = DocumentViewMode session.user.id docFast.id ModePreview sampleUtcTime
+
+                serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                serverHandler req = case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/documents/doc-fast") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docFast)))
+                    (MethodGet, "/api/documents/doc-linked") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docLinked)))
+                    (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docFast, toDocumentSummary docLinked] 2))))
+                    (MethodGet, url) | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, "/api/templates") ->
+                        pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    (MethodGet, "/api/auth/preferences/cursors") ->
+                        pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
+                    (MethodPost, "/api/auth/logout") ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+
+            (baseEnv, reqRef, _cmdRef, _savedRef, _delRef, _expRef) <-
+                mkFullMockClientEnv serverHandler (bumpFullScan >> pure (Right [])) (pure FilePickCancelled)
+
+            let mobileEnv :: ClientEnv
+                mobileEnv = baseEnv
+                    { router = baseEnv.router { readPathname = pure "/documents/doc-fast" }
+                    , offlineStore = noopOfflineStore
+                        { isViewportNarrow            = pure True
+                        , listCachedDocumentSummaries = \ _ -> bumpFullScan >> pure (Right [])
+                        , listPendingSaves            = \ _ -> bumpFullScan >> pure (Right [])
+                        , listSyncConflicts           = \ _ -> bumpFullScan >> pure (Right [])
+                        , listCursorPositions         = \ _ -> bumpFullScan >> pure (Right [])
+                        , listDocViewModes            = \ _ -> bumpFullScan >> pure (Right [])
+                        , loadUserExtensionPrefs      = \ _ -> bumpFullScan >> pure (Right Nothing)
+                        , loadDocumentLocalBootstrap  = Just $ \ reqUid reqDocId -> do
+                            modifyIORef' pointLookupCountRef (+ 1)
+                            if reqUid == session.user.id && reqDocId == docFast.id
+                                then pure $ Right emptyDocumentLocalBootstrap
+                                    { cursorPosition = Just savedCursor
+                                    , docViewMode    = Just savedVm
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        , checkLocalProtectedData     = Just (\ _ -> Right <$> readIORef protectedCountRef)
+                        }
+                    }
+
+                runUntilIdle :: [ClientAction] -> ClientState -> IO (ClientState, [ClientAction])
+                runUntilIdle [] st = pure (st, [])
+                runUntilIdle (act@(PostOpenIdleHydrationFired{}) : rest) st = do
+                    (stFinal, held) <- runUntilIdle rest st
+                    pure (stFinal, act : held)
+                runUntilIdle (act : rest) st = do
+                    (nextSt, emitted) <- runUpdateStep mobileEnv act st
+                    runUntilIdle (rest <> emitted) nextSt
+
+            (stMobileOpen, heldIdleActs) <- runUntilIdle [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stMobileOpen.selectedDocument `shouldBe` Just docFast.id
+            stMobileOpen.mobilePane `shouldBe` PaneEditor
+            stMobileOpen.editorViewMode `shouldBe` ModePreview
+            Map.lookup docFast.id stMobileOpen.cursorPositions `shouldBe` Just savedCursor
+            stMobileOpen.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            stMobileOpen.workspaceLoad.listDataRequested `shouldBe` False
+            stMobileOpen.workspaceLoad.fullOfflineStoreLoaded `shouldBe` False
+            -- Critical path issued ONLY /api/auth/me and /api/documents/doc-fast (zero list/tags/folders/templates/health/prefs)
+            initReqs <- readIORef reqRef
+            map (\ r -> (r.method, r.url)) initReqs
+                `shouldBe` [(MethodGet, "/api/auth/me"), (MethodGet, "/api/documents/doc-fast")]
+            -- Single-key point lookup ran once; zero full IDB scans
+            readIORef pointLookupCountRef `shouldReturn` 1
+            readIORef fullScanCountRef `shouldReturn` 0
+            -- List pane VDOM is omitted via tt-slot-empty placeholder while keeping id="tt-doc-sidebar"
+            shouldRenderListPane stMobileOpen `shouldBe` False
+            let mobileHtml :: Text
+                mobileHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stMobileOpen (viewClient jaMessages stMobileOpen)))
+            mobileHtml `shouldNotSatisfy` Txt.isInfixOf "class=\"tt-sidebar"
+            mobileHtml `shouldSatisfy` Txt.isInfixOf "<div id=\"tt-doc-sidebar\" class=\"tt-slot-empty\" aria-hidden=\"true\"></div>"
+
+            -- On-demand triggers: metadata panel loads tags/folders; command palette loads templates; Wiki link resolves via search
+            writeIORef reqRef []
+            (stMeta, _) <- runActionQueue mobileEnv [ToggleMetadataPanel] stMobileOpen
+            metaUrls <- map (.url) <$> readIORef reqRef
+            metaUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            metaUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+            stMeta.workspaceLoad.listDataRequested `shouldBe` False
+
+            writeIORef reqRef []
+            (stPal, _) <- runActionQueue mobileEnv [ToggleCommandPalette] stMeta
+            palUrls <- map (.url) <$> readIORef reqRef
+            palUrls `shouldBe` ["/api/templates"]
+            stPal.workspaceLoad.templatesRequested `shouldBe` True
+
+            writeIORef reqRef []
+            (stWiki, _) <- runActionQueue mobileEnv [OpenWikiLinkTitle "リンク先文書"] stMobileOpen
+            fmap (.id) stWiki.selectedDocument `shouldBe` Just docLinked.id
+
+            -- Idle hydration with 0 protected local items syncs preferences/cursors without full IDB scan or list APIs
+            writeIORef reqRef []
+            (stAfterIdleZero, _) <- runActionQueue mobileEnv heldIdleActs stMobileOpen
+            idleZeroUrls <- map (.url) <$> readIORef reqRef
+            idleZeroUrls `shouldBe` ["/api/auth/preferences", "/api/auth/preferences/cursors"]
+            readIORef fullScanCountRef `shouldReturn` 0
+            stAfterIdleZero.workspaceLoad.listDataRequested `shouldBe` False
+
+            -- Returning to list on mobile lazily fetches documents, tags, and folders and mounts .tt-sidebar
+            writeIORef reqRef []
+            (stReturnedList, _) <- runActionQueue mobileEnv [ReturnToList] stMobileOpen
+            stReturnedList.mobilePane `shouldBe` PaneList
+            shouldRenderListPane stReturnedList `shouldBe` True
+            returnUrls <- map (.url) <$> readIORef reqRef
+            returnUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+            returnUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            returnUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+
+            -- Unloaded logout protection: non-zero protected count forces NavLogout confirmation and loads full IDB
+            writeIORef protectedCountRef (LocalProtectedDataSummary 1 0 0)
+            writeIORef reqRef []
+            (stGuardLogout, _) <- runActionQueue mobileEnv [RequestLogout] stMobileOpen
+            stGuardLogout.pendingNavigation `shouldBe` Just NavLogout
+            stGuardLogout.isLoggingOut `shouldBe` False
+            readIORef reqRef >>= (`shouldBe` [])
+            readIORef fullScanCountRef >>= (`shouldSatisfy` (> 0))
+
+            -- Zero protected count allows direct logout cleanly
+            writeIORef protectedCountRef emptyLocalProtectedDataSummary
+            writeIORef reqRef []
+            (stDirectLogout, _) <- runActionQueue mobileEnv [RequestLogout] stMobileOpen
+            case stDirectLogout.authState of
+                AuthUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected AuthUnauthenticated after safe logout, got: " <> show other)
+
+        it "prioritizes target document on desktop 2-pane, omits list when collapsed, and lazily fetches /api/health registrationEnabled on 401" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docFast <- mkSampleDocument "doc-pc-fast" "PC高速起動文書"
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/documents/doc-pc-fast") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docFast)))
+                    (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docFast] 1))))
+                    (MethodGet, url) | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    (MethodGet, "/api/auth/preferences/cursors") ->
+                        pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Desktop expanded sidebar: target document opens FIRST, then list/tags/folders follow
+            let desktopExpandedEnv :: ClientEnv
+                desktopExpandedEnv = baseEnv
+                    { router = baseEnv.router { readPathname = pure "/documents/doc-pc-fast" }
+                    , offlineStore = noopOfflineStore
+                        { isViewportNarrow           = pure False
+                        , loadDisplaySettings        = pure (defaultDisplaySettings { sidebarCollapsed = False })
+                        , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+            (stPcExp, _) <- runActionQueue desktopExpandedEnv [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stPcExp.selectedDocument `shouldBe` Just docFast.id
+            expUrls <- map (.url) <$> readIORef reqRef
+            take 2 expUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pc-fast"]
+            expUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+            shouldRenderListPane stPcExp `shouldBe` True
+
+            -- 2. Desktop collapsed sidebar: zero list/tags/folders APIs until ToggleDesktopSidebar expands it
+            writeIORef reqRef []
+            let desktopCollapsedEnv :: ClientEnv
+                desktopCollapsedEnv = desktopExpandedEnv
+                    { offlineStore = desktopExpandedEnv.offlineStore
+                        { loadDisplaySettings = pure (defaultDisplaySettings { sidebarCollapsed = True })
+                        }
+                    }
+            (stPcCol, _) <- runActionQueue desktopCollapsedEnv [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stPcCol.selectedDocument `shouldBe` Just docFast.id
+            shouldRenderListPane stPcCol `shouldBe` False
+            colUrls <- map (.url) <$> readIORef reqRef
+            colUrls `shouldNotSatisfy` any (\ u -> u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u)
+            colUrls `shouldNotSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            colUrls `shouldNotSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+
+            writeIORef reqRef []
+            (stPcReopened, _) <- runActionQueue desktopCollapsedEnv [ToggleDesktopSidebar] stPcCol
+            shouldRenderListPane stPcReopened `shouldBe` True
+            reopenUrls <- map (.url) <$> readIORef reqRef
+            reopenUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+            reopenUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            reopenUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+
+            -- 3. Unauthenticated 401 boot lazily fetches /api/health and applies registrationEnabled = False
+            let closedHealth :: HealthStatus
+                closedHealth = HealthStatus
+                    { status              = healthOk.status
+                    , registrationEnabled = False
+                    }
+            (unauthEnv, unauthReqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/auth/me") ->
+                    pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
+                (MethodGet, "/api/health") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict closedHealth)))
+                _ ->
+                    pure (Left ("unexpected: " <> req.url))
+            (stUnauth, _) <- runActionQueue unauthEnv [Initialize] (initialClientState bundledExtensions)
+            stUnauth.registrationEnabled `shouldBe` False
+            unauthUrls <- map (.url) <$> readIORef unauthReqRef
+            unauthUrls `shouldBe` ["/api/auth/me", "/api/health"]
+
+        it "handles out-of-order boot races (AuthSessionChecked before InitialRouteLoaded, DocumentLoaded before DocumentLocalBootstrapLoaded, late NetworkOnline)" $ do
+            session <- mkSampleAuthSession "user-race" "alice" (Just "アリス")
+            docRace <- mkSampleDocument "doc-race" "レース確認文書"
+            docNet  <- mkSampleDocument "doc-race-net" "通信断フォールバック文書"
+            doc404  <- mkSampleDocument "doc-race-404" "削除済み孤立ドラフト文書"
+            putCacheCountRef <- newIORef (0 :: Int)
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/documents/doc-race") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docRace)))
+                    (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                    (MethodGet, url) | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    (MethodGet, "/api/auth/preferences/cursors") ->
+                        pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { isViewportNarrow           = pure True
+                        , putCachedDocument          = \ _ -> modifyIORef' putCacheCountRef (+ 1) >> pure (Right ())
+                        , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+
+            -- 1. AuthSessionChecked arrives BEFORE InitialRouteLoaded, InitialRouteLoaded arrives BEFORE BootCachedAuthScrubChecked,
+            --    and initial NetworkStatusChanged NetworkOnline arrives AFTER AuthSessionChecked -> single document-first boot, zero list/health/prefs APIs
+            let stInit :: ClientState
+                stInit = (initialClientState bundledExtensions)
+                    { routing       = (initialClientState bundledExtensions).routing { initialRoutePending = True }
+                    , authState     = AuthChecking
+                    , workspaceLoad = (initialClientState bundledExtensions).workspaceLoad
+                        { viewportNarrowResolved  = False
+                        , displaySettingsResolved = False
+                        }
+                    }
+            (stAfterAuth, authEffs) <- runUpdateStep env (AuthSessionChecked 0 (Right session)) stInit
+            stAfterAuth.workspaceLoad.bootAuthScrubPending `shouldBe` True
+            -- Even though AuthAuthenticated arrived, initialRoutePending=True prevents list pane mounting
+            shouldRenderListPane stAfterAuth `shouldBe` False
+
+            -- Late initial NetworkStatusChanged NetworkOnline while already online must NOT emit /api/health, prefs, or templates
+            (stAfterLateOnline, lateOnlineEffs) <- runUpdateStep env (NetworkStatusChanged NetworkOnline) stAfterAuth
+            lateOnlineEffs `shouldBe` []
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- InitialRouteLoaded arrives while bootAuthScrubPending is still True -> must NOT start bootstrap yet
+            (stAfterRoute, routeEffs) <- runUpdateStep env (InitialRouteLoaded "/documents/doc-race") stAfterLateOnline
+            routeEffs `shouldBe` []
+            stAfterRoute.workspaceLoad.workspaceBootstrapped `shouldBe` False
+            stAfterRoute.routing.pendingDeepLinkDocId `shouldBe` Just docRace.id
+
+            -- Now BootCachedAuthScrubChecked arrives -> single document-first bootstrap runs once (zero list APIs)
+            (stRaceDone, _) <- runActionQueue env (ViewportNarrowChanged True : ClientPreferencesLoaded 540 defaultDisplaySettings : authEffs) stAfterRoute
+            fmap (.id) stRaceDone.selectedDocument `shouldBe` Just docRace.id
+            stRaceDone.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            stRaceDone.workspaceLoad.listDataRequested `shouldBe` False
+            raceUrls <- map (.url) <$> readIORef reqRef
+            raceUrls `shouldBe` ["/api/documents/doc-race", "/api/auth/preferences", "/api/auth/preferences/cursors"]
+
+            -- 2. DocumentLoaded (Right serverDoc) arrives BEFORE DocumentLocalBootstrapLoaded containing pendingSave + storedDraft
+            writeIORef putCacheCountRef 0
+            let pendingEdit :: PendingSyncSave
+                pendingEdit = PendingSyncSave
+                    { docId         = docRace.id
+                    , ownerId       = session.user.id
+                    , title         = docRace.title
+                    , body          = DocumentBody "未同期のローカル編集本文"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = docRace.revision
+                    , baseUpdatedAt = Just docRace.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                stWaitingBoot :: ClientState
+                stWaitingBoot = (mkAuthenticatedStateFor session)
+                    { openingDocumentId = Just docRace.id
+                    , mobilePane        = PaneEditor
+                    , routing           = (mkAuthenticatedStateFor session).routing
+                        { openingHistoryMode  = Just HistoryReplace
+                        , openingFromDeepLink = True
+                        }
+                    , workspaceLoad     = (mkAuthenticatedStateFor session).workspaceLoad
+                        { isDocumentFirstBoot   = True
+                        , pendingDocBootstrapId = Just docRace.id
+                        }
+                    }
+            (stBufferedOk, effBufOk) <- runUpdateStep env (DocumentLoaded stWaitingBoot.authSessionSeq docRace.id (Right docRace)) stWaitingBoot
+            effBufOk `shouldBe` []
+            stBufferedOk.selectedDocument `shouldBe` Nothing
+            readIORef putCacheCountRef `shouldReturn` 0
+
+            let bootWithPending :: DocumentLocalBootstrap
+                bootWithPending = emptyDocumentLocalBootstrap { pendingSave = Just pendingEdit }
+            (stReplayedOk, _) <- runActionQueue env
+                [DocumentLocalBootstrapLoaded stBufferedOk.authSessionSeq stBufferedOk.prefsSync.userPrefsMutationSeq docRace.id (Right bootWithPending)]
+                stBufferedOk
+            fmap (.body) stReplayedOk.selectedDocument `shouldBe` Just (DocumentBody "未同期のローカル編集本文")
+            stReplayedOk.draft.body `shouldBe` DocumentBody "未同期のローカル編集本文"
+            -- Server response must NOT have overwritten local cache when pendingSave existed
+            readIORef putCacheCountRef `shouldReturn` 0
+
+            -- 3. DocumentLoaded (Left networkErr) arrives BEFORE DocumentLocalBootstrapLoaded containing cachedDocument
+            let stWaitNet :: ClientState
+                stWaitNet = stWaitingBoot
+                    { openingDocumentId = Just docNet.id
+                    , workspaceLoad     = stWaitingBoot.workspaceLoad { pendingDocBootstrapId = Just docNet.id }
+                    }
+                bootWithCache :: DocumentLocalBootstrap
+                bootWithCache = emptyDocumentLocalBootstrap
+                    { cachedDocument = Just (CachedDocument session.user.id docNet sampleUtcTime)
+                    }
+            (stBufNet, _) <- runUpdateStep env
+                (DocumentLoaded stWaitNet.authSessionSeq docNet.id (Left (ClientNetworkError "offline")))
+                stWaitNet
+            stBufNet.openingDocumentId `shouldBe` Just docNet.id
+            (stReplayedNet, _) <- runActionQueue env
+                [DocumentLocalBootstrapLoaded stBufNet.authSessionSeq stBufNet.prefsSync.userPrefsMutationSeq docNet.id (Right bootWithCache)]
+                stBufNet
+            fmap (.id) stReplayedNet.selectedDocument `shouldBe` Just docNet.id
+            stReplayedNet.lastError `shouldBe` Nothing
+
+            -- 4. DocumentLoaded (Left 404) arrives BEFORE DocumentLocalBootstrapLoaded containing storedDraft -> rescues orphanedDraft
+            let orphanDraft :: StoredDraft
+                orphanDraft = StoredDraft
+                    { docId         = doc404.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = "削除済み文書の下書き"
+                    , body          = DocumentBody "救出されるべき下書き本文"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                stWait404 :: ClientState
+                stWait404 = stWaitingBoot
+                    { openingDocumentId = Just doc404.id
+                    , workspaceLoad     = stWaitingBoot.workspaceLoad { pendingDocBootstrapId = Just doc404.id }
+                    }
+                bootWithDraft :: DocumentLocalBootstrap
+                bootWithDraft = emptyDocumentLocalBootstrap { storedDraft = Just orphanDraft }
+            (stBuf404, _) <- runUpdateStep env
+                (DocumentLoaded stWait404.authSessionSeq doc404.id (Left (ClientApiError 404 (ApiError ErrNotFound "not found" Nothing))))
+                stWait404
+            (stReplayed404, _) <- runActionQueue env
+                [DocumentLocalBootstrapLoaded stBuf404.authSessionSeq stBuf404.prefsSync.userPrefsMutationSeq doc404.id (Right bootWithDraft)]
+                stBuf404
+            Map.lookup doc404.id stReplayed404.orphanedDrafts `shouldBe` Just orphanDraft
+            stReplayed404.mobilePane `shouldBe` PaneList
+            stReplayed404.workspaceLoad.listDataRequested `shouldBe` True
+            stReplayed404.workspaceLoad.bgHydrationScheduled `shouldBe` True
+
+        it "supports AuthOfflineCached direct document launch (hit and miss) and background auto-sync on protected items" $ do
+            session <- mkSampleAuthSession "user-off" "alice" (Just "アリス")
+            docHit  <- mkSampleDocument "doc-off-hit" "オフラインキャッシュ文書"
+            docSync <- mkSampleDocument "doc-bg-sync" "バックグラウンド同期対象"
+            fullScanRef <- newIORef (0 :: Int)
+            let bumpScan :: IO ()
+                bumpScan = modifyIORef' fullScanRef (+ 1)
+
+                cachedAuth :: CachedAuthProfile
+                cachedAuth = CachedAuthProfile
+                    { user             = session.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just sampleLaterUtcTime
+                    }
+
+                pendingBg :: PendingSyncSave
+                pendingBg = PendingSyncSave
+                    { docId         = docSync.id
+                    , ownerId       = session.user.id
+                    , title         = docSync.title
+                    , body          = DocumentBody "別文書の未同期変更"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = docSync.revision
+                    , baseUpdatedAt = Just docSync.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+
+            -- 1. Offline direct launch cache hit: zero HTTP, zero full IDB scans
+            (offBaseEnv, offReqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "network down"))
+                (bumpScan >> pure (Right []))
+                (pure FilePickCancelled)
+            let offHitEnv :: ClientEnv
+                offHitEnv = offBaseEnv
+                    { getCurrentUtcTime = pure sampleUtcTime
+                    , router = offBaseEnv.router { readPathname = pure "/documents/doc-off-hit" }
+                    , offlineStore = noopOfflineStore
+                        { isBrowserOnline            = pure False
+                        , isViewportNarrow           = pure True
+                        , loadCachedAuthProfile      = pure (Right (Just cachedAuth))
+                        , listCachedDocumentSummaries = \ _ -> bumpScan >> pure (Right [toCachedDocumentSummary (CachedDocument session.user.id docHit sampleUtcTime)])
+                        , listPendingSaves           = \ _ -> bumpScan >> pure (Right [])
+                        , listSyncConflicts          = \ _ -> bumpScan >> pure (Right [])
+                        , listCursorPositions        = \ _ -> bumpScan >> pure (Right [])
+                        , listDocViewModes           = \ _ -> bumpScan >> pure (Right [])
+                        , loadUserExtensionPrefs     = \ _ -> bumpScan >> pure (Right Nothing)
+                        , loadDocumentLocalBootstrap = Just $ \ _ reqId ->
+                            if reqId == docHit.id
+                                then pure (Right emptyDocumentLocalBootstrap { cachedDocument = Just (CachedDocument session.user.id docHit sampleUtcTime) })
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+            (stOffHit, _) <- runActionQueue offHitEnv [Initialize] (initialClientState bundledExtensions)
+            stOffHit.authState `shouldBe` AuthOfflineCached session.user
+            fmap (.id) stOffHit.selectedDocument `shouldBe` Just docHit.id
+            readIORef fullScanRef `shouldReturn` 0
+            shouldRenderListPane stOffHit `shouldBe` False
+
+            -- 2. Offline direct launch cache miss: reconciles to RouteHome + triggers lazy offline list load
+            let offMissEnv :: ClientEnv
+                offMissEnv = offHitEnv
+                    { router = offHitEnv.router { readPathname = pure "/documents/doc-off-miss" }
+                    }
+            (stOffMiss, _) <- runActionQueue offMissEnv [Initialize] (initialClientState bundledExtensions)
+            stOffMiss.selectedDocument `shouldBe` Nothing
+            stOffMiss.mobilePane `shouldBe` PaneList
+            stOffMiss.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
+            stOffMiss.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            stOffMiss.workspaceLoad.bgHydrationScheduled `shouldBe` True
+            readIORef offReqRef >>= (`shouldSatisfy` all (\ r -> r.url == "/api/auth/me"))
+
+            -- 3. Online BackgroundProtectedDataChecked with pendingSaveCount > 0 triggers full IDB load + automatic PUT sync
+            (syncBaseEnv, syncReqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/documents/doc-bg-sync") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docSync)))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let syncEnv :: ClientEnv
+                syncEnv = syncBaseEnv
+                    { offlineStore = noopOfflineStore
+                        { listCachedDocumentSummaries = \ _ -> pure (Right [])
+                        , listPendingSaves            = \ _ -> pure (Right [pendingBg])
+                        , listSyncConflicts           = \ _ -> pure (Right [])
+                        , listCursorPositions         = \ _ -> pure (Right [])
+                        , listDocViewModes            = \ _ -> pure (Right [])
+                        , loadUserExtensionPrefs      = \ _ -> pure (Right Nothing)
+                        }
+                    }
+                stDocFirst :: ClientState
+                stDocFirst = (mkAuthenticatedStateFor session)
+                    { selectedDocument = Just docHit
+                    , draft            = draftFromDocument docHit
+                    , mobilePane       = PaneEditor
+                    , workspaceLoad    = (mkAuthenticatedStateFor session).workspaceLoad
+                        { isDocumentFirstBoot = True
+                        }
+                    }
+            (stAfterBgSync, _) <- runActionQueue syncEnv
+                [BackgroundProtectedDataChecked stDocFirst.authSessionSeq (Right (LocalProtectedDataSummary 0 1 0))]
+                stDocFirst
+            stAfterBgSync.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            syncReqs <- readIORef syncReqRef
+            map (\ r -> (r.method, r.url)) syncReqs `shouldSatisfy` elem (MethodPut, "/api/documents/doc-bg-sync")
+
+        it "enforces fail-closed logout warning on IDB failure and covers all remaining lazy-load triggers and forced PaneList transitions" $ do
+            session <- mkSampleAuthSession "user-trig" "alice" (Just "アリス")
+            docMain <- mkSampleDocument "doc-trig-1" "現在編集中文書"
+            docTarget <- mkSampleDocument "doc-trig-2" "オフラインリンク先"
+            fullScanRef <- newIORef (0 :: Int)
+            let bumpScan :: IO ()
+                bumpScan = modifyIORef' fullScanRef (+ 1)
+
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodDelete, "/api/documents/doc-trig-1") ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docTarget] 1))))
+                    (MethodGet, url) | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, "/api/templates") ->
+                        pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (bumpScan >> pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { listCachedDocumentSummaries = \ _ -> bumpScan >> pure (Right [toCachedDocumentSummary (CachedDocument session.user.id docTarget sampleUtcTime)])
+                        , listPendingSaves            = \ _ -> bumpScan >> pure (Right [])
+                        , listSyncConflicts           = \ _ -> bumpScan >> pure (Right [])
+                        , listCursorPositions         = \ _ -> bumpScan >> pure (Right [])
+                        , listDocViewModes            = \ _ -> bumpScan >> pure (Right [])
+                        , loadUserExtensionPrefs      = \ _ -> bumpScan >> pure (Right Nothing)
+                        , checkLocalProtectedData     = Just (\ _ -> pure (Left "IDB locked"))
+                        }
+                    }
+
+                stMobileBase :: ClientState
+                stMobileBase = (mkAuthenticatedStateFor session)
+                    { selectedDocument = Just docMain
+                    , draft            = draftFromDocument docMain
+                    , isNarrowViewport = True
+                    , mobilePane       = PaneEditor
+                    , workspaceLoad    = (mkAuthenticatedStateFor session).workspaceLoad
+                        { isDocumentFirstBoot   = True
+                        , workspaceBootstrapped = True
+                        }
+                    }
+
+            -- 1. IDB error during RequestLogout shows fail-closed danger warning modal (never clean logout)
+            (stLogoutErr, _) <- runActionQueue env [RequestLogout] stMobileBase
+            stLogoutErr.pendingNavigation `shouldBe` Just NavLogout
+            stLogoutErr.workspaceLoad.logoutProtectedWarning `shouldBe` True
+            let logoutModalHtml :: Text
+                logoutModalHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stLogoutErr (viewClient jaMessages stLogoutErr)))
+            logoutModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
+            logoutModalHtml `shouldSatisfy` Txt.isInfixOf "tt-btn-danger"
+            (stCancelLogout, _) <- runUpdateStep env CancelPendingNavigation stLogoutErr
+            stCancelLogout.workspaceLoad.logoutProtectedWarning `shouldBe` False
+
+            -- 2. Switching Quick Switcher to '>' (PaletteInputCommands) lazily loads templates
+            writeIORef reqRef []
+            (stPalCmd, _) <- runActionQueue env [OpenQuickSwitcher, UpdateCommandPaletteQuery ">"] stMobileBase
+            stPalCmd.workspaceLoad.templatesRequested `shouldBe` True
+            palCmdUrls <- map (.url) <$> readIORef reqRef
+            palCmdUrls `shouldSatisfy` elem "/api/templates"
+
+            -- 3. Typing "[[" in editor lazily loads document list for Wiki link autocomplete
+            writeIORef reqRef []
+            (stWikiType, _) <- runActionQueue env
+                [EditorEventReceived (EvtBodyChanged "リンク [[" emptyEditorStats (Just (toText docMain.id)) (Just stMobileBase.editorSyncVersion))]
+                stMobileBase
+            stWikiType.workspaceLoad.listDataRequested `shouldBe` True
+            wikiTypeUrls <- map (.url) <$> readIORef reqRef
+            wikiTypeUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+
+            -- 4. OpenDraftCenter lazily triggers full offline store load
+            writeIORef fullScanRef 0
+            (stDraftCenter, _) <- runActionQueue env [DraftCenterMergeAct OpenDraftCenter] stMobileBase
+            stDraftCenter.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
+
+            -- 5. OpenBackupZipModal triggers BOTH full offline store load and document list load
+            writeIORef reqRef []
+            writeIORef fullScanRef 0
+            (stBackup, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stMobileBase
+            stBackup.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            stBackup.workspaceLoad.listDataRequested `shouldBe` True
+            readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
+            backupUrls <- map (.url) <$> readIORef reqRef
+            backupUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+
+            -- 6. ViewportNarrowChanged False (narrow -> desktop expanded) and ExitZenMode load sidebar
+            writeIORef reqRef []
+            (stWide, _) <- runActionQueue env [ViewportNarrowChanged False] stMobileBase
+            shouldRenderListPane stWide `shouldBe` True
+            wideUrls <- map (.url) <$> readIORef reqRef
+            wideUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+            wideUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            wideUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+
+            writeIORef reqRef []
+            let stZen :: ClientState
+                stZen = stMobileBase { isNarrowViewport = False, zenModeActive = True }
+            (stExitZen, _) <- runActionQueue env [ExitZenMode] stZen
+            stExitZen.zenModeActive `shouldBe` False
+            exitZenUrls <- map (.url) <$> readIORef reqRef
+            exitZenUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+
+            -- 7. Forced PaneList transition on soft-delete automatically loads sidebar list/tags/folders
+            writeIORef reqRef []
+            (stDeleted, _) <- runActionQueue env
+                [DocumentSoftDeleted stMobileBase.authSessionSeq docMain.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docMain))]
+                stMobileBase
+            stDeleted.mobilePane `shouldBe` PaneList
+            delUrls <- map (.url) <$> readIORef reqRef
+            delUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
+            delUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            delUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+
+            -- 8. Offline OpenQuickSwitcher triggers full IDB load, and offline Wiki link resolution respects dirty edits
+            let stOffMobile :: ClientState
+                stOffMobile = stMobileBase { networkStatus = NetworkOffline }
+            writeIORef fullScanRef 0
+            (stOffQuick, _) <- runActionQueue env [OpenQuickSwitcher] stOffMobile
+            stOffQuick.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
+
+            (stDirtyOff, _) <- runUpdateStep env (UpdateDraftTitle "未保存タイトル変更") stOffMobile
+            (stWikiDirty, _) <- runActionQueue env [OpenWikiLinkTitle "オフラインリンク先"] stDirtyOff
+            -- Dirty document must NOT be clobbered; NavOpenDocument confirmation modal is raised instead
+            fmap (.id) stWikiDirty.selectedDocument `shouldBe` Just docMain.id
+            stWikiDirty.pendingNavigation `shouldBe` Just (NavOpenDocument docTarget.id)
+
+
 

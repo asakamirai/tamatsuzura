@@ -118,7 +118,9 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
+    , LocalProtectedDataSummary(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -779,6 +781,16 @@ data ClientAction
       -- ^ ユーザー設定・カーソル位置のサーバ同期を手動トリガする
     | BootCachedAuthScrubChecked !Int !(Maybe UserId)
       -- ^ 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、残留表示設定をゲスト基準へ戻す (認証世代, 前回キャッシュ所有者)
+    | DocumentLocalBootstrapLoaded !Int !Int !DocumentId !(Either Text DocumentLocalBootstrap)
+      -- ^ 文書ダイレクト起動時の対象文書 1 件ポイント IDB 読込結果 (認証世代, ローカル設定変更世代, 対象文書 ID, 結果)
+    | PostOpenIdleHydrationFired !Int
+      -- ^ 文書ダイレクト起動後のアイドル／バックグラウンド補完タイマー満了 (認証世代)
+    | LogoutProtectedDataChecked !Int !(Either Text LocalProtectedDataSummary)
+      -- ^ 全オフラインストア未読込時のログアウト前保護データ件数確認結果 (認証世代, 結果)
+    | BackgroundProtectedDataChecked !Int !(Either Text LocalProtectedDataSummary)
+      -- ^ 文書ダイレクト起動後アイドル時の軽量保護データ件数確認結果 (認証世代, 結果)
+    | WikiLinkLookupLoaded !Int !Int !Text !(Either ApiClientError DocumentListResponse)
+      -- ^ 一覧未読込時の @[[文書タイトル]]@ オンデマンド解決検索結果 (認証世代, 検索世代, 生タイトル, 結果)
     | CursorPositionTimestamped !Int !UserId !DocumentId !Int !Int !UTCTime
       -- ^ タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 移動 UTC 日時)
     | VisibilityAuthChecked !Int !(Either ApiClientError AuthSessionResponse)
@@ -1567,6 +1579,11 @@ requiresPendingBodyFlush action = case action of
     ServerCursorPositionsSaved{}                   -> False
     TriggerSyncPreferencesNow                      -> False
     BootCachedAuthScrubChecked{}                   -> False
+    DocumentLocalBootstrapLoaded{}                 -> False
+    PostOpenIdleHydrationFired{}                   -> False
+    LogoutProtectedDataChecked{}                   -> False
+    BackgroundProtectedDataChecked{}               -> False
+    WikiLinkLookupLoaded{}                         -> False
     CursorPositionTimestamped{}                    -> False
     VisibilityAuthChecked{}                        -> False
     DismissError                                   -> False
@@ -1906,6 +1923,11 @@ mayAffectPreview action = case action of
     ServerCursorPositionsSaved{}                        -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
+    DocumentLocalBootstrapLoaded{}                      -> True
+    PostOpenIdleHydrationFired{}                        -> False
+    LogoutProtectedDataChecked{}                        -> False
+    BackgroundProtectedDataChecked{}                    -> False
+    WikiLinkLookupLoaded{}                              -> True
     CursorPositionTimestamped{}                         -> False
     VisibilityAuthChecked{}                             -> False
     DismissError                                        -> False
@@ -2231,6 +2253,11 @@ mayAffectWritingStats action = case action of
     ServerCursorPositionsSaved{}                    -> True
     TriggerSyncPreferencesNow                       -> True
     BootCachedAuthScrubChecked{}                    -> True
+    DocumentLocalBootstrapLoaded{}                  -> True
+    PostOpenIdleHydrationFired{}                    -> False
+    LogoutProtectedDataChecked{}                    -> False
+    BackgroundProtectedDataChecked{}                -> False
+    WikiLinkLookupLoaded{}                          -> True
     CursorPositionTimestamped{}                     -> True
     VisibilityAuthChecked{}                         -> True
     DismissError                                    -> False
@@ -2549,6 +2576,11 @@ shouldCloseOverflowMenus action = case action of
     ServerCursorPositionsSaved{}                    -> False
     TriggerSyncPreferencesNow                       -> False
     BootCachedAuthScrubChecked{}                    -> False
+    DocumentLocalBootstrapLoaded{}                  -> False
+    PostOpenIdleHydrationFired{}                    -> False
+    LogoutProtectedDataChecked{}                    -> False
+    BackgroundProtectedDataChecked{}                -> False
+    WikiLinkLookupLoaded{}                          -> False
     CursorPositionTimestamped{}                     -> False
     VisibilityAuthChecked{}                         -> False
     DismissError                                    -> False
@@ -2889,6 +2921,11 @@ mayChangeSelectedDocument action = case action of
     ServerCursorPositionsSaved{}                        -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
+    DocumentLocalBootstrapLoaded{}                      -> True
+    PostOpenIdleHydrationFired{}                        -> False
+    LogoutProtectedDataChecked{}                        -> False
+    BackgroundProtectedDataChecked{}                    -> False
+    WikiLinkLookupLoaded{}                              -> True
     CursorPositionTimestamped{}                         -> False
     VisibilityAuthChecked{}                             -> True
     DismissError                                        -> False
@@ -3201,6 +3238,11 @@ mayAffectDocLinkCandidates action = case action of
     ServerCursorPositionsSaved{}        -> True
     TriggerSyncPreferencesNow           -> False
     BootCachedAuthScrubChecked{}        -> False
+    DocumentLocalBootstrapLoaded{}      -> True
+    PostOpenIdleHydrationFired{}        -> False
+    LogoutProtectedDataChecked{}        -> False
+    BackgroundProtectedDataChecked{}    -> False
+    WikiLinkLookupLoaded{}              -> True
     CursorPositionTimestamped{}         -> False
     VisibilityAuthChecked{}             -> True
     DismissError                        -> False

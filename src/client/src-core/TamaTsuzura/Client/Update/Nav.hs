@@ -6,10 +6,18 @@
 module TamaTsuzura.Client.Update.Nav
     ( triggerSessionBootstrap
     , loadOfflineWorkspace
+    , loadDocumentFirstWorkspace
+    , bootstrapAuthenticatedWorkspace
+    , bootstrapOfflineWorkspace
+    , handleDocumentLocalBootstrapLoaded
+    , handlePostOpenIdleHydrationFired
+    , handleBackgroundProtectedDataChecked
     , reconcileFailedDeepLinkRoute
     , openDocumentWithMode
     , maybeOpenInitialDocument
     , postOfflineStoreLoaded
+    , finalizeFullOfflineStoreConvergence
+    , resolvePendingWikiLinkAfterFullOfflineLoad
     , discardLocalUnsyncedDocument
     , loadAuthenticatedWorkspace
     , executeNavigation
@@ -23,10 +31,11 @@ import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
 import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
-    ( createDocument
-    , fetchHealth
+    ( ApiClientError
+    , createDocument
     , fetchStorageUsage
     , fetchUserCursorPositions
     , fetchUserPreferences
@@ -53,13 +62,19 @@ import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( EditorToolsMessages(..)
+    , UiMessages(..)
     , formatValidationError
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DocumentCursorPosition(..)
+    , DocumentLocalBootstrap(..)
+    , DocumentViewMode(..)
+    , EditorViewMode
+    , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -67,7 +82,10 @@ import           TamaTsuzura.Client.OfflineSync
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , buildConflictRecoveryRequest
+    , hasAnyProtectedLocalCount
     , isLocalDocumentId
+    , mergeLoadedPendingSaves
+    , toCachedDocumentSummary
     )
 import           TamaTsuzura.Client.QuickPalette
     ( removeMruItem
@@ -114,27 +132,34 @@ import           TamaTsuzura.Client.State
     , FilterState(..)
     , EditorDraft(..)
     , emptyEditorDraft
+    , DraftReconcileResult(..)
     , resetRevisionHistory
     , PrefsSyncStatus(..)
     , closeDiffBeforeSaveState
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
     , ClientState(..)
+    , BulkTrashState(..)
     , WritingStatsState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
+    , reconcileDocumentWithDraft
     , buildRecoveryRequestFromStoredDraft
     , buildCreateRequestFromFilter
     , applyPendingSaveToDocument
+    , documentFromPendingSave
+    , insertCachedDocWithLru
     , touchCachedDoc
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
+    , hasBlockingModalOpen
     , clearDirtyFlags
     , setAutoDismissNotice
     , setAutoDismissNoticeIfEmpty
@@ -142,6 +167,8 @@ import           TamaTsuzura.Client.State.Helpers
     , setFilterStatus
     , clearSelectedDocumentState
     , isStickyRouteError
+    , mergeLoadedDocViewModes
+    , resolveWikiLinkTitleInState
     )
 import           TamaTsuzura.Client.Update.Core
     ( enterPublicShareRoute
@@ -155,6 +182,7 @@ import           TamaTsuzura.Client.Update.Core
     , executeForkFromRevision
     , executeSaveMergedAsNew
     , resetEditorForDocumentLeave
+    , refreshSelectedDocumentIfClean
     , reloadTagsAndFolders
     , reloadDocumentsForCurrentFilter
     , withAuthedApi
@@ -164,13 +192,21 @@ import           TamaTsuzura.Client.Update.Core
     , triggerSyncNext
     , syncEditorFromCurrentState
     , syncEditorForOpen
+    , ensureSidebarWorkspaceLoaded
+    , ensureFullOfflineStoreLoaded
+    , schedulePostOpenIdleHydration
+    , loadDocLocalBootstrapWithFallback
+    , checkProtectedLocalDataWithFallback
     )
 import           TamaTsuzura.Client.Update.PrefsSync
-    ( persistCurrentUserPrefs
+    ( mergeLoadedCursorPositions
+    , persistCurrentUserPrefs
     , flushSelectedCursorPosition
     )
 
--- | アプリ起動時のヘルスチェックおよび現在認証セッション取得 (@GET /api/auth/me@) を並列発行する。
+-- | アプリ起動時の現在認証セッション取得 (@GET /api/auth/me@) とオンライン状態確認を発行する。
+-- M73 Phase 1 では認証済み起動の CGI 同時起動数を最小化するため @GET /api/health@ を初期クリティカルパスから外し、
+-- 未認証画面遷移時のみ遅延取得して @registrationEnabled@ を反映する。
 triggerSessionBootstrap :: ClientEnv -> Effect () () ClientState ClientAction
 triggerSessionBootstrap env = do
     st <- get
@@ -185,8 +221,311 @@ triggerSessionBootstrap env = do
     io $ do
         online <- env.offlineStore.isBrowserOnline
         pure (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline))
-    io (HealthChecked <$> fetchHealth env.apiClient)
     io (AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
+
+-- | オンライン認証確立後、初期ルートに応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1)。
+-- 初期 URL 読み取り ('initialRoutePending') や別ユーザーキャッシュスクラブ ('bootAuthScrubPending') が
+-- 未完了の場合は到着側へ委ね、同一認証セッションで二重起動しないよう冪等化する。
+bootstrapAuthenticatedWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
+bootstrapAuthenticatedWorkspace env = do
+    st <- get
+    unless (st.routing.initialRoutePending
+            || st.workspaceLoad.bootAuthScrubPending
+            || st.workspaceLoad.workspaceBootstrapped) $ do
+        modify (\ s -> s { workspaceLoad = s.workspaceLoad { workspaceBootstrapped = True } })
+        case st.routing.pendingDeepLinkDocId of
+            Just deepId -> loadDocumentFirstWorkspace env deepId
+            Nothing     -> loadAuthenticatedWorkspace env
+
+-- | オフラインキャッシュ認証確立後、初期ルートに応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1)。
+bootstrapOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
+bootstrapOfflineWorkspace env = do
+    st <- get
+    unless (st.routing.initialRoutePending
+            || st.workspaceLoad.bootAuthScrubPending
+            || st.workspaceLoad.workspaceBootstrapped) $ do
+        modify (\ s -> s { workspaceLoad = s.workspaceLoad { workspaceBootstrapped = True } })
+        case st.routing.pendingDeepLinkDocId of
+            Just deepId -> loadDocumentFirstWorkspace env deepId
+            Nothing     -> loadOfflineWorkspace env
+
+-- | 個別文書 URL (@/documents/<docId>@) 向けの文書ファースト起動パス (M73 Phase 1)。
+-- 一覧系 API (@documents@ / @tags@ / @folders@ / @templates@ / @preferences@ / @cursors@ / @storage-usage@) および
+-- IndexedDB 全件走査を一切発行せず、対象文書 1 件の単一キーポイント読込と (オンライン時) @GET /api/documents/<docId>@ のみを最優先並列発火する。
+loadDocumentFirstWorkspace :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+loadDocumentFirstWorkspace env docId = do
+    st <- get
+    for_ (currentUserId st) $ \ uid -> do
+        let authSeq :: Int
+            authSeq = st.authSessionSeq
+
+            mutSeq :: Int
+            mutSeq = st.prefsSync.userPrefsMutationSeq
+
+            shouldFetchRemote :: Bool
+            shouldFetchRemote =
+                isJust (currentAuthSession st)
+                    && st.networkStatus == NetworkOnline
+                    && not (isLocalDocumentId docId)
+        modify $ \ s -> s
+            { openingDocumentId  = Just docId
+            , autoOpeningDraftId = Nothing
+            , mobilePane         = PaneEditor
+            , routing            = s.routing
+                { pendingDeepLinkDocId = Nothing
+                , openingHistoryMode   = Just HistoryReplace
+                , openingFromDeepLink  = True
+                }
+            , prefsSync          =
+                if s.prefsSync.prefsLocalLoaded
+                    then s.prefsSync
+                    else s.prefsSync { prefsLocalLoading = True }
+            , workspaceLoad      = s.workspaceLoad
+                { workspaceBootstrapped = True
+                , isDocumentFirstBoot   = True
+                , pendingDocBootstrapId = Just docId
+                , deferredDocLoadResp   = Nothing
+                }
+            , lastError          = Nothing
+            }
+        io (DocumentLocalBootstrapLoaded authSeq mutSeq docId <$> loadDocLocalBootstrapWithFallback env uid docId)
+        when shouldFetchRemote $
+            withAuthedApi env (\ api -> DocumentLoaded authSeq docId <$> getDocument api docId)
+
+-- | 'DocumentLocalBootstrapLoaded' アクションを処理する: 文書ファースト起動時の対象文書 1 件ポイント IDB 読込結果。
+-- 対象文書のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モード・ユーザー設定を状態へ統合し、
+-- 先着してバッファ済みだった @DocumentLoaded@ 応答があれば正規オープンパスへ合流させる。
+-- バッファ応答が未着でローカル優先条件 (オフライン・ローカル仮 ID・未同期保存あり) を満たす場合は即座に開く。
+handleDocumentLocalBootstrapLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> DocumentId
+    -> Either Text DocumentLocalBootstrap
+    -> Effect () () ClientState ClientAction
+handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
+    stBefore <- get
+    case currentUserId stBefore of
+        Just uid | seqNo == stBefore.authSessionSeq -> do
+            let mDeferred :: Maybe (Int, DocumentId, Either ApiClientError Document)
+                mDeferred = case stBefore.workspaceLoad.deferredDocLoadResp of
+                    Just item@(bSeq, bDocId, _) | bSeq == seqNo && bDocId == docId -> Just item
+                    _                                                              -> Nothing
+            modify $ \ s -> s
+                { workspaceLoad = s.workspaceLoad
+                    { pendingDocBootstrapId =
+                        if s.workspaceLoad.pendingDocBootstrapId == Just docId
+                            then Nothing
+                            else s.workspaceLoad.pendingDocBootstrapId
+                    , deferredDocLoadResp   = Nothing
+                    }
+                }
+            case eBoot of
+                Left dbErr -> do
+                    io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Left dbErr)))
+                    stMid <- get
+                    let isLocalOnly :: Bool
+                        isLocalOnly =
+                            stMid.networkStatus == NetworkOffline
+                                || isLocalDocumentId docId
+                                || isNothing (currentAuthSession stMid)
+                    case mDeferred of
+                        Just (bSeq, bDocId, bResp) | stMid.openingDocumentId == Just docId ->
+                            io (pure (DocumentLoaded bSeq bDocId bResp))
+                        _ | isLocalOnly && stMid.openingDocumentId == Just docId && isNothing stMid.selectedDocument -> do
+                            modify $ \ s -> s
+                                { openingDocumentId  = Nothing
+                                , autoOpeningDraftId = Nothing
+                                , routing            = s.routing
+                                    { openingHistoryMode  = Nothing
+                                    , openingFromDeepLink = False
+                                    }
+                                , mobilePane         = PaneList
+                                , lastError          = Just (env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")")
+                                }
+                            reconcileFailedDeepLinkRoute env
+                        _ -> pure ()
+                Right boot -> do
+                    let mCached :: Maybe CachedDocument
+                        mCached = case boot.cachedDocument of
+                            Just c | c.ownerId == uid && c.document.id == docId -> Just c
+                            _                                                   -> Nothing
+
+                        mDraft :: Maybe StoredDraft
+                        mDraft = case boot.storedDraft of
+                            Just sd | sd.ownerId == Just uid && sd.docId == docId -> Just sd
+                            _                                                     -> Nothing
+
+                        mPending :: Maybe PendingSyncSave
+                        mPending = case boot.pendingSave of
+                            Just ps | ps.ownerId == uid && ps.docId == docId -> Just ps
+                            _                                                -> Nothing
+
+                        mConflict :: Maybe SyncConflict
+                        mConflict = case boot.syncConflict of
+                            Just sc | sc.ownerId == uid && sc.docId == docId -> Just sc
+                            _                                                -> Nothing
+
+                        mCursor :: Maybe DocumentCursorPosition
+                        mCursor = case boot.cursorPosition of
+                            Just cp | cp.ownerId == uid && cp.docId == docId -> Just cp
+                            _                                                -> Nothing
+
+                        mViewMode :: Maybe DocumentViewMode
+                        mViewMode = case boot.docViewMode of
+                            Just vm | vm.ownerId == uid && vm.docId == docId -> Just vm
+                            _                                                -> Nothing
+                    modify $ \ s ->
+                        let withCached :: ClientState
+                            withCached = case mCached of
+                                Just c  -> (insertCachedDocWithLru c s)
+                                    { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) s.cachedDocSummaries
+                                    }
+                                Nothing -> s
+
+                            nextDrafts :: Map DocumentId StoredDraft
+                            nextDrafts = case mDraft of
+                                Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd withCached.storedDrafts
+                                Nothing -> withCached.storedDrafts
+
+                            nextPending :: Map DocumentId PendingSyncSave
+                            nextPending = case mPending of
+                                Just ps -> mergeLoadedPendingSaves withCached.pendingSaves (Map.singleton ps.docId ps)
+                                Nothing -> withCached.pendingSaves
+
+                            nextConflicts :: Map DocumentId SyncConflict
+                            nextConflicts = case mConflict of
+                                Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc withCached.syncConflicts
+                                Nothing -> withCached.syncConflicts
+
+                            nextCursors :: Map DocumentId DocumentCursorPosition
+                            nextCursors = case mCursor of
+                                Just cp -> mergeLoadedCursorPositions withCached.dirtyCursorDocIds withCached.cursorPositions (Map.singleton cp.docId cp)
+                                Nothing -> withCached.cursorPositions
+
+                            nextViewModes :: Map DocumentId EditorViewMode
+                            nextViewModes = case mViewMode of
+                                Just vm -> mergeLoadedDocViewModes withCached.docViewModes (Map.singleton vm.docId vm.viewMode)
+                                Nothing -> withCached.docViewModes
+                        in  withCached
+                                { storedDrafts    = nextDrafts
+                                , pendingSaves    = nextPending
+                                , syncConflicts   = nextConflicts
+                                , cursorPositions = nextCursors
+                                , docViewModes    = nextViewModes
+                                }
+                    io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs)))
+                    stMid <- get
+                    let mEffectivePending :: Maybe PendingSyncSave
+                        mEffectivePending = Map.lookup docId stMid.pendingSaves
+
+                        preferLocal :: Bool
+                        preferLocal =
+                            stMid.networkStatus == NetworkOffline
+                                || isLocalDocumentId docId
+                                || isNothing (currentAuthSession stMid)
+                                || isJust mEffectivePending
+                    when (stMid.openingDocumentId == Just docId) $
+                        case mDeferred of
+                            Just (bSeq, bDocId, bResp) ->
+                                io (pure (DocumentLoaded bSeq bDocId bResp))
+                            Nothing | preferLocal ->
+                                case (mCached, mEffectivePending) of
+                                    (Just cached, _) -> do
+                                        let effectiveDoc :: Document
+                                            effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mEffectivePending
+
+                                            shouldCleanRedundant :: Bool
+                                            shouldCleanRedundant =
+                                                reconcileDocumentWithDraft effectiveDoc (Map.lookup docId stMid.storedDrafts) == RedundantLocalDraft
+
+                                            mHistoryMode :: Maybe HistoryMode
+                                            mHistoryMode = stMid.routing.openingHistoryMode
+                                        modify $ \ s ->
+                                            let opened :: ClientState
+                                                opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) (touchCachedDoc docId s)
+                                            in  setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
+                                        when shouldCleanRedundant $
+                                            io_ (env.draftStorage.deleteStoredDraft uid docId)
+                                        for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
+                                        syncEditorForOpen env False
+                                        schedulePostOpenIdleHydration env
+                                    (Nothing, Just ps) -> do
+                                        let fallbackDoc :: Document
+                                            fallbackDoc = documentFromPendingSave ps
+
+                                            shouldCleanRedundant :: Bool
+                                            shouldCleanRedundant =
+                                                reconcileDocumentWithDraft fallbackDoc (Map.lookup docId stMid.storedDrafts) == RedundantLocalDraft
+
+                                            mHistoryMode :: Maybe HistoryMode
+                                            mHistoryMode = stMid.routing.openingHistoryMode
+                                        modify $ \ s ->
+                                            let opened :: ClientState
+                                                opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
+                                            in  setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
+                                        when shouldCleanRedundant $
+                                            io_ (env.draftStorage.deleteStoredDraft uid docId)
+                                        for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument fallbackDoc.id))
+                                        syncEditorForOpen env False
+                                        schedulePostOpenIdleHydration env
+                                    (Nothing, Nothing) -> do
+                                        modify $ \ s -> s
+                                            { openingDocumentId  = Nothing
+                                            , autoOpeningDraftId = Nothing
+                                            , routing            = s.routing
+                                                { openingHistoryMode  = Nothing
+                                                , openingFromDeepLink = False
+                                                }
+                                            , savedSearch        = s.savedSearch { pendingSearchJump = Nothing }
+                                            , mobilePane         = PaneList
+                                            , lastError          = Just env.messages.errDeepLinkOfflineUnavailable
+                                            }
+                                        reconcileFailedDeepLinkRoute env
+                            Nothing -> pure ()
+        _ -> pure ()
+
+-- | 'PostOpenIdleHydrationFired' アクションを処理する: 文書ダイレクト起動完了後のアイドル補完。
+-- 初期クリティカルパス完了後にサーバ設定・カーソル同期を開始し、他文書の保護対象ローカルデータが存在する場合のみ
+-- 全件オフラインストア読込と自動同期を起動する (モバイル／折りたたみ時の不要な一覧 API 発行は行わない)。
+handlePostOpenIdleHydrationFired :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handlePostOpenIdleHydrationFired env seqNo = do
+    st <- get
+    when (seqNo == st.authSessionSeq && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+        for_ (currentUserId st) $ \ uid -> do
+            when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not st.workspaceLoad.serverPrefsSyncRequested) $ do
+                let shouldPullPrefs :: Bool
+                    shouldPullPrefs = not st.prefsSync.prefsPushInFlight && not st.prefsSync.prefsServerLoaded
+                modify $ \ s -> s
+                    { workspaceLoad = s.workspaceLoad { serverPrefsSyncRequested = True }
+                    , prefsSync     =
+                        if shouldPullPrefs
+                            then s.prefsSync { prefsSyncStatus = PrefsSyncSyncing }
+                            else s.prefsSync
+                    }
+                when shouldPullPrefs $
+                    withAuthedApi env (fmap (ServerUserPreferencesLoaded seqNo uid) . fetchUserPreferences)
+                withAuthedApi env (fmap (ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
+            when (not st.workspaceLoad.fullOfflineStoreLoaded && not st.workspaceLoad.fullOfflineStoreLoading) $
+                io (BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
+
+-- | 'BackgroundProtectedDataChecked' アクションを処理する: アイドル時の軽量保護データ件数確認結果。
+-- 他文書に未保存ドラフト・未同期保存キュー・競合が 1 件以上存在する場合、または IDB 確認失敗時 (フェイルセーフ) は
+-- 全件オフラインストアを読み込み、自動同期とドラフトセンターバッジ整合を担保する。
+handleBackgroundProtectedDataChecked ::
+       ClientEnv
+    -> Int
+    -> Either Text LocalProtectedDataSummary
+    -> Effect () () ClientState ClientAction
+handleBackgroundProtectedDataChecked env seqNo eSummary = do
+    st <- get
+    when (seqNo == st.authSessionSeq && isJust (currentUserProfile st) && not st.isLoggingOut) $
+        case eSummary of
+            Right summary | hasAnyProtectedLocalCount summary ->
+                ensureFullOfflineStoreLoaded env
+            Left _ ->
+                ensureFullOfflineStoreLoaded env
+            _ -> pure ()
 
 -- | オフライン起動時にキャッシュ済みサマリ・ドラフト・未同期キュー・カーソル位置・設定を IndexedDB から読み込む。
 loadOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
@@ -195,7 +534,19 @@ loadOfflineWorkspace env = do
     for_ (currentUserId st) $ \ uid -> do
         let authSeq :: Int
             authSeq = st.authSessionSeq
-        modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, docViewModesLoading = True, prefsSync = s.prefsSync { prefsLocalLoading = True } })
+        modify $ \ s -> s
+            { offlineStoreLoading    = True
+            , draftsLoading          = True
+            , cursorPositionsLoading = True
+            , docViewModesLoading    = True
+            , prefsSync              = s.prefsSync { prefsLocalLoading = True }
+            , workspaceLoad          = s.workspaceLoad
+                { workspaceBootstrapped   = True
+                , listDataRequested       = True
+                , tagsFoldersRequested    = True
+                , fullOfflineStoreLoading = True
+                }
+            }
         io $ do
             eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
             ePending   <- env.offlineStore.listPendingSaves uid
@@ -227,6 +578,12 @@ probeRemainingStoredDrafts env seqNo mExcludeId = do
 reconcileFailedDeepLinkRoute :: ClientEnv -> Effect () () ClientState ClientAction
 reconcileFailedDeepLinkRoute env = do
     stNow <- get
+    modify $ \ s -> s
+        { workspaceLoad = s.workspaceLoad
+            { pendingDocBootstrapId = Nothing
+            , deferredDocLoadResp   = Nothing
+            }
+        }
     if isCurrentDocumentDirty stNow
         then syncBrowserUrl env HistoryReplace (currentAppRoute stNow)
         else do
@@ -244,10 +601,18 @@ reconcileFailedDeepLinkRoute env = do
                     }
                 resetEditorForDocumentLeave env
             syncBrowserUrl env HistoryReplace RouteHome
+            ensureSidebarWorkspaceLoaded env
+            schedulePostOpenIdleHydration env
 
 -- | 指定文書をオンライン取得またはオフラインキャッシュ読込で開き、カーソル保存・URL 同期・CodeMirror 同期を行う。
 openDocumentWithMode :: ClientEnv -> Maybe HistoryMode -> Bool -> DocumentId -> Effect () () ClientState ClientAction
 openDocumentWithMode env mHistoryMode isDeepLink docId = do
+    modify $ \ s -> s
+        { workspaceLoad = s.workspaceLoad
+            { pendingDocBootstrapId = Nothing
+            , deferredDocLoadResp   = Nothing
+            }
+        }
     st <- get
     when (fmap (.id) st.selectedDocument /= Just docId) (flushSelectedCursorPosition env)
     when (isJust (currentUserProfile st)) $
@@ -418,11 +783,67 @@ postOfflineStoreLoaded env seqNo = do
     -- 起動ブートストラップ中は DraftsLoaded・CursorPositionsLoaded・DocViewModesLoaded と合流してから
     -- 初期文書オープン（ディープリンク優先）および同期を開始することで、
     -- ドラフト取り残し・カーソル未読込・表示モード未復元レースを構造的に防止する。
-    when (not stMid.draftsLoading && not stMid.cursorPositionsLoading && not stMid.docViewModesLoading) $ do
-        maybeOpenInitialDocument env seqNo
-        stFinal <- get
-        when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves)) $
-            triggerSyncNext env
+    when (not stMid.draftsLoading && not stMid.cursorPositionsLoading && not stMid.docViewModesLoading) $
+        finalizeFullOfflineStoreConvergence env seqNo
+
+-- | 全件オフラインストア 4 系統 (OfflineSummaries / Drafts / CursorPositions / DocViewModes) の合流完了処理。
+-- どのストアが最後に到着しても決定的に完了フラグ更新・初期文書オープン（または残存ドラフト確認）・
+-- 自動同期・保留中 Wiki リンク解決を一貫実行する (M73 Phase 1)。
+finalizeFullOfflineStoreConvergence :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+finalizeFullOfflineStoreConvergence env seqNo = do
+    modify $ \ s -> s
+        { workspaceLoad = s.workspaceLoad
+            { fullOfflineStoreLoading = False
+            , fullOfflineStoreLoaded  = True
+            , listDataLoaded          = s.workspaceLoad.listDataLoaded || s.isServingOfflineCache
+            }
+        }
+    stAfter <- get
+    if isNothing stAfter.selectedDocument
+        then maybeOpenInitialDocument env seqNo
+        else probeRemainingStoredDrafts env seqNo Nothing
+    stFinal <- get
+    when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves)) $
+        triggerSyncNext env
+    resolvePendingWikiLinkAfterFullOfflineLoad env
+
+-- | 全件オフラインストア読込完了後に、保留中の @[[文書タイトル]]@ リンク遷移があれば解決して開く (M73 Phase 1)。
+-- 未保存変更がある場合は確認ダイアログ ('NavOpenDocument') を経由し、ビジー／モーダル表示中は安全に抑止する。
+resolvePendingWikiLinkAfterFullOfflineLoad :: ClientEnv -> Effect () () ClientState ClientAction
+resolvePendingWikiLinkAfterFullOfflineLoad env = do
+    stFinal <- get
+    for_ stFinal.workspaceLoad.pendingWikiLinkTitle $ \ rawTitle -> do
+        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingWikiLinkTitle = Nothing } })
+        let isBlocked :: Bool
+            isBlocked =
+                isNothing (currentUserProfile stFinal)
+                    || hasBlockingModalOpen stFinal
+                    || isJust stFinal.savingDocument
+                    || isJust stFinal.mutatingDocumentId
+                    || isJust stFinal.restoringRevisionDoc
+                    || stFinal.isCreatingDocument
+                    || stFinal.isImportingDocument
+                    || isJust stFinal.duplicatingDocId
+                    || stFinal.bulkOrganize.isMutating
+                    || stFinal.bulkTrash.isBulkTrashMutating
+        unless isBlocked $
+            case resolveWikiLinkTitleInState stFinal rawTitle of
+                Just targetId
+                    | fmap (.id) stFinal.selectedDocument == Just targetId -> do
+                        modify $ \ s -> s
+                            { openingDocumentId = Nothing
+                            , routing           = s.routing { pendingDeepLinkDocId = Nothing }
+                            , mobilePane        = PaneEditor
+                            , lastError         = Nothing
+                            }
+                        syncBrowserUrl env HistoryPush (RouteDocument targetId)
+                        refreshSelectedDocumentIfClean env
+                    | isCurrentDocumentDirty stFinal ->
+                        modify (\ s -> s { pendingNavigation = Just (NavOpenDocument targetId) })
+                    | otherwise ->
+                        executeNavigation env (NavOpenDocument targetId)
+                Nothing ->
+                    modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
 
 -- | サーバ未同期のローカル新規文書 (@local-*@) を未同期キュー・キャッシュ・カーソル・目標文字数から完全削除する。
 discardLocalUnsyncedDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -525,7 +946,16 @@ loadAuthenticatedWorkspace env = do
                 , draftsLoading          = True
                 , cursorPositionsLoading = True
                 , docViewModesLoading    = True
-                , prefsSync = s.prefsSync { prefsLocalLoading      = True }
+                , prefsSync              = s.prefsSync { prefsLocalLoading = True }
+                , workspaceLoad          = s.workspaceLoad
+                    { workspaceBootstrapped    = True
+                    , listDataRequested        = True
+                    , tagsFoldersRequested     = True
+                    , templatesRequested       = True
+                    , fullOfflineStoreLoading  = True
+                    , serverPrefsSyncRequested = s.networkStatus == NetworkOnline || s.workspaceLoad.serverPrefsSyncRequested
+                    , bgHydrationScheduled     = True
+                    }
                 }
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
             withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
@@ -637,6 +1067,7 @@ executeNavigation env nav = case nav of
                     }
         syncBrowserUrl env HistoryPush RouteHome
         syncEditorFromCurrentState env True
+        ensureSidebarWorkspaceLoaded env
     NavImportDocument ->
         io (ImportFilePicked <$> env.fileTransfer.pickImportFile)
     NavDropImport pickRes unsupNames ->
@@ -720,6 +1151,7 @@ executeNavigation env nav = case nav of
                     }
                 resetEditorForDocumentLeave env
                 syncBrowserUrl env HistoryReplace RouteHome
+                ensureSidebarWorkspaceLoaded env
             RouteDocument docId ->
                 openDocumentWithMode env (Just HistoryReplace) True docId
             RouteShared tok -> do

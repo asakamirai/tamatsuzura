@@ -64,6 +64,7 @@ module TamaTsuzura.Client.State.Helpers
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , shouldRenderListPane
     , shouldAutoFocusModalInput
     , resolveStateLocale
     , resolveStateMessages
@@ -387,6 +388,8 @@ import           TamaTsuzura.Client.State
     , resetPrefsSyncState
     , RoutingState(..)
     , resetRoutingTransientState
+    , WorkspaceLoadState(..)
+    , resetWorkspaceLoadForSession
     , emptySavedSearchState
     , QuickPaletteState(..)
     , resetQuickPaletteState
@@ -625,7 +628,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , isLoggingOut                 = False
     , isRevalidatingAuth           = False
     , isCheckingVisibilityAuth     = False
-    , mobilePane                   = PaneList
+    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
@@ -658,6 +661,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
+    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing
@@ -1326,6 +1330,32 @@ isMobileBottomToolbarActive :: ClientState -> Bool
 isMobileBottomToolbarActive state =
     (state.isNarrowViewport || state.isCompactViewport)
         && state.displaySettings.mobileToolbarPosition /= ToolbarTop
+
+-- | 文書一覧サイドバーペイン ('viewListPane') の VDOM を構築すべきか判定する (M73 Phase 1)。
+-- モバイル狭幅のエディタ表示中・PC 広幅のサイドバー折りたたみ中・Zen モード中・公開共有表示中、
+-- およびディープリンク起動直後のビューポート／表示設定確定前は @False@ を返し、
+-- @.tt-shell@ 内では空プレースホルダ (@tt-slot-empty@) へ置換して子インデックス不変条件を保つ。
+shouldRenderListPane :: ClientState -> Bool
+shouldRenderListPane st = case st.authState of
+    AuthAuthenticated{} -> canShowListPane
+    AuthOfflineCached{} -> canShowListPane
+    _                   -> False
+  where
+    isNarrow :: Bool
+    isNarrow = st.isNarrowViewport || st.isCompactViewport
+
+    canShowListPane :: Bool
+    canShowListPane
+        | st.routing.initialRoutePending      = False
+        | isJust st.publicShareView           = False
+        | st.zenModeActive                    = False
+        | isNarrow                            = st.mobilePane == PaneList
+        | st.displaySettings.sidebarCollapsed = False
+        | (not st.workspaceLoad.viewportNarrowResolved || not st.workspaceLoad.displaySettingsResolved)
+            && (isJust st.routing.pendingDeepLinkDocId
+                || isJust st.openingDocumentId
+                || st.mobilePane == PaneEditor) = False
+        | otherwise = True
 
 -- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
@@ -2099,7 +2129,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , isRevalidatingAuth           = False
     , isCheckingVisibilityAuth     = False
     , networkStatus                = NetworkOffline
-    , mobilePane                   = PaneList
+    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
@@ -2132,6 +2162,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
+    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing
@@ -2246,7 +2277,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , isLoggingOut                 = False
     , isRevalidatingAuth           = False
     , isCheckingVisibilityAuth     = False
-    , mobilePane                   = PaneList
+    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
     , availableTags                = []
@@ -2279,6 +2310,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
+    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , savingRevisionNote           = Nothing

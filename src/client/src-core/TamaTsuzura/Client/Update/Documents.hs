@@ -42,6 +42,7 @@ module TamaTsuzura.Client.Update.Documents
     , handleRequestOpenSearchResult
     , handleOpenInternalDocumentLink
     , handleOpenWikiLinkTitle
+    , handleWikiLinkLookupLoaded
     , handleRefreshDocumentBacklinks
     , handleBacklinksLoaded
     , handleSelectedDocumentRefreshed
@@ -95,10 +96,11 @@ import qualified Data.Char                       as Char
 import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
-import           Data.List                       (find)
+import           Data.List                       (find, sortOn)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe, isJust, isNothing, maybeToList)
+import           Data.Maybe                      (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
+import           Data.Ord                        (Down(..))
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -194,10 +196,12 @@ import           TamaTsuzura.Common.Api
     , TagListResponse(..)
     , TagMutationResponse(..)
     , UpdateDocumentRequest(..)
+    , defaultDocumentListQuery
     , defaultListLimitValue
     , matchesDocumentStatus
     , mkListLimit
     , mkListOffset
+    , mkSearchQuery
     , validateDocumentBatchRequest
     , validateRenameFolderRequest
     , validateRenameTagRequest
@@ -215,6 +219,7 @@ import           TamaTsuzura.Common.Document
     , Tag
     , initialRevisionNumber
     , isFolderPrefixOf
+    , isSummaryTrashed
     , isTrashed
     , mkFolderPath
     , mkTag
@@ -232,11 +237,12 @@ import           TamaTsuzura.Common.Search
     , SearchTerm(..)
     , parseSearchQueryText
     )
-import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..))
+import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..), normalizeDocLinkTitle)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , maxBatchDocumentIds
+    , maxListLimit
     , maxTagsPerDocument
     )
 
@@ -292,6 +298,7 @@ import           TamaTsuzura.Client.State
     , WritingStatsState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
     )
@@ -364,6 +371,10 @@ import           TamaTsuzura.Client.Update.Core
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
     , requestDocumentBacklinks
+    , ensureSidebarWorkspaceLoaded
+    , ensureTagsAndFoldersLoaded
+    , ensureFullOfflineStoreLoaded
+    , schedulePostOpenIdleHydration
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -388,6 +399,8 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
     guardAuthResponse env seqNo eDocs $ do
         modify (applyDocumentsResult env.messages reqSeq eDocs)
         stAfter <- get
+        when (isRight eDocs && reqSeq == stAfter.listRequestSeq) $
+            modify (\ s -> s { workspaceLoad = s.workspaceLoad { listDataLoaded = True } })
         when (stAfter.isServingOfflineCache && reqSeq == stAfter.listRequestSeq) $
             for_ (currentUserId stAfter) $ \ uid ->
                 let q :: Text
@@ -1060,15 +1073,74 @@ handleRequestOpenDocument env = requestOpenDocumentWithJump env Nothing
 handleOpenInternalDocumentLink :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleOpenInternalDocumentLink = handleRequestOpenDocument
 
--- | 'OpenWikiLinkTitle' アクションを処理する: @[[文書タイトル]]@ リンクを現在保持中の文書一覧から解決して開く (M67 Phase 3)
+-- | 'OpenWikiLinkTitle' アクションを処理する: @[[文書タイトル]]@ リンクを現在保持中の文書一覧から解決して開く (M67 Phase 3)。
+-- M73 Phase 1 で文書一覧が未読込状態だった場合は、オンライン時はタイトル語句のオンデマンド検索、
+-- オフライン時は全件オフラインストアの遅延読込を経てから解決する。
 handleOpenWikiLinkTitle :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleOpenWikiLinkTitle env rawTitle = do
     st <- get
     case resolveWikiLinkTitleInState st rawTitle of
         Just targetId ->
             handleRequestOpenDocument env targetId
-        Nothing ->
-            modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
+        Nothing
+            | isJust (currentAuthSession st)
+                && st.networkStatus == NetworkOnline
+                && not st.workspaceLoad.listDataLoaded ->
+                case (mkSearchQuery (Txt.strip rawTitle), mkListLimit maxListLimit) of
+                    (Right mSearchQ, Right maxLim) -> do
+                        let nextSeq :: Int
+                            nextSeq = st.workspaceLoad.wikiLinkLookupSeq + 1
+
+                            lookupQ :: DocumentListQuery
+                            lookupQ = defaultDocumentListQuery
+                                { status = StatusActive
+                                , search = mSearchQ
+                                , limit  = maxLim
+                                }
+                        modify (\ s -> s { workspaceLoad = s.workspaceLoad { wikiLinkLookupSeq = nextSeq } })
+                        withAuthedApi env (\ api -> WikiLinkLookupLoaded st.authSessionSeq nextSeq rawTitle <$> listDocuments api lookupQ)
+                    _ ->
+                        modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
+            | not st.workspaceLoad.fullOfflineStoreLoaded
+                && (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st)) -> do
+                modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } })
+                ensureFullOfflineStoreLoaded env
+            | otherwise ->
+                modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
+
+-- | 'WikiLinkLookupLoaded' アクションを処理する: 一覧未読込時の @[[文書タイトル]]@ オンデマンド検索結果 (M73 Phase 1)。
+handleWikiLinkLookupLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Text
+    -> Either ApiClientError DocumentListResponse
+    -> Effect () () ClientState ClientAction
+handleWikiLinkLookupLoaded env seqNo lookupSeq rawTitle eResp =
+    guardAuthResponse env seqNo eResp $ do
+        st <- get
+        when (st.workspaceLoad.wikiLinkLookupSeq == lookupSeq) $ case eResp of
+            Right resp ->
+                let targetNorm :: Text
+                    targetNorm = normalizeDocLinkTitle rawTitle
+
+                    matchedDocs :: [DocumentSummary]
+                    matchedDocs =
+                        sortOn (\ sm -> (Down sm.updatedAt, sm.id))
+                            [ sm
+                            | sm <- resp.documents
+                            , not (isSummaryTrashed sm)
+                            , normalizeDocLinkTitle (toText sm.title) == targetNorm
+                            ]
+                in  case listToMaybe matchedDocs of
+                        Just sm -> handleRequestOpenDocument env sm.id
+                        Nothing -> modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
+            Left err
+                | isNetworkError err && not st.workspaceLoad.fullOfflineStoreLoaded -> do
+                    modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } })
+                    ensureFullOfflineStoreLoaded env
+                | otherwise ->
+                    modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
 
 -- | 'RefreshDocumentBacklinks' アクションを処理する: 現在選択中文書のバックリンク一覧を再取得・再算出する (M67 Phase 3)
 handleRefreshDocumentBacklinks :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1368,7 +1440,13 @@ handleDocumentLoaded env seqNo docId eDoc =
 
             wasDeepLink :: Bool
             wasDeepLink = stBefore.routing.openingFromDeepLink
-        case eDoc of
+        if isCurrentOpen && stBefore.workspaceLoad.pendingDocBootstrapId == Just docId
+            then modify $ \ s -> s
+                { workspaceLoad = s.workspaceLoad
+                    { deferredDocLoadResp = Just (seqNo, docId, eDoc)
+                    }
+                }
+            else case eDoc of
             Right serverDoc -> do
                 let mPending :: Maybe PendingSyncSave
                     mPending = Map.lookup docId stBefore.pendingSaves
@@ -1391,7 +1469,9 @@ handleDocumentLoaded env seqNo docId eDoc =
                 when isCurrentOpen $
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument doc.id))
                 if isCurrentOpen
-                    then syncEditorForOpen env False
+                    then do
+                        syncEditorForOpen env False
+                        schedulePostOpenIdleHydration env
                     else syncEditorFromCurrentState env False
             Left err
                 | isNetworkError err, isCurrentOpen, Just uid <- currentUserId stBefore, Just cached <- Map.lookup docId stBefore.cachedDocuments, cached.ownerId == uid -> do
@@ -1408,6 +1488,7 @@ handleDocumentLoaded env seqNo docId eDoc =
                                 else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
                     syncEditorForOpen env False
+                    schedulePostOpenIdleHydration env
                 | isNetworkError err
                     , isCurrentOpen
                     , Just uid <- currentUserId stBefore
@@ -1570,6 +1651,7 @@ handleReturnToList env = do
             flushSelectedCursorPosition env
             modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, quickPalette = s.quickPalette { commandPaletteOpen = False }, routing = s.routing { pendingDeepLinkDocId = Nothing } })
             syncBrowserUrl env HistoryPush RouteHome
+            ensureSidebarWorkspaceLoaded env
 
 -- | 'ConfirmDiscardNavigation' アクションを処理する: 未保存変更破棄を確認して保留中の遷移を実行する
 handleConfirmDiscardNavigation :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1585,6 +1667,7 @@ handleConfirmDiscardNavigation env = do
                 { pendingNavigation         = Nothing
                 , pendingNavAfterSave       = Nothing
                 , pendingImportDiscardDocId = mDiscardDocId
+                , workspaceLoad             = s.workspaceLoad { logoutProtectedWarning = False }
                 }
             executeNavigation env NavImportDocument
         Just (NavDropImport pickRes unsupNames) -> do
@@ -1594,6 +1677,7 @@ handleConfirmDiscardNavigation env = do
                 { pendingNavigation         = Nothing
                 , pendingNavAfterSave       = Nothing
                 , pendingImportDiscardDocId = mDiscardDocId
+                , workspaceLoad             = s.workspaceLoad { logoutProtectedWarning = False }
                 }
             executeNavigation env (NavDropImport pickRes unsupNames)
         Just NavLogout
@@ -1619,6 +1703,7 @@ handleConfirmDiscardNavigation env = do
                         { pendingNavigation         = Nothing
                         , pendingNavAfterSave       = Nothing
                         , pendingImportDiscardDocId = Nothing
+                        , workspaceLoad             = s.workspaceLoad { logoutProtectedWarning = False }
                         , storedDrafts              = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardDocId
                         , draftSyncState            = DraftSyncIdle
                         , restoredDraftDocId        = Nothing
@@ -1647,7 +1732,12 @@ handleCancelPendingNavigation env = do
     st <- get
     abortPendingNavHandle env st.pendingNavigation
     abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
-    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing } })
+    modify $ \ s -> s
+        { pendingNavigation = Nothing
+        , pendingNavAfterSave = Nothing
+        , savedSearch = s.savedSearch { pendingSearchJump = Nothing }
+        , workspaceLoad = s.workspaceLoad { logoutProtectedWarning = False }
+        }
 
 -- | 'ConfirmSaveAndNavigate' アクションを処理する: 未保存変更を保存してから保留中の遷移を実行する
 handleConfirmSaveAndNavigate :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1673,13 +1763,13 @@ handleConfirmSaveAndNavigate env = do
                                 && mergeAllowsSave
                                 && st.syncingDocId /= Just doc.id
                                 then do
-                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing, workspaceLoad = s.workspaceLoad { logoutProtectedWarning = False } })
                                     triggerSaveCurrentDocument env
                                 else do
                                     abortPendingNavHandle env (Just nav)
-                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, pendingImportDiscardDocId = Nothing })
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, pendingImportDiscardDocId = Nothing, workspaceLoad = s.workspaceLoad { logoutProtectedWarning = False } })
                 _ -> do
-                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
+                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing, workspaceLoad = s.workspaceLoad { logoutProtectedWarning = False } })
                     executeNavigation env nav
 
 -- | 'UpdateDraftTitle' アクションを処理する: タイトル入力変更
@@ -1764,7 +1854,8 @@ handleToggleMetadataPanel env = do
     let nextOpen :: Bool
         nextOpen = not stBefore.metadataPanelOpen
     modify (\ st -> st { metadataPanelOpen = nextOpen, headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
-    when nextOpen $
+    when nextOpen $ do
+        ensureTagsAndFoldersLoaded env
         for_ stBefore.selectedDocument $ \ doc ->
             let needsFetch :: Bool
                 needsFetch =
