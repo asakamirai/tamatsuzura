@@ -1389,9 +1389,11 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdCycleTheme ->
                         let nextTheme :: ThemeMode
                             nextTheme = case st.displaySettings.theme of
-                                ThemeSystem -> ThemeLight
-                                ThemeLight  -> ThemeDark
-                                ThemeDark   -> ThemeSystem
+                                ThemeSystem       -> ThemeLight
+                                ThemeLight        -> ThemeDark
+                                ThemeDark         -> ThemeSepia
+                                ThemeSepia        -> ThemeHighContrast
+                                ThemeHighContrast -> ThemeSystem
                         in  dispatch.runAction (SetThemeMode nextTheme)
                     AppCmdCycleLayoutDensity ->
                         let nextDensity :: LayoutDensity

@@ -2637,6 +2637,8 @@ components:
             - system
             - light
             - dark
+            - sepia
+            - high-contrast
           default: system
         font_size:
           type: string
@@ -2644,6 +2646,7 @@ components:
             - small
             - medium
             - large
+            - xlarge
           default: medium
         font_family:
           type: string

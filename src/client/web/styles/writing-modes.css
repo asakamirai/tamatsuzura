@@ -835,6 +835,14 @@
     background-color: rgba(148, 163, 184, 0.09);
   }
 
+  :root[data-theme="sepia"] .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(122, 68, 25, 0.07);
+  }
+
+  :root[data-theme="high-contrast"] .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(0, 58, 140, 0.12);
+  }
+
   @media (prefers-color-scheme: dark) {
     :root:is([data-theme="system"], :not([data-theme])) .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
       background-color: rgba(148, 163, 184, 0.09);

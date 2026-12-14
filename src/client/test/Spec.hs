@@ -2465,8 +2465,8 @@ spec = do
                         , mobileToolbarPosition = tbPos
                         , showInvisibles        = showInv
                         }
-                    | tm        <- [ThemeSystem, ThemeLight, ThemeDark]
-                    , fs        <- [FontSmall, FontMedium, FontLarge]
+                    | tm        <- [ThemeSystem, ThemeLight, ThemeDark, ThemeSepia, ThemeHighContrast]
+                    , fs        <- [FontSmall, FontMedium, FontLarge, FontXLarge]
                     , ld        <- [DensityAuto, DensityStandard, DensityCompact]
                     , collapsed <- [False, True]
                     , extMode   <- [ExtQuickBarAuto, ExtQuickBarExpanded, ExtQuickBarCollapsed]
@@ -28328,6 +28328,76 @@ spec = do
             (_, _) <- runActionQueue env [CloseMacroRepeatModal] stExtRep
             cmdsExtClose <- readIORef cmdRef
             elem CmdFocusFromModal cmdsExtClose `shouldBe` True
+
+    describe "M70 Phase 2 (Sepia / High-Contrast themes & XL font size)" $ do
+        it "round-trips ThemeSepia, ThemeHighContrast, and FontXLarge across local JSON, M54 sync conversion, theme cycling, and display settings view" $ do
+            -- 1. Local DisplaySettings JSON wire format & M54 SyncedDisplaySettings conversion
+            let sepiaXl :: DisplaySettings
+                sepiaXl = defaultDisplaySettings
+                    { theme    = ThemeSepia
+                    , fontSize = FontXLarge
+                    }
+                hcXl :: DisplaySettings
+                hcXl = defaultDisplaySettings
+                    { theme    = ThemeHighContrast
+                    , fontSize = FontXLarge
+                    }
+                sepiaJson :: Text
+                sepiaJson = encodeDisplaySettingsJson sepiaXl
+                hcJson :: Text
+                hcJson = encodeDisplaySettingsJson hcXl
+            sepiaJson `shouldSatisfy` Txt.isInfixOf "\"theme\":\"sepia\""
+            sepiaJson `shouldSatisfy` Txt.isInfixOf "\"fontSize\":\"xlarge\""
+            hcJson `shouldSatisfy` Txt.isInfixOf "\"theme\":\"high-contrast\""
+            decodeDisplaySettingsJson sepiaJson `shouldBe` sepiaXl
+            decodeDisplaySettingsJson hcJson `shouldBe` hcXl
+
+            let syncedSepia :: Prefs.SyncedDisplaySettings
+                syncedSepia = extractSyncedDisplaySettings sepiaXl
+                syncedHc :: Prefs.SyncedDisplaySettings
+                syncedHc = extractSyncedDisplaySettings hcXl
+            syncedSepia.theme `shouldBe` Prefs.SyncedThemeSepia
+            syncedSepia.fontSize `shouldBe` Prefs.SyncedFontXLarge
+            syncedHc.theme `shouldBe` Prefs.SyncedThemeHighContrast
+            syncedHc.fontSize `shouldBe` Prefs.SyncedFontXLarge
+            applySyncedDisplaySettings syncedSepia defaultDisplaySettings `shouldBe` sepiaXl
+            applySyncedDisplaySettings syncedHc defaultDisplaySettings `shouldBe` hcXl
+
+            -- 2. Command palette theme cycle walks all 5 themes and wraps back to ThemeSystem
+            authBase <- mkAuthenticatedState
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            (st1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] authBase
+            st1.displaySettings.theme `shouldBe` ThemeLight
+            (st2, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st1
+            st2.displaySettings.theme `shouldBe` ThemeDark
+            (st3, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st2
+            st3.displaySettings.theme `shouldBe` ThemeSepia
+            (st4, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st3
+            st4.displaySettings.theme `shouldBe` ThemeHighContrast
+            (st5, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st4
+            st5.displaySettings.theme `shouldBe` ThemeSystem
+
+            -- 3. Display settings bar renders Sepia, High-Contrast, XL buttons with wrapping group and active aria-pressed
+            let renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+                buttonAttrsFor :: Text -> Text -> Text
+                buttonAttrsFor lbl html = case Txt.splitOn (">" <> lbl <> "</button>") html of
+                    (prefix : _ : _) -> snd (Txt.breakOnEnd "<button" prefix)
+                    _                -> ""
+                htmlSepia :: Text
+                htmlSepia = renderHtml (authBase { displaySettingsOpen = True, displaySettings = sepiaXl })
+                htmlHc :: Text
+                htmlHc = renderHtml (authBase { displaySettingsOpen = True, displaySettings = hcXl })
+            Txt.isInfixOf "tt-display-theme-segmented" htmlSepia `shouldBe` True
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "tt-seg-btn-active"
+            buttonAttrsFor jaMessages.editorToolsUi.displayFontXLarge htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeHighContrast htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlHc `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

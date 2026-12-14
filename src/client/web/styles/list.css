@@ -14,6 +14,10 @@
   max-width: 100%;
 }
 
+.tt-display-theme-segmented {
+  flex-wrap: wrap;
+}
+
 .tt-seg-btn {
   min-height: 36px;
   padding: 0.2rem 0.6rem;
@@ -30,6 +34,10 @@
   background: var(--tt-surface);
   color: var(--tt-text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme="high-contrast"] .tt-seg-btn-active {
+  box-shadow: inset 0 0 0 2px var(--tt-border);
 }
 
 .tt-seg-btn:disabled {
@@ -533,6 +541,12 @@
 }
 
 @media (forced-colors: active) {
+  .tt-seg-btn-active,
+  :root[data-theme="high-contrast"] .tt-seg-btn-active {
+    border: 2px solid ButtonText;
+    box-shadow: none;
+  }
+
   .tt-search-hit-mark {
     background: Mark;
     color: MarkText;

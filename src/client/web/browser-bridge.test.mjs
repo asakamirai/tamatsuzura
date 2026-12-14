@@ -4190,3 +4190,234 @@ describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet
     assert.ok(modalsCss.includes(".tt-modal-card:focus-visible {\n  outline: 2px solid var(--tt-focus-ring);"));
   });
 });
+
+describe("M70 Phase 2: Sepia/High-Contrast themes, XL font size, and WCAG contrast", () => {
+  const parseColorRgba = (raw) => {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("#")) {
+      const clean = trimmed.slice(1);
+      assert.equal(clean.length, 6, `Expected 6-digit hex color, got ${raw}`);
+      return [
+        parseInt(clean.slice(0, 2), 16),
+        parseInt(clean.slice(2, 4), 16),
+        parseInt(clean.slice(4, 6), 16),
+        1,
+      ];
+    }
+    const rgbaMatch = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/);
+    assert.ok(rgbaMatch, `Expected #rrggbb or rgba(...) color, got ${raw}`);
+    return [
+      Number(rgbaMatch[1]),
+      Number(rgbaMatch[2]),
+      Number(rgbaMatch[3]),
+      rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]),
+    ];
+  };
+
+  const compositeOver = (fgRaw, bgRaw) => {
+    const [fr, fg, fb, fa] = parseColorRgba(fgRaw);
+    const [br, bg, bb] = parseColorRgba(bgRaw);
+    const r = Math.round(fr * fa + br * (1 - fa));
+    const g = Math.round(fg * fa + bg * (1 - fa));
+    const b = Math.round(fb * fa + bb * (1 - fa));
+    const toHex = (n) => n.toString(16).padStart(2, "0");
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  };
+
+  const relativeLuminance = (colorRaw, backdropHex = "#ffffff") => {
+    const [r, g, b, a] = parseColorRgba(colorRaw);
+    const rgb = a < 1 ? parseColorRgba(compositeOver(colorRaw, backdropHex)).slice(0, 3) : [r, g, b];
+    const [rl, gl, bl] = rgb.map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+  };
+
+  const contrastRatio = (fgRaw, bgRaw, surfaceHex = "#ffffff") => {
+    const resolvedBg = bgRaw.trim().startsWith("rgb") ? compositeOver(bgRaw, surfaceHex) : bgRaw;
+    const l1 = relativeLuminance(fgRaw, resolvedBg);
+    const l2 = relativeLuminance(resolvedBg, surfaceHex);
+    const hi = Math.max(l1, l2);
+    const lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  const extractThemeVars = (css, themeName) => {
+    const marker = `:root[data-theme="${themeName}"] {`;
+    const start = css.indexOf(marker);
+    assert.ok(start >= 0, `Missing ${marker} block in tokens.css`);
+    const end = css.indexOf("\n}", start);
+    assert.ok(end > start, `Unterminated ${marker} block in tokens.css`);
+    const block = css.slice(start, end);
+    const vars = {};
+    for (const match of block.matchAll(/(--tt-[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
+      vars[match[1]] = match[2].trim();
+    }
+    return vars;
+  };
+
+  it("normalizes, applies DOM attributes & theme-color meta, and scrubs guest display settings for sepia/high-contrast/xlarge", () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevLS = globalThis.localStorage;
+    const store = new Map();
+    let metaContent = "";
+    const metaEl = {
+      setAttribute(name, val) {
+        if (name === "content") metaContent = val;
+      },
+    };
+    const dataset = {};
+    globalThis.document = {
+      documentElement: { dataset },
+      head: { appendChild() {} },
+      querySelector(sel) {
+        return sel === 'meta[name="theme-color"]' ? metaEl : null;
+      },
+    };
+    globalThis.window = {
+      matchMedia: () => ({ matches: false }),
+    };
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    try {
+      const sepiaNorm = normalizeDisplaySettings({ theme: "sepia", fontSize: "xlarge" });
+      assert.equal(sepiaNorm.theme, "sepia");
+      assert.equal(sepiaNorm.fontSize, "xlarge");
+      applyDisplaySettingsToDom(sepiaNorm);
+      assert.equal(dataset.theme, "sepia");
+      assert.equal(dataset.fontSize, "xlarge");
+      assert.equal(metaContent, "#7a4419");
+
+      const hcNorm = normalizeDisplaySettings({ theme: "high-contrast", fontSize: "xlarge" });
+      assert.equal(hcNorm.theme, "high-contrast");
+      applyDisplaySettingsToDom(hcNorm);
+      assert.equal(dataset.theme, "high-contrast");
+      assert.equal(metaContent, "#000000");
+
+      const invalidNorm = normalizeDisplaySettings({ theme: "neon", fontSize: "giant" });
+      assert.equal(invalidNorm.theme, "system");
+      assert.equal(invalidNorm.fontSize, "medium");
+
+      // Guest FOUC scrubbing restores guest sepia/xlarge preference on logout
+      store.set(GUEST_DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "sepia", fontSize: "xlarge" }));
+      store.set(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "high-contrast", fontSize: "small" }));
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.theme, "sepia");
+      assert.equal(scrubbed.fontSize, "xlarge");
+      assert.equal(dataset.theme, "sepia");
+      assert.equal(dataset.fontSize, "xlarge");
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevLS;
+    }
+  });
+
+  it("enforces WCAG AA (>=4.5:1) on Sepia and WCAG AAA (>=7.0:1) on High-Contrast across all UI, syntax, diff, callout, code, and task tokens", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const stylesDir = path.join(webDir, "styles");
+    const tokensCss = fs.readFileSync(path.join(stylesDir, "tokens.css"), "utf8");
+    const previewCss = fs.readFileSync(path.join(stylesDir, "preview.css"), "utf8");
+    const listCss = fs.readFileSync(path.join(stylesDir, "list.css"), "utf8");
+    const printCss = fs.readFileSync(path.join(stylesDir, "macros-print-stats.css"), "utf8");
+
+    assert.ok(tokensCss.includes(':root[data-font-size="xlarge"] {\n  --tt-editor-font-size: 20px;\n}'));
+
+    const verifyThemeContrast = (themeName, minRatio, codeBgHex) => {
+      const v = extractThemeVars(tokensCss, themeName);
+      const surface = v["--tt-surface"];
+      const selectionBg = compositeOver(v["--tt-cm-selection-bg"], surface);
+      const activeLineBg = compositeOver(v["--tt-cm-active-line"], surface);
+      const diffGutterBg = compositeOver(v["--tt-diff-gutter-bg"], surface);
+      const mergeOursBg = compositeOver(v["--tt-merge-ours-inline-bg"], surface);
+      const mergeTheirsBg = compositeOver(v["--tt-merge-theirs-inline-bg"], surface);
+      const synKeys = [
+        "--tt-syn-heading",
+        "--tt-syn-link",
+        "--tt-syn-meta",
+        "--tt-syn-keyword",
+        "--tt-syn-type",
+        "--tt-syn-string",
+        "--tt-syn-literal",
+        "--tt-syn-comment",
+        "--tt-syn-code",
+      ];
+      const pairs = [
+        ["--tt-text on --tt-bg", v["--tt-text"], v["--tt-bg"]],
+        ["--tt-text on --tt-surface", v["--tt-text"], surface],
+        ["--tt-text on --tt-surface-subtle", v["--tt-text"], v["--tt-surface-subtle"]],
+        ["--tt-text on --tt-primary-soft", v["--tt-text"], v["--tt-primary-soft"]],
+        ["--tt-surface-muted-text on --tt-surface-muted", v["--tt-surface-muted-text"], v["--tt-surface-muted"]],
+        ["--tt-muted on --tt-surface", v["--tt-muted"], surface],
+        ["--tt-muted on --tt-surface-subtle", v["--tt-muted"], v["--tt-surface-subtle"]],
+        ["--tt-muted on --tt-surface-muted", v["--tt-muted"], v["--tt-surface-muted"]],
+        ["--tt-muted on --tt-bg", v["--tt-muted"], v["--tt-bg"]],
+        ["#ffffff on --tt-primary", "#ffffff", v["--tt-primary"]],
+        ["#ffffff on --tt-primary-hover", "#ffffff", v["--tt-primary-hover"]],
+        ["--tt-primary-text on --tt-surface", v["--tt-primary-text"], surface],
+        ["--tt-primary-text on --tt-primary-soft", v["--tt-primary-text"], v["--tt-primary-soft"]],
+        ["#ffffff on --tt-danger", "#ffffff", v["--tt-danger"]],
+        ["#ffffff on --tt-danger-hover", "#ffffff", v["--tt-danger-hover"]],
+        ["--tt-ok-text on --tt-ok-bg", v["--tt-ok-text"], v["--tt-ok-bg"]],
+        ["--tt-warn-text on --tt-warn-bg", v["--tt-warn-text"], v["--tt-warn-bg"]],
+        ["--tt-err-text on --tt-err-bg", v["--tt-err-text"], v["--tt-err-bg"]],
+        ["--tt-diff-add-text on --tt-diff-add-bg", v["--tt-diff-add-text"], v["--tt-diff-add-bg"]],
+        ["--tt-diff-add-text on --tt-diff-add-inline-bg", v["--tt-diff-add-text"], v["--tt-diff-add-inline-bg"]],
+        ["--tt-diff-del-text on --tt-diff-del-bg", v["--tt-diff-del-text"], v["--tt-diff-del-bg"]],
+        ["--tt-diff-del-text on --tt-diff-del-inline-bg", v["--tt-diff-del-text"], v["--tt-diff-del-inline-bg"]],
+        ["--tt-diff-gutter-text on --tt-diff-gutter-bg", v["--tt-diff-gutter-text"], diffGutterBg],
+        ["--tt-diff-gutter-text on --tt-diff-add-bg", v["--tt-diff-gutter-text"], v["--tt-diff-add-bg"]],
+        ["--tt-diff-gutter-text on --tt-diff-del-bg", v["--tt-diff-gutter-text"], v["--tt-diff-del-bg"]],
+        ["--tt-text on --tt-merge-ours-inline-bg", v["--tt-text"], mergeOursBg],
+        ["--tt-text on --tt-merge-theirs-inline-bg", v["--tt-text"], mergeTheirsBg],
+        ["--tt-text on --tt-cm-active-line", v["--tt-text"], activeLineBg],
+        ["--tt-text on --tt-cm-selection-bg", v["--tt-text"], selectionBg],
+        ["--tt-text on --tt-cm-search-bg", v["--tt-text"], v["--tt-cm-search-bg"]],
+        ["--tt-muted on --tt-cm-search-bg", v["--tt-muted"], v["--tt-cm-search-bg"]],
+        ["--tt-cm-search-selected-text on --tt-cm-search-selected-bg", v["--tt-cm-search-selected-text"], v["--tt-cm-search-selected-bg"]],
+        ...synKeys.map((k) => [`${k} on --tt-surface`, v[k], surface]),
+        ...synKeys.map((k) => [`${k} on --tt-cm-selection-bg`, v[k], selectionBg]),
+        ...synKeys.map((k) => [`${k} on --tt-cm-search-bg`, v[k], v["--tt-cm-search-bg"]]),
+        ["--tt-code-syn-keyword on code bg", v["--tt-code-syn-keyword"], codeBgHex],
+        ["--tt-code-syn-type on code bg", v["--tt-code-syn-type"], codeBgHex],
+        ["--tt-code-syn-string on code bg", v["--tt-code-syn-string"], codeBgHex],
+        ["--tt-code-syn-literal on code bg", v["--tt-code-syn-literal"], codeBgHex],
+        ["--tt-code-syn-comment on code bg", v["--tt-code-syn-comment"], codeBgHex],
+        ["--tt-code-syn-meta on code bg", v["--tt-code-syn-meta"], codeBgHex],
+        ["--tt-code-syn-diff-add on code bg", v["--tt-code-syn-diff-add"], codeBgHex],
+        ["--tt-code-syn-diff-del on code bg", v["--tt-code-syn-diff-del"], codeBgHex],
+        ["--tt-text on --tt-callout-note-bg", v["--tt-text"], v["--tt-callout-note-bg"]],
+        ["--tt-text on --tt-callout-tip-bg", v["--tt-text"], v["--tt-callout-tip-bg"]],
+        ["--tt-text on --tt-callout-important-bg", v["--tt-text"], v["--tt-callout-important-bg"]],
+        ["--tt-text on --tt-callout-warning-bg", v["--tt-text"], v["--tt-callout-warning-bg"]],
+        ["--tt-text on --tt-callout-caution-bg", v["--tt-text"], v["--tt-callout-caution-bg"]],
+        ["--tt-task-checked-mark on --tt-task-checked-bg", v["--tt-task-checked-mark"], v["--tt-task-checked-bg"]],
+        ["--tt-task-checked-text on --tt-surface", v["--tt-task-checked-text"], surface],
+      ];
+      for (const [label, fg, bg] of pairs) {
+        const ratio = contrastRatio(fg, bg, surface);
+        assert.ok(
+          ratio >= minRatio,
+          `[${themeName}] ${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)}:1 < ${minRatio}:1`
+        );
+      }
+    };
+
+    verifyThemeContrast("sepia", 4.5, "#241e18");
+    verifyThemeContrast("high-contrast", 7.0, "#000000");
+
+    // Verify print reset & forced-colors / focus-visible safety invariants
+    assert.ok(previewCss.includes(':root[data-theme="sepia"] .tt-md-pre'));
+    assert.ok(previewCss.includes(':root[data-theme="high-contrast"] .tt-md-pre'));
+    assert.ok(listCss.includes(".tt-display-theme-segmented {\n  flex-wrap: wrap;\n}"));
+    assert.ok(listCss.includes(':root[data-theme="high-contrast"] .tt-seg-btn-active {\n  box-shadow: inset 0 0 0 2px var(--tt-border);\n}'));
+    assert.ok(listCss.includes('.tt-seg-btn-active,\n  :root[data-theme="high-contrast"] .tt-seg-btn-active {\n    border: 2px solid ButtonText;\n    box-shadow: none;\n  }'));
+    assert.ok(printCss.includes(":root[data-theme],"));
+    assert.ok(printCss.includes(".tt-md-code-block .tt-md-pre {\n    border: none !important;\n  }"));
+  });
+});

@@ -107,19 +107,27 @@ data SyncedThemeMode
       -- ^ ライトテーマ固定
     | SyncedThemeDark
       -- ^ ダークテーマ固定
+    | SyncedThemeSepia
+      -- ^ セピア（和紙調）テーマ固定 (M70 Phase 2)
+    | SyncedThemeHighContrast
+      -- ^ ハイコントラストテーマ固定 (M70 Phase 2)
     deriving (Eq, Ord, Enum, Bounded, Show)
 
 instance ToJSON SyncedThemeMode where
-    toJSON SyncedThemeSystem = Aeson.String "system"
-    toJSON SyncedThemeLight  = Aeson.String "light"
-    toJSON SyncedThemeDark   = Aeson.String "dark"
+    toJSON SyncedThemeSystem       = Aeson.String "system"
+    toJSON SyncedThemeLight        = Aeson.String "light"
+    toJSON SyncedThemeDark         = Aeson.String "dark"
+    toJSON SyncedThemeSepia        = Aeson.String "sepia"
+    toJSON SyncedThemeHighContrast = Aeson.String "high-contrast"
 
 instance FromJSON SyncedThemeMode where
     parseJSON = Aeson.withText "SyncedThemeMode" $ \case
-        "system" -> pure SyncedThemeSystem
-        "light"  -> pure SyncedThemeLight
-        "dark"   -> pure SyncedThemeDark
-        other    -> fail ("Invalid theme value: " <> Txt.unpack other)
+        "system"        -> pure SyncedThemeSystem
+        "light"         -> pure SyncedThemeLight
+        "dark"          -> pure SyncedThemeDark
+        "sepia"         -> pure SyncedThemeSepia
+        "high-contrast" -> pure SyncedThemeHighContrast
+        other           -> fail ("Invalid theme value: " <> Txt.unpack other)
 
 -- | 端末間で同期するエディタ・プレビュー連動文字サイズ設定。
 data SyncedFontSize
@@ -129,18 +137,22 @@ data SyncedFontSize
       -- ^ 標準サイズ (16px)
     | SyncedFontLarge
       -- ^ 大サイズ (18px)
+    | SyncedFontXLarge
+      -- ^ 特大サイズ XL (20px) (M70 Phase 2)
     deriving (Eq, Ord, Enum, Bounded, Show)
 
 instance ToJSON SyncedFontSize where
     toJSON SyncedFontSmall  = Aeson.String "small"
     toJSON SyncedFontMedium = Aeson.String "medium"
     toJSON SyncedFontLarge  = Aeson.String "large"
+    toJSON SyncedFontXLarge = Aeson.String "xlarge"
 
 instance FromJSON SyncedFontSize where
     parseJSON = Aeson.withText "SyncedFontSize" $ \case
         "small"  -> pure SyncedFontSmall
         "medium" -> pure SyncedFontMedium
         "large"  -> pure SyncedFontLarge
+        "xlarge" -> pure SyncedFontXLarge
         other    -> fail ("Invalid font_size value: " <> Txt.unpack other)
 
 -- | 端末間で同期する書体設定。

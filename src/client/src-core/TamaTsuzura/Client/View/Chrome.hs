@@ -257,10 +257,12 @@ viewDisplaySettingsBar msgs state =
     H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
         ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
                 [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ themeBtn ThemeSystem msgs.displayThemeSystem
-                    , themeBtn ThemeLight  msgs.displayThemeLight
-                    , themeBtn ThemeDark   msgs.displayThemeDark
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
+                    [ themeBtn ThemeSystem       msgs.displayThemeSystem
+                    , themeBtn ThemeLight        msgs.displayThemeLight
+                    , themeBtn ThemeDark         msgs.displayThemeDark
+                    , themeBtn ThemeSepia        toolsUi.displayThemeSepia
+                    , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
                     ]
                 ]
           , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
@@ -269,6 +271,7 @@ viewDisplaySettingsBar msgs state =
                     [ sizeBtn FontSmall  msgs.displayFontSmall
                     , sizeBtn FontMedium msgs.displayFontMedium
                     , sizeBtn FontLarge  msgs.displayFontLarge
+                    , sizeBtn FontXLarge toolsUi.displayFontXLarge
                     ]
                 ]
           , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]

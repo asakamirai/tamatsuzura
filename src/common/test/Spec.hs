@@ -3220,6 +3220,30 @@ spec = do
                     , previewWritingDirection = SyncedWritingVertical
                     }
             Aeson.decode (Aeson.encode disp) `shouldBe` Just disp
+            -- M70 Phase 2: Sepia / High-Contrast themes & XL font size round-trip and wire names
+            let sepiaXl :: SyncedDisplaySettings
+                sepiaXl = defaultSyncedDisplaySettings
+                    { theme    = SyncedThemeSepia
+                    , fontSize = SyncedFontXLarge
+                    }
+                highContrast :: SyncedDisplaySettings
+                highContrast = defaultSyncedDisplaySettings
+                    { theme    = SyncedThemeHighContrast
+                    , fontSize = SyncedFontXLarge
+                    }
+            Aeson.decode (Aeson.encode sepiaXl) `shouldBe` Just sepiaXl
+            Aeson.decode (Aeson.encode highContrast) `shouldBe` Just highContrast
+            (Aeson.decode "{\"theme\":\"sepia\",\"font_size\":\"xlarge\"}" :: Maybe SyncedDisplaySettings)
+                `shouldBe` Just sepiaXl
+            (Aeson.decode "{\"theme\":\"high-contrast\",\"font_size\":\"xlarge\"}" :: Maybe SyncedDisplaySettings)
+                `shouldBe` Just highContrast
+            let mergedM70 :: SyncedDisplaySettings
+                mergedM70 = mergeSyncedDisplaySettings
+                    (Just defaultSyncedDisplaySettings)
+                    (defaultSyncedDisplaySettings { fontSize = SyncedFontXLarge })
+                    (defaultSyncedDisplaySettings { theme = SyncedThemeHighContrast })
+            mergedM70.theme `shouldBe` SyncedThemeHighContrast
+            mergedM70.fontSize `shouldBe` SyncedFontXLarge
             (Aeson.decode "{\"theme\":\"neon\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"font_size\":\"giant\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"preview_writing_direction\":\"diagonal\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing

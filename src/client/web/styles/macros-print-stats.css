@@ -641,6 +641,59 @@
   border-radius: 0;
 }
 
+:root[data-theme="sepia"] .tt-md-code-block {
+  background: #241e18;
+}
+
+:root[data-theme="sepia"] .tt-md-code-header {
+  background: #332a21;
+  border-bottom-color: rgba(230, 222, 203, 0.24);
+}
+
+:root[data-theme="sepia"] .tt-md-code-lang {
+  color: #e6decb;
+}
+
+:root[data-theme="sepia"] .tt-md-code-copy-btn {
+  color: #f7f2e7;
+  border-color: rgba(230, 222, 203, 0.42);
+  background: rgba(36, 30, 24, 0.55);
+}
+
+:root[data-theme="sepia"] .tt-md-code-copy-btn:hover {
+  background: #4a3d30;
+  color: #ffffff;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-block {
+  background: #000000;
+  border: 2px solid #000000;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-block .tt-md-pre {
+  border: none;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-header {
+  background: #000000;
+  border-bottom: 1px solid #ffffff;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-lang {
+  color: #ffffff;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-copy-btn {
+  color: #ffffff;
+  border: 1px solid #ffffff;
+  background: #000000;
+}
+
+:root[data-theme="high-contrast"] .tt-md-code-copy-btn:hover {
+  background: #262626;
+  color: #ffffff;
+}
+
 :root[data-layout-density="compact"] .tt-md-code-header {
   padding: 0.2rem 0.5rem;
 }
@@ -705,7 +758,30 @@
     --tt-border: #cbd5e1;
     --tt-text: #000000;
     --tt-muted: #334155;
+    --tt-primary: #1e3a8a;
+    --tt-primary-hover: #1e3a8a;
     --tt-primary-text: #1e3a8a;
+    --tt-primary-soft: #f1f5f9;
+    --tt-primary-border: #94a3b8;
+    --tt-focus-ring: #1e3a8a;
+    --tt-ok-bg: #ffffff;
+    --tt-ok-text: #14532d;
+    --tt-ok-border: #334155;
+    --tt-warn-bg: #ffffff;
+    --tt-warn-text: #713f12;
+    --tt-warn-border: #334155;
+    --tt-err-bg: #ffffff;
+    --tt-err-text: #7f1d1d;
+    --tt-err-border: #334155;
+    --tt-diff-add-bg: #ffffff;
+    --tt-diff-add-inline-bg: #e2e8f0;
+    --tt-diff-del-bg: #ffffff;
+    --tt-diff-del-inline-bg: #e2e8f0;
+    --tt-cm-search-bg: #fef08a;
+    --tt-cm-search-border: #713f12;
+    --tt-cm-search-selected-bg: #fde047;
+    --tt-cm-search-selected-text: #000000;
+    --tt-cm-search-selected-border: #000000;
     --tt-cm-active-line: transparent;
     --tt-syn-heading: #111827;
     --tt-syn-link: #1e3a8a;
@@ -958,9 +1034,15 @@
   .tt-md-inline-code {
     background: #f8fafc !important;
     color: #000000 !important;
+    border-width: 1px !important;
+    border-color: #cbd5e1 !important;
     white-space: pre-wrap !important;
     word-break: break-word !important;
     overflow: visible !important;
+  }
+
+  .tt-md-code-block .tt-md-pre {
+    border: none !important;
   }
 
   .tt-md-preview h1,

@@ -7,6 +7,10 @@ import {
 
 const LIGHT_THEME_COLOR = "#1f5f99";
 const DARK_THEME_COLOR = "#181f29";
+const SEPIA_THEME_COLOR = "#7a4419";
+const HIGH_CONTRAST_THEME_COLOR = "#000000";
+const VALID_THEMES = new Set(["system", "light", "dark", "sepia", "high-contrast"]);
+const VALID_FONT_SIZES = new Set(["small", "medium", "large", "xlarge"]);
 const MIN_SPLIT_RATIO_PERCENT = 20;
 const MAX_SPLIT_RATIO_PERCENT = 80;
 const DEFAULT_SPLIT_RATIO_PERCENT = 50;
@@ -419,8 +423,14 @@ function updateThemeColorMeta(theme) {
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const isDark = theme === "dark" || (theme === "system" && prefersDark);
-  const color = isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR;
+  let color = LIGHT_THEME_COLOR;
+  if (theme === "sepia") {
+    color = SEPIA_THEME_COLOR;
+  } else if (theme === "high-contrast") {
+    color = HIGH_CONTRAST_THEME_COLOR;
+  } else if (theme === "dark" || (theme === "system" && prefersDark)) {
+    color = DARK_THEME_COLOR;
+  }
   let meta = document.querySelector('meta[name="theme-color"]');
   if (!meta && document.head) {
     meta = document.createElement("meta");
@@ -433,10 +443,10 @@ function updateThemeColorMeta(theme) {
 }
 
 function normalizeDisplaySettings(raw) {
-  const theme = raw && (raw.theme === "light" || raw.theme === "dark" || raw.theme === "system")
+  const theme = raw && VALID_THEMES.has(raw.theme)
     ? raw.theme
     : "system";
-  const fontSize = raw && (raw.fontSize === "small" || raw.fontSize === "medium" || raw.fontSize === "large")
+  const fontSize = raw && VALID_FONT_SIZES.has(raw.fontSize)
     ? raw.fontSize
     : "medium";
   const fontFamily = raw && (raw.fontFamily === "mono" || raw.fontFamily === "sans" || raw.fontFamily === "serif")

@@ -1965,6 +1965,12 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ ソフトキーボード展開時アクセサリバーの検索短縮ラベル (M70 Phase 1)
     , kbAccessoryPreviewAria          :: !Text
       -- ^ ソフトキーボード展開時アクセサリバーのプレビュー切替ボタン aria-label (M70 Phase 1)
+    , displayThemeSepia               :: !Text
+      -- ^ セピア（和紙調）テーマラベル (M70 Phase 2)
+    , displayThemeHighContrast        :: !Text
+      -- ^ ハイコントラストテーマラベル (M70 Phase 2)
+    , displayFontXLarge               :: !Text
+      -- ^ 文字サイズ XL (20px) ラベル (M70 Phase 2)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -4051,6 +4057,9 @@ jaMessages = UiMessages
         , kbAccessorySearchAria           = "文書内検索を開く"
         , actionSearchCompact             = "検索"
         , kbAccessoryPreviewAria          = "プレビュー表示に切り替え"
+        , displayThemeSepia               = "セピア"
+        , displayThemeHighContrast        = "ハイコントラスト"
+        , displayFontXLarge               = "XL"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"
@@ -4138,7 +4147,7 @@ jaMessages = UiMessages
         , cmdToggleDesktopSidebar         = "サイドバー折りたたみ／展開"
         , cmdToggleDesktopSidebarDesc     = "PC 画面の文書一覧サイドバーの表示を切り替える"
         , cmdCycleTheme                   = "配色テーマを切替"
-        , cmdCycleThemeDesc               = "自動 → ライト → ダークの順に配色テーマを切り替える"
+        , cmdCycleThemeDesc               = "自動 → ライト → ダーク → セピア → ハイコントラストの順に配色テーマを切り替える"
         , cmdCycleLayoutDensity           = "レイアウト密度を切替"
         , cmdCycleLayoutDensityDesc       = "自動 → 標準 → コンパクトの順に UI 密度を切り替える"
         , cmdToggleDisplaySettings        = "表示設定パネルの開閉"

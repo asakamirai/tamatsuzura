@@ -782,19 +782,27 @@ data ThemeMode
       -- ^ 常にライトテーマで表示する
     | ThemeDark
       -- ^ 常にダークテーマで表示する
+    | ThemeSepia
+      -- ^ 常にセピア（和紙調）テーマで表示する (M70 Phase 2)
+    | ThemeHighContrast
+      -- ^ 常にハイコントラストテーマで表示する (M70 Phase 2)
     deriving (Eq)
 
 instance ToJSON ThemeMode where
-    toJSON ThemeSystem = Aeson.String "system"
-    toJSON ThemeLight  = Aeson.String "light"
-    toJSON ThemeDark   = Aeson.String "dark"
+    toJSON ThemeSystem       = Aeson.String "system"
+    toJSON ThemeLight        = Aeson.String "light"
+    toJSON ThemeDark         = Aeson.String "dark"
+    toJSON ThemeSepia        = Aeson.String "sepia"
+    toJSON ThemeHighContrast = Aeson.String "high-contrast"
 
 instance FromJSON ThemeMode where
     parseJSON = Aeson.withText "ThemeMode" $ \case
-        "system" -> pure ThemeSystem
-        "light"  -> pure ThemeLight
-        "dark"   -> pure ThemeDark
-        _        -> pure ThemeSystem
+        "system"        -> pure ThemeSystem
+        "light"         -> pure ThemeLight
+        "dark"          -> pure ThemeDark
+        "sepia"         -> pure ThemeSepia
+        "high-contrast" -> pure ThemeHighContrast
+        _               -> pure ThemeSystem
 
 -- | エディタ本文の文字サイズ設定。
 data EditorFontSize
@@ -804,18 +812,22 @@ data EditorFontSize
       -- ^ 標準サイズ (16px)
     | FontLarge
       -- ^ 大サイズ (18px)
+    | FontXLarge
+      -- ^ 特大サイズ XL (20px) (M70 Phase 2)
     deriving (Eq)
 
 instance ToJSON EditorFontSize where
     toJSON FontSmall  = Aeson.String "small"
     toJSON FontMedium = Aeson.String "medium"
     toJSON FontLarge  = Aeson.String "large"
+    toJSON FontXLarge = Aeson.String "xlarge"
 
 instance FromJSON EditorFontSize where
     parseJSON = Aeson.withText "EditorFontSize" $ \case
         "small"  -> pure FontSmall
         "medium" -> pure FontMedium
         "large"  -> pure FontLarge
+        "xlarge" -> pure FontXLarge
         _        -> pure FontMedium
 
 -- | UI レイアウト密度設定 (小型画面向け上部メニューのコンパクト化制御)。
@@ -1106,13 +1118,16 @@ defaultDisplaySettings = DisplaySettings
 extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
 extractSyncedDisplaySettings ds = SyncedDisplaySettings
     { theme = case ds.theme of
-        ThemeSystem -> SyncedThemeSystem
-        ThemeLight  -> SyncedThemeLight
-        ThemeDark   -> SyncedThemeDark
+        ThemeSystem       -> SyncedThemeSystem
+        ThemeLight        -> SyncedThemeLight
+        ThemeDark         -> SyncedThemeDark
+        ThemeSepia        -> SyncedThemeSepia
+        ThemeHighContrast -> SyncedThemeHighContrast
     , fontSize = case ds.fontSize of
         FontSmall  -> SyncedFontSmall
         FontMedium -> SyncedFontMedium
         FontLarge  -> SyncedFontLarge
+        FontXLarge -> SyncedFontXLarge
     , fontFamily = case ds.fontFamily of
         FontFamilyMono  -> SyncedFontMono
         FontFamilySans  -> SyncedFontSans
@@ -1139,13 +1154,16 @@ extractSyncedDisplaySettings ds = SyncedDisplaySettings
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
 applySyncedDisplaySettings sd ds = DisplaySettings
     { theme = case sd.theme of
-        SyncedThemeSystem -> ThemeSystem
-        SyncedThemeLight  -> ThemeLight
-        SyncedThemeDark   -> ThemeDark
+        SyncedThemeSystem       -> ThemeSystem
+        SyncedThemeLight        -> ThemeLight
+        SyncedThemeDark         -> ThemeDark
+        SyncedThemeSepia        -> ThemeSepia
+        SyncedThemeHighContrast -> ThemeHighContrast
     , fontSize = case sd.fontSize of
         SyncedFontSmall  -> FontSmall
         SyncedFontMedium -> FontMedium
         SyncedFontLarge  -> FontLarge
+        SyncedFontXLarge -> FontXLarge
     , fontFamily = case sd.fontFamily of
         SyncedFontMono  -> FontFamilyMono
         SyncedFontSans  -> FontFamilySans
