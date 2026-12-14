@@ -75,9 +75,12 @@ import           TamaTsuzura.Common.Api
     , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , ChangePasswordRequest(..)
     , CsrfToken
+    , DeleteAccountRequest(..)
     , DisplayName
     , LoginRequest(..)
     , Password
@@ -92,6 +95,7 @@ import           TamaTsuzura.Common.Auth
     , mkCsrfToken
     , mkDisplayName
     , mkPassword
+    , mkSessionId
     , mkUserId
     , mkUsername
     , passwordByteLength
@@ -332,6 +336,7 @@ import           TamaTsuzura.Common.Validation
     , maxDocumentBodyBytes
     , maxDocumentIdLength
     , maxDocumentTitleLength
+    , maxSessionIdLength
     , maxFolderDepth
     , maxFolderPathLength
     , maxListLimit
@@ -4209,3 +4214,46 @@ spec = do
             Aeson.decode (Aeson.encode reqOn) `shouldBe` Just reqOn
             Aeson.decode (Aeson.encode reqOff) `shouldBe` Just reqOff
             (Aeson.decode "{}" :: Maybe UpdateTrashRetentionRequest) `shouldBe` Nothing
+
+    describe "M71 Phase 2 SessionId, ActiveSessionInfo, and DeleteAccountRequest DTOs" $ do
+        it "validates SessionId boundaries and maps validationErrorField to session_id" $ do
+            mkSessionId "" `shouldBe` Left EmptySessionId
+            mkSessionId (Txt.replicate (maxSessionIdLength + 1) "a")
+                `shouldBe` Left (SessionIdTooLong (maxSessionIdLength + 1) maxSessionIdLength)
+            mkSessionId "bad/id" `shouldBe` Left (InvalidSessionIdChar "bad/id")
+            mkSessionId "bad id" `shouldBe` Left (InvalidSessionIdChar "bad id")
+            validationErrorField EmptySessionId `shouldBe` "session_id"
+            validationErrorField (SessionIdTooLong 65 64) `shouldBe` "session_id"
+            validationErrorField (InvalidSessionIdChar "bad/id") `shouldBe` "session_id"
+            sid <- either (fail . show) pure (mkSessionId "8f14e45f-ea9a-4a51-9a8d-7d972c3c0e11")
+            toText sid `shouldBe` "8f14e45f-ea9a-4a51-9a8d-7d972c3c0e11"
+            Aeson.decode (Aeson.encode sid) `shouldBe` Just sid
+
+        it "round-trips ActiveSessionListResponse and redacts DeleteAccountRequest password in Show" $ do
+            sid <- either (fail . show) pure (mkSessionId "sess_01-AB")
+            pw  <- either (fail . show) pure (mkPassword "super-secret-delete-pw")
+            let ts0 :: UTCTime
+                ts0 = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 100)
+                ts1 :: UTCTime
+                ts1 = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 500)
+                ts2 :: UTCTime
+                ts2 = UTCTime (fromGregorian 2026 12 21) (secondsToDiffTime 500)
+                info :: ActiveSessionInfo
+                info = ActiveSessionInfo
+                    { sessionId        = sid
+                    , createdAt        = ts0
+                    , lastAccessedAt   = ts1
+                    , expiresAt        = ts2
+                    , userAgentSummary = Just "Chrome on macOS"
+                    , createdIp        = Just "203.0.113.10"
+                    , lastSeenIp       = Just "203.0.113.11"
+                    , isCurrent        = True
+                    }
+                listResp :: ActiveSessionListResponse
+                listResp = ActiveSessionListResponse { sessions = [info] }
+                delReq :: DeleteAccountRequest
+                delReq = DeleteAccountRequest { currentPassword = pw }
+            Aeson.decode (Aeson.encode listResp) `shouldBe` Just listResp
+            Aeson.decode (Aeson.encode delReq) `shouldBe` Just delReq
+            Txt.pack (show delReq) `shouldSatisfy` (not . Txt.isInfixOf "super-secret-delete-pw")
+            Txt.pack (show delReq) `shouldSatisfy` Txt.isInfixOf "<redacted>"

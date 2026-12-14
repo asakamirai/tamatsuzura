@@ -202,7 +202,7 @@ import           TamaTsuzura.Common.Api
     , SystemVersionInfo(..)
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
     , StorageUsageResponse(..)
     , UserProfile(..)
     )
@@ -345,9 +345,9 @@ viewModals msgs state =
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just mergeState -> viewConflictMergeModal msgs state mergeState
-            , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
-                (True, Just session) -> viewAccountSettingsModal msgs state session.user state.accountSettings
-                _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , case (state.accountSettings.accountModalOpen, currentUserProfile state) of
+                (True, Just userProf) -> viewAccountSettingsModal msgs state userProf state.accountSettings
+                _                     -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.commandPaletteOpen && isJust (currentUserProfile state)
                 then viewCommandPaletteModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -1763,13 +1763,34 @@ viewAccountSettingsModal msgs state userProf acc =
     let busy :: Bool
         busy = isAccountSettingsBusy acc
 
+        isOfflineCtx :: Bool
+        isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+
+        onlineDisabled :: Bool
+        onlineDisabled = busy || isOfflineCtx
+
         pUi :: PrefsSyncUiMessages
         pUi = msgs.prefsSyncUi
+
+        sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        accountIdentityLine :: Text
+        accountIdentityLine =
+            "@"
+                <> toText userProf.username
+                <> " · "
+                <> sUi.accountCreatedAtLabel
+                <> formatLocalTimestamp state.tzOffsetMinutes userProf.createdAt
     in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
             ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick ToggleAccountSettings ] [] | not busy ]
                 <> [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
                 [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.accountSettingsTitle) ]
-                , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms ("@" <> toText userProf.username)) ]
+                , H.p_ [ HP.class_ "tt-modal-body tt-account-identity" ] [ text (ms accountIdentityLine) ]
+                , if isOfflineCtx
+                    then H.div_ [ HP.class_ "tt-banner tt-banner-info tt-account-offline-banner", HP.role_ "status" ]
+                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms sUi.accountOfflineBanner) ] ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
                 , case acc.panelError of
                     Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                     Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-auth-error", HP.role_ "alert" ]
@@ -1789,13 +1810,13 @@ viewAccountSettingsModal msgs state userProf acc =
                                   , HP.value_ (ms acc.accountDisplayNameInput)
                                   , HP.placeholder_ (ms msgs.authDisplayNamePlaceholder)
                                   , HE.onInput (InputAccountDisplayName . fromMisoString)
-                                  ] <> disabledAttr busy
+                                  ] <> disabledAttr onlineDisabled
                                 )
                             ]
                         , H.button_
                             ( [ HP.type_ "submit"
                               , HP.class_ "tt-btn tt-btn-primary"
-                              ] <> disabledAttr busy
+                              ] <> disabledAttr onlineDisabled
                             )
                             [ text (ms (if acc.isSavingProfile then msgs.accountSavingProfile else msgs.accountSaveProfile)) ]
                         ]
@@ -1814,7 +1835,7 @@ viewAccountSettingsModal msgs state userProf acc =
                             , placeholder  = Nothing
                             , autoComplete = "current-password"
                             , isVisible    = acc.showCurrentPassword
-                            , isDisabled   = busy
+                            , isDisabled   = onlineDisabled
                             , onInputAct   = InputCurrentPassword
                             , onToggleAct  = ToggleCurrentPasswordVisibility
                             }
@@ -1826,7 +1847,7 @@ viewAccountSettingsModal msgs state userProf acc =
                             , placeholder  = Nothing
                             , autoComplete = "new-password"
                             , isVisible    = acc.showNewPassword
-                            , isDisabled   = busy
+                            , isDisabled   = onlineDisabled
                             , onInputAct   = InputNewPassword
                             , onToggleAct  = ToggleNewPasswordVisibility
                             }
@@ -1839,22 +1860,22 @@ viewAccountSettingsModal msgs state userProf acc =
                             , placeholder  = Nothing
                             , autoComplete = "new-password"
                             , isVisible    = acc.showNewPasswordConfirm
-                            , isDisabled   = busy
+                            , isDisabled   = onlineDisabled
                             , onInputAct   = InputNewPasswordConfirm
                             , onToggleAct  = ToggleNewPasswordConfirmVisibility
                             }
                         , H.button_
                             ( [ HP.type_ "submit"
                               , HP.class_ "tt-btn tt-btn-primary"
-                              ] <> disabledAttr busy
+                              ] <> disabledAttr onlineDisabled
                             )
                             [ text (ms (if acc.isChangingPassword then msgs.accountChangingPassword else msgs.accountChangePassword)) ]
                         ]
                     ]
                 , H.section_ [ HP.class_ "tt-account-section tt-account-storage-section" ]
-                    ( viewAccountStorageSection msgs state acc busy )
+                    ( viewAccountStorageSection msgs state acc busy isOfflineCtx )
                 , H.section_ [ HP.class_ "tt-account-section tt-account-trash-section" ]
-                    ( viewAccountTrashRetentionSection msgs state acc busy )
+                    ( viewAccountTrashRetentionSection msgs state acc busy isOfflineCtx )
                 , H.section_ [ HP.class_ "tt-account-section tt-account-sync-section" ]
                     ( [ H.h3_ [] [ text (ms pUi.syncSectionTitle) ]
                       , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncSectionDesc) ]
@@ -1879,7 +1900,7 @@ viewAccountSettingsModal msgs state userProf acc =
                                 ]
                             _ -> []
                         <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncOfflineHint) ]
-                           | state.networkStatus == NetworkOffline
+                           | isOfflineCtx
                            ]
                         <> [ H.div_
                                 [ HP.class_ "tt-prefs-sync-display-row"
@@ -1895,34 +1916,10 @@ viewAccountSettingsModal msgs state userProf acc =
                            | not state.displaySettings.syncDisplaySettings
                            ]
                     )
-                , H.section_ [ HP.class_ "tt-account-section" ]
-                    [ H.h3_ [] [ text (ms msgs.accountSessionsSectionTitle) ]
-                    , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]
-                    , if acc.confirmRevokeAll
-                        then H.div_ [ HP.class_ "tt-modal-actions" ]
-                            [ H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-danger"
-                                  , HE.onClick ConfirmRevokeAllSessions
-                                  ] <> disabledAttr busy
-                                )
-                                [ text (ms (if acc.isRevokingSessions then msgs.accountRevokingSessions else msgs.accountConfirmRevokeAll)) ]
-                            , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary"
-                                  , HE.onClick CancelRevokeAllSessions
-                                  ] <> disabledAttr busy
-                                )
-                                [ text (ms msgs.actionCancel) ]
-                            ]
-                        else H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-danger"
-                              , HE.onClick RequestRevokeAllSessions
-                              ] <> disabledAttr busy
-                            )
-                            [ text (ms msgs.accountRevokeAllSessions) ]
-                    ]
+                , H.section_ [ HP.class_ "tt-account-section tt-account-sessions-section" ]
+                    ( viewAccountSessionsSection msgs state acc busy isOfflineCtx )
+                , H.section_ [ HP.class_ "tt-account-section tt-account-danger-section" ]
+                    ( viewAccountDeleteSection msgs acc busy isOfflineCtx )
                 , H.div_ [ HP.class_ "tt-modal-actions" ]
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -1937,18 +1934,246 @@ viewAccountSettingsModal msgs state userProf acc =
                 ]
             )
 
+viewAccountSessionsSection ::
+       UiMessages
+    -> ClientState
+    -> AccountSettingsState
+    -> Bool
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewAccountSessionsSection msgs state acc busy isOffline =
+    let sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        onlineDisabled :: Bool
+        onlineDisabled = busy || isOffline
+
+        hasOtherSessions :: Bool
+        hasOtherSessions = not (all (.isCurrent) acc.activeSessions)
+
+        canRevokeOthers :: Bool
+        canRevokeOthers = not onlineDisabled && (not acc.sessionsLoaded || hasOtherSessions)
+
+        renderIpLine :: ActiveSessionInfo -> [View () () ClientState ClientAction]
+        renderIpLine info = case (info.createdIp, info.lastSeenIp) of
+            (Nothing, Nothing) -> []
+            (Just cip, Nothing) ->
+                [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpCreatedLabel <> cip)) ] ]
+            (Nothing, Just lip) ->
+                [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ] ]
+            (Just cip, Just lip)
+                | cip == lip ->
+                    [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ] ]
+                | otherwise ->
+                    [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpCreatedLabel <> cip)) ]
+                    , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ]
+                    ]
+
+        renderSessionItem :: ActiveSessionInfo -> View () () ClientState ClientAction
+        renderSessionItem info =
+            let isRevokingThis :: Bool
+                isRevokingThis = acc.revokingSessionId == Just info.sessionId
+
+                deviceLabel :: Text
+                deviceLabel = fromMaybe sUi.sessionUnknownDevice info.userAgentSummary
+
+                itemCls :: Text
+                itemCls =
+                    if info.isCurrent
+                        then "tt-session-item tt-session-item-current"
+                        else "tt-session-item"
+
+                tzOff :: Int
+                tzOff = state.tzOffsetMinutes
+            in  H.li_ [ HP.class_ (ms itemCls) ]
+                    [ H.div_ [ HP.class_ "tt-session-item-main" ]
+                        [ H.div_ [ HP.class_ "tt-session-item-head" ]
+                            ( [ H.span_ [ HP.class_ "tt-session-device" ] [ text (ms deviceLabel) ] ]
+                                <> [ H.span_ [ HP.class_ "tt-session-current-badge" ] [ text (ms sUi.sessionCurrentBadge) ]
+                                   | info.isCurrent
+                                   ]
+                            )
+                        , H.div_ [ HP.class_ "tt-session-meta" ]
+                            ( [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionCreatedLabel <> formatLocalTimestamp tzOff info.createdAt)) ]
+                              , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionLastAccessLabel <> formatLocalTimestamp tzOff info.lastAccessedAt)) ]
+                              , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionExpiresLabel <> formatLocalTimestamp tzOff info.expiresAt)) ]
+                              ] <> renderIpLine info
+                            )
+                        ]
+                    , if info.isCurrent
+                        then H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        else H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-btn"
+                              , HE.onClick (RevokeActiveSession info.sessionId)
+                              ] <> disabledAttr onlineDisabled
+                            )
+                            [ text (ms (if isRevokingThis then sUi.sessionRevokingOne else sUi.sessionRevokeOneAction)) ]
+                    ]
+
+        sessionsBody :: [View () () ClientState ClientAction]
+        sessionsBody
+            | isOffline && not acc.sessionsLoaded =
+                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsOfflineHint) ] ]
+            | acc.isLoadingSessions && null acc.activeSessions =
+                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsLoading) ] ]
+            | acc.sessionsLoaded && null acc.activeSessions =
+                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsEmpty) ] ]
+            | null acc.activeSessions =
+                []
+            | otherwise =
+                [ H.ul_ [ HP.class_ "tt-sessions-list" ] (map renderSessionItem acc.activeSessions) ]
+
+        revokeOthersControl :: View () () ClientState ClientAction
+        revokeOthersControl =
+            if acc.confirmRevokeOthers
+                then H.div_ [ HP.class_ "tt-modal-actions tt-sessions-confirm-row" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-session-revoke-others-confirm-btn"
+                          , HE.onClick ConfirmRevokeOtherSessions
+                          ] <> disabledAttr onlineDisabled
+                        )
+                        [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersConfirm)) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , HE.onClick CancelRevokeOtherSessions
+                          ] <> disabledAttr busy
+                        )
+                        [ text (ms msgs.actionCancel) ]
+                    ]
+                else H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-others-btn"
+                      , HE.onClick RequestRevokeOtherSessions
+                      ] <> disabledAttr (not canRevokeOthers)
+                    )
+                    [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersAction)) ]
+
+        revokeAllControl :: View () () ClientState ClientAction
+        revokeAllControl =
+            if acc.confirmRevokeAll
+                then H.div_ [ HP.class_ "tt-modal-actions tt-sessions-confirm-row" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger"
+                          , HE.onClick ConfirmRevokeAllSessions
+                          ] <> disabledAttr onlineDisabled
+                        )
+                        [ text (ms (if acc.isRevokingSessions then msgs.accountRevokingSessions else msgs.accountConfirmRevokeAll)) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary"
+                          , HE.onClick CancelRevokeAllSessions
+                          ] <> disabledAttr busy
+                        )
+                        [ text (ms msgs.actionCancel) ]
+                    ]
+                else H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-danger"
+                      , HE.onClick RequestRevokeAllSessions
+                      ] <> disabledAttr onlineDisabled
+                    )
+                    [ text (ms msgs.accountRevokeAllSessions) ]
+    in  [ H.div_ [ HP.class_ "tt-storage-section-head" ]
+            [ H.h3_ [] [ text (ms msgs.accountSessionsSectionTitle) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-sessions-refresh-btn"
+                  , HE.onClick RefreshActiveSessions
+                  ] <> disabledAttr (onlineDisabled || acc.isLoadingSessions)
+                )
+                [ text (ms sUi.sessionsRefreshAction) ]
+            ]
+        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]
+        ]
+            <> case acc.sessionsError of
+                Nothing  -> []
+                Just err ->
+                    [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
+            <> sessionsBody
+            <> [ H.div_ [ HP.class_ "tt-sessions-bulk-actions" ]
+                    [ revokeOthersControl
+                    , revokeAllControl
+                    ]
+               ]
+
+viewAccountDeleteSection ::
+       UiMessages
+    -> AccountSettingsState
+    -> Bool
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewAccountDeleteSection msgs acc busy isOffline =
+    let sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        onlineDisabled :: Bool
+        onlineDisabled = busy || isOffline
+    in  [ H.h3_ [ HP.class_ "tt-account-danger-title" ] [ text (ms sUi.deleteAccountSectionTitle) ]
+        , H.p_ [ HP.class_ "tt-auth-hint tt-account-danger-warning" ] [ text (ms sUi.deleteAccountWarning) ]
+        ]
+            <> case acc.deleteAccountError of
+                Nothing  -> []
+                Just err ->
+                    [ H.div_ [ HP.class_ "tt-prefs-sync-error tt-account-delete-error", HP.role_ "alert" ]
+                        [ text (ms err) ]
+                    ]
+            <> [ H.div_ [ HP.class_ "tt-account-form" ]
+                    [ viewPasswordField msgs PasswordFieldConfig
+                        { fieldId      = "tt-account-delete-password"
+                        , fieldName    = "delete_account_password"
+                        , labelText    = sUi.deleteAccountPasswordLabel
+                        , fieldValue   = acc.deleteAccountPasswordInput
+                        , placeholder  = Nothing
+                        , autoComplete = "current-password"
+                        , isVisible    = acc.showDeleteAccountPassword
+                        , isDisabled   = onlineDisabled
+                        , onInputAct   = InputDeleteAccountPassword
+                        , onToggleAct  = ToggleDeleteAccountPasswordVisibility
+                        }
+                    , if acc.confirmDeleteAccount
+                        then H.div_ [ HP.class_ "tt-account-delete-confirm", HP.role_ "alert" ]
+                            [ H.p_ [ HP.class_ "tt-account-delete-confirm-prompt" ] [ text (ms sUi.deleteAccountConfirmPrompt) ]
+                            , H.div_ [ HP.class_ "tt-modal-actions" ]
+                                [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-danger tt-account-delete-confirm-btn"
+                                      , HE.onClick ConfirmDeleteAccount
+                                      ] <> disabledAttr onlineDisabled
+                                    )
+                                    [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountConfirmAction)) ]
+                                , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-secondary"
+                                      , HE.onClick CancelDeleteAccount
+                                      ] <> disabledAttr busy
+                                    )
+                                    [ text (ms msgs.actionCancel) ]
+                                ]
+                            ]
+                        else H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-danger tt-account-delete-request-btn"
+                              , HE.onClick RequestDeleteAccount
+                              ] <> disabledAttr onlineDisabled
+                            )
+                            [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountRequestAction)) ]
+                    ]
+               ]
+
 viewAccountStorageSection ::
        UiMessages
     -> ClientState
     -> AccountSettingsState
     -> Bool
+    -> Bool
     -> [View () () ClientState ClientAction]
-viewAccountStorageSection msgs state acc busy =
+viewAccountStorageSection msgs _state acc busy isOffline =
     let sUi :: AccountStorageUiMessages
         sUi = msgs.accountStorageUi
-
-        isOffline :: Bool
-        isOffline = state.networkStatus == NetworkOffline
 
         progressClassFor :: Int -> Text
         progressClassFor pct
@@ -1961,6 +2186,8 @@ viewAccountStorageSection msgs state acc busy =
             Nothing
                 | acc.isLoadingStorageUsage ->
                     [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageLoading) ] ]
+                | isOffline ->
+                    [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageOfflineHint) ] ]
                 | otherwise -> []
             Just usage ->
                 let totalDocs :: Int
@@ -2110,13 +2337,11 @@ viewAccountTrashRetentionSection ::
     -> ClientState
     -> AccountSettingsState
     -> Bool
+    -> Bool
     -> [View () () ClientState ClientAction]
-viewAccountTrashRetentionSection msgs state acc busy =
+viewAccountTrashRetentionSection msgs state acc busy isOffline =
     let sUi :: AccountStorageUiMessages
         sUi = msgs.accountStorageUi
-
-        isOffline :: Bool
-        isOffline = state.networkStatus == NetworkOffline
 
         currentSaved :: Maybe Int
         currentSaved = case acc.storageUsage of

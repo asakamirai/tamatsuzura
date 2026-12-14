@@ -41,11 +41,14 @@ import           TamaTsuzura.Common.Api
     , emptySystemVersionInfo
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
     , UserProfile(..)
     , mkCsrfToken
+    , mkSessionId
     , mkUserId
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentFormat(..), DocumentSummary(..))
@@ -137,6 +140,7 @@ authApiSpec = do
     walNonBlockingMeSpec
     systemVersionSpec
     m71StorageUsageApiSpec
+    m71SessionsAndAccountDeleteApiSpec
 
 cookieUtilSpec :: Spec
 cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ do
@@ -697,16 +701,21 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             slidingExtensionThreshold ttl240 `shouldBe` 60
             baseTime <- getCurrentTime
             dummyUid <- mustRight (mkUserId "short-ttl-user")
+            dummySid <- mustRight (mkSessionId "short-ttl-session")
             dummyTok <- mustRight (mkSessionToken (Txt.replicate 43 "s"))
             dummyCsrf <- mustRight (mkCsrfToken (Txt.replicate 43 "c"))
             let shortSession :: StoredSession
                 shortSession = StoredSession
-                    { tokenHash      = hashSessionToken dummyTok
-                    , userId         = dummyUid
-                    , csrfToken      = dummyCsrf
-                    , createdAt      = baseTime
-                    , expiresAt      = addUTCTime 60 baseTime
-                    , lastAccessedAt = baseTime
+                    { tokenHash        = hashSessionToken dummyTok
+                    , sessionId        = dummySid
+                    , userId           = dummyUid
+                    , csrfToken        = dummyCsrf
+                    , createdAt        = baseTime
+                    , expiresAt        = addUTCTime 60 baseTime
+                    , lastAccessedAt   = baseTime
+                    , userAgentSummary = Nothing
+                    , createdIp        = Nothing
+                    , lastSeenIp       = Nothing
                     }
             shouldExtendSession ttl60 (addUTCTime 14 baseTime) shortSession `shouldBe` False
             shouldExtendSession ttl60 (addUTCTime 15 baseTime) shortSession `shouldBe` True
@@ -1694,6 +1703,267 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             assertStatusCode 200 resDisable
             usageDisabled <- decodeBody resDisable :: IO StorageUsageResponse
             usageDisabled.trashRetentionDays `shouldBe` Nothing
+
+m71SessionsAndAccountDeleteApiSpec :: Spec
+m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions management and self-service account deletion" $ do
+    it "lists active sessions without leaking secrets, revokes single/other sessions with CSRF & owner isolation, and handles non-UTF8 User-Agent" $
+        withFastTestApp defaultFastAuthConfig $ \ app _dbPath -> do
+            -- 1. Unauthenticated requests rejected
+            resUnauth <- sendRequest app Http.methodGet "/api/auth/sessions" [] Nothing
+            assertStatusCode 401 resUnauth
+
+            -- 2. Register Alice on Device 1 (Chrome on macOS) and log in on Device 2 (Safari on iPhone) + Device 3 (non-UTF8 UA)
+            let regPayload :: LazyBS.ByteString
+                regPayload = Aeson.encode $ Aeson.object
+                    [ "username" Aeson..= ("m71_p2_alice" :: Text)
+                    , "password" Aeson..= ("alice-secret-123" :: Text)
+                    ]
+                loginPayload :: LazyBS.ByteString
+                loginPayload = regPayload
+            resReg <- sendRequest app Http.methodPost "/api/auth/register"
+                [(Http.hUserAgent, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/124.0 Safari/537.36")]
+                (Just regPayload)
+            assertStatusCode 201 resReg
+            regBody <- decodeBody resReg :: IO AuthSessionResponse
+            regCookie <- extractCookiePair =<< extractSetCookieHeader resReg
+            let alice1Headers :: Http.RequestHeaders
+                alice1Headers = [(Http.hCookie, regCookie), (csrfHeaderName, TxtEnc.encodeUtf8 (toText regBody.csrfToken))]
+
+            resDev2 <- sendRequest app Http.methodPost "/api/auth/login"
+                [(Http.hUserAgent, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Version/17.4 Mobile/15E148 Safari/604.1")]
+                (Just loginPayload)
+            assertStatusCode 200 resDev2
+            dev2Cookie <- extractCookiePair =<< extractSetCookieHeader resDev2
+
+            -- Non-UTF8 User-Agent bytes must NOT fail with 400
+            resDev3 <- sendRequest app Http.methodPost "/api/auth/login"
+                [(Http.hUserAgent, "CustomAgent/\xff\xfe/1.0")]
+                (Just loginPayload)
+            assertStatusCode 200 resDev3
+            dev3Cookie <- extractCookiePair =<< extractSetCookieHeader resDev3
+
+            bob <- registerUser app "m71_p2_bob" "bob-secret-123"
+
+            -- 3. GET /api/auth/sessions lists all 3 of Alice's sessions, current first, no secret leaks
+            resList <- sendRequest app Http.methodGet "/api/auth/sessions" [(Http.hCookie, regCookie)] Nothing
+            assertStatusCode 200 resList
+            assertNoStoreHeader resList
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resList)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText regBody.user.id))
+            let rawListText :: Text
+                rawListText = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (WaiTest.simpleBody resList))
+            rawListText `shouldSatisfy` (not . Txt.isInfixOf (toText regBody.csrfToken))
+            rawListText `shouldSatisfy` (not . Txt.isInfixOf "token_hash")
+            listBody <- decodeBody resList :: IO ActiveSessionListResponse
+            length listBody.sessions `shouldBe` 3
+            (curSess, otherSessions) <- case listBody.sessions of
+                (c : rest) -> pure (c, rest)
+                []         -> fail "Expected at least 1 session"
+            curSess.isCurrent `shouldBe` True
+            curSess.userAgentSummary `shouldBe` Just "Chrome on macOS"
+            any (\ s -> s.userAgentSummary == Just "Safari on iPhone" && not s.isCurrent) otherSessions `shouldBe` True
+
+            -- 4. DELETE /api/auth/sessions/{sessionId} guards: CSRF 403, invalid ID 400, current session 409, cross-user 404
+            let targetDev :: ActiveSessionInfo
+                targetDev = case filter (\ s -> s.userAgentSummary == Just "Safari on iPhone") otherSessions of
+                    (s : _) -> s
+                    []      -> curSess
+            resNoCsrf <- sendRequest app Http.methodDelete
+                ("/api/auth/sessions/" <> TxtEnc.encodeUtf8 (toText targetDev.sessionId))
+                [(Http.hCookie, regCookie)]
+                Nothing
+            assertStatusCode 403 resNoCsrf
+
+            resBadId <- sendRequest app Http.methodDelete "/api/auth/sessions/bad%20id" alice1Headers Nothing
+            assertStatusCode 400 resBadId
+
+            resSelf <- sendRequest app Http.methodDelete
+                ("/api/auth/sessions/" <> TxtEnc.encodeUtf8 (toText curSess.sessionId))
+                alice1Headers
+                Nothing
+            assertStatusCode 409 resSelf
+            errSelf <- decodeBody resSelf :: IO ApiError
+            errSelf.code `shouldBe` ErrConflict
+            errSelf.field `shouldBe` Just "session_id"
+
+            let bobHeaders :: Http.RequestHeaders
+                bobHeaders = [(Http.hCookie, bob.cookieHeader), (csrfHeaderName, bob.csrfToken)]
+            resCross <- sendRequest app Http.methodDelete
+                ("/api/auth/sessions/" <> TxtEnc.encodeUtf8 (toText targetDev.sessionId))
+                bobHeaders
+                Nothing
+            assertStatusCode 404 resCross
+
+            -- 5. Revoke Device 2 by ID -> 204, Device 2 immediately gets 401 while Device 1 & 3 stay valid
+            resDel2 <- sendRequest app Http.methodDelete
+                ("/api/auth/sessions/" <> TxtEnc.encodeUtf8 (toText targetDev.sessionId))
+                alice1Headers
+                Nothing
+            assertStatusCode 204 resDel2
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDel2)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText regBody.user.id))
+
+            resDev2Me <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev2Cookie)] Nothing
+            assertStatusCode 401 resDev2Me
+            resDev3Me <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev3Cookie)] Nothing
+            assertStatusCode 200 resDev3Me
+
+            -- 6. POST /api/auth/sessions/revoke-others requires CSRF and revokes Device 3 while keeping Device 1 signed in
+            resOthersNoCsrf <- sendRequest app Http.methodPost "/api/auth/sessions/revoke-others"
+                [(Http.hCookie, regCookie)]
+                Nothing
+            assertStatusCode 403 resOthersNoCsrf
+
+            resRevokeOthers <- sendRequest app Http.methodPost "/api/auth/sessions/revoke-others" alice1Headers Nothing
+            assertStatusCode 200 resRevokeOthers
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resRevokeOthers)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText regBody.user.id))
+            revokedBody <- decodeBody resRevokeOthers :: IO RevokeSessionsResponse
+            revokedBody.revokedCount `shouldBe` 1
+
+            resDev3After <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev3Cookie)] Nothing
+            assertStatusCode 401 resDev3After
+            resDev1After <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, regCookie)] Nothing
+            assertStatusCode 200 resDev1After
+
+    it "deletes user account via DELETE /api/auth/account only after CSRF + password re-authentication with rate limiting and cascades owned data" $
+        withFastTestApp defaultFastAuthConfig $ \ app dbPath -> do
+            alice <- registerUser app "m71_del_alice" "alice-delete-123"
+            bob   <- registerUser app "m71_del_bob"   "bob-keep-123"
+            let aliceHeaders :: Http.RequestHeaders
+                aliceHeaders = [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                bobHeaders :: Http.RequestHeaders
+                bobHeaders = [(Http.hCookie, bob.cookieHeader), (csrfHeaderName, bob.csrfToken)]
+
+            -- Create a document for Alice and Bob
+            resADoc <- sendRequest app Http.methodPost "/api/documents" aliceHeaders
+                (Just "{\"title\":\"Alice Doc\",\"body\":\"Will be deleted\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resADoc
+            resBDoc <- sendRequest app Http.methodPost "/api/documents" bobHeaders
+                (Just "{\"title\":\"Bob Doc\",\"body\":\"Must remain intact\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resBDoc
+
+            -- 1. Unauthenticated / missing CSRF rejected
+            resUnauth <- sendRequest app Http.methodDelete "/api/auth/account" []
+                (Just "{\"current_password\":\"alice-delete-123\"}")
+            assertStatusCode 401 resUnauth
+            resNoCsrf <- sendRequest app Http.methodDelete "/api/auth/account" [(Http.hCookie, alice.cookieHeader)]
+                (Just "{\"current_password\":\"alice-delete-123\"}")
+            assertStatusCode 403 resNoCsrf
+
+            -- 2. Wrong password returns 401 with field="current_password" and does NOT trigger sliding extension
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+            resWrong1 <- sendRequest app Http.methodDelete "/api/auth/account" aliceHeaders
+                (Just "{\"current_password\":\"wrong-pass-1\"}")
+            assertStatusCode 401 resWrong1
+            lookup "Set-Cookie" (WaiTest.simpleHeaders resWrong1) `shouldBe` Nothing
+            errWrong1 <- decodeBody resWrong1 :: IO ApiError
+            errWrong1.code `shouldBe` ErrUnauthorized
+            errWrong1.field `shouldBe` Just "current_password"
+
+            -- 3. Valid password permanently deletes Alice, clears cookie, omits X-TamaTsuzura-User-Id, cleans delacct rate-limit rows, and leaves Bob intact
+            resDelOk <- sendRequest app Http.methodDelete "/api/auth/account" aliceHeaders
+                (Just "{\"current_password\":\"alice-delete-123\"}")
+            assertStatusCode 204 resDelOk
+            assertNoStoreHeader resDelOk
+            clearCookie <- extractSetCookieHeader resDelOk
+            clearCookie `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDelOk) `shouldBe` Nothing
+
+            remRateRows <- SQLite.withConnection dbStr $ \ conn ->
+                SQLite.query_
+                    conn
+                    "SELECT rate_key FROM auth_rate_limits WHERE rate_key LIKE 'delacct%m71_del_alice%'"
+                    :: IO [SQLite.Only Text]
+            remRateRows `shouldBe` []
+
+            -- Old session and login both rejected after deletion
+            resAliceMeAfter <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 401 resAliceMeAfter
+            resAliceLoginAfter <- sendRequest app Http.methodPost "/api/auth/login" []
+                (Just "{\"username\":\"m71_del_alice\",\"password\":\"alice-delete-123\"}")
+            assertStatusCode 401 resAliceLoginAfter
+
+            -- Bob's account and document remain completely intact
+            resBobDocs <- sendRequest app Http.methodGet "/api/documents" [(Http.hCookie, bob.cookieHeader)] Nothing
+            assertStatusCode 200 resBobDocs
+            bobDocs <- decodeBody resBobDocs :: IO DocumentListResponse
+            length bobDocs.documents `shouldBe` 1
+
+            -- 4. Rate-limit enforcement on repeated wrong-password attempts against Bob's account
+            mapM_
+                (\ _ -> do
+                    r <- sendRequest app Http.methodDelete "/api/auth/account" bobHeaders
+                        (Just "{\"current_password\":\"wrong-bob-pw\"}")
+                    assertStatusCode 401 r
+                )
+                ([1 .. 5] :: [Int])
+            resBobLimited <- sendRequest app Http.methodDelete "/api/auth/account" bobHeaders
+                (Just "{\"current_password\":\"bob-keep-123\"}")
+            assertStatusCode 429 resBobLimited
+
+    it "serves GET /api/auth/sessions non-blocking under active SQLite write lock and updates last_seen_ip on sliding extension" $
+        withTempDbPath "m71-p2-wal-ip.sqlite3" $ \ dbPath -> do
+            zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
+            let storageCfg :: StorageConfig
+                storageCfg = (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
+
+                proxyAuthCfg :: AuthConfig
+                proxyAuthCfg = defaultFastAuthConfig { trustProxyHeaders = True }
+
+                app :: Wai.Application
+                app = mkApplicationWithAuth proxyAuthCfg storageCfg
+
+            -- Register with initial IP 203.0.113.10
+            let regBodyPayload :: LazyBS.ByteString
+                regBodyPayload = Aeson.encode $ Aeson.object
+                    [ "username" Aeson..= ("m71_wal_alice" :: Text)
+                    , "password" Aeson..= ("wal-secret-123" :: Text)
+                    ]
+            resReg <- sendRequest app Http.methodPost "/api/auth/register"
+                [("X-Forwarded-For", "203.0.113.10")]
+                (Just regBodyPayload)
+            assertStatusCode 201 resReg
+            cookieHdr <- extractCookiePair =<< extractSetCookieHeader resReg
+
+            -- Backdate last_accessed_at so sliding extension fires on next request from a new IP 198.51.100.77
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+
+            resSlide <- sendRequest app Http.methodGet "/api/auth/sessions"
+                [(Http.hCookie, cookieHdr), ("X-Forwarded-For", "198.51.100.77")]
+                Nothing
+            assertStatusCode 200 resSlide
+            _ <- extractSetCookieHeader resSlide
+            slidBody <- decodeBody resSlide :: IO ActiveSessionListResponse
+            case slidBody.sessions of
+                [s] -> do
+                    s.createdIp `shouldBe` Just "203.0.113.10"
+                    s.lastSeenIp `shouldBe` Just "198.51.100.77"
+                other -> expectationFailure ("Expected 1 active session after sliding IP update, got: " <> show other)
+
+            -- Under an active BEGIN IMMEDIATE write lock (busy_timeout=0), GET /api/auth/sessions still succeeds with 200
+            lockAcquired <- newEmptyMVar
+            releaseLock <- newEmptyMVar
+            lockDone <- newEmptyMVar
+            _ <- forkIO $
+                (`finally` tryPutMVar lockDone ()) $
+                    SQLite.withConnection dbStr $ \ conn -> do
+                        SQLite.execute_ conn "BEGIN IMMEDIATE"
+                        putMVar lockAcquired ()
+                        takeMVar releaseLock
+                        SQLite.execute_ conn "ROLLBACK"
+
+            takeMVar lockAcquired
+            resDuringLock <-
+                sendRequest app Http.methodGet "/api/auth/sessions" [(Http.hCookie, cookieHdr)] Nothing
+                    `finally` (putMVar releaseLock () >> takeMVar lockDone)
+            assertStatusCode 200 resDuringLock
+            lockedBody <- decodeBody resDuringLock :: IO ActiveSessionListResponse
+            length lockedBody.sessions `shouldBe` 1
 
 defaultFastAuthConfig :: AuthConfig
 defaultFastAuthConfig = defaultAuthConfig

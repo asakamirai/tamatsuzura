@@ -131,9 +131,10 @@ data StorageHandle = StorageHandle
 -- v12 で文書テンプレート永続化テーブル @document_templates@ および更新日時順インデックスを追加し、
 -- v13 で文書間リンク／バックリンク索引テーブル @document_links@ および各種検索インデックスを追加し、
 -- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加し、
--- v15 でユーザー別ゴミ箱自動期限削除保持日数 (@users.trash_retention_days@) を追加した。
+-- v15 でユーザー別ゴミ箱自動期限削除保持日数 (@users.trash_retention_days@) を追加し、
+-- v16 でアクティブセッション管理用の公開 @sessions.session_id@・@user_agent_summary@・@created_ip@・@last_seen_ip@ 列および一意インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 15
+currentSchemaVersion = 16
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -203,7 +204,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@14@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@15@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -213,7 +214,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 14) ->
+            | version == 0 || (version >= 4 && version <= 15) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -234,6 +235,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -246,6 +248,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
@@ -257,6 +260,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
@@ -267,6 +271,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
@@ -276,6 +281,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
@@ -284,6 +290,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 10 -> do
                                 migrateV10ToV11 conn
@@ -291,24 +298,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 11 -> do
                                 migrateV11ToV12 conn
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 12 -> do
                                 migrateV12ToV13 conn
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 13 -> do
                                 migrateV13ToV14 conn
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == 14 -> do
                                 migrateV14ToV15 conn
+                                migrateV15ToV16 conn
+                                pure (Right ())
+                            | rechecked == 15 -> do
+                                migrateV15ToV16 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -833,6 +848,7 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createRevisionsSnapshotLabelIndexSql
     SQLite.execute_ conn createSessionsUserIndexSql
     SQLite.execute_ conn createSessionsExpiresIndexSql
+    SQLite.execute_ conn createSessionsSessionIdIndexSql
     SQLite.execute_ conn createAuthRateLimitsTableSql
     SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
     SQLite.execute_ conn createUserPreferencesTableSql
@@ -1010,6 +1026,40 @@ migrateV14ToV15 conn = do
             "ALTER TABLE users ADD COLUMN trash_retention_days INTEGER\
             \ CHECK (trash_retention_days IS NULL OR (trash_retention_days >= 1 AND trash_retention_days <= 3650))"
     SQLite.execute_ conn "PRAGMA user_version = 15"
+
+-- | v15 スキーマから v16 スキーマへ @sessions@ テーブルの公開用 @session_id@・@user_agent_summary@・
+-- @created_ip@・@last_seen_ip@ 列および一意インデックスを追加し、既存セッション行へ UUIDv4 の @session_id@ を
+-- 無損失バックフィルする (M71 Phase 2)。
+migrateV15ToV16 :: SQLite.Connection -> IO ()
+migrateV15ToV16 conn = do
+    SQLite.execute_ conn createSessionsTableSql
+    hasSessionIdCol <- hasTableColumn conn "sessions" "session_id"
+    unless hasSessionIdCol $
+        SQLite.execute_ conn "ALTER TABLE sessions ADD COLUMN session_id TEXT"
+    hasUaCol <- hasTableColumn conn "sessions" "user_agent_summary"
+    unless hasUaCol $
+        SQLite.execute_ conn "ALTER TABLE sessions ADD COLUMN user_agent_summary TEXT"
+    hasCreatedIpCol <- hasTableColumn conn "sessions" "created_ip"
+    unless hasCreatedIpCol $
+        SQLite.execute_ conn "ALTER TABLE sessions ADD COLUMN created_ip TEXT"
+    hasLastSeenIpCol <- hasTableColumn conn "sessions" "last_seen_ip"
+    unless hasLastSeenIpCol $
+        SQLite.execute_ conn "ALTER TABLE sessions ADD COLUMN last_seen_ip TEXT"
+
+    -- 既存セッション行へ公開用 session_id (UUIDv4) を採番する (token_hash を絶対に API へ露出しないため)
+    missingRows <- SQLite.query_
+        conn
+        "SELECT token_hash FROM sessions WHERE session_id IS NULL OR session_id = ''"
+        :: IO [Only Text]
+    forM_ missingRows $ \ (Only tokHash) -> do
+        rawUuid <- UUID4.nextRandom
+        SQLite.execute
+            conn
+            "UPDATE sessions SET session_id = ? WHERE token_hash = ?"
+            (UUID.toText rawUuid, tokHash)
+
+    SQLite.execute_ conn createSessionsSessionIdIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 16"
 
 createDocumentLinksTableSql :: SQLite.Query
 createDocumentLinksTableSql =
@@ -1258,11 +1308,15 @@ createSessionsTableSql :: SQLite.Query
 createSessionsTableSql =
     "CREATE TABLE IF NOT EXISTS sessions (\
     \ token_hash TEXT PRIMARY KEY NOT NULL,\
+    \ session_id TEXT NOT NULL,\
     \ user_id TEXT NOT NULL,\
     \ csrf_token TEXT NOT NULL,\
     \ created_at TEXT NOT NULL,\
     \ expires_at TEXT NOT NULL,\
     \ last_accessed_at TEXT NOT NULL,\
+    \ user_agent_summary TEXT,\
+    \ created_ip TEXT,\
+    \ last_seen_ip TEXT,\
     \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\
     \)"
 
@@ -1315,6 +1369,11 @@ createSessionsExpiresIndexSql :: SQLite.Query
 createSessionsExpiresIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_sessions_expires_at\
     \ ON sessions (expires_at)"
+
+createSessionsSessionIdIndexSql :: SQLite.Query
+createSessionsSessionIdIndexSql =
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_session_id\
+    \ ON sessions (session_id)"
 
 readSingleIntPragma :: SQLite.Connection -> SQLite.Query -> IO (Either StorageError Int)
 readSingleIntPragma conn pragmaSql = do

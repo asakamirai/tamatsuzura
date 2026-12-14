@@ -8,6 +8,8 @@ module TamaTsuzura.Common.Auth
     ( -- * ユーザー識別子・アカウント属性型
       UserId
     , mkUserId
+    , SessionId
+    , mkSessionId
     , Username
     , mkUsername
     , DisplayName
@@ -28,6 +30,9 @@ module TamaTsuzura.Common.Auth
     , UpdateProfileRequest(..)
     , ChangePasswordRequest(..)
     , validateChangePasswordRequest
+    , DeleteAccountRequest(..)
+    , ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
     , RevokeSessionsResponse(..)
     , AuthSessionResponse(..)
     , StorageUsageResponse(..)
@@ -51,6 +56,7 @@ import           TamaTsuzura.Common.Validation
     , maxCsrfTokenLength
     , maxDisplayNameLength
     , maxPasswordBytes
+    , maxSessionIdLength
     , maxTrashRetentionDays
     , maxUserIdLength
     , maxUsernameLength
@@ -84,6 +90,34 @@ mkUserId raw
     | len > maxUserIdLength          = Left (UserIdTooLong len maxUserIdLength)
     | not (Txt.all isUrlSafeAsc raw) = Left (InvalidUserIdChar raw)
     | otherwise                      = Right (UserId raw)
+  where
+    len :: Int
+    len = Txt.length raw
+
+-- | アクティブセッション管理 UI・API で各セッションを安全に識別するための公開用セッション ID。
+-- 秘密値であるセッショントークンおよびその SHA-256 ダイジェスト (@token_hash@) とは独立した
+-- URL セーフな ASCII 英数字・ハイフン・アンダースコア (1〜'maxSessionIdLength' 文字) のみを許可する。
+newtype SessionId = SessionId Text
+    deriving (Eq, Ord, ToText)
+
+instance Show SessionId where
+    show = Txt.unpack . toText
+
+instance ToJSON SessionId where
+    toJSON = toJSON . toText
+
+instance FromJSON SessionId where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (mkSessionId raw)
+
+-- | 文字列を検証して 'SessionId' を構築するスマートコンストラクタ。
+mkSessionId :: Text -> Either ValidationError SessionId
+mkSessionId raw
+    | Txt.null raw                   = Left EmptySessionId
+    | len > maxSessionIdLength       = Left (SessionIdTooLong len maxSessionIdLength)
+    | not (Txt.all isUrlSafeAsc raw) = Left (InvalidSessionIdChar raw)
+    | otherwise                      = Right (SessionId raw)
   where
     len :: Int
     len = Txt.length raw
@@ -413,7 +447,85 @@ validateChangePasswordRequest req = do
     _ <- validateNewPassword req.newPassword
     Right req
 
--- | 全端末セッション強制失効 API (@POST /api/auth/sessions/revoke-all@) のレスポンス DTO。
+-- | セルフサービスアカウント削除 API (@DELETE /api/auth/account@) のリクエスト DTO。
+-- 本人再認証のため現在のパスワード入力を必須とする。
+newtype DeleteAccountRequest = DeleteAccountRequest
+    { currentPassword :: Password
+      -- ^ 本人再認証用の現在のパスワード ('Show' 時は 'Password' 側で伏せ字になる)
+    } deriving (Eq, Show)
+
+instance ToJSON DeleteAccountRequest where
+    toJSON req = Aeson.object
+        [ "current_password" Aeson..= req.currentPassword
+        ]
+
+instance FromJSON DeleteAccountRequest where
+    parseJSON = Aeson.withObject "DeleteAccountRequest" $ \ obj ->
+        DeleteAccountRequest
+            <$> obj Aeson..: "current_password"
+
+-- | アクティブセッション一覧 API (@GET /api/auth/sessions@) の 1 セッション情報 DTO。
+-- セッショントークン本体および @token_hash@ / @csrf_token@ などの秘密値は一切含まない。
+data ActiveSessionInfo = ActiveSessionInfo
+    { sessionId        :: !SessionId
+      -- ^ 個別失効 API のパスパラメータに指定する公開用セッション ID
+    , createdAt        :: !UTCTime
+      -- ^ セッション作成日時 (UTC)
+    , lastAccessedAt   :: !UTCTime
+      -- ^ 最終アクセス日時 (UTC)
+    , expiresAt        :: !UTCTime
+      -- ^ セッション失効日時 (UTC)
+    , userAgentSummary :: !(Maybe Text)
+      -- ^ サニタイズ済み User-Agent 要約 (例: @"Chrome on macOS"@、未取得時は 'Nothing')
+    , createdIp        :: !(Maybe Text)
+      -- ^ ログイン・登録時の送信元 IP アドレス (正規化済み、不明時は 'Nothing')
+    , lastSeenIp       :: !(Maybe Text)
+      -- ^ 最終アクセス時の送信元 IP アドレス (正規化済み、不明時は 'Nothing')
+    , isCurrent        :: !Bool
+      -- ^ このリクエスト自身の現在セッションであるか
+    } deriving (Eq, Show)
+
+instance ToJSON ActiveSessionInfo where
+    toJSON info = Aeson.object
+        [ "session_id"         Aeson..= info.sessionId
+        , "created_at"         Aeson..= info.createdAt
+        , "last_accessed_at"   Aeson..= info.lastAccessedAt
+        , "expires_at"         Aeson..= info.expiresAt
+        , "user_agent_summary" Aeson..= info.userAgentSummary
+        , "created_ip"         Aeson..= info.createdIp
+        , "last_seen_ip"       Aeson..= info.lastSeenIp
+        , "is_current"         Aeson..= info.isCurrent
+        ]
+
+instance FromJSON ActiveSessionInfo where
+    parseJSON = Aeson.withObject "ActiveSessionInfo" $ \ obj ->
+        ActiveSessionInfo
+            <$> obj Aeson..:  "session_id"
+            <*> obj Aeson..:  "created_at"
+            <*> obj Aeson..:  "last_accessed_at"
+            <*> obj Aeson..:  "expires_at"
+            <*> obj Aeson..:? "user_agent_summary"
+            <*> obj Aeson..:? "created_ip"
+            <*> obj Aeson..:? "last_seen_ip"
+            <*> obj Aeson..:  "is_current"
+
+-- | アクティブセッション一覧 API (@GET /api/auth/sessions@) のレスポンス DTO。
+newtype ActiveSessionListResponse = ActiveSessionListResponse
+    { sessions :: [ActiveSessionInfo]
+      -- ^ 認証済みユーザーの有効セッション一覧 (現在セッション優先・最終アクセス降順)
+    } deriving (Eq, Show)
+
+instance ToJSON ActiveSessionListResponse where
+    toJSON res = Aeson.object
+        [ "sessions" Aeson..= res.sessions
+        ]
+
+instance FromJSON ActiveSessionListResponse where
+    parseJSON = Aeson.withObject "ActiveSessionListResponse" $ \ obj ->
+        ActiveSessionListResponse
+            <$> obj Aeson..: "sessions"
+
+-- | セッション一括強制失効 API (@POST /api/auth/sessions/revoke-all@ / @POST /api/auth/sessions/revoke-others@) のレスポンス DTO。
 newtype RevokeSessionsResponse = RevokeSessionsResponse
     { revokedCount :: Int
       -- ^ 失効させたセッション件数 (0 以上)

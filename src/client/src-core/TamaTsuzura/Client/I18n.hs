@@ -72,6 +72,7 @@ module TamaTsuzura.Client.I18n
     , formatTrashRetentionSavedNotice
     , formatTrashRetentionCustomLabel
     , formatTrashRemainingBadge
+    , formatOtherSessionsRevokedNotice
     ) where
 
 import           Data.Int                        (Int64)
@@ -3252,8 +3253,68 @@ data AccountStorageUiMessages = AccountStorageUiMessages
       -- ^ ゴミ箱自動期限削除を無効化したときの完了通知
     , trashExpiryBadgeToday        :: !Text
       -- ^ 残り日数が 0 日 (本日中に期限切れ) のゴミ箱バッジ文言
-    , valTrashRetentionOutOfRange  :: !Text
+    , valTrashRetentionOutOfRange   :: !Text
       -- ^ 保持日数範囲外バリデーションエラー文言
+    , accountOfflineBanner          :: !Text
+      -- ^ オフライン時のアカウント設定モーダル閲覧モード案内バナー (M71 Phase 2)
+    , accountCreatedAtLabel         :: !Text
+      -- ^ アカウント作成日時ラベル
+    , storageOfflineHint            :: !Text
+      -- ^ オフライン時のサーバストレージ使用量未取得案内
+    , sessionsOfflineHint           :: !Text
+      -- ^ オフライン時のアクティブセッション一覧閲覧・操作不可案内
+    , sessionsLoading               :: !Text
+      -- ^ アクティブセッション一覧読み込み中表示
+    , sessionsRefreshAction         :: !Text
+      -- ^ アクティブセッション一覧再読込ボタンラベル
+    , sessionsEmpty                 :: !Text
+      -- ^ アクティブセッション 0 件時の空表示
+    , sessionCurrentBadge           :: !Text
+      -- ^ 現在ログイン中端末を示すバッジ文言
+    , sessionUnknownDevice          :: !Text
+      -- ^ User-Agent 要約が未取得なセッションの代替ラベル
+    , sessionCreatedLabel           :: !Text
+      -- ^ セッション作成日時プレフィックス
+    , sessionLastAccessLabel        :: !Text
+      -- ^ セッション最終アクセス日時プレフィックス
+    , sessionExpiresLabel           :: !Text
+      -- ^ セッション有効期限プレフィックス
+    , sessionIpCreatedLabel         :: !Text
+      -- ^ セッション作成元 IP プレフィックス
+    , sessionIpLastSeenLabel        :: !Text
+      -- ^ セッション最終アクセス元 IP プレフィックス
+    , sessionRevokeOneAction        :: !Text
+      -- ^ 単一セッションの個別サインアウトボタンラベル
+    , sessionRevokingOne            :: !Text
+      -- ^ 単一セッションの個別サインアウト実行中ラベル
+    , sessionRevokeOthersAction     :: !Text
+      -- ^ 現在の端末以外をすべてサインアウトするボタンラベル
+    , sessionRevokeOthersConfirm    :: !Text
+      -- ^ 現在の端末以外の一括サインアウト二段階確認ボタンラベル
+    , sessionRevokingOthers         :: !Text
+      -- ^ 現在の端末以外の一括サインアウト実行中ラベル
+    , noticeSessionRevoked          :: !Text
+      -- ^ 単一セッション個別失効完了通知
+    , noticeOtherSessionsRevokedNone :: !Text
+      -- ^ 他端末セッションが 0 件だった場合の完了通知
+    , deleteAccountSectionTitle     :: !Text
+      -- ^ セルフサービスアカウント削除セクション見出し
+    , deleteAccountWarning          :: !Text
+      -- ^ アカウント削除の不可逆警告文言
+    , deleteAccountPasswordLabel    :: !Text
+      -- ^ アカウント削除時の本人確認パスワード入力欄ラベル
+    , deleteAccountRequestAction    :: !Text
+      -- ^ アカウント削除確認ステップを開くボタンラベル
+    , deleteAccountConfirmPrompt    :: !Text
+      -- ^ アカウント削除最終確認プロンプト
+    , deleteAccountConfirmAction    :: !Text
+      -- ^ アカウント削除を確定実行するボタンラベル
+    , deleteAccountDeleting         :: !Text
+      -- ^ アカウント削除実行中ラベル
+    , noticeAccountDeleted          :: !Text
+      -- ^ アカウント削除完了通知
+    , valSessionIdInvalid           :: !Text
+      -- ^ セッション ID 書式不正バリデーションエラー文言
     } deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -3787,7 +3848,7 @@ jaMessages = UiMessages
     , accountChangePassword          = "パスワードを変更"
     , accountChangingPassword        = "変更中..."
     , accountSessionsSectionTitle    = "全端末のセッション管理"
-    , accountSessionsHint            = "この端末を含むすべての端末から強制的にログアウトします。"
+    , accountSessionsHint            = "ログイン中の端末を確認し、個別サインアウト・他端末の一括サインアウト・全端末ログアウトを実行できます。"
     , accountRevokeAllSessions       = "全端末からログアウト"
     , accountConfirmRevokeAll        = "本当に全端末からログアウトする"
     , accountRevokingSessions        = "失効処理中..."
@@ -4819,7 +4880,37 @@ jaMessages = UiMessages
         , trashRetentionSaving         = "保存中..."
         , noticeTrashRetentionSavedOff = "ゴミ箱の自動期限削除を無効にしました。"
         , trashExpiryBadgeToday        = "本日中に期限切れ"
-        , valTrashRetentionOutOfRange  = "ゴミ箱の保持日数は 1〜3650 日の範囲で指定してください"
+        , valTrashRetentionOutOfRange   = "ゴミ箱の保持日数は 1〜3650 日の範囲で指定してください"
+        , accountOfflineBanner          = "オフラインモードで閲覧中です。プロフィール・表示設定の同期切替・ローカルキャッシュ状況を確認できます（アカウント変更・セッション管理・退会はオンライン復帰後に実行してください）。"
+        , accountCreatedAtLabel         = "登録日時: "
+        , storageOfflineHint            = "オフライン中のためサーバ側のストレージ使用量は取得できません。オンライン復帰後に「再読込」を押してください。"
+        , sessionsOfflineHint           = "オフライン中のためログイン中端末一覧を取得・操作できません。"
+        , sessionsLoading               = "ログイン中の端末を読み込み中..."
+        , sessionsRefreshAction         = "再読込"
+        , sessionsEmpty                 = "有効なセッションが見つかりませんでした。"
+        , sessionCurrentBadge           = "現在の端末"
+        , sessionUnknownDevice          = "不明なブラウザ / 端末"
+        , sessionCreatedLabel           = "ログイン: "
+        , sessionLastAccessLabel        = "最終アクセス: "
+        , sessionExpiresLabel           = "有効期限: "
+        , sessionIpCreatedLabel         = "作成元 IP: "
+        , sessionIpLastSeenLabel        = "最終 IP: "
+        , sessionRevokeOneAction        = "サインアウト"
+        , sessionRevokingOne            = "サインアウト中..."
+        , sessionRevokeOthersAction     = "現在の端末以外をすべてサインアウト"
+        , sessionRevokeOthersConfirm    = "他端末の一括サインアウトを確定"
+        , sessionRevokingOthers         = "他端末をサインアウト中..."
+        , noticeSessionRevoked          = "選択した端末をサインアウトしました。"
+        , noticeOtherSessionsRevokedNone = "現在の端末以外にログイン中のセッションはありませんでした。"
+        , deleteAccountSectionTitle     = "アカウントの削除（退会）"
+        , deleteAccountWarning          = "アカウントを削除すると、すべての文書・ゴミ箱・リビジョン履歴・テンプレート・同期設定・ログインセッションが完全に削除され、元に戻せません。必要な文書は事前にバックアップをエクスポートしてください。"
+        , deleteAccountPasswordLabel    = "現在のパスワード（本人確認）"
+        , deleteAccountRequestAction    = "アカウントを削除する..."
+        , deleteAccountConfirmPrompt    = "本当にこのアカウントとすべてのデータを完全に削除しますか？この操作は取り消せません。"
+        , deleteAccountConfirmAction    = "アカウントを完全に削除"
+        , deleteAccountDeleting         = "アカウントを削除中..."
+        , noticeAccountDeleted          = "アカウントとすべてのデータを完全に削除しました。"
+        , valSessionIdInvalid           = "セッション ID の形式が不正です"
         }
     }
 
@@ -5204,6 +5295,12 @@ formatValidationError msgs err = case err of
         msgs.templateUi.valTemplateBodyTooLarge
     TrashRetentionDaysOutOfRange{} ->
         msgs.accountStorageUi.valTrashRetentionOutOfRange
+    EmptySessionId ->
+        msgs.accountStorageUi.valSessionIdInvalid
+    SessionIdTooLong{} ->
+        msgs.accountStorageUi.valSessionIdInvalid
+    InvalidSessionIdChar{} ->
+        msgs.accountStorageUi.valSessionIdInvalid
     EmptyRevisionNote ->
         withDetail msgs.diffUi.valRevisionNoteEmpty
     RevisionNoteTooLong actual limit ->
@@ -5743,3 +5840,12 @@ formatTrashRemainingBadge msgs daysLeft
     | daysLeft <= 0          = msgs.accountStorageUi.trashExpiryBadgeToday
     | isEnglishMessages msgs = formatCountEn daysLeft "day" "days" <> " left"
     | otherwise              = "あと" <> Txt.pack (show daysLeft) <> "日で削除"
+
+-- | 「現在の端末以外をすべてサインアウト」完了時の通知文言を整形する。
+formatOtherSessionsRevokedNotice :: UiMessages -> Int -> Text
+formatOtherSessionsRevokedNotice msgs count
+    | count <= 0 = msgs.accountStorageUi.noticeOtherSessionsRevokedNone
+    | isEnglishMessages msgs =
+        "Signed out " <> formatCountEn count "other device" "other devices" <> " (this device remains signed in)."
+    | otherwise =
+        Txt.pack (show count) <> " 件の他端末セッションをサインアウトしました（現在の端末はログインを維持しています）。"

@@ -20,6 +20,7 @@ module TamaTsuzura.Common.Validation
     , maxTemplateBodyBytes
     , maxTemplatesPerUser
     , maxUserIdLength
+    , maxSessionIdLength
     , minUsernameLength
     , maxUsernameLength
     , maxDisplayNameLength
@@ -119,6 +120,10 @@ maxTemplatesPerUser = 100
 -- | ユーザー ID の最大文字数 (UUIDv4 36 文字や将来のプレフィックス付き ID を収容する上限)。
 maxUserIdLength :: Int
 maxUserIdLength = 64
+
+-- | 公開用セッション ID の最大文字数 (UUIDv4 36 文字や将来のプレフィックス付き ID を収容する上限)。
+maxSessionIdLength :: Int
+maxSessionIdLength = 64
 
 -- | ユーザー名の最小文字数。
 minUsernameLength :: Int
@@ -238,6 +243,12 @@ data ValidationError
       -- ^ ユーザー ID が上限文字数を超えている (実際値, 上限)
     | InvalidUserIdChar !Text
       -- ^ ユーザー ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
+    | EmptySessionId
+      -- ^ セッション ID が空文字列である
+    | SessionIdTooLong !Int !Int
+      -- ^ セッション ID が上限文字数を超えている (実際値, 上限)
+    | InvalidSessionIdChar !Text
+      -- ^ セッション ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
     | UsernameTooShort !Int !Int
       -- ^ ユーザー名が下限文字数未満である (実際値, 下限)
     | UsernameTooLong !Int !Int
@@ -367,6 +378,12 @@ instance ToText ValidationError where
         "User ID length " <> showInt actual <> " exceeds maximum " <> showInt limit
     toText (InvalidUserIdChar raw) =
         "User ID contains invalid characters: " <> raw
+    toText EmptySessionId =
+        "Session ID must not be empty"
+    toText (SessionIdTooLong actual limit) =
+        "Session ID length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (InvalidSessionIdChar raw) =
+        "Session ID contains invalid characters: " <> raw
     toText (UsernameTooShort actual minLen) =
         "Username length " <> showInt actual <> " is shorter than minimum " <> showInt minLen
     toText (UsernameTooLong actual maxLen) =
@@ -477,6 +494,9 @@ validationErrorField NegativeListOffset{}             = "offset"
 validationErrorField EmptyUserId                      = "user_id"
 validationErrorField UserIdTooLong{}                  = "user_id"
 validationErrorField InvalidUserIdChar{}              = "user_id"
+validationErrorField EmptySessionId                   = "session_id"
+validationErrorField SessionIdTooLong{}               = "session_id"
+validationErrorField InvalidSessionIdChar{}           = "session_id"
 validationErrorField UsernameTooShort{}               = "username"
 validationErrorField UsernameTooLong{}                = "username"
 validationErrorField InvalidUsernameFormat{}          = "username"

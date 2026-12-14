@@ -91,8 +91,10 @@ import           TamaTsuzura.Common.Api
     , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , ChangePasswordRequest(..)
+    , DeleteAccountRequest(..)
     , LoginRequest(..)
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
@@ -148,6 +150,7 @@ import           TamaTsuzura.Server.Api
     , RawCookieHeader(..)
     , RawDocumentListQuery(..)
     , RawRevisionListQuery(..)
+    , RawUserAgentHeader(..)
     , RevisionListQuery(..)
     , SessionAuthContext(..)
     , TamaTsuzuraApi
@@ -161,6 +164,7 @@ import           TamaTsuzura.Server.Api
     , parseFoldersStatusQuery
     , parseRevisionListQuery
     , parseRevisionNumberParam
+    , parseSessionIdParam
     , parseTemplateIdParam
     , tamaTsuzuraApiProxy
     )
@@ -219,18 +223,24 @@ import qualified TamaTsuzura.Server.Storage       as Storage
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , BurstLimitSpec(..)
+    , SessionClientMeta
     , StoredSession(..)
     , StoredUser(..)
-    , changeUserPasswordAndRotateSession
+    , changeUserPasswordAndRotateSessionWithMeta
+    , deleteOtherUserSessions
+    , deleteUserById
+    , deleteUserSessionById
     , deleteUserSessions
     , getUserById
     , getUserByUsername
+    , listUserActiveSessions
     , logoutSession
+    , mkSessionClientMeta
     , rateLimitIpBucket
-    , registerUserWithSessionWithLimit
+    , registerUserWithSessionWithMeta
     , releaseAuthSuccess
     , reserveAuthLimits
-    , rotateLoginSessionWithLimit
+    , rotateLoginSessionWithMeta
     , updateUserDisplayName
     )
 
@@ -728,7 +738,11 @@ authHandlers authCfg storageRunner authUserIdRef =
         :<|> handleMe
         :<|> handleUpdateProfile storageRunner
         :<|> handleChangePassword authCfg storageRunner
+        :<|> handleListActiveSessions storageRunner
+        :<|> handleRevokeOtherSessions storageRunner
         :<|> handleRevokeAllSessions authCfg storageRunner
+        :<|> handleRevokeSessionById storageRunner
+        :<|> handleDeleteAccount authCfg storageRunner
         :<|> handleGetStorageUsage storageRunner
         :<|> handleUpdateTrashRetention storageRunner
         :<|> authPreferencesHandlers storageRunner
@@ -812,9 +826,10 @@ handleRegister ::
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
+    -> Maybe RawUserAgentHeader
     -> RegisterRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp req = do
+handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUserAgentHdr req = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
             Servant.throwError $ apiErrorToServerError ApiError
@@ -870,8 +885,11 @@ handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp re
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
+        clientMeta :: SessionClientMeta
+        clientMeta = buildSessionClientMeta mUserAgentHdr mClientIp
+
     (storedUser, rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
-        registerUserWithSessionWithLimit
+        registerUserWithSessionWithMeta
             handle
             validatedReq.username
             validatedReq.displayName
@@ -879,6 +897,7 @@ handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp re
             authCfg.sessionTtl
             authCfg.maxSessionsPerUser
             mOldSessionHash
+            clientMeta
 
     liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
@@ -896,9 +915,10 @@ handleLogin ::
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
+    -> Maybe RawUserAgentHeader
     -> LoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp req = do
+handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUserAgentHdr req = do
     let ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
@@ -960,8 +980,17 @@ handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp req =
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
+        clientMeta :: SessionClientMeta
+        clientMeta = buildSessionClientMeta mUserAgentHdr mClientIp
+
     (rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
-        rotateLoginSessionWithLimit handle storedUser.profile.id authCfg.sessionTtl authCfg.maxSessionsPerUser mOldSessionHash
+        rotateLoginSessionWithMeta
+            handle
+            storedUser.profile.id
+            authCfg.sessionTtl
+            authCfg.maxSessionsPerUser
+            mOldSessionHash
+            clientMeta
 
     liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
@@ -1012,9 +1041,10 @@ handleChangePassword ::
     -> CsrfVerifiedSession
     -> IsSecure
     -> Maybe Text
+    -> Maybe RawUserAgentHeader
     -> ChangePasswordRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
+handleChangePassword authCfg storageRunner csrfSession isSec mClientIp mUserAgentHdr req = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
 
@@ -1083,8 +1113,11 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
             logStderrText ("Password hashing failed: " <> toText cryptoErr)
             Servant.throwError (apiErrorToServerError internalServerError)
 
+    let clientMeta :: SessionClientMeta
+        clientMeta = buildSessionClientMeta mUserAgentHdr mClientIp
+
     (freshProfile, rawToken, newSession) <- runStorage storageRunner $ \ handle ->
-        changeUserPasswordAndRotateSession handle uid newHash authCfg.sessionTtl
+        changeUserPasswordAndRotateSessionWithMeta handle uid newHash authCfg.sessionTtl clientMeta
 
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
@@ -1107,6 +1140,28 @@ rateLimitedServerError retrySec =
                 ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
             }
 
+handleListActiveSessions ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Handler ActiveSessionListResponse
+handleListActiveSessions storageRunner authCtx = do
+    activeSessions <- runStorage storageRunner $ \ handle ->
+        listUserActiveSessions handle authCtx.authenticated.user.id authCtx.authenticated.session.tokenHash
+    pure ActiveSessionListResponse
+        { sessions = activeSessions
+        }
+
+handleRevokeOtherSessions ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> Handler RevokeSessionsResponse
+handleRevokeOtherSessions storageRunner csrfSession = do
+    count <- runStorage storageRunner $ \ handle ->
+        deleteOtherUserSessions handle csrfSession.authenticated.user.id csrfSession.authenticated.session.tokenHash
+    pure RevokeSessionsResponse
+        { revokedCount = count
+        }
+
 handleRevokeAllSessions ::
        AuthConfig
     -> StorageRunner
@@ -1120,6 +1175,92 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
         { revokedCount = count
         }
+
+handleRevokeSessionById ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> Handler NoContent
+handleRevokeSessionById storageRunner rawSessionId csrfSession = do
+    targetSid <- either (Servant.throwError . apiErrorToServerError) pure (parseSessionIdParam rawSessionId)
+    () <- runStorage storageRunner $ \ handle ->
+        deleteUserSessionById
+            handle
+            csrfSession.authenticated.user.id
+            csrfSession.authenticated.session.tokenHash
+            targetSid
+    pure NoContent
+
+handleDeleteAccount ::
+       AuthConfig
+    -> StorageRunner
+    -> CsrfVerifiedSession
+    -> IsSecure
+    -> Maybe Text
+    -> DeleteAccountRequest
+    -> Handler (Headers '[Header "Set-Cookie" Text] NoContent)
+handleDeleteAccount authCfg storageRunner csrfSession isSec mClientIp req = do
+    let uid :: UserId
+        uid = csrfSession.authenticated.user.id
+
+        ipBucket :: Text
+        ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
+
+        unameText :: Text
+        unameText = toText csrfSession.authenticated.user.username
+
+        delRateKey :: Text
+        delRateKey = "delacct:" <> unameText <> ":" <> ipBucket
+
+        delUserKey :: Text
+        delUserKey = "delacct-user:" <> unameText
+
+        burstSpecs :: [BurstLimitSpec]
+        burstSpecs =
+            [ BurstLimitSpec
+                { rateKey       = "argon2-user:" <> unameText
+                , maxRequests   = argon2UserBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            , BurstLimitSpec
+                { rateKey       = "argon2-ip:" <> ipBucket
+                , maxRequests   = argon2IpBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            ]
+
+    -- 同時バースト・総当たりによる並列 Argon2id DoS を防ぐため、検証前にレート制限を原子的に予約・検査する
+    eReserve <- runStorage storageRunner $ \ h ->
+        reserveAuthLimits h [(delRateKey, 5), (delUserKey, pwChangeUserFailureThreshold)] burstSpecs Nothing
+    case eReserve of
+        Left retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Right _ -> pure ()
+
+    mStoredUser <- runStorage storageRunner (`getUserById` uid)
+    case mStoredUser of
+        Nothing ->
+            Servant.throwError (apiErrorToServerError invalidCredentialsError)
+        Just userRec ->
+            if verifyPassword req.currentPassword userRec.passwordHash
+                then pure ()
+                else
+                    Servant.throwError $ apiErrorToServerError ApiError
+                        { code    = ErrUnauthorized
+                        , message = "Current password is incorrect"
+                        , field   = Just "current_password"
+                        }
+
+    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [delRateKey, delUserKey] Nothing)
+    () <- runStorage storageRunner (`deleteUserById` uid)
+
+    let clearHeader :: Text
+        clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
+    pure (Servant.addHeader clearHeader NoContent)
+
+buildSessionClientMeta :: Maybe RawUserAgentHeader -> Maybe Text -> SessionClientMeta
+buildSessionClientMeta mUaHdr =
+    mkSessionClientMeta (fmap (TxtEnc.decodeUtf8Lenient . (.unWrap)) mUaHdr)
 
 handleGetStorageUsage ::
        StorageRunner

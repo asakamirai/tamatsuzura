@@ -900,6 +900,142 @@
   color: var(--tt-warn-text);
 }
 
+/* M71 Phase 2: Active Sessions, Offline Account Banner, Self-Service Account Deletion */
+
+.tt-account-identity {
+  margin-top: 0;
+  font-size: 0.85rem;
+  color: var(--tt-muted);
+}
+
+.tt-account-offline-banner {
+  margin-bottom: 0.75rem;
+}
+
+.tt-account-sessions-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-sessions-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-session-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+}
+
+.tt-session-item-current {
+  border-color: var(--tt-primary-border);
+  background: var(--tt-primary-soft);
+}
+
+.tt-session-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+
+.tt-session-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.tt-session-device {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--tt-text);
+  overflow-wrap: anywhere;
+}
+
+.tt-session-current-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--tt-primary);
+  color: #ffffff;
+}
+
+.tt-session-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.75rem;
+  font-size: 0.75rem;
+  color: var(--tt-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-session-meta-item {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.tt-sessions-bulk-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+  margin-top: 0.25rem;
+}
+
+.tt-sessions-confirm-row {
+  justify-content: flex-start;
+  margin-top: 0;
+}
+
+.tt-account-modal .tt-account-section.tt-account-danger-section {
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--tt-err-border);
+  border-radius: 8px;
+  background: var(--tt-err-bg);
+}
+
+.tt-account-danger-title {
+  color: var(--tt-err-text);
+}
+
+.tt-account-danger-warning {
+  color: var(--tt-err-text);
+}
+
+.tt-account-delete-confirm {
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--tt-err-border);
+  border-radius: 8px;
+  background: var(--tt-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tt-account-delete-confirm-prompt {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--tt-err-text);
+}
+
 @media (forced-colors: active) {
   .tt-storage-progress {
     border: 1px solid CanvasText;
@@ -913,5 +1049,17 @@
 
   .tt-doc-trash-expiry-badge {
     border: 1px solid CanvasText;
+  }
+
+  .tt-session-item,
+  .tt-account-danger-section,
+  .tt-account-delete-confirm {
+    border: 1px solid CanvasText;
+  }
+
+  .tt-session-current-badge {
+    background: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
   }
 }

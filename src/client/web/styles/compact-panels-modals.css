@@ -940,6 +940,10 @@
   gap: 0.38rem;
 }
 
+:root[data-layout-density="compact"] .tt-account-section.tt-account-danger-section {
+  padding: 0.6rem 0.7rem;
+}
+
 :root[data-layout-density="compact"] .tt-account-section h3 {
   font-size: 0.84rem;
 }
@@ -1275,6 +1279,10 @@
     padding-top: 0.5rem;
     margin-top: 0.5rem;
     gap: 0.38rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-account-section.tt-account-danger-section {
+    padding: 0.6rem 0.7rem;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-account-section h3 {

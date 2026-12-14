@@ -144,8 +144,10 @@ import           TamaTsuzura.Common.Api
     , TagMutationResponse(..)
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
+    , SessionId
     , StorageUsageResponse(..)
     , UserId
     , UserProfile(..)
@@ -213,6 +215,7 @@ import           TamaTsuzura.Client.State
     , BulkOrganizeState(..)
     , TemplateAction(..)
     , TemplateModalState(..)
+    , VersionInfoModalState(..)
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -1023,6 +1026,34 @@ data ClientAction
       -- ^ @PUT /api/auth/trash-retention@ の送信
     | TrashRetentionSaved !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
       -- ^ @PUT /api/auth/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 最新使用量サマリ)
+    | RefreshActiveSessions
+      -- ^ アクティブセッション一覧 (@GET /api/auth/sessions@) を再取得する (M71 Phase 2)
+    | ActiveSessionsLoaded !Int !Int !(Either ApiClientError ActiveSessionListResponse)
+      -- ^ @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
+    | RevokeActiveSession !SessionId
+      -- ^ 指定した非現在セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する
+    | ActiveSessionRevoked !Int !SessionId !(Either ApiClientError ())
+      -- ^ @DELETE /api/auth/sessions/{sessionId}@ の応答受信 (認証世代, 対象セッション ID, 結果)
+    | RequestRevokeOtherSessions
+      -- ^ 「現在の端末以外をすべてサインアウト」の二段階確認ステップを開く
+    | CancelRevokeOtherSessions
+      -- ^ 「現在の端末以外をすべてサインアウト」の確認ステップを閉じる
+    | ConfirmRevokeOtherSessions
+      -- ^ @POST /api/auth/sessions/revoke-others@ を実行する
+    | OtherSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
+      -- ^ @POST /api/auth/sessions/revoke-others@ の応答受信 (認証世代, 結果)
+    | InputDeleteAccountPassword !Text
+      -- ^ セルフサービスアカウント削除用の現在パスワード入力変更
+    | ToggleDeleteAccountPasswordVisibility
+      -- ^ セルフサービスアカウント削除用パスワードの表示/非表示切替
+    | RequestDeleteAccount
+      -- ^ セルフサービスアカウント削除の最終確認ステップを開く (パスワード入力検証後)
+    | CancelDeleteAccount
+      -- ^ セルフサービスアカウント削除の確認ステップを閉じる
+    | ConfirmDeleteAccount
+      -- ^ @DELETE /api/auth/account@ を確定実行する
+    | AccountDeleted !Int !(Either ApiClientError ())
+      -- ^ @DELETE /api/auth/account@ の応答受信 (認証世代, 結果)
     | TabBecameVisible
       -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
     | TabBecameHidden
@@ -1324,7 +1355,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdToggleDisplaySettings -> not isAuthed
             AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId
             AppCmdOpenShortcutsHelp     -> not isAuthed
-            AppCmdOpenAccountSettings   -> isOffline
+            AppCmdOpenAccountSettings   -> not isAuthed || state.isLoggingOut || state.versionInfo.isRebuildingCache
             AppCmdOpenVersionInfo       -> not isAuthed
 
 -- | 指定した同梱拡張コマンドが現在のクライアント状態で実行不可か判定する。
@@ -2034,6 +2065,16 @@ mayAffectPreview action = case action of
     MoveMacroStepAct{}                    -> False
     CancelMacroReplay                     -> False
     BulkOrganizeAct{}                     -> False
+    RefreshActiveSessions                 -> False
+    RevokeActiveSession{}                 -> False
+    RequestRevokeOtherSessions            -> False
+    CancelRevokeOtherSessions             -> False
+    ConfirmRevokeOtherSessions            -> False
+    InputDeleteAccountPassword{}          -> False
+    ToggleDeleteAccountPasswordVisibility -> False
+    RequestDeleteAccount                  -> False
+    CancelDeleteAccount                   -> False
+    ConfirmDeleteAccount                  -> False
     _                                     -> True
 
 -- | 執筆統計キャッシュの再計算が必要なアクションかを判定する。
@@ -2239,6 +2280,16 @@ mayAffectWritingStats action = case action of
     ToggleBackupIncludeRevisions                   -> False
     BulkExportDocRevisionsLoaded{}                 -> False
     BulkExportDocRevisionDetailLoaded{}            -> False
+    RefreshActiveSessions                          -> False
+    RevokeActiveSession{}                          -> False
+    RequestRevokeOtherSessions                     -> False
+    CancelRevokeOtherSessions                      -> False
+    ConfirmRevokeOtherSessions                     -> False
+    InputDeleteAccountPassword{}                   -> False
+    ToggleDeleteAccountPasswordVisibility          -> False
+    RequestDeleteAccount                           -> False
+    CancelDeleteAccount                            -> False
+    ConfirmDeleteAccount                           -> False
     _                                              -> True
 
 -- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
@@ -2665,6 +2716,16 @@ mayChangeSelectedDocument action = case action of
     SelectTrashRetentionDays{}                -> False
     SubmitTrashRetention                      -> False
     TrashRetentionSaved{}                     -> False
+    RefreshActiveSessions                     -> False
+    RevokeActiveSession{}                     -> False
+    RequestRevokeOtherSessions                -> False
+    CancelRevokeOtherSessions                 -> False
+    ConfirmRevokeOtherSessions                -> False
+    InputDeleteAccountPassword{}              -> False
+    ToggleDeleteAccountPasswordVisibility     -> False
+    RequestDeleteAccount                      -> False
+    CancelDeleteAccount                       -> False
+    ConfirmDeleteAccount                      -> False
     PendingBodySynced next _                  -> mayChangeSelectedDocument next
     _                                         -> True
 
@@ -2680,6 +2741,7 @@ mayAffectDocLinkCandidates act = case act of
     AuthSubmitted{}                 -> True
     LoggedOut{}                     -> True
     AllSessionsRevoked{}            -> True
+    AccountDeleted{}                -> True
     VisibilityAuthChecked{}         -> True
     DocumentsLoaded{}               -> True
     MoreDocumentsLoaded{}           -> True

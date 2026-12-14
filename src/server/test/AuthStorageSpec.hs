@@ -28,10 +28,12 @@ import           TamaTsuzura.Server.Config           (parseWarpArgs, warpUsageTe
 import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest)
 import           TamaTsuzura.Common.Auth
-    ( UserProfile(..)
+    ( ActiveSessionInfo(..)
+    , UserProfile(..)
     , mkCsrfToken
     , mkDisplayName
     , mkPassword
+    , mkSessionId
     , mkUserId
     , mkUsername
     )
@@ -80,6 +82,7 @@ import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , BurstLimitSpec(..)
     , IpRateLimitReceipt(..)
+    , SessionClientMeta(..)
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
@@ -93,13 +96,17 @@ import           TamaTsuzura.Server.Storage.Auth
     , createUser
     , createUserWith
     , defaultIpv6RateLimitPrefixBits
+    , defaultMaxSessionsPerUser
     , defaultSessionTtlSeconds
+    , deleteOtherUserSessionsAt
     , deleteSession
     , deleteSessionByHash
     , deleteUserById
+    , deleteUserSessionById
     , deleteUserSessions
     , getUserById
     , getUserByUsername
+    , listUserActiveSessionsAt
     , loginRateLimitBackoffSeconds
     , lookupValidSession
     , lookupValidSessionAt
@@ -107,8 +114,10 @@ import           TamaTsuzura.Server.Storage.Auth
     , minSessionTtlSeconds
     , mkIpv6RateLimitPrefixBits
     , mkMaxSessionsPerUser
+    , mkSessionClientMeta
     , mkSessionTtlSeconds
     , normalizeIpAddress
+    , normalizeSessionIp
     , parseCanonicalIp
     , purgeExpiredRateLimitsAt
     , purgeExpiredSessions
@@ -119,12 +128,16 @@ import           TamaTsuzura.Server.Storage.Auth
     , recordLoginFailureAt
     , recordRateLimitFailureWithThreshold
     , recordRateLimitFailureWithThresholdAt
+    , registerUserWithSessionWithMeta
     , releaseAuthSuccessAt
     , releaseRateLimitSuccessAt
     , reserveAuthLimitsAt
     , reserveRateLimitsAt
+    , rotateLoginSessionWithMeta
     , sessionTtlSecondsValue
+    , summarizeUserAgent
     , touchSessionAt
+    , touchSessionWithIpAt
     , unlockIpRateLimitsWithPrefix
     , updateUserDisplayName
     , updateUserPassword
@@ -1158,6 +1171,176 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             msg2 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminRecalculateStorage
             msg2 `shouldBe` "Recalculated storage usage for 1 user(s) / 1 document(s) (repaired 0 drifted user(s), 0 drifted document(s))"
+
+    it "M71 Phase 2: summarizes User-Agent/IP safely, migrates v15 sessions to v16 with unique session_id backfill, and manages per-session / revoke-others lifecycle" $
+        withTempDbPath "m71-p2-sessions.sqlite3" $ \ dbPath -> do
+            -- 1. Pure User-Agent summarizer & IP normalizer
+            summarizeUserAgent Nothing `shouldBe` Nothing
+            summarizeUserAgent (Just "  \r\n\t\0  ") `shouldBe` Nothing
+            summarizeUserAgent (Just "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1")
+                `shouldBe` Just "Safari on iPhone"
+            summarizeUserAgent (Just "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) CriOS/120.0 Mobile Safari/604.1")
+                `shouldBe` Just "Chrome on iPhone"
+            summarizeUserAgent (Just "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/121.0 Safari/537.36 Edg/121.0")
+                `shouldBe` Just "Edge on Windows"
+            summarizeUserAgent (Just "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:122.0) Gecko/20100101 Firefox/122.0")
+                `shouldBe` Just "Firefox on macOS"
+            summarizeUserAgent (Just "Mozilla/5.0 (X11; Linux x86_64) Chrome/121.0 Safari/537.36")
+                `shouldBe` Just "Chrome on Linux"
+            summarizeUserAgent (Just ("CustomClient/2.0\r\n" <> Txt.replicate 100 "x"))
+                `shouldSatisfy` maybe False (\ s -> Txt.length s == 64 && not (Txt.isInfixOf "\r" s))
+            normalizeSessionIp Nothing `shouldBe` Nothing
+            normalizeSessionIp (Just "unknown") `shouldBe` Nothing
+            normalizeSessionIp (Just "not-an-ip") `shouldBe` Nothing
+            normalizeSessionIp (Just "2001:0db8:0000:0000:0000:0000:0000:0001") `shouldBe` Just "2001:db8::1"
+            normalizeSessionIp (Just "203.0.113.42") `shouldBe` Just "203.0.113.42"
+
+            -- 2. Direct v15 -> v16 migration with pre-existing sessions row
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT,\
+                    \ password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL,\
+                    \ trash_retention_days INTEGER\
+                    \)"
+                SQLite.execute_ conn
+                    "CREATE TABLE sessions (\
+                    \ token_hash TEXT PRIMARY KEY NOT NULL,\
+                    \ user_id TEXT NOT NULL,\
+                    \ csrf_token TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ expires_at TEXT NOT NULL,\
+                    \ last_accessed_at TEXT NOT NULL\
+                    \)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_storage_usage (\
+                    \ user_id TEXT PRIMARY KEY NOT NULL,\
+                    \ active_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ trashed_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ preferences_bytes INTEGER NOT NULL DEFAULT 0\
+                    \)"
+                SQLite.execute_ conn
+                    "CREATE TABLE auth_rate_limits (\
+                    \ rate_key TEXT PRIMARY KEY NOT NULL,\
+                    \ failure_count INTEGER NOT NULL,\
+                    \ locked_until TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL\
+                    \)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at, trash_retention_days)\
+                    \ VALUES ('v15-uid', 'v15user', NULL, '$argon2id$v=19$m=8192,t=1,p=1$MTIzNDU2Nzg5MDEyMzQ1Ng$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z', NULL)"
+                SQLite.execute_ conn
+                    "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
+                    \ VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'v15-uid', '47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU', '2026-12-01T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z')"
+                SQLite.execute_ conn "PRAGMA user_version = 15"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            v15Uid <- mustRight (mkUserId "v15-uid")
+            v15Rows <- SQLite.withConnection dbStr $ \ conn ->
+                SQLite.query_ conn "SELECT session_id FROM sessions WHERE user_id = 'v15-uid'" :: IO [Only Text]
+            case v15Rows of
+                [Only rawSid] -> do
+                    _ <- mustRight (mkSessionId rawSid)
+                    rawSid `shouldSatisfy` (/= "")
+                other -> expectationFailure ("Expected 1 backfilled session_id, got: " <> show other)
+
+            -- 3. Metadata recording, touchSessionWithIpAt, listUserActiveSessionsAt, deleteUserSessionById, deleteOtherUserSessionsAt
+            aliceName <- mustRight (mkUsername "m71_sess_alice")
+            bobName   <- mustRight (mkUsername "m71_sess_bob")
+            pw <- mustRight (mkPassword "m71-secret-pass-1")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            let metaMac :: SessionClientMeta
+                metaMac = mkSessionClientMeta
+                    (Just "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/122.0 Safari/537.36")
+                    (Just "203.0.113.10")
+                metaLinux :: SessionClientMeta
+                metaLinux = mkSessionClientMeta
+                    (Just "Mozilla/5.0 (X11; Linux x86_64) Chrome/122.0 Safari/537.36")
+                    (Just "198.51.100.20")
+            (aliceU, _, sessA1) <- mustRight =<< withStorage cfg (\ h ->
+                registerUserWithSessionWithMeta h aliceName Nothing pwHash defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaMac)
+            (_, sessA2) <- mustRight =<< withStorage cfg (\ h ->
+                rotateLoginSessionWithMeta h aliceU.profile.id defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaLinux)
+            (_, _, sessB1) <- mustRight =<< withStorage cfg (\ h ->
+                registerUserWithSessionWithMeta h bobName Nothing pwHash defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaMac)
+
+            sessA1.userAgentSummary `shouldBe` Just "Chrome on macOS"
+            sessA1.createdIp `shouldBe` Just "203.0.113.10"
+            sessA2.userAgentSummary `shouldBe` Just "Chrome on Linux"
+            sessA2.createdIp `shouldBe` Just "198.51.100.20"
+            sessA1.sessionId `shouldSatisfy` (/= sessA2.sessionId)
+
+            let tTouch :: UTCTime
+                tTouch = addUTCTime 60 sessA1.createdAt
+            touched <- mustRight =<< withStorage cfg (\ h ->
+                touchSessionWithIpAt h sessA1.tokenHash tTouch (Just (addUTCTime 3600 tTouch)) (Just "203.0.113.99"))
+            touched `shouldBe` True
+
+            activeA <- mustRight =<< withStorage cfg (\ h ->
+                listUserActiveSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
+            length activeA `shouldBe` 2
+            case activeA of
+                [firstS, secondS] -> do
+                    firstS.sessionId `shouldBe` sessA1.sessionId
+                    firstS.isCurrent `shouldBe` True
+                    firstS.createdIp `shouldBe` Just "203.0.113.10"
+                    firstS.lastSeenIp `shouldBe` Just "203.0.113.99"
+                    secondS.sessionId `shouldBe` sessA2.sessionId
+                    secondS.isCurrent `shouldBe` False
+                    secondS.userAgentSummary `shouldBe` Just "Chrome on Linux"
+                other -> expectationFailure ("Expected 2 active sessions, got: " <> show other)
+
+            -- Cannot revoke current session -> CannotRevokeCurrentSession; another user's session -> ActiveSessionNotFound
+            eSelfRevoke <- withStorage cfg (\ h -> deleteUserSessionById h aliceU.profile.id sessA1.tokenHash sessA1.sessionId)
+            eSelfRevoke `shouldBe` Left (CannotRevokeCurrentSession sessA1.sessionId)
+            eCrossRevoke <- withStorage cfg (\ h -> deleteUserSessionById h aliceU.profile.id sessA1.tokenHash sessB1.sessionId)
+            eCrossRevoke `shouldBe` Left (ActiveSessionNotFound sessB1.sessionId)
+
+            -- Revoke other session by ID succeeds
+            () <- mustRight =<< withStorage cfg (\ h -> deleteUserSessionById h aliceU.profile.id sessA1.tokenHash sessA2.sessionId)
+            activeAfterOne <- mustRight =<< withStorage cfg (\ h ->
+                listUserActiveSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
+            map (.sessionId) activeAfterOne `shouldBe` [sessA1.sessionId]
+
+            -- Add two more sessions, then deleteOtherUserSessionsAt revokes both while preserving sessA1 and v15 user's session
+            (_, _) <- mustRight =<< withStorage cfg (\ h ->
+                rotateLoginSessionWithMeta h aliceU.profile.id defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaLinux)
+            (_, _) <- mustRight =<< withStorage cfg (\ h ->
+                rotateLoginSessionWithMeta h aliceU.profile.id defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaLinux)
+            revokedOthers <- mustRight =<< withStorage cfg (\ h ->
+                deleteOtherUserSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
+            revokedOthers `shouldBe` 2
+            activeAfterOthers <- mustRight =<< withStorage cfg (\ h ->
+                listUserActiveSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
+            map (.sessionId) activeAfterOthers `shouldBe` [sessA1.sessionId]
+            v15Uid `shouldSatisfy` (/= aliceU.profile.id)
+
+            -- 4. unlockIpRateLimitsWithPrefix cleans up delacct:<user>:<ip> for the target IP without touching other IPs
+            let delTargetKey :: Text
+                delTargetKey = "delacct:m71_sess_alice:203.0.113.10"
+                delOtherIpKey :: Text
+                delOtherIpKey = "delacct:m71_sess_alice:198.51.100.20"
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h delTargetKey tTouch)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h delOtherIpKey tTouch)) ([1 .. 5] :: [Int])
+            mDelLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delTargetKey tTouch)
+            mDelLocked `shouldSatisfy` isJust
+            unlockedCnt <- mustRight =<< withStorage cfg (\ h -> unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits h "203.0.113.10")
+            unlockedCnt `shouldBe` 1
+            mDelUnlocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delTargetKey tTouch)
+            mDelUnlocked `shouldBe` Nothing
+            mOtherStillLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delOtherIpKey tTouch)
+            mOtherStillLocked `shouldSatisfy` isJust
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

@@ -466,7 +466,7 @@ unlockIpRateLimits = unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits
 
 -- | 指定 IP アドレス (単一 IP または IPv6 CIDR 表記) に紐づくすべてのレート制限レコードを削除する。
 -- IPv6 プレフィックスバケット (例: @2001:db8:abcd:1234::/64@) とレガシー個別アドレスキーの双方を対象とし、
--- @login-ip:@ / @register-ip:@ / @argon2-ip:@ / @login:<user>:@ / @pwchange:<user>:@ を厳密一致で掃除する。
+-- @login-ip:@ / @register-ip:@ / @argon2-ip:@ / @login:<user>:@ / @pwchange:<user>:@ / @delacct:<user>:@ を厳密一致で掃除する。
 unlockIpRateLimitsWithPrefix :: Ipv6RateLimitPrefixBits -> StorageHandle -> Text -> IO (Either StorageError Int)
 unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
     let targets :: [Text]
@@ -498,8 +498,11 @@ unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
             \        AND substr(substr(rate_key, 7), instr(substr(rate_key, 7), ':') + 1) = ?)\
             \    OR (substr(rate_key, 1, 9) = 'pwchange:'\
             \        AND instr(substr(rate_key, 10), ':') > 0\
-            \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)"
-            (loginIpKey, registerIpKey, argon2IpKey, target, target)
+            \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)\
+            \    OR (substr(rate_key, 1, 8) = 'delacct:'\
+            \        AND instr(substr(rate_key, 9), ':') > 0\
+            \        AND substr(substr(rate_key, 9), instr(substr(rate_key, 9), ':') + 1) = ?)"
+            (loginIpKey, registerIpKey, argon2IpKey, target, target, target)
         SQLite.changes conn
 
 -- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。
@@ -541,11 +544,23 @@ deleteUserRateLimitsInTx conn unameText = do
         pwHigh :: Text
         pwHigh = "pwchange:" <> unameText <> ";"
 
+        delExact :: Text
+        delExact = "delacct:" <> unameText
+
+        delLow :: Text
+        delLow = "delacct:" <> unameText <> ":"
+
+        delHigh :: Text
+        delHigh = "delacct:" <> unameText <> ";"
+
         loginUserKey :: Text
         loginUserKey = "login-user:" <> unameText
 
         pwUserKey :: Text
         pwUserKey = "pwchange-user:" <> unameText
+
+        delUserKey :: Text
+        delUserKey = "delacct-user:" <> unameText
 
         argon2UserKey :: Text
         argon2UserKey = "argon2-user:" <> unameText
@@ -554,16 +569,24 @@ deleteUserRateLimitsInTx conn unameText = do
         "DELETE FROM auth_rate_limits\
         \ WHERE rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
         \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
-        \    OR rate_key = ? OR rate_key = ? OR rate_key = ?"
-        ( loginExact
-        , loginLow
-        , loginHigh
-        , pwExact
-        , pwLow
-        , pwHigh
-        , loginUserKey
-        , pwUserKey
-        , argon2UserKey
+        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
+        \    OR rate_key = ? OR rate_key = ? OR rate_key = ? OR rate_key = ?"
+        ( ( loginExact
+          , loginLow
+          , loginHigh
+          , pwExact
+          , pwLow
+          , pwHigh
+          )
+        SQLite.:.
+          ( delExact
+          , delLow
+          , delHigh
+          , loginUserKey
+          , pwUserKey
+          , delUserKey
+          , argon2UserKey
+          )
         )
     SQLite.changes conn
 

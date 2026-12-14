@@ -49,7 +49,7 @@ import           TamaTsuzura.Common.Api
     , ApiErrorCode(..)
     , validationErrorToApiError
     )
-import           TamaTsuzura.Common.Auth       (UserId, Username)
+import           TamaTsuzura.Common.Auth       (SessionId, UserId, Username)
 import           TamaTsuzura.Common.Document   (DocumentId, RevisionNumber)
 import           TamaTsuzura.Common.Template   (TemplateId)
 import           TamaTsuzura.Common.Text       (ToText(..))
@@ -290,6 +290,10 @@ data StorageError
       -- ^ 指定されたユーザーが存在しない (HTTP 404 相当)
     | SessionNotFound
       -- ^ 指定されたセッションが存在しない、または期限切れである (HTTP 401 相当)
+    | ActiveSessionNotFound !SessionId
+      -- ^ 個別失効対象のアクティブセッションが存在しない、または他ユーザー所有である (HTTP 404 相当)
+    | CannotRevokeCurrentSession !SessionId
+      -- ^ 現在ログイン中のセッション自身を個別失効しようとした (HTTP 409 相当、ログアウトを利用する)
     | StorageValidationError !ValidationError
       -- ^ 永続化境界で検出したドメイン制約違反 (本文サイズ上限超過など)
     | UserQuotaExceeded !Text
@@ -346,6 +350,10 @@ instance ToText StorageError where
         "User not found: " <> toText uid
     toText SessionNotFound =
         "Session not found or expired"
+    toText (ActiveSessionNotFound sid) =
+        "Session not found: " <> toText sid
+    toText (CannotRevokeCurrentSession _) =
+        "Cannot revoke the current session; use logout instead"
     toText (StorageValidationError err) =
         toText err
     toText (UserQuotaExceeded detail) =
@@ -445,6 +453,16 @@ storageErrorToApiError err@SessionNotFound              = ApiError
     { code    = ErrUnauthorized
     , message = toText err
     , field   = Nothing
+    }
+storageErrorToApiError err@ActiveSessionNotFound{}      = ApiError
+    { code    = ErrNotFound
+    , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError err@CannotRevokeCurrentSession{} = ApiError
+    { code    = ErrConflict
+    , message = toText err
+    , field   = Just "session_id"
     }
 storageErrorToApiError (StorageValidationError err)     =
     validationErrorToApiError err

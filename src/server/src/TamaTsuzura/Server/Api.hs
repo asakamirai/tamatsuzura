@@ -14,6 +14,7 @@ module TamaTsuzura.Server.Api
     , SessionAuthContext(..)
     , CsrfVerifiedSession(..)
     , RawCookieHeader(..)
+    , RawUserAgentHeader(..)
       -- * Servant API 型定義
     , TamaTsuzuraApi
     , AuthApi
@@ -42,6 +43,7 @@ module TamaTsuzura.Server.Api
     , parseFoldersStatusQuery
     , parseDocumentIdParam
     , parseTemplateIdParam
+    , parseSessionIdParam
     , parseRevisionNumberParam
       -- * エラーレスポンス変換・フォーマッタ
     , jsonContentType
@@ -126,15 +128,19 @@ import           TamaTsuzura.Common.Api
     , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse
+    ( ActiveSessionListResponse
+    , AuthSessionResponse
     , ChangePasswordRequest
+    , DeleteAccountRequest
     , LoginRequest
     , RegisterRequest
     , RevokeSessionsResponse
+    , SessionId
     , StorageUsageResponse
     , UpdateProfileRequest
     , UpdateTrashRetentionRequest
     , UserProfile
+    , mkSessionId
     )
 import           TamaTsuzura.Common.Diff          (defaultContextLines)
 import           TamaTsuzura.Common.DocLink       (BacklinksResponse)
@@ -230,6 +236,18 @@ instance FromHttpApiData RawCookieHeader where
     parseUrlPiece = Right . RawCookieHeader . TxtEnc.encodeUtf8
     parseHeader   = Right . RawCookieHeader
 
+-- | @User-Agent@ ヘッダを UTF-8 検証で 400 にせず生のバイト列のまま受け取るための薄いラッパ。
+-- 非標準バイト列を含むクライアント UA であってもログイン・新規登録・パスワード変更を阻害せず、
+-- ハンドラ側で安全にデコード・サニタイズ要約する。
+newtype RawUserAgentHeader = RawUserAgentHeader
+    { unWrap :: ByteString
+      -- ^ 生の @User-Agent@ ヘッダ値バイト列
+    } deriving (Eq, Show)
+
+instance FromHttpApiData RawUserAgentHeader where
+    parseUrlPiece = Right . RawUserAgentHeader . TxtEnc.encodeUtf8
+    parseHeader   = Right . RawUserAgentHeader
+
 -- | TamaTsuzura REST API 全体の Servant 型定義。
 -- @docs/api/openapi.yaml@ の全エンドポイント・HTTP メソッド・ステータスコード・認証要件と 1 対 1 に対応する。
 type TamaTsuzuraApi
@@ -258,12 +276,14 @@ type AuthApi
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
         :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] RegisterRequest
         :> PostCreated '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "login"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
         :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] LoginRequest
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "logout"
@@ -283,13 +303,31 @@ type AuthApi
         :> SessionCsrfAuth
         :> IsSecure
         :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] ChangePasswordRequest
         :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+      :<|> "sessions"
+        :> SessionAuth
+        :> Get '[JSON] ActiveSessionListResponse
+      :<|> "sessions"
+        :> "revoke-others"
+        :> SessionCsrfAuth
+        :> Post '[JSON] RevokeSessionsResponse
       :<|> "sessions"
         :> "revoke-all"
         :> SessionCsrfAuth
         :> IsSecure
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
+      :<|> "sessions"
+        :> Capture "sessionId" Text
+        :> SessionCsrfAuth
+        :> Verb 'DELETE 204 '[JSON] NoContent
+      :<|> "account"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> ReqBody '[JSON] DeleteAccountRequest
+        :> Verb 'DELETE 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
       :<|> "storage-usage"
         :> SessionAuth
         :> Get '[JSON] StorageUsageResponse
@@ -702,6 +740,10 @@ parseDocumentIdParam raw = first validationErrorToApiError (mkDocumentId raw)
 -- | URL パスセグメントのテンプレート ID を検証して 'TemplateId' へ変換する。
 parseTemplateIdParam :: Text -> Either ApiError TemplateId
 parseTemplateIdParam raw = first validationErrorToApiError (mkTemplateId raw)
+
+-- | URL パスセグメントの公開用セッション ID を検証して 'SessionId' へ変換する。
+parseSessionIdParam :: Text -> Either ApiError SessionId
+parseSessionIdParam raw = first validationErrorToApiError (mkSessionId raw)
 
 -- | URL パスセグメントのリビジョン番号 (1 以上の整数) を検証して 'RevisionNumber' へ変換する。
 parseRevisionNumberParam :: Text -> Either ApiError RevisionNumber

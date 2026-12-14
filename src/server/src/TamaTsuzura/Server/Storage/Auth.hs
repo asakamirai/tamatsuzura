@@ -18,10 +18,15 @@ module TamaTsuzura.Server.Storage.Auth
     , defaultMaxSessionsPerUser
     , mkMaxSessionsPerUser
     , maxSessionsPerUserValue
-      -- * 永続化ドメインレコード
+      -- * 永続化ドメインレコード・セッションクライアントメタデータ
     , StoredUser(..)
     , StoredSession(..)
     , AuthenticatedSession(..)
+    , SessionClientMeta(..)
+    , emptySessionClientMeta
+    , mkSessionClientMeta
+    , summarizeUserAgent
+    , normalizeSessionIp
       -- * ユーザー永続化操作
     , createUser
     , createUserWith
@@ -31,6 +36,7 @@ module TamaTsuzura.Server.Storage.Auth
     , updateUserDisplayName
     , updateUserPassword
     , changeUserPasswordAndRotateSession
+    , changeUserPasswordAndRotateSessionWithMeta
     , deleteUserById
       -- * セッション永続化操作 (CGI 完全互換 SQLite バックエンド)
     , createSession
@@ -38,14 +44,22 @@ module TamaTsuzura.Server.Storage.Auth
     , createSessionWithLimit
     , registerUserWithSession
     , registerUserWithSessionWithLimit
+    , registerUserWithSessionWithMeta
     , rotateLoginSession
     , rotateLoginSessionWithLimit
+    , rotateLoginSessionWithMeta
     , logoutSession
     , lookupValidSession
     , lookupValidSessionAt
+    , listUserActiveSessions
+    , listUserActiveSessionsAt
     , touchSessionAt
+    , touchSessionWithIpAt
     , deleteSession
     , deleteSessionByHash
+    , deleteUserSessionById
+    , deleteOtherUserSessions
+    , deleteOtherUserSessionsAt
     , deleteUserSessions
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
@@ -94,6 +108,7 @@ module TamaTsuzura.Server.Storage.Auth
 
 import           Control.Monad                        (forM_, when)
 import           Data.Bifunctor                       (first)
+import qualified Data.Char                            as Char
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import           Data.Time.Clock                      (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
@@ -102,13 +117,16 @@ import qualified Data.UUID.V4                         as UUID4
 import           Database.SQLite.Simple               (Only(..))
 import qualified Database.SQLite.Simple               as SQLite
 import           TamaTsuzura.Common.Auth
-    ( CsrfToken
+    ( ActiveSessionInfo(..)
+    , CsrfToken
     , DisplayName
+    , SessionId
     , UserId
     , UserProfile(..)
     , Username
     , mkCsrfToken
     , mkDisplayName
+    , mkSessionId
     , mkUserId
     , mkUsername
     )
@@ -283,19 +301,127 @@ data StoredUser = StoredUser
 -- | SQLite @sessions@ テーブルに保存されたセッションレコード。
 -- 生セッショントークンは保持せず、SHA-256 ダイジェスト ('SessionTokenHash') のみを保持する。
 data StoredSession = StoredSession
-    { tokenHash      :: !SessionTokenHash
-      -- ^ 生セッショントークンの SHA-256 ダイジェスト (主キー)
-    , userId         :: !UserId
+    { tokenHash        :: !SessionTokenHash
+      -- ^ 生セッショントークンの SHA-256 ダイジェスト (主キー、API 非公開)
+    , sessionId        :: !SessionId
+      -- ^ アクティブセッション管理 API・UI で使用する公開用セッション ID
+    , userId           :: !UserId
       -- ^ 所有ユーザー ID
-    , csrfToken      :: !CsrfToken
+    , csrfToken        :: !CsrfToken
       -- ^ このセッションに紐づく CSRF 対策トークン
-    , createdAt      :: !UTCTime
+    , createdAt        :: !UTCTime
       -- ^ セッション作成日時 (UTC)
-    , expiresAt      :: !UTCTime
+    , expiresAt        :: !UTCTime
       -- ^ セッション失効日時 (UTC、@expiresAt <= now@ で失効とみなす)
-    , lastAccessedAt :: !UTCTime
+    , lastAccessedAt   :: !UTCTime
       -- ^ 最終アクセス日時 (UTC)
+    , userAgentSummary :: !(Maybe Text)
+      -- ^ サニタイズ済み User-Agent 要約 (未取得時は 'Nothing')
+    , createdIp        :: !(Maybe Text)
+      -- ^ セッション作成時の送信元 IP アドレス (正規化済み、不明時は 'Nothing')
+    , lastSeenIp       :: !(Maybe Text)
+      -- ^ 最終アクセス時の送信元 IP アドレス (正規化済み、不明時は 'Nothing')
     } deriving (Eq, Show)
+
+-- | セッション作成・ローテーション時に記録するクライアント環境メタデータ。
+data SessionClientMeta = SessionClientMeta
+    { userAgentSummary :: !(Maybe Text)
+      -- ^ サニタイズ済み User-Agent 要約
+    , clientIp         :: !(Maybe Text)
+      -- ^ 正規化済みクライアント IP アドレス
+    } deriving (Eq, Show)
+
+-- | メタデータ未指定時の空の 'SessionClientMeta'。
+emptySessionClientMeta :: SessionClientMeta
+emptySessionClientMeta = SessionClientMeta
+    { userAgentSummary = Nothing
+    , clientIp         = Nothing
+    }
+
+-- | 生の @User-Agent@ 文字列およびクライアント IP からサニタイズ済みの 'SessionClientMeta' を構築する。
+mkSessionClientMeta :: Maybe Text -> Maybe Text -> SessionClientMeta
+mkSessionClientMeta mRawUa mRawIp = SessionClientMeta
+    { userAgentSummary = summarizeUserAgent mRawUa
+    , clientIp         = normalizeSessionIp mRawIp
+    }
+
+-- | 生の HTTP @User-Agent@ ヘッダから制御文字を除去し、表示用・保存用に有界なブラウザ／OS 要約へ変換する。
+-- 生の巨大ヘッダや制御文字を DB に保存しないための純粋サニタイザ。
+summarizeUserAgent :: Maybe Text -> Maybe Text
+summarizeUserAgent Nothing = Nothing
+summarizeUserAgent (Just rawUa) =
+    let bounded :: Text
+        bounded = Txt.take 512 rawUa
+
+        cleaned :: Text
+        cleaned = Txt.unwords (Txt.words (Txt.map replaceSpaceControl (Txt.filter isAllowedChar bounded)))
+
+        lowered :: Text
+        lowered = Txt.toLower cleaned
+
+        mBrowser :: Maybe Text
+        mBrowser
+            | anyInfix ["edg/", "edga/", "edgios/", "edge/"] lowered = Just "Edge"
+            | anyInfix ["opr/", "opera"] lowered                     = Just "Opera"
+            | anyInfix ["firefox/", "fxios/"] lowered                = Just "Firefox"
+            | anyInfix ["crios/", "chrome/", "chromium/", "headlesschrome/"] lowered = Just "Chrome"
+            | Txt.isInfixOf "safari/" lowered                        = Just "Safari"
+            | Txt.isInfixOf "playwright" lowered                     = Just "Playwright"
+            | Txt.isInfixOf "curl/" lowered                          = Just "curl"
+            | otherwise                                              = Nothing
+
+        mOs :: Maybe Text
+        mOs
+            | Txt.isInfixOf "iphone" lowered                         = Just "iPhone"
+            | Txt.isInfixOf "ipad" lowered                           = Just "iPad"
+            | Txt.isInfixOf "android" lowered                        = Just "Android"
+            | Txt.isInfixOf "windows" lowered                        = Just "Windows"
+            | Txt.isInfixOf "cros" lowered                           = Just "ChromeOS"
+            | anyInfix ["macintosh", "mac os x"] lowered             = Just "macOS"
+            | Txt.isInfixOf "linux" lowered                          = Just "Linux"
+            | otherwise                                              = Nothing
+    in  if Txt.null cleaned
+            then Nothing
+            else case (mBrowser, mOs) of
+                (Just br, Just os)  -> Just (br <> " on " <> os)
+                (Just br, Nothing)  -> Just br
+                (Nothing, Just os)  -> Just ("Browser on " <> os)
+                (Nothing, Nothing)  -> Just (Txt.take 64 cleaned)
+  where
+    replaceSpaceControl :: Char -> Char
+    replaceSpaceControl '\r' = ' '
+    replaceSpaceControl '\n' = ' '
+    replaceSpaceControl '\t' = ' '
+    replaceSpaceControl ch   = ch
+
+    isAllowedChar :: Char -> Bool
+    isAllowedChar '\r' = True
+    isAllowedChar '\n' = True
+    isAllowedChar '\t' = True
+    isAllowedChar ch   = not (Char.isControl ch)
+
+    anyInfix :: [Text] -> Text -> Bool
+    anyInfix needles hay = any (`Txt.isInfixOf` hay) needles
+
+-- | セッションメタデータ保存用にクライアント IP を正規化する。
+-- 空文字・@"unknown"@・非 IP 文字列は 'Nothing' とし、正当な IPv4/IPv6 のみを保持する。
+normalizeSessionIp :: Maybe Text -> Maybe Text
+normalizeSessionIp Nothing = Nothing
+normalizeSessionIp (Just rawIp) =
+    let trimmed :: Text
+        trimmed = Txt.strip rawIp
+    in  if Txt.null trimmed || Txt.toLower trimmed == "unknown"
+            then Nothing
+            else parseCanonicalIp trimmed
+
+sanitizeStoredUaSummary :: Maybe Text -> Maybe Text
+sanitizeStoredUaSummary Nothing = Nothing
+sanitizeStoredUaSummary (Just rawSummary) =
+    let cleaned :: Text
+        cleaned = Txt.take 128 (Txt.unwords (Txt.words (Txt.filter (not . Char.isControl) rawSummary)))
+    in  if Txt.null cleaned
+            then Nothing
+            else Just cleaned
 
 -- | セッション検証に成功した際に返却する認証済みコンテキスト。
 data AuthenticatedSession = AuthenticatedSession
@@ -307,7 +433,13 @@ data AuthenticatedSession = AuthenticatedSession
 
 type UserRow = (Text, Text, Maybe Text, Text, Text, Text)
 
-type SessionJoinRow = (Text, Text, Text, Text, Text, Text, Text, Maybe Text, Text)
+type SessionJoinRow =
+    (Text, Text, Text, Text, Text, Text, Text)
+    SQLite.:.
+    (Maybe Text, Maybe Text, Maybe Text, Text, Maybe Text, Text)
+
+type ActiveSessionRow =
+    (Text, Text, Text, Text, Text, Maybe Text, Maybe Text, Maybe Text)
 
 -- | 新しい UUIDv4 の 'UserId' と現在時刻を用いてユーザーを新規作成する。
 createUser ::
@@ -452,7 +584,18 @@ changeUserPasswordAndRotateSession ::
     -> PasswordHash
     -> SessionTtlSeconds
     -> IO (Either StorageError (UserProfile, SessionToken, StoredSession))
-changeUserPasswordAndRotateSession handle uid newPwHash ttl = do
+changeUserPasswordAndRotateSession handle uid newPwHash ttl =
+    changeUserPasswordAndRotateSessionWithMeta handle uid newPwHash ttl emptySessionClientMeta
+
+-- | クライアントメタデータ付きでパスワードハッシュ更新・全セッション失効・新規セッション発行を原子的に行う。
+changeUserPasswordAndRotateSessionWithMeta ::
+       StorageHandle
+    -> UserId
+    -> PasswordHash
+    -> SessionTtlSeconds
+    -> SessionClientMeta
+    -> IO (Either StorageError (UserProfile, SessionToken, StoredSession))
+changeUserPasswordAndRotateSessionWithMeta handle uid newPwHash ttl clientMeta = do
     rawToken <- generateSessionToken
     eCsrf <- generateCsrfToken
     case eCsrf of
@@ -491,7 +634,7 @@ changeUserPasswordAndRotateSession handle uid newPwHash ttl = do
                                 handle.connection
                                 "DELETE FROM sessions WHERE user_id = ?"
                                 (Only (toText uid))
-                            eSess <- insertSessionInTx handle.connection tokenHashVal uid csrf created expires
+                            eSess <- insertSessionInTx handle.connection tokenHashVal uid csrf created expires clientMeta
                             pure $ case eSess of
                                 Left err    -> Left err
                                 Right sess  -> Right (stored.profile, rawToken, sess)
@@ -580,7 +723,7 @@ createSessionWithLimit handle maxSessions tokenHashVal uid csrf now expiresAtRaw
             then pure (Left (CorruptedData "Session expiration timestamp must be strictly after creation timestamp"))
             else catchSqliteErrors $
                 withImmediateTransaction handle.connection $
-                    insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
+                    insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires emptySessionClientMeta
 
 -- | 新規ユーザー作成・期限切れセッション掃除・任意の前セッション失効・新規セッション発行を
 -- 単一の @BEGIN IMMEDIATE@ トランザクションで原子的に実行する (既定セッション上限)。
@@ -606,7 +749,21 @@ registerUserWithSessionWithLimit ::
     -> MaxSessionsPerUser
     -> Maybe SessionTokenHash
     -> IO (Either StorageError (StoredUser, SessionToken, StoredSession))
-registerUserWithSessionWithLimit handle uname mDisplayName pwHash ttl maxSessions mOldSessionHash = do
+registerUserWithSessionWithLimit handle uname mDisplayName pwHash ttl maxSessions mOldSessionHash =
+    registerUserWithSessionWithMeta handle uname mDisplayName pwHash ttl maxSessions mOldSessionHash emptySessionClientMeta
+
+-- | クライアントメタデータ付きで新規ユーザー作成および初回セッション発行を原子的に行う。
+registerUserWithSessionWithMeta ::
+       StorageHandle
+    -> Username
+    -> Maybe DisplayName
+    -> PasswordHash
+    -> SessionTtlSeconds
+    -> MaxSessionsPerUser
+    -> Maybe SessionTokenHash
+    -> SessionClientMeta
+    -> IO (Either StorageError (StoredUser, SessionToken, StoredSession))
+registerUserWithSessionWithMeta handle uname mDisplayName pwHash ttl maxSessions mOldSessionHash clientMeta = do
     rawUuid <- UUID4.nextRandom
     case mkUserId (UUID.toText rawUuid) of
         Left err  -> pure (Left (StorageValidationError err))
@@ -634,7 +791,7 @@ registerUserWithSessionWithLimit handle uname mDisplayName pwHash ttl maxSession
                                 Right storedUser -> do
                                     _ <- purgeExpiredSessionsInTx handle.connection created
                                     forM_ mOldSessionHash (deleteSessionByHashInTx handle.connection)
-                                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
+                                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires clientMeta
                                     pure (fmap (storedUser, rawToken,) eSession)
 
 -- | ログイン成功時の旧セッション失効・期限切れセッション掃除・新セッション発行を
@@ -657,7 +814,19 @@ rotateLoginSessionWithLimit ::
     -> MaxSessionsPerUser
     -> Maybe SessionTokenHash
     -> IO (Either StorageError (SessionToken, StoredSession))
-rotateLoginSessionWithLimit handle uid ttl maxSessions mOldSessionHash = do
+rotateLoginSessionWithLimit handle uid ttl maxSessions mOldSessionHash =
+    rotateLoginSessionWithMeta handle uid ttl maxSessions mOldSessionHash emptySessionClientMeta
+
+-- | クライアントメタデータ付きでログイン時のセッションローテーションを原子的に行う。
+rotateLoginSessionWithMeta ::
+       StorageHandle
+    -> UserId
+    -> SessionTtlSeconds
+    -> MaxSessionsPerUser
+    -> Maybe SessionTokenHash
+    -> SessionClientMeta
+    -> IO (Either StorageError (SessionToken, StoredSession))
+rotateLoginSessionWithMeta handle uid ttl maxSessions mOldSessionHash clientMeta = do
     rawToken <- generateSessionToken
     eCsrf <- generateCsrfToken
     case eCsrf of
@@ -677,7 +846,7 @@ rotateLoginSessionWithLimit handle uid ttl maxSessions mOldSessionHash = do
                 withImmediateTransaction handle.connection $ do
                     forM_ mOldSessionHash (deleteSessionByHashInTx handle.connection)
                     _ <- purgeExpiredSessionsInTx handle.connection created
-                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
+                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires clientMeta
                     pure (fmap (rawToken,) eSession)
 
 -- | ログアウト時の対象セッション削除および期限切れセッション掃除を
@@ -718,7 +887,8 @@ lookupValidSessionAt handle tokenHashVal now =
                 nowText = formatSqliteUtcTime now
             rows <- SQLite.query
                 handle.connection
-                "SELECT s.token_hash, s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_accessed_at,\
+                "SELECT s.token_hash, s.session_id, s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_accessed_at,\
+                \ s.user_agent_summary, s.created_ip, s.last_seen_ip,\
                 \ u.username, u.display_name, u.created_at\
                 \ FROM sessions s\
                 \ INNER JOIN users u ON u.id = s.user_id\
@@ -730,6 +900,44 @@ lookupValidSessionAt handle tokenHashVal now =
                 [row] -> Just <$> decodeSessionJoinRow row
                 _     -> Left (CorruptedData ("Duplicate primary key for session: " <> toText tokenHashVal))
 
+-- | 指定ユーザーに属する現在時刻時点で有効 (@expires_at > now@) なセッション一覧を取得する。
+-- 読み取り専用トランザクションのみを使用し、秘密値 (@token_hash@ / @csrf_token@) は一切露出しない。
+listUserActiveSessions ::
+       StorageHandle
+    -> UserId
+    -> SessionTokenHash
+    -> IO (Either StorageError [ActiveSessionInfo])
+listUserActiveSessions handle uid currentTokenHash = do
+    now <- getCurrentTime
+    listUserActiveSessionsAt handle uid currentTokenHash now
+
+-- | 明示的な基準時刻 @now@ で指定ユーザーの有効セッション一覧を取得する (現在セッション優先・最終アクセス降順)。
+listUserActiveSessionsAt ::
+       StorageHandle
+    -> UserId
+    -> SessionTokenHash
+    -> UTCTime
+    -> IO (Either StorageError [ActiveSessionInfo])
+listUserActiveSessionsAt handle uid currentTokenHash now =
+    catchSqliteErrors $
+        withReadTransaction handle.connection $ do
+            let nowText :: Text
+                nowText = formatSqliteUtcTime (truncateToMicros now)
+
+                curHashText :: Text
+                curHashText = toText currentTokenHash
+            rows <- SQLite.query
+                handle.connection
+                "SELECT token_hash, session_id, created_at, last_accessed_at, expires_at,\
+                \ user_agent_summary, created_ip, last_seen_ip\
+                \ FROM sessions\
+                \ WHERE user_id = ? AND expires_at > ?\
+                \ ORDER BY CASE WHEN token_hash = ? THEN 0 ELSE 1 END ASC,\
+                \          last_accessed_at DESC, created_at DESC, session_id ASC"
+                (toText uid, nowText, curHashText)
+                :: IO [ActiveSessionRow]
+            pure (traverse (decodeActiveSessionRow curHashText) rows)
+
 -- | 有効なセッションの @last_accessed_at@ (および必要に応じて延長後の @expires_at@) を更新する。
 -- セッションが存在しないか既に失効済み (@expires_at <= now@) の場合は @Right False@ を返す。
 touchSessionAt ::
@@ -739,11 +947,26 @@ touchSessionAt ::
     -> Maybe UTCTime
     -> IO (Either StorageError Bool)
 touchSessionAt handle tokenHashVal now mNewExpiresAt =
+    touchSessionWithIpAt handle tokenHashVal now mNewExpiresAt Nothing
+
+-- | 有効なセッションの @last_accessed_at@・任意の延長後 @expires_at@ および送信元 IP (@last_seen_ip@) を更新する。
+-- IP が未指定または不明な場合は既存の @last_seen_ip@ を保持する。
+touchSessionWithIpAt ::
+       StorageHandle
+    -> SessionTokenHash
+    -> UTCTime
+    -> Maybe UTCTime
+    -> Maybe Text
+    -> IO (Either StorageError Bool)
+touchSessionWithIpAt handle tokenHashVal now mNewExpiresAt mRawIp =
     let accessed :: UTCTime
         accessed = truncateToMicros now
 
         mNextExpires :: Maybe UTCTime
         mNextExpires = fmap truncateToMicros mNewExpiresAt
+
+        mNormIp :: Maybe Text
+        mNormIp = normalizeSessionIp mRawIp
     in  case mNextExpires of
             Just nextExp
                 | nextExp <= accessed ->
@@ -753,19 +976,31 @@ touchSessionAt handle tokenHashVal now mNewExpiresAt =
                     withImmediateTransaction handle.connection $ do
                         let accessedText :: Text
                             accessedText = formatSqliteUtcTime accessed
-                        case mNextExpires of
-                            Nothing ->
+                        case (mNextExpires, mNormIp) of
+                            (Nothing, Nothing) ->
                                 SQLite.execute
                                     handle.connection
                                     "UPDATE sessions SET last_accessed_at = ?\
                                     \ WHERE token_hash = ? AND expires_at > ?"
                                     (accessedText, toText tokenHashVal, accessedText)
-                            Just nextExp ->
+                            (Nothing, Just ip) ->
+                                SQLite.execute
+                                    handle.connection
+                                    "UPDATE sessions SET last_accessed_at = ?, last_seen_ip = ?\
+                                    \ WHERE token_hash = ? AND expires_at > ?"
+                                    (accessedText, ip, toText tokenHashVal, accessedText)
+                            (Just nextExp, Nothing) ->
                                 SQLite.execute
                                     handle.connection
                                     "UPDATE sessions SET last_accessed_at = ?, expires_at = ?\
                                     \ WHERE token_hash = ? AND expires_at > ?"
                                     (accessedText, formatSqliteUtcTime nextExp, toText tokenHashVal, accessedText)
+                            (Just nextExp, Just ip) ->
+                                SQLite.execute
+                                    handle.connection
+                                    "UPDATE sessions SET last_accessed_at = ?, expires_at = ?, last_seen_ip = ?\
+                                    \ WHERE token_hash = ? AND expires_at > ?"
+                                    (accessedText, formatSqliteUtcTime nextExp, ip, toText tokenHashVal, accessedText)
                         updatedRows <- SQLite.changes handle.connection
                         pure (Right (updatedRows > 0))
 
@@ -788,6 +1023,68 @@ deleteSessionByHash handle tokenHashVal =
         withImmediateTransaction handle.connection $ do
             deleteSessionByHashInTx handle.connection tokenHashVal
             pure (Right ())
+
+-- | 指定ユーザーに属する特定の公開用 @session_id@ のセッションを個別失効させる。
+-- 存在しないか他ユーザー所有の場合は 'ActiveSessionNotFound' (404)、
+-- 現在ログイン中のセッション自身を指定した場合は 'CannotRevokeCurrentSession' (409) を返す。
+deleteUserSessionById ::
+       StorageHandle
+    -> UserId
+    -> SessionTokenHash
+    -> SessionId
+    -> IO (Either StorageError ())
+deleteUserSessionById handle uid currentTokenHash targetSessionId =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT token_hash FROM sessions WHERE user_id = ? AND session_id = ? LIMIT 1"
+                (toText uid, toText targetSessionId)
+                :: IO [Only Text]
+            case rows of
+                [] -> pure (Left (ActiveSessionNotFound targetSessionId))
+                (Only rawHash : _)
+                    | rawHash == toText currentTokenHash ->
+                        pure (Left (CannotRevokeCurrentSession targetSessionId))
+                    | otherwise -> do
+                        SQLite.execute
+                            handle.connection
+                            "DELETE FROM sessions WHERE user_id = ? AND session_id = ?"
+                            (toText uid, toText targetSessionId)
+                        pure (Right ())
+
+-- | 指定ユーザーに属する「現在セッション以外」のすべての有効セッションを一括失効させ、失効件数を返す。
+deleteOtherUserSessions ::
+       StorageHandle
+    -> UserId
+    -> SessionTokenHash
+    -> IO (Either StorageError Int)
+deleteOtherUserSessions handle uid currentTokenHash = do
+    now <- getCurrentTime
+    deleteOtherUserSessionsAt handle uid currentTokenHash now
+
+-- | 明示的な現在時刻基準で「現在セッション以外」の有効セッションを一括失効させ、期限切れ行も併せて掃除する。
+deleteOtherUserSessionsAt ::
+       StorageHandle
+    -> UserId
+    -> SessionTokenHash
+    -> UTCTime
+    -> IO (Either StorageError Int)
+deleteOtherUserSessionsAt handle uid currentTokenHash now =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            let nowText :: Text
+                nowText = formatSqliteUtcTime (truncateToMicros now)
+            SQLite.execute
+                handle.connection
+                "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ? AND expires_at > ?"
+                (toText uid, toText currentTokenHash, nowText)
+            revokedActive <- SQLite.changes handle.connection
+            SQLite.execute
+                handle.connection
+                "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?"
+                (toText uid, nowText)
+            pure (Right revokedActive)
 
 -- | 指定ユーザーに属するすべてのセッションを一括失効させ、削除件数を返す。
 deleteUserSessions ::
@@ -877,6 +1174,7 @@ insertSessionInTx ::
     -> CsrfToken
     -> UTCTime
     -> UTCTime
+    -> SessionClientMeta
     -> IO (Either StorageError StoredSession)
 insertSessionInTx conn = insertSessionWithLimitInTx conn defaultMaxSessionsPerUser
 
@@ -888,71 +1186,94 @@ insertSessionWithLimitInTx ::
     -> CsrfToken
     -> UTCTime
     -> UTCTime
+    -> SessionClientMeta
     -> IO (Either StorageError StoredSession)
-insertSessionWithLimitInTx conn maxSessions tokenHashVal uid csrf created expires = do
+insertSessionWithLimitInTx conn maxSessions tokenHashVal uid csrf created expires clientMeta = do
     exists <- userIdExists conn uid
     if not exists
         then pure (Left (UserNotFound uid))
         else do
-            let createdText :: Text
-                createdText = formatSqliteUtcTime created
+            rawSessionUuid <- UUID4.nextRandom
+            case mkSessionId (UUID.toText rawSessionUuid) of
+                Left vErr ->
+                    pure (Left (CorruptedData ("Failed to generate SessionId: " <> toText vErr)))
+                Right sid -> do
+                    let createdText :: Text
+                        createdText = formatSqliteUtcTime created
 
-                expiresText :: Text
-                expiresText = formatSqliteUtcTime expires
+                        expiresText :: Text
+                        expiresText = formatSqliteUtcTime expires
 
-                cap :: Int
-                cap = maxSessionsPerUserValue maxSessions
+                        cap :: Int
+                        cap = maxSessionsPerUserValue maxSessions
 
-            -- 当該ユーザーの有効セッション件数 (expires_at > created) を検査し、
-            -- 上限以上なら last_accessed_at 最古の有効セッションから追い出す。
-            -- (失効済みセッションの物理掃除は register/rotate/logout/purgeExpiredSessions に委ね、
-            -- 低レベル createSessionWith の決定論テスト互換性を維持する。)
-            countRows <- SQLite.query
-                conn
-                "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?"
-                (toText uid, createdText)
-                :: IO [Only Int]
-            let existingCount :: Int
-                existingCount = case countRows of
-                    [Only n] -> n
-                    _        -> 0
+                        mUa :: Maybe Text
+                        mUa = sanitizeStoredUaSummary clientMeta.userAgentSummary
 
-                evictCount :: Int
-                evictCount = existingCount - cap + 1
-            when (evictCount > 0) $
-                SQLite.execute
-                    conn
-                    "DELETE FROM sessions\
-                    \ WHERE token_hash IN (\
-                    \   SELECT token_hash FROM sessions\
-                    \   WHERE user_id = ? AND expires_at > ?\
-                    \   ORDER BY last_accessed_at ASC, created_at ASC, token_hash ASC\
-                    \   LIMIT ?\
-                    \ )"
-                    (toText uid, createdText, evictCount)
+                        mIp :: Maybe Text
+                        mIp = normalizeSessionIp clientMeta.clientIp
 
-            let stored :: StoredSession
-                stored = StoredSession
-                    { tokenHash      = tokenHashVal
-                    , userId         = uid
-                    , csrfToken      = csrf
-                    , createdAt      = created
-                    , expiresAt      = expires
-                    , lastAccessedAt = created
-                    }
-            SQLite.execute
-                conn
-                "INSERT INTO sessions\
-                \ (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
-                \ VALUES (?, ?, ?, ?, ?, ?)"
-                ( toText tokenHashVal
-                , toText uid
-                , toText csrf
-                , createdText
-                , expiresText
-                , createdText
-                )
-            pure (Right stored)
+                    -- 当該ユーザーの有効セッション件数 (expires_at > created) を検査し、
+                    -- 上限以上なら last_accessed_at 最古の有効セッションから追い出す。
+                    -- (失効済みセッションの物理掃除は register/rotate/logout/purgeExpiredSessions に委ね、
+                    -- 低レベル createSessionWith の決定論テスト互換性を維持する。)
+                    countRows <- SQLite.query
+                        conn
+                        "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?"
+                        (toText uid, createdText)
+                        :: IO [Only Int]
+                    let existingCount :: Int
+                        existingCount = case countRows of
+                            [Only n] -> n
+                            _        -> 0
+
+                        evictCount :: Int
+                        evictCount = existingCount - cap + 1
+                    when (evictCount > 0) $
+                        SQLite.execute
+                            conn
+                            "DELETE FROM sessions\
+                            \ WHERE token_hash IN (\
+                            \   SELECT token_hash FROM sessions\
+                            \   WHERE user_id = ? AND expires_at > ?\
+                            \   ORDER BY last_accessed_at ASC, created_at ASC, token_hash ASC\
+                            \   LIMIT ?\
+                            \ )"
+                            (toText uid, createdText, evictCount)
+
+                    let stored :: StoredSession
+                        stored = StoredSession
+                            { tokenHash        = tokenHashVal
+                            , sessionId        = sid
+                            , userId           = uid
+                            , csrfToken        = csrf
+                            , createdAt        = created
+                            , expiresAt        = expires
+                            , lastAccessedAt   = created
+                            , userAgentSummary = mUa
+                            , createdIp        = mIp
+                            , lastSeenIp       = mIp
+                            }
+                    SQLite.execute
+                        conn
+                        "INSERT INTO sessions\
+                        \ (token_hash, session_id, user_id, csrf_token, created_at, expires_at, last_accessed_at, user_agent_summary, created_ip, last_seen_ip)\
+                        \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ( ( toText tokenHashVal
+                          , toText sid
+                          , toText uid
+                          , toText csrf
+                          , createdText
+                          )
+                        SQLite.:.
+                          ( expiresText
+                          , createdText
+                          , mUa
+                          , mIp
+                          , mIp
+                          )
+                        )
+                    pure (Right stored)
 
 deleteSessionByHashInTx :: SQLite.Connection -> SessionTokenHash -> IO ()
 deleteSessionByHashInTx conn tokenHashVal =
@@ -1013,17 +1334,25 @@ decodeUserRow (rawId, rawUsername, mRawDisplayName, rawPwHash, rawCreatedAt, raw
 
 decodeSessionJoinRow :: SessionJoinRow -> Either StorageError AuthenticatedSession
 decodeSessionJoinRow
-    ( rawTokenHash
-    , rawUserId
-    , rawCsrfToken
-    , rawSessionCreatedAt
-    , rawSessionExpiresAt
-    , rawLastAccessedAt
-    , rawUsername
-    , mRawDisplayName
-    , rawUserCreatedAt
+    ( ( rawTokenHash
+      , rawSessionId
+      , rawUserId
+      , rawCsrfToken
+      , rawSessionCreatedAt
+      , rawSessionExpiresAt
+      , rawLastAccessedAt
+      )
+    SQLite.:.
+      ( mUaSummary
+      , mCreatedIp
+      , mLastSeenIp
+      , rawUsername
+      , mRawDisplayName
+      , rawUserCreatedAt
+      )
     ) = do
     tokenHashVal     <- first (\ err -> CorruptedData ("Invalid sessions.token_hash in database: " <> err)) (mkSessionTokenHash rawTokenHash)
+    sid              <- mapValidationToCorrupted "sessions.session_id" (mkSessionId rawSessionId)
     uid              <- mapValidationToCorrupted "sessions.user_id" (mkUserId rawUserId)
     csrf             <- mapValidationToCorrupted "sessions.csrf_token" (mkCsrfToken rawCsrfToken)
     sessionCreatedAt <- parseSqliteUtcTime rawSessionCreatedAt
@@ -1034,12 +1363,16 @@ decodeSessionJoinRow
     userCreatedAt    <- parseSqliteUtcTime rawUserCreatedAt
     Right AuthenticatedSession
         { session = StoredSession
-            { tokenHash      = tokenHashVal
-            , userId         = uid
-            , csrfToken      = csrf
-            , createdAt      = sessionCreatedAt
-            , expiresAt      = sessionExpiresAt
-            , lastAccessedAt = lastAccessedAt
+            { tokenHash        = tokenHashVal
+            , sessionId        = sid
+            , userId           = uid
+            , csrfToken        = csrf
+            , createdAt        = sessionCreatedAt
+            , expiresAt        = sessionExpiresAt
+            , lastAccessedAt   = lastAccessedAt
+            , userAgentSummary = mUaSummary
+            , createdIp        = mCreatedIp
+            , lastSeenIp       = mLastSeenIp
             }
         , user    = UserProfile
             { id          = uid
@@ -1047,6 +1380,33 @@ decodeSessionJoinRow
             , displayName = mDisplayName
             , createdAt   = userCreatedAt
             }
+        }
+
+decodeActiveSessionRow :: Text -> ActiveSessionRow -> Either StorageError ActiveSessionInfo
+decodeActiveSessionRow
+    curHashText
+    ( rawTokenHash
+    , rawSessionId
+    , rawCreatedAt
+    , rawLastAccessedAt
+    , rawExpiresAt
+    , mUaSummary
+    , mCreatedIp
+    , mLastSeenIp
+    ) = do
+    sid            <- mapValidationToCorrupted "sessions.session_id" (mkSessionId rawSessionId)
+    createdAt      <- parseSqliteUtcTime rawCreatedAt
+    lastAccessedAt <- parseSqliteUtcTime rawLastAccessedAt
+    expiresAt      <- parseSqliteUtcTime rawExpiresAt
+    Right ActiveSessionInfo
+        { sessionId        = sid
+        , createdAt        = createdAt
+        , lastAccessedAt   = lastAccessedAt
+        , expiresAt        = expiresAt
+        , userAgentSummary = mUaSummary
+        , createdIp        = mCreatedIp
+        , lastSeenIp       = mLastSeenIp
+        , isCurrent        = rawTokenHash == curHashText
         }
 
 decodeCanonicalUsername :: Text -> Either StorageError Username

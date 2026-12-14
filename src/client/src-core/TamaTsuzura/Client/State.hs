@@ -117,7 +117,7 @@ module TamaTsuzura.Client.State
 import qualified Data.Char                       as Char
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe)
+import           Data.Maybe                      (fromMaybe, isJust)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -228,7 +228,9 @@ import           TamaTsuzura.Common.Api
     , emptyFolderListResponse
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
+    , AuthSessionResponse(..)
+    , SessionId
     , StorageUsageResponse(..)
     , UserId
     , UserProfile(..)
@@ -558,11 +560,37 @@ data AccountSettingsState = AccountSettingsState
       -- ^ ローカルキャッシュ手動クリアの二段階確認表示中か
     , isClearingLocalCache    :: !Bool
       -- ^ IndexedDB ローカルキャッシュクリア実行中か
-    , trashRetentionDraft     :: !(Maybe Int)
+    , trashRetentionDraft        :: !(Maybe Int)
       -- ^ ゴミ箱自動期限削除設定フォームで選択中の保持日数 ('Nothing' は無効)
-    , isSavingTrashRetention  :: !Bool
+    , isSavingTrashRetention     :: !Bool
       -- ^ @PUT /api/auth/trash-retention@ 送信中か
-    , panelError              :: !(Maybe Text)
+    , isLoadingSessions          :: !Bool
+      -- ^ @GET /api/auth/sessions@ 取得中か (M71 Phase 2)
+    , sessionsFetchSeq           :: !Int
+      -- ^ アクティブセッション取得要求の単調増加世代番号 (古い非同期応答のレース上書きを破棄)
+    , activeSessions             :: ![ActiveSessionInfo]
+      -- ^ 最後に取得したアクティブセッション一覧
+    , sessionsLoaded             :: !Bool
+      -- ^ アクティブセッション一覧を 1 回以上取得完了したか
+    , sessionsError              :: !(Maybe Text)
+      -- ^ アクティブセッション一覧取得・個別失効時のエラーメッセージ
+    , revokingSessionId          :: !(Maybe SessionId)
+      -- ^ @DELETE /api/auth/sessions/{sessionId}@ 実行中の対象セッション ID
+    , confirmRevokeOthers        :: !Bool
+      -- ^ 「現在の端末以外をすべてサインアウト」の二段階確認表示中か
+    , isRevokingOtherSessions    :: !Bool
+      -- ^ @POST /api/auth/sessions/revoke-others@ 送信中か
+    , deleteAccountPasswordInput :: !Text
+      -- ^ アカウント削除本人確認用の現在パスワード入力値 ('Show' 時は伏せ字)
+    , showDeleteAccountPassword  :: !Bool
+      -- ^ アカウント削除用パスワード入力欄を平文表示中か (既定 False)
+    , confirmDeleteAccount       :: !Bool
+      -- ^ アカウント削除の二段階最終確認表示中か
+    , isDeletingAccount          :: !Bool
+      -- ^ @DELETE /api/auth/account@ 送信中か
+    , deleteAccountError         :: !(Maybe Text)
+      -- ^ アカウント削除セクション内へインライン表示するエラーメッセージ
+    , panelError                 :: !(Maybe Text)
       -- ^ アカウント設定モーダル内のエラーメッセージ
     } deriving (Eq)
 
@@ -609,6 +637,31 @@ instance Show AccountSettingsState where
             <> show acc.trashRetentionDraft
             <> ", isSavingTrashRetention = "
             <> show acc.isSavingTrashRetention
+            <> ", isLoadingSessions = "
+            <> show acc.isLoadingSessions
+            <> ", sessionsFetchSeq = "
+            <> show acc.sessionsFetchSeq
+            <> ", activeSessions = "
+            <> show acc.activeSessions
+            <> ", sessionsLoaded = "
+            <> show acc.sessionsLoaded
+            <> ", sessionsError = "
+            <> show acc.sessionsError
+            <> ", revokingSessionId = "
+            <> show acc.revokingSessionId
+            <> ", confirmRevokeOthers = "
+            <> show acc.confirmRevokeOthers
+            <> ", isRevokingOtherSessions = "
+            <> show acc.isRevokingOtherSessions
+            <> ", deleteAccountPasswordInput = \"<redacted>\""
+            <> ", showDeleteAccountPassword = "
+            <> show acc.showDeleteAccountPassword
+            <> ", confirmDeleteAccount = "
+            <> show acc.confirmDeleteAccount
+            <> ", isDeletingAccount = "
+            <> show acc.isDeletingAccount
+            <> ", deleteAccountError = "
+            <> show acc.deleteAccountError
             <> ", panelError = "
             <> show acc.panelError
             <> "}"
@@ -637,9 +690,22 @@ emptyAccountSettingsState = AccountSettingsState
     , localCacheError         = Nothing
     , confirmClearLocalCache  = False
     , isClearingLocalCache    = False
-    , trashRetentionDraft     = Nothing
-    , isSavingTrashRetention  = False
-    , panelError              = Nothing
+    , trashRetentionDraft        = Nothing
+    , isSavingTrashRetention     = False
+    , isLoadingSessions          = False
+    , sessionsFetchSeq           = 0
+    , activeSessions             = []
+    , sessionsLoaded             = False
+    , sessionsError              = Nothing
+    , revokingSessionId          = Nothing
+    , confirmRevokeOthers        = False
+    , isRevokingOtherSessions    = False
+    , deleteAccountPasswordInput = ""
+    , showDeleteAccountPassword  = False
+    , confirmDeleteAccount       = False
+    , isDeletingAccount          = False
+    , deleteAccountError         = Nothing
+    , panelError                 = Nothing
     }
 
 -- | サーバ側バージョン情報 (@GET /api/system/version@) の読み込み状態。
@@ -745,8 +811,11 @@ isAccountSettingsBusy acc =
     acc.isSavingProfile
         || acc.isChangingPassword
         || acc.isRevokingSessions
+        || acc.isRevokingOtherSessions
+        || isJust acc.revokingSessionId
         || acc.isClearingLocalCache
         || acc.isSavingTrashRetention
+        || acc.isDeletingAccount
 
 -- | 使用量と上限から 0〜100 の使用率 (%) を整数精度で算出する (80% 警告判定と完全一致)。
 computeQuotaPercent :: Integer -> Integer -> Int

@@ -45,7 +45,11 @@ module TamaTsuzura.Client.Api
     , buildGetCurrentUserRequest
     , buildUpdateProfileRequest
     , buildChangePasswordRequest
+    , buildListActiveSessionsRequest
+    , buildRevokeSessionByIdRequest
+    , buildRevokeOtherSessionsRequest
     , buildRevokeAllSessionsRequest
+    , buildDeleteAccountRequest
     , buildGetStorageUsageRequest
     , buildUpdateTrashRetentionRequest
     , buildGetUserPreferencesRequest
@@ -94,7 +98,11 @@ module TamaTsuzura.Client.Api
     , getCurrentUser
     , updateUserProfile
     , changeUserPassword
+    , fetchActiveSessions
+    , revokeSessionById
+    , revokeOtherSessions
     , revokeAllSessions
+    , deleteAccount
     , fetchStorageUsage
     , updateTrashRetention
     , fetchUserPreferences
@@ -188,12 +196,15 @@ import           TamaTsuzura.Common.Api
     , validateUpdateDocumentRequest
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse
+    ( ActiveSessionListResponse
+    , AuthSessionResponse
     , ChangePasswordRequest
     , CsrfToken
+    , DeleteAccountRequest
     , LoginRequest
     , RegisterRequest
     , RevokeSessionsResponse
+    , SessionId
     , StorageUsageResponse
     , UpdateProfileRequest
     , UpdateTrashRetentionRequest
@@ -654,6 +665,33 @@ buildChangePasswordRequest base csrf req = do
         , body    = Just (encodeJsonBody validated)
         }
 
+-- | @GET /api/auth/sessions@ のリクエストを構築する。
+buildListActiveSessionsRequest :: ApiBaseUrl -> HttpRequest
+buildListActiveSessionsRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/auth/sessions"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @DELETE /api/auth/sessions/{sessionId}@ のリクエストを CSRF ヘッダ付きで構築する。
+buildRevokeSessionByIdRequest :: ApiBaseUrl -> CsrfToken -> SessionId -> HttpRequest
+buildRevokeSessionByIdRequest base csrf sid = HttpRequest
+    { method  = MethodDelete
+    , url     = endpointUrl base ("/api/auth/sessions/" <> toText sid)
+    , headers = withCsrfHeader csrf acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @POST /api/auth/sessions/revoke-others@ のリクエストを CSRF ヘッダ付きで構築する。
+buildRevokeOtherSessionsRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
+buildRevokeOtherSessionsRequest base csrf = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/auth/sessions/revoke-others"
+    , headers = withCsrfHeader csrf acceptJsonHeaders
+    , body    = Nothing
+    }
+
 -- | @POST /api/auth/sessions/revoke-all@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRevokeAllSessionsRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
 buildRevokeAllSessionsRequest base csrf = HttpRequest
@@ -661,6 +699,15 @@ buildRevokeAllSessionsRequest base csrf = HttpRequest
     , url     = endpointUrl base "/api/auth/sessions/revoke-all"
     , headers = withCsrfHeader csrf acceptJsonHeaders
     , body    = Nothing
+    }
+
+-- | @DELETE /api/auth/account@ のリクエストを CSRF ヘッダ付きで構築する。
+buildDeleteAccountRequest :: ApiBaseUrl -> CsrfToken -> DeleteAccountRequest -> HttpRequest
+buildDeleteAccountRequest base csrf req = HttpRequest
+    { method  = MethodDelete
+    , url     = endpointUrl base "/api/auth/account"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
     }
 
 -- | @GET /api/auth/storage-usage@ のリクエストを構築する。
@@ -1209,10 +1256,30 @@ changeUserPassword client csrf req =
         Left vErr     -> pure (Left (ClientValidationError vErr))
         Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
 
+-- | アクティブセッション一覧 (@GET /api/auth/sessions@) を取得する。
+fetchActiveSessions :: ApiClient -> IO (Either ApiClientError ActiveSessionListResponse)
+fetchActiveSessions client =
+    executeRequest client (buildListActiveSessionsRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | 指定セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する。
+revokeSessionById :: ApiClient -> CsrfToken -> SessionId -> IO (Either ApiClientError ())
+revokeSessionById client csrf sid =
+    executeRequest client (buildRevokeSessionByIdRequest client.baseUrl csrf sid) parseNoContentResponse
+
+-- | 現在の端末以外の全セッションを一括失効 (@POST /api/auth/sessions/revoke-others@) する。
+revokeOtherSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeSessionsResponse)
+revokeOtherSessions client csrf =
+    executeRequest client (buildRevokeOtherSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
+
 -- | 全端末セッション強制失効 (@POST /api/auth/sessions/revoke-all@) を実行する。
 revokeAllSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeSessionsResponse)
 revokeAllSessions client csrf =
     executeRequest client (buildRevokeAllSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
+
+-- | パスワード再認証付きでセルフサービスアカウント削除 (@DELETE /api/auth/account@) を実行する。
+deleteAccount :: ApiClient -> CsrfToken -> DeleteAccountRequest -> IO (Either ApiClientError ())
+deleteAccount client csrf req =
+    executeRequest client (buildDeleteAccountRequest client.baseUrl csrf req) parseNoContentResponse
 
 -- | ストレージ使用量・クォータ・ゴミ箱保持期間設定 (@GET /api/auth/storage-usage@) を取得する。
 fetchStorageUsage :: ApiClient -> IO (Either ApiClientError StorageUsageResponse)

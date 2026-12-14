@@ -49,6 +49,20 @@ module TamaTsuzura.Client.Update.Auth
     , handleSelectTrashRetentionDays
     , handleSubmitTrashRetention
     , handleTrashRetentionSaved
+    , handleRefreshActiveSessions
+    , handleActiveSessionsLoaded
+    , handleRevokeActiveSession
+    , handleActiveSessionRevoked
+    , handleRequestRevokeOtherSessions
+    , handleCancelRevokeOtherSessions
+    , handleConfirmRevokeOtherSessions
+    , handleOtherSessionsRevoked
+    , handleInputDeleteAccountPassword
+    , handleToggleDeleteAccountPasswordVisibility
+    , handleRequestDeleteAccount
+    , handleCancelDeleteAccount
+    , handleConfirmDeleteAccount
+    , handleAccountDeleted
     , handleTabBecameVisible
     , handleVisibilityAuthChecked
     , handleTabBecameHidden
@@ -67,6 +81,8 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , changeUserPassword
+    , deleteAccount
+    , fetchActiveSessions
     , fetchStorageUsage
     , getCurrentUser
     , isAuthMismatchError
@@ -74,6 +90,8 @@ import           TamaTsuzura.Client.Api
     , loginUser
     , registerUser
     , revokeAllSessions
+    , revokeOtherSessions
+    , revokeSessionById
     , updateTrashRetention
     , updateUserProfile
     )
@@ -87,6 +105,7 @@ import           TamaTsuzura.Client.I18n
     ( AccountStorageUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
+    , formatOtherSessionsRevokedNotice
     , formatTrashRetentionSavedNotice
     , formatValidationError
     , parseBrowserLocale
@@ -117,9 +136,13 @@ import           TamaTsuzura.Common.Api
     , HealthStatus(..)
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , ChangePasswordRequest(..)
+    , DeleteAccountRequest(..)
     , RevokeSessionsResponse(..)
+    , SessionId
     , StorageUsageResponse(..)
     , UpdateProfileRequest(..)
     , UpdateTrashRetentionRequest(..)
@@ -727,35 +750,50 @@ handleLoggedOut env seqNo eUnit = do
                     }
 
 -- | 'ToggleAccountSettings' アクションを処理する: アカウント設定モーダルの開閉
+-- オフライン時 (キャッシュ認証含む) もプロフィール・ローカル表示同期・ローカルキャッシュ閲覧のため開けるようにする。
 handleToggleAccountSettings :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleAccountSettings env = do
     st <- get
     if st.accountSettings.accountModalOpen
         then
             unless (isAccountSettingsBusy st.accountSettings) $
-                modify (\ s -> s { accountSettings = emptyAccountSettingsState })
-        else case currentAuthSession st of
-            Just session
-                | st.networkStatus == NetworkOnline && not st.versionInfo.isRebuildingCache -> do
+                modify $ \ s -> s
+                    { accountSettings = emptyAccountSettingsState
+                        { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
+                        }
+                    }
+        else case currentUserProfile st of
+            Just userProf
+                | not st.isLoggingOut && not st.versionInfo.isRebuildingCache -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
 
+                    nextFetchSeq :: Int
+                    nextFetchSeq = st.accountSettings.sessionsFetchSeq + 1
+
                     uid :: UserId
-                    uid = session.user.id
+                    uid = userProf.id
+
+                    canFetchOnline :: Bool
+                    canFetchOnline = isJust (currentAuthSession st) && st.networkStatus == NetworkOnline
                 modify $ \ s -> s
                     { accountSettings = emptyAccountSettingsState
                         { accountModalOpen        = True
-                        , accountDisplayNameInput = maybe "" toText session.user.displayName
-                        , isLoadingStorageUsage   = True
+                        , accountDisplayNameInput = maybe "" toText userProf.displayName
+                        , isLoadingStorageUsage   = canFetchOnline
+                        , isLoadingSessions       = canFetchOnline
+                        , sessionsFetchSeq        = nextFetchSeq
                         , isLoadingLocalCache     = True
                         , trashRetentionDraft     = s.trashRetentionDays
                         }
                     , shortcutsModalOpen = False
                     , versionInfo        = closeVersionInfoIfIdle s.versionInfo
                     }
-                withAuthedApi env $ \ api -> do
-                    now <- env.getCurrentUtcTime
-                    StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                when canFetchOnline $ do
+                    withAuthedApi env $ \ api -> do
+                        now <- env.getCurrentUtcTime
+                        StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                    withAuthedApi env (fmap (ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
                 io (LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
             _ -> pure ()
 
@@ -769,23 +807,24 @@ handleSubmitAccountProfile :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitAccountProfile env = do
     st <- get
     case currentAuthSession st of
-        Just session | not (isAccountSettingsBusy st.accountSettings) ->
-            case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
-                Left vErr ->
-                    modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
-                Right mDisp -> do
-                    let seqNo :: Int
-                        seqNo = st.authSessionSeq
+        Just session
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) ->
+                case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
+                    Left vErr ->
+                        modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
+                    Right mDisp -> do
+                        let seqNo :: Int
+                            seqNo = st.authSessionSeq
 
-                        req :: UpdateProfileRequest
-                        req = UpdateProfileRequest { displayName = mDisp }
-                    modify $ \ s -> s
-                        { accountSettings = s.accountSettings
-                            { isSavingProfile = True
-                            , panelError      = Nothing
+                            req :: UpdateProfileRequest
+                            req = UpdateProfileRequest { displayName = mDisp }
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isSavingProfile = True
+                                , panelError      = Nothing
+                                }
                             }
-                        }
-                    withAuthedApi env (\ api -> AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
+                        withAuthedApi env (\ api -> AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
         _ -> pure ()
 
 -- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
@@ -871,36 +910,37 @@ handleSubmitChangePassword :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitChangePassword env = do
     st <- get
     case currentAuthSession st of
-        Just session | not (isAccountSettingsBusy st.accountSettings) ->
-            let acc :: AccountSettingsState
-                acc = st.accountSettings
-            in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
-                    then modify (\ s -> s { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
-                    else case mkPassword acc.currentPasswordInput of
-                        Left vErr ->
-                            modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
-                        Right curPw -> case mkPassword acc.newPasswordInput >>= validateNewPassword of
+        Just session
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) ->
+                let acc :: AccountSettingsState
+                    acc = st.accountSettings
+                in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
+                        then modify (\ s -> s { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
+                        else case mkPassword acc.currentPasswordInput of
                             Left vErr ->
                                 modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
-                            Right newPw -> do
-                                let seqNo :: Int
-                                    seqNo = st.authSessionSeq
+                            Right curPw -> case mkPassword acc.newPasswordInput >>= validateNewPassword of
+                                Left vErr ->
+                                    modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                                Right newPw -> do
+                                    let seqNo :: Int
+                                        seqNo = st.authSessionSeq
 
-                                    req :: ChangePasswordRequest
-                                    req = ChangePasswordRequest
-                                        { currentPassword = curPw
-                                        , newPassword     = newPw
+                                        req :: ChangePasswordRequest
+                                        req = ChangePasswordRequest
+                                            { currentPassword = curPw
+                                            , newPassword     = newPw
+                                            }
+                                    modify $ \ s -> s
+                                        { accountSettings = acc
+                                            { showCurrentPassword    = False
+                                            , showNewPassword        = False
+                                            , showNewPasswordConfirm = False
+                                            , isChangingPassword     = True
+                                            , panelError             = Nothing
+                                            }
                                         }
-                                modify $ \ s -> s
-                                    { accountSettings = acc
-                                        { showCurrentPassword    = False
-                                        , showNewPassword        = False
-                                        , showNewPasswordConfirm = False
-                                        , isChangingPassword     = True
-                                        , panelError             = Nothing
-                                        }
-                                    }
-                                withAuthedApi env (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
+                                    withAuthedApi env (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
         _ -> pure ()
 
 -- | 'PasswordChanged' アクションを処理する: @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
@@ -950,18 +990,34 @@ handlePasswordChanged env seqNo eRes =
                                 , showNewPassword         = False
                                 , showNewPasswordConfirm  = False
                                 , panelError              = Nothing
+                                , isLoadingSessions       = s.accountSettings.accountModalOpen && s.networkStatus == NetworkOnline
+                                , sessionsFetchSeq        = s.accountSettings.sessionsFetchSeq + 1
+                                , sessionsError           = Nothing
                                 }
                             }
                             & setAutoDismissNotice env.messages.noticePasswordChanged
                         cacheAuthProfileLocally env newSession.user newSession.sessionExpiresAt
+                        stAfterPw <- get
+                        when (stAfterPw.accountSettings.accountModalOpen && stAfterPw.networkStatus == NetworkOnline) $
+                            withAuthedApi
+                                env
+                                (fmap (ActiveSessionsLoaded stAfterPw.authSessionSeq stAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
 
 -- | 'RequestRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを開く
 handleRequestRevokeAllSessions :: Effect () () ClientState ClientAction
 handleRequestRevokeAllSessions =
     modify $ \ s ->
-        if isAccountSettingsBusy s.accountSettings
+        if isAccountSettingsBusy s.accountSettings || isNothing (currentAuthSession s) || s.networkStatus == NetworkOffline
             then s
-            else s { accountSettings = s.accountSettings { confirmRevokeAll = True, panelError = Nothing } }
+            else s
+                { accountSettings = s.accountSettings
+                    { confirmRevokeAll       = True
+                    , confirmRevokeOthers    = False
+                    , confirmDeleteAccount   = False
+                    , confirmClearLocalCache = False
+                    , panelError             = Nothing
+                    }
+                }
 
 -- | 'CancelRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを閉じる
 handleCancelRevokeAllSessions :: Effect () () ClientState ClientAction
@@ -973,17 +1029,18 @@ handleConfirmRevokeAllSessions :: ClientEnv -> Effect () () ClientState ClientAc
 handleConfirmRevokeAllSessions env = do
     st <- get
     case currentAuthSession st of
-        Just session | not (isAccountSettingsBusy st.accountSettings) -> do
-            let seqNo :: Int
-                seqNo = st.authSessionSeq
-            modify $ \ s -> s
-                { accountSettings = s.accountSettings
-                    { isRevokingSessions = True
-                    , confirmRevokeAll   = False
-                    , panelError         = Nothing
+        Just session
+            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingSessions = True
+                        , confirmRevokeAll   = False
+                        , panelError         = Nothing
+                        }
                     }
-                }
-            withAuthedApi env (\ api -> AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
+                withAuthedApi env (\ api -> AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
         _ -> pure ()
 
 -- | 'AllSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
@@ -1010,22 +1067,25 @@ handleAllSessionsRevoked env seqNo eRes =
 handleRefreshStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshStorageUsage env = do
     st <- get
-    case currentAuthSession st of
-        Just session | st.accountSettings.accountModalOpen -> do
+    case currentUserProfile st of
+        Just userProf | st.accountSettings.accountModalOpen -> do
             let seqNo :: Int
                 seqNo = st.authSessionSeq
 
                 uid :: UserId
-                uid = session.user.id
+                uid = userProf.id
+
+                canFetchOnline :: Bool
+                canFetchOnline = isJust (currentAuthSession st) && st.networkStatus == NetworkOnline
             modify $ \ s -> s
                 { accountSettings = s.accountSettings
-                    { isLoadingStorageUsage = st.networkStatus == NetworkOnline
+                    { isLoadingStorageUsage = canFetchOnline
                     , storageUsageError     = Nothing
                     , isLoadingLocalCache   = True
                     , localCacheError       = Nothing
                     }
                 }
-            when (st.networkStatus == NetworkOnline) $
+            when canFetchOnline $
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
                     StorageUsageLoaded seqNo now <$> fetchStorageUsage api
@@ -1109,8 +1169,17 @@ handleRequestClearLocalCache =
     modify $ \ s ->
         if s.accountSettings.accountModalOpen
             && not (isAccountSettingsBusy s.accountSettings)
+            && isJust (currentAuthSession s)
             && s.networkStatus == NetworkOnline
-            then s { accountSettings = s.accountSettings { confirmClearLocalCache = True, localCacheError = Nothing } }
+            then s
+                { accountSettings = s.accountSettings
+                    { confirmClearLocalCache = True
+                    , confirmRevokeAll       = False
+                    , confirmRevokeOthers    = False
+                    , confirmDeleteAccount   = False
+                    , localCacheError        = Nothing
+                    }
+                }
             else s
 
 -- | 'CancelClearLocalCache' アクションを処理する: ローカルキャッシュ手動クリアの二段階確認を閉じる
@@ -1255,6 +1324,311 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
                     reloadDocumentsForCurrentFilter env
                     when (stAfter.networkStatus == NetworkOnline && isJust (currentAuthSession stAfter)) $
                         reloadTagsAndFolders env
+
+-- | 'RefreshActiveSessions' アクションを処理する: アクティブセッション一覧 (@GET /api/auth/sessions@) の再取得
+handleRefreshActiveSessions :: ClientEnv -> Effect () () ClientState ClientAction
+handleRefreshActiveSessions env = do
+    st <- get
+    case currentAuthSession st of
+        Just _
+            | st.accountSettings.accountModalOpen
+                && st.networkStatus == NetworkOnline
+                && not st.accountSettings.isLoadingSessions -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    nextFetchSeq :: Int
+                    nextFetchSeq = st.accountSettings.sessionsFetchSeq + 1
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isLoadingSessions = True
+                        , sessionsFetchSeq  = nextFetchSeq
+                        , sessionsError     = Nothing
+                        }
+                    }
+                withAuthedApi env (fmap (ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
+        _ -> pure ()
+
+-- | 'ActiveSessionsLoaded' アクションを処理する: @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
+handleActiveSessionsLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Either ApiClientError ActiveSessionListResponse
+    -> Effect () () ClientState ClientAction
+handleActiveSessionsLoaded env seqNo fetchSeq eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s ->
+                    if s.accountSettings.accountModalOpen && s.accountSettings.sessionsFetchSeq == fetchSeq
+                        then s
+                            { accountSettings = s.accountSettings
+                                { isLoadingSessions = False
+                                , sessionsError     = Just (formatApiClientError env.messages err)
+                                }
+                            }
+                        else s
+            Right res ->
+                modify $ \ s ->
+                    if s.accountSettings.accountModalOpen && s.accountSettings.sessionsFetchSeq == fetchSeq
+                        then s
+                            { accountSettings = s.accountSettings
+                                { isLoadingSessions = False
+                                , activeSessions    = res.sessions
+                                , sessionsLoaded    = True
+                                , sessionsError     = Nothing
+                                }
+                            }
+                        else s
+
+-- | 'RevokeActiveSession' アクションを処理する: 指定セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する
+handleRevokeActiveSession :: ClientEnv -> SessionId -> Effect () () ClientState ClientAction
+handleRevokeActiveSession env sid = do
+    st <- get
+    case currentAuthSession st of
+        Just session
+            | st.accountSettings.accountModalOpen
+                && st.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy st.accountSettings) -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { revokingSessionId = Just sid
+                        , sessionsError     = Nothing
+                        }
+                    }
+                withAuthedApi env (\ api -> ActiveSessionRevoked seqNo sid <$> revokeSessionById api session.csrfToken sid)
+        _ -> pure ()
+
+-- | 'ActiveSessionRevoked' アクションを処理する: @DELETE /api/auth/sessions/{sessionId}@ の応答受信
+handleActiveSessionRevoked ::
+       ClientEnv
+    -> Int
+    -> SessionId
+    -> Either ApiClientError ()
+    -> Effect () () ClientState ClientAction
+handleActiveSessionRevoked env seqNo sid eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { revokingSessionId = Nothing
+                        , sessionsError     = Just (formatApiClientError env.messages err)
+                        }
+                    }
+            Right () ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { revokingSessionId = Nothing
+                        , isLoadingSessions = False
+                        , sessionsFetchSeq  = s.accountSettings.sessionsFetchSeq + 1
+                        , sessionsError     = Nothing
+                        , activeSessions    = filter (\ info -> info.sessionId /= sid) s.accountSettings.activeSessions
+                        }
+                    }
+                    & setAutoDismissNotice env.messages.accountStorageUi.noticeSessionRevoked
+
+-- | 'RequestRevokeOtherSessions' アクションを処理する: 「現在の端末以外をすべてサインアウト」の確認ステップを開く
+handleRequestRevokeOtherSessions :: Effect () () ClientState ClientAction
+handleRequestRevokeOtherSessions =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen
+            && not (isAccountSettingsBusy s.accountSettings)
+            && isJust (currentAuthSession s)
+            && s.networkStatus == NetworkOnline
+            then s
+                { accountSettings = s.accountSettings
+                    { confirmRevokeOthers    = True
+                    , confirmRevokeAll       = False
+                    , confirmDeleteAccount   = False
+                    , confirmClearLocalCache = False
+                    , sessionsError          = Nothing
+                    }
+                }
+            else s
+
+-- | 'CancelRevokeOtherSessions' アクションを処理する: 「現在の端末以外をすべてサインアウト」の確認ステップを閉じる
+handleCancelRevokeOtherSessions :: Effect () () ClientState ClientAction
+handleCancelRevokeOtherSessions =
+    modify (\ s -> s { accountSettings = s.accountSettings { confirmRevokeOthers = False } })
+
+-- | 'ConfirmRevokeOtherSessions' アクションを処理する: @POST /api/auth/sessions/revoke-others@ を実行する
+handleConfirmRevokeOtherSessions :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmRevokeOtherSessions env = do
+    st <- get
+    case currentAuthSession st of
+        Just session
+            | st.accountSettings.accountModalOpen
+                && st.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy st.accountSettings) -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingOtherSessions = True
+                        , confirmRevokeOthers     = False
+                        , sessionsError           = Nothing
+                        }
+                    }
+                withAuthedApi env (\ api -> OtherSessionsRevoked seqNo <$> revokeOtherSessions api session.csrfToken)
+        _ -> pure ()
+
+-- | 'OtherSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-others@ の応答受信
+handleOtherSessionsRevoked ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError RevokeSessionsResponse
+    -> Effect () () ClientState ClientAction
+handleOtherSessionsRevoked env seqNo eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingOtherSessions = False
+                        , sessionsError           = Just (formatApiClientError env.messages err)
+                        }
+                    }
+            Right res ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingOtherSessions = False
+                        , isLoadingSessions       = False
+                        , sessionsFetchSeq        = s.accountSettings.sessionsFetchSeq + 1
+                        , sessionsError           = Nothing
+                        , activeSessions          = filter (.isCurrent) s.accountSettings.activeSessions
+                        }
+                    }
+                    & setAutoDismissNotice (formatOtherSessionsRevokedNotice env.messages res.revokedCount)
+
+-- | 'InputDeleteAccountPassword' アクションを処理する: アカウント削除確認用の現在パスワード入力変更
+handleInputDeleteAccountPassword :: Text -> Effect () () ClientState ClientAction
+handleInputDeleteAccountPassword raw =
+    modify $ \ s -> s
+        { accountSettings = s.accountSettings
+            { deleteAccountPasswordInput = raw
+            , confirmDeleteAccount       = False
+            , deleteAccountError         = Nothing
+            }
+        }
+
+-- | 'ToggleDeleteAccountPasswordVisibility' アクションを処理する: アカウント削除確認用パスワード表示/非表示切替
+handleToggleDeleteAccountPasswordVisibility :: Effect () () ClientState ClientAction
+handleToggleDeleteAccountPasswordVisibility =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+            then s { accountSettings = s.accountSettings { showDeleteAccountPassword = not s.accountSettings.showDeleteAccountPassword } }
+            else s
+
+-- | 'RequestDeleteAccount' アクションを処理する: パスワード入力検証後にアカウント削除最終確認ステップを開く
+handleRequestDeleteAccount :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestDeleteAccount env = do
+    st <- get
+    case currentAuthSession st of
+        Just _
+            | st.accountSettings.accountModalOpen
+                && st.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy st.accountSettings) ->
+                case mkPassword st.accountSettings.deleteAccountPasswordInput of
+                    Left vErr ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { confirmDeleteAccount = False
+                                , deleteAccountError   = Just (formatValidationError env.messages vErr)
+                                }
+                            }
+                    Right _ ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { confirmDeleteAccount      = True
+                                , confirmRevokeAll          = False
+                                , confirmRevokeOthers       = False
+                                , confirmClearLocalCache    = False
+                                , showDeleteAccountPassword = False
+                                , deleteAccountError        = Nothing
+                                }
+                            }
+        _ -> pure ()
+
+-- | 'CancelDeleteAccount' アクションを処理する: アカウント削除最終確認ステップを閉じる
+handleCancelDeleteAccount :: Effect () () ClientState ClientAction
+handleCancelDeleteAccount =
+    modify (\ s -> s { accountSettings = s.accountSettings { confirmDeleteAccount = False, deleteAccountError = Nothing } })
+
+-- | 'ConfirmDeleteAccount' アクションを処理する: @DELETE /api/auth/account@ を確定送信する
+handleConfirmDeleteAccount :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmDeleteAccount env = do
+    st <- get
+    case currentAuthSession st of
+        Just session
+            | st.accountSettings.accountModalOpen
+                && st.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy st.accountSettings) ->
+                case mkPassword st.accountSettings.deleteAccountPasswordInput of
+                    Left vErr ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { confirmDeleteAccount = False
+                                , deleteAccountError   = Just (formatValidationError env.messages vErr)
+                                }
+                            }
+                    Right curPw -> do
+                        let seqNo :: Int
+                            seqNo = st.authSessionSeq
+
+                            req :: DeleteAccountRequest
+                            req = DeleteAccountRequest
+                                { currentPassword = curPw
+                                }
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isDeletingAccount         = True
+                                , confirmDeleteAccount      = False
+                                , showDeleteAccountPassword = False
+                                , deleteAccountError        = Nothing
+                                }
+                            }
+                        withAuthedApi env (\ api -> AccountDeleted seqNo <$> deleteAccount api session.csrfToken req)
+        _ -> pure ()
+
+-- | 'AccountDeleted' アクションを処理する: @DELETE /api/auth/account@ の応答受信
+handleAccountDeleted ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError ()
+    -> Effect () () ClientState ClientAction
+handleAccountDeleted env seqNo eRes =
+    case eRes of
+        Left (ClientApiError 401 apiErr)
+            | apiErr.field == Just "current_password" -> do
+                st <- get
+                when (seqNo == st.authSessionSeq) $
+                    modify $ \ s -> s
+                        { accountSettings = s.accountSettings
+                            { isDeletingAccount          = False
+                            , deleteAccountPasswordInput = ""
+                            , showDeleteAccountPassword  = False
+                            , confirmDeleteAccount       = False
+                            , deleteAccountError         = Just env.messages.errCurrentPasswordIncorrect
+                            }
+                        }
+        _ ->
+            guardAuthResponse env seqNo eRes $
+                case eRes of
+                    Left err ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isDeletingAccount         = False
+                                , showDeleteAccountPassword = False
+                                , deleteAccountError        = Just (formatApiClientError env.messages err)
+                                }
+                            }
+                    Right () -> do
+                        stCur <- get
+                        finalizeLocalLogout env (currentUserId stCur) NoticeSticky env.messages.accountStorageUi.noticeAccountDeleted
 
 -- | 'TabBecameVisible' アクションを処理する: ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
 handleTabBecameVisible :: ClientEnv -> Effect () () ClientState ClientAction

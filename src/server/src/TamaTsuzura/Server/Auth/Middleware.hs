@@ -33,6 +33,7 @@ module TamaTsuzura.Server.Auth.Middleware
     , shouldExtendSession
     , maybeExtendSession
     , maybeExtendSessionWithRunner
+    , maybeExtendSessionWithRunnerAndIp
       -- * Servant Cookie セッション＋CSRF 認証ハンドラ
     , sessionAuthHandler
     , sessionAuthHandlerWith
@@ -103,9 +104,10 @@ import           TamaTsuzura.Server.Storage.Auth
     , TrustedProxyRange
     , ipMatchesTrustedProxy
     , lookupValidSession
+    , normalizeSessionIp
     , parseCanonicalIp
     , sessionTtlDiffTime
-    , touchSessionAt
+    , touchSessionWithIpAt
     )
 import           Text.Read                        (readMaybe)
 
@@ -536,8 +538,12 @@ applySlidingExtension ::
 applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
     | skipsSlidingExtension (normalizedRequestPathSegments req) = pure authSess
     | otherwise = do
+        let mClientIp :: Maybe Text
+            mClientIp = case lookup clientIpInternalHeaderName (Wai.requestHeaders req) of
+                Nothing    -> Nothing
+                Just bytes -> either (const Nothing) Just (TxtEnc.decodeUtf8' bytes)
         (updatedSess, wasExtended) <-
-            liftIO (maybeExtendSessionWithRunner authCfg.sessionTtl runner authSess)
+            liftIO (maybeExtendSessionWithRunnerAndIp authCfg.sessionTtl runner mClientIp authSess)
         if wasExtended
             then do
                 let cookieHdr :: Text
@@ -557,12 +563,14 @@ applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
         ["api", "auth", "logout"]                 -> True
         ["api", "auth", "password"]               -> True
         ["api", "auth", "sessions", "revoke-all"] -> True
+        ["api", "auth", "account"]                -> True
         _                                         -> False
 
 skipsAuthUserIdHeader :: [Text] -> Bool
 skipsAuthUserIdHeader pathSegs = case pathSegs of
     ["api", "auth", "logout"]                 -> True
     ["api", "auth", "sessions", "revoke-all"] -> True
+    ["api", "auth", "account"]                -> True
     _                                         -> False
 
 -- | Servant の内部ルータが 'Wai.pathInfo' を消費した場合でも元のパスを正確に判定できるよう、
@@ -593,7 +601,18 @@ maybeExtendSessionWithRunner ::
     -> StorageRunner
     -> AuthenticatedSession
     -> IO (AuthenticatedSession, Bool)
-maybeExtendSessionWithRunner ttl runner authSess = do
+maybeExtendSessionWithRunner ttl runner =
+    maybeExtendSessionWithRunnerAndIp ttl runner Nothing
+
+-- | 既存の 'StorageRunner' と任意の送信元 IP を用いてスライディングセッション延長を行う。
+-- 延長成功時は @last_accessed_at@・@expires_at@ に加えて @last_seen_ip@ も最新 IP へ更新する。
+maybeExtendSessionWithRunnerAndIp ::
+       SessionTtlSeconds
+    -> StorageRunner
+    -> Maybe Text
+    -> AuthenticatedSession
+    -> IO (AuthenticatedSession, Bool)
+maybeExtendSessionWithRunnerAndIp ttl runner mClientIp authSess = do
     now <- getCurrentTime
     if not (shouldExtendSession ttl now authSess.session)
         then pure (authSess, False)
@@ -601,13 +620,14 @@ maybeExtendSessionWithRunner ttl runner authSess = do
             let newExp :: UTCTime
                 newExp = addUTCTime (sessionTtlDiffTime ttl) now
             eTouched <- runStorageWith runner $ \ handle ->
-                touchSessionAt handle authSess.session.tokenHash now (Just newExp)
+                touchSessionWithIpAt handle authSess.session.tokenHash now (Just newExp) mClientIp
             case eTouched of
                 Right True ->
                     let updatedSess :: StoredSession
                         updatedSess = authSess.session
                             { lastAccessedAt = now
                             , expiresAt      = newExp
+                            , lastSeenIp     = normalizeSessionIp mClientIp <|> authSess.session.lastSeenIp
                             }
                     in  pure (authSess { session = updatedSess }, True)
                 _ -> pure (authSess, False)

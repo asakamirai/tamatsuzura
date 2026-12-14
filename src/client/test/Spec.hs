@@ -40,8 +40,12 @@ import           TamaTsuzura.Client.Api
     , buildCompareRevisionsRequest
     , buildCompareRevisionsRequestWithContext
     , buildCreateDocumentRequest
+    , buildDeleteAccountRequest
     , buildDocumentListQueryString
     , buildGetCurrentUserRequest
+    , buildListActiveSessionsRequest
+    , buildRevokeOtherSessionsRequest
+    , buildRevokeSessionByIdRequest
     , buildGetDocumentBacklinksRequest
     , buildGetDocumentRequest
     , buildGetRevisionRequest
@@ -460,7 +464,8 @@ import           TamaTsuzura.Client.FolderTree
     , toggleCollapsedFolder
     )
 import           TamaTsuzura.Client.I18n
-    ( BackupZipUiMessages(..)
+    ( AccountStorageUiMessages(..)
+    , BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , MacroUiMessages(..)
@@ -494,6 +499,7 @@ import           TamaTsuzura.Client.I18n
     , formatMacroReplayNotice
     , formatManuscriptPages
     , formatMergeCleanFolded
+    , formatOtherSessionsRevokedNotice
     , formatPaletteMatchesCount
     , formatParen
     , formatQuoted
@@ -864,8 +870,11 @@ import           TamaTsuzura.Common.Api
     , mkSimpleTagListResponse
     )
 import           TamaTsuzura.Common.Auth
-    ( AuthSessionResponse(..)
+    ( ActiveSessionInfo(..)
+    , ActiveSessionListResponse(..)
+    , AuthSessionResponse(..)
     , CsrfToken
+    , DeleteAccountRequest(..)
     , LoginRequest(..)
     , StorageUsageResponse(..)
     , UpdateTrashRetentionRequest(..)
@@ -876,6 +885,7 @@ import           TamaTsuzura.Common.Auth
     , mkCsrfToken
     , mkDisplayName
     , mkPassword
+    , mkSessionId
     , mkUserId
     , mkUsername
     )
@@ -6960,9 +6970,13 @@ spec = do
                     , trashRetentionDays          = Nothing
                     }
             (env, _, _) <- mkMockClientEnv $ \ req ->
-                if req.method == MethodGet && req.url == "/api/auth/storage-usage"
-                    then pure (Right (mkHttpResponse 200 (encodeStrict mockStorage200)))
-                    else pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing))))
+                case (req.method, req.url) of
+                    (MethodGet, "/api/auth/storage-usage") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict mockStorage200)))
+                    (MethodGet, "/api/auth/sessions") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse []))))
+                    _ ->
+                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing))))
 
             -- Show redacts password inputs
             (sTyped, _) <- runActionQueue env
@@ -7011,7 +7025,7 @@ spec = do
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated on session-expired 401, got: " <> show other)
 
-            -- AuthOfflineCached renders span.tt-user-pill without tt-user-pill-btn
+            -- M71 Phase 2: AuthOfflineCached renders clickable tt-user-pill-btn so users can open Account Settings in read-only mode
             let offlineAuthSt :: ClientState
                 offlineAuthSt = authBase
                     { authState = case authBase.authState of
@@ -7021,7 +7035,7 @@ spec = do
                 offlineHtml :: Text
                 offlineHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () offlineAuthSt (viewClient jaMessages offlineAuthSt)))
             offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill"
-            offlineHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-user-pill-btn")
+            offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill-btn"
 
         it "supports M14 Phase 1: bodyDirty debounce flush, incremental dirty flags, and debounced ModeSplit preview" $ do
             -- 1. EditorBridge decodes bodyDirty and pending body payloads with docId/syncVersion
@@ -8464,9 +8478,12 @@ spec = do
                 sAuthOffline = (applyDocumentCreated jaMessages (Right doc1Tagged) authBase)
                     { networkStatus = NetworkOffline
                     }
-            -- ToggleAccountSettings, ToggleRevisionHistory, SoftDeleteDocument (non-local) are blocked while NetworkOffline
-            (sNoAcc, _) <- runActionQueue env0 [ToggleAccountSettings] sAuthOffline
-            sNoAcc.accountSettings.accountModalOpen `shouldBe` False
+            -- M71 Phase 2: ToggleAccountSettings opens in offline read-only mode without issuing HTTP requests;
+            -- ToggleRevisionHistory and SoftDeleteDocument (non-local) remain blocked while NetworkOffline
+            writeIORef reqRef []
+            (sOffAcc, _) <- runActionQueue env0 [ToggleAccountSettings] sAuthOffline
+            sOffAcc.accountSettings.accountModalOpen `shouldBe` True
+            readIORef reqRef >>= (`shouldBe` [])
             (sNoHist, _) <- runActionQueue env0 [ToggleRevisionHistory] sAuthOffline
             sNoHist.revisionHistory.isHistoryOpen `shouldBe` False
             writeIORef reqRef []
@@ -28849,6 +28866,215 @@ spec = do
             listHtmlJa `shouldSatisfy` Txt.isInfixOf "tt-doc-trash-expiry-soon"
             listHtmlJa `shouldSatisfy` Txt.isInfixOf "あと2日で削除"
             listHtmlEn `shouldSatisfy` Txt.isInfixOf "2 days left"
+
+        it "M71 Phase 2: manages active sessions, supports offline read-only Account Settings, and handles self-service account deletion" $ do
+            authBase <- mkAuthenticatedState
+            csrf <- mkSampleCsrfToken
+            sidCur <- expectRight (mkSessionId "sess-current-1")
+            sidPhone <- expectRight (mkSessionId "sess-phone-2")
+            sidTablet <- expectRight (mkSessionId "sess-tablet-3")
+            delPw <- expectRight (mkPassword "valid-delete-pass-1")
+
+            -- 1. Pure request builders for sessions and account deletion
+            let reqList = buildListActiveSessionsRequest defaultApiBaseUrl
+                reqDelOne = buildRevokeSessionByIdRequest defaultApiBaseUrl csrf sidPhone
+                reqRevokeOthers = buildRevokeOtherSessionsRequest defaultApiBaseUrl csrf
+                reqDelAccount = buildDeleteAccountRequest defaultApiBaseUrl csrf (DeleteAccountRequest delPw)
+            (reqList.method, reqList.url) `shouldBe` (MethodGet, "/api/auth/sessions")
+            (reqDelOne.method, reqDelOne.url) `shouldBe` (MethodDelete, "/api/auth/sessions/sess-phone-2")
+            (reqRevokeOthers.method, reqRevokeOthers.url) `shouldBe` (MethodPost, "/api/auth/sessions/revoke-others")
+            (reqDelAccount.method, reqDelAccount.url) `shouldBe` (MethodDelete, "/api/auth/account")
+
+            let sessCur :: ActiveSessionInfo
+                sessCur = ActiveSessionInfo
+                    { sessionId        = sidCur
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleLaterUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleLaterUtcTime
+                    , userAgentSummary = Just "Chrome on macOS"
+                    , createdIp        = Just "203.0.113.10"
+                    , lastSeenIp       = Just "203.0.113.10"
+                    , isCurrent        = True
+                    }
+                sessPhone :: ActiveSessionInfo
+                sessPhone = ActiveSessionInfo
+                    { sessionId        = sidPhone
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleUtcTime
+                    , userAgentSummary = Just "Safari on iPhone"
+                    , createdIp        = Just "198.51.100.5"
+                    , lastSeenIp       = Just "198.51.100.6"
+                    , isCurrent        = False
+                    }
+                sessTablet :: ActiveSessionInfo
+                sessTablet = ActiveSessionInfo
+                    { sessionId        = sidTablet
+                    , createdAt        = sampleUtcTime
+                    , lastAccessedAt   = sampleUtcTime
+                    , expiresAt        = addUTCTime (7 * 86400) sampleUtcTime
+                    , userAgentSummary = Just "Firefox on Linux"
+                    , createdIp        = Nothing
+                    , lastSeenIp       = Nothing
+                    , isCurrent        = False
+                    }
+                usageOk :: StorageUsageResponse
+                usageOk = StorageUsageResponse
+                    { activeDocuments             = 2
+                    , trashedDocuments            = 0
+                    , maxDocumentsPerUser         = 2000
+                    , activeBytes                 = 1024
+                    , trashedBytes                = 0
+                    , preferencesBytes            = 64
+                    , totalBytes                  = 1088
+                    , maxTotalStorageBytesPerUser = 104857600
+                    , maxRevisionsPerDocument     = 1000
+                    , trashRetentionDays          = Nothing
+                    }
+
+            clearedOfflineRef <- newIORef (0 :: Int)
+            (env0, reqRef, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/auth/storage-usage") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict usageOk)))
+                    (MethodGet, "/api/auth/sessions") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse [sessCur, sessPhone, sessTablet]))))
+                    (MethodDelete, "/api/auth/sessions/sess-phone-2") ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/sessions/revoke-others") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 1))))
+                    (MethodDelete, "/api/auth/account") ->
+                        case req.body of
+                            Just b | BS.isInfixOf "wrong-delete-pw" b ->
+                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad pw" (Just "current_password")))))
+                            _ ->
+                                pure (Right (mkHttpResponse 204 ""))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            let mockLocal :: LocalCacheUsage
+                mockLocal = LocalCacheUsage
+                    { cachedDocCount    = 2
+                    , cachedBytes       = 4096
+                    , draftCount        = 1
+                    , pendingSaveCount  = 0
+                    , conflictCount     = 0
+                    , browserUsageBytes = Nothing
+                    , browserQuotaBytes = Nothing
+                    }
+                env :: ClientEnv
+                env = env0
+                    { offlineStore = env0.offlineStore
+                        { readLocalCacheUsage  = \ _ -> pure (Right mockLocal)
+                        , clearUserOfflineData = \ _ -> modifyIORef' clearedOfflineRef (+ 1)
+                        }
+                    }
+
+            -- 2. Opening Account Settings fetches active sessions and renders JA & EN device cards
+            (stOpen, _) <- runActionQueue env [ToggleAccountSettings] authBase
+            stOpen.accountSettings.sessionsLoaded `shouldBe` True
+            length stOpen.accountSettings.activeSessions `shouldBe` 3
+            let openHtmlJa :: Text
+                openHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
+                openHtmlEn :: Text
+                openHtmlEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient enMessages stOpen)))
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "Chrome on macOS"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "Safari on iPhone"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "現在の端末"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "現在の端末以外をすべてサインアウト"
+            openHtmlJa `shouldSatisfy` Txt.isInfixOf "アカウントの削除（退会）"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "This device"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "Sign out all other devices"
+            openHtmlEn `shouldSatisfy` Txt.isInfixOf "Delete Account"
+
+            -- 3. Single session revoke removes only sessPhone, keeping sessCur & sessTablet; stale ActiveSessionsLoaded is ignored!
+            let staleFetchSeq :: Int
+                staleFetchSeq = stOpen.accountSettings.sessionsFetchSeq
+            (stAfterOne, _) <- runActionQueue env [RevokeActiveSession sidPhone] stOpen
+            map (.sessionId) stAfterOne.accountSettings.activeSessions `shouldBe` [sidCur, sidTablet]
+            statusNoticeMessage stAfterOne `shouldBe` Just jaMessages.accountStorageUi.noticeSessionRevoked
+            (stAfterStale, _) <- runActionQueue env
+                [ActiveSessionsLoaded stAfterOne.authSessionSeq staleFetchSeq (Right (ActiveSessionListResponse [sessCur, sessPhone, sessTablet]))]
+                stAfterOne
+            map (.sessionId) stAfterStale.accountSettings.activeSessions `shouldBe` [sidCur, sidTablet]
+
+            -- 4. Revoke other sessions keeps current device signed in, enforces mutual exclusion of confirm prompts, and clears remaining other sessions
+            (stRevokeOthersPrompt, _) <- runActionQueue env [RequestRevokeAllSessions, RequestRevokeOtherSessions] stAfterStale
+            stRevokeOthersPrompt.accountSettings.confirmRevokeOthers `shouldBe` True
+            stRevokeOthersPrompt.accountSettings.confirmRevokeAll `shouldBe` False
+            (stAfterOthers, _) <- runActionQueue env [ConfirmRevokeOtherSessions] stRevokeOthersPrompt
+            map (.sessionId) stAfterOthers.accountSettings.activeSessions `shouldBe` [sidCur]
+            currentAuthSession stAfterOthers `shouldSatisfy` isJust
+            statusNoticeMessage stAfterOthers `shouldBe` Just (formatOtherSessionsRevokedNotice jaMessages 1)
+
+            -- 5. Offline cached user can open Account Settings in read-only mode (0 HTTP calls, reads local cache, blocks mutations);
+            -- isLoggingOut blocks opening Account Settings
+            (stBlockedLogout, _) <- runActionQueue env [ToggleAccountSettings] (authBase { isLoggingOut = True })
+            stBlockedLogout.accountSettings.accountModalOpen `shouldBe` False
+            writeIORef reqRef []
+            let offlineCachedSt :: ClientState
+                offlineCachedSt = authBase
+                    { authState     = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    , networkStatus = NetworkOffline
+                    }
+            (stOfflineOpen, _) <- runActionQueue env
+                [ ToggleAccountSettings
+                , InputAccountDisplayName "OfflineEdit"
+                , SubmitAccountProfile
+                , RequestRevokeOtherSessions
+                , RequestRevokeAllSessions
+                , InputDeleteAccountPassword "valid-delete-pass-1"
+                , RequestDeleteAccount
+                ]
+                offlineCachedSt
+            stOfflineOpen.accountSettings.accountModalOpen `shouldBe` True
+            stOfflineOpen.accountSettings.localCacheUsage `shouldBe` Just mockLocal
+            stOfflineOpen.accountSettings.confirmRevokeOthers `shouldBe` False
+            stOfflineOpen.accountSettings.confirmRevokeAll `shouldBe` False
+            stOfflineOpen.accountSettings.confirmDeleteAccount `shouldBe` False
+            readIORef reqRef >>= (`shouldBe` [])
+            let offlineModalJa :: Text
+                offlineModalJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineOpen (viewClient jaMessages stOfflineOpen)))
+                offlineModalEn :: Text
+                offlineModalEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineOpen (viewClient enMessages stOfflineOpen)))
+            offlineModalJa `shouldSatisfy` Txt.isInfixOf "tt-account-offline-banner"
+            offlineModalJa `shouldSatisfy` Txt.isInfixOf "キャッシュ済み: 2 件"
+            offlineModalEn `shouldSatisfy` Txt.isInfixOf "Viewing in offline mode."
+
+            -- 6. Self-service account deletion: Show redacts password, empty password rejected inline, wrong password 401 renders inline error & keeps session, valid 204 wipes offline store & logs out
+            (stDelEmpty, _) <- runActionQueue env [RequestDeleteAccount] stAfterOthers
+            stDelEmpty.accountSettings.confirmDeleteAccount `shouldBe` False
+            stDelEmpty.accountSettings.deleteAccountError `shouldSatisfy` isJust
+
+            (stDelTyped, _) <- runActionQueue env
+                [ InputDeleteAccountPassword "wrong-delete-pw"
+                , ToggleDeleteAccountPasswordVisibility
+                ]
+                stAfterOthers
+            stDelTyped.accountSettings.showDeleteAccountPassword `shouldBe` True
+            Txt.pack (show stDelTyped.accountSettings) `shouldSatisfy` (not . Txt.isInfixOf "wrong-delete-pw")
+
+            (stDelWrong, _) <- runActionQueue env [RequestDeleteAccount, ConfirmDeleteAccount] stDelTyped
+            currentAuthSession stDelWrong `shouldSatisfy` isJust
+            stDelWrong.accountSettings.deleteAccountPasswordInput `shouldBe` ""
+            stDelWrong.accountSettings.showDeleteAccountPassword `shouldBe` False
+            stDelWrong.accountSettings.deleteAccountError `shouldBe` Just jaMessages.errCurrentPasswordIncorrect
+            let delErrHtml :: Text
+                delErrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDelWrong (viewClient jaMessages stDelWrong)))
+            delErrHtml `shouldSatisfy` Txt.isInfixOf "tt-account-delete-error"
+            delErrHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errCurrentPasswordIncorrect
+
+            (stDeleted, _) <- runActionQueue env
+                [ InputDeleteAccountPassword "valid-delete-pass-1"
+                , RequestDeleteAccount
+                , ConfirmDeleteAccount
+                ]
+                stDelWrong
+            case stDeleted.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after account delete, got: " <> show other)
+            readIORef clearedOfflineRef >>= (`shouldBe` 1)
+            statusNoticeMessage stDeleted `shouldBe` Just jaMessages.accountStorageUi.noticeAccountDeleted
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

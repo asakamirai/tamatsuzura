@@ -39,6 +39,7 @@ import           TamaTsuzura.Client.App
     , StatusNotice(..)
     , TemplateAction(..)
     , TemplateModalState(..)
+    , VersionInfoModalState(..)
     , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
@@ -939,20 +940,15 @@ viewHeaderMenuItems msgs state =
 
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
-        [ if isOfflineMode
-            then H.span_
-                [ HP.class_ "tt-user-pill"
-                , HP.title_ (ms (toText userProf))
-                ]
-                [ text (ms (displayUserLabel userProf)) ]
-            else H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-user-pill tt-user-pill-btn"
-                , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
-                , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
-                , HE.onClick ToggleAccountSettings
-                ]
-                [ text (ms (displayUserLabel userProf)) ]
+        [ H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-user-pill tt-user-pill-btn"
+              , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
+              , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
+              , HE.onClick ToggleAccountSettings
+              ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache)
+            )
+            [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             [ HP.type_ "button"
             , HP.class_

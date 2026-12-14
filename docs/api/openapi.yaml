@@ -4,7 +4,7 @@ info:
   description: |
     TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-    All 2xx authenticated responses (except session-revoking endpoints `/api/auth/logout` and `/api/auth/sessions/revoke-all`)
+    All 2xx authenticated responses (except session-revoking endpoints `/api/auth/logout`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`)
     include `X-TamaTsuzura-User-Id` so multi-tab clients can detect cross-user session switches before caching or rendering responses.
   version: 0.9.0
 tags:
@@ -289,6 +289,99 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
 
+  /api/auth/sessions:
+    get:
+      tags:
+        - auth
+      summary: List active sessions for the authenticated user
+      description: |
+        Returns all non-expired sessions belonging to the authenticated user, ordered with the current session first
+        followed by most recently accessed sessions. Secret session tokens, SHA-256 token hashes, and CSRF tokens
+        are never exposed; each entry carries an independent opaque `session_id` alongside sanitized `user_agent_summary`
+        and canonical `created_ip` / `last_seen_ip` metadata. Acquires no SQLite write lock.
+      operationId: listActiveSessions
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Active sessions list
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActiveSessionListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/auth/sessions/{sessionId}:
+    delete:
+      tags:
+        - auth
+      summary: Revoke a specific active session belonging to the authenticated user
+      description: |
+        Revokes a single non-current session identified by its public `session_id`.
+        Returns `404 Not Found` if the session does not exist or belongs to another user (owner isolation),
+        and `409 Conflict` if `sessionId` refers to the caller's own current session (use `POST /api/auth/logout` instead).
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: revokeSessionById
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      parameters:
+        - $ref: '#/components/parameters/SessionIdPath'
+      responses:
+        '204':
+          description: Target session revoked
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/auth/sessions/revoke-others:
+    post:
+      tags:
+        - auth
+      summary: Revoke all active sessions except the current device
+      description: |
+        Deletes every session belonging to the authenticated user except the caller's current session,
+        keeping the current device signed in. Returns the count of revoked active other sessions.
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: revokeOtherSessions
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '200':
+          description: Other sessions revoked while current session remains active
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeSessionsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/auth/sessions/revoke-all:
     post:
       tags:
@@ -317,6 +410,48 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+
+  /api/auth/account:
+    delete:
+      tags:
+        - auth
+      summary: Permanently delete the authenticated user's account and all owned data
+      description: |
+        Atomically reserves a per-user/IP rate-limit slot before verifying `current_password` with Argon2id.
+        When verified, permanently deletes the user account and cascades deletion of all owned documents,
+        revision histories, tags, links, templates, synced preferences, cursor positions, storage counters,
+        sessions, and user-scoped rate-limit records, then clears the session cookie (`Max-Age=0`).
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: deleteAccount
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteAccountRequest'
+      responses:
+        '204':
+          description: Account permanently deleted and session cookie cleared
+          headers:
+            Set-Cookie:
+              description: Expired session cookie clearing the current session
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/storage-usage:
     get:
@@ -1667,7 +1802,7 @@ components:
         (must remain `/` when `TAMATSUZURA_COOKIE_NAME` uses the `__Host-` prefix).
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
         On authenticated API requests (excluding session revocation/rotation endpoints such as `/api/auth/logout`,
-        `/api/auth/password`, and `/api/auth/sessions/revoke-all`), when `last_accessed_at` exceeds the sliding
+        `/api/auth/password`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`), when `last_accessed_at` exceeds the sliding
         extension threshold (`TTL / 4`), the server extends the session TTL on a best-effort basis and
         returns a refreshed `Set-Cookie` header.
     CsrfHeader:
@@ -1691,6 +1826,13 @@ components:
       description: URL-safe document template identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
       schema:
         $ref: '#/components/schemas/TemplateId'
+    SessionIdPath:
+      name: sessionId
+      in: path
+      required: true
+      description: Public opaque session identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
+      schema:
+        $ref: '#/components/schemas/SessionId'
     RevisionNumberPath:
       name: revision
       in: path
@@ -1757,7 +1899,7 @@ components:
 
   headers:
     AuthUserId:
-      description: Authenticated user ID for 2xx authenticated responses (omitted on logout / revoke-all and unauthenticated responses)
+      description: Authenticated user ID for 2xx authenticated responses (omitted on logout, revoke-all, account deletion, and unauthenticated responses)
       schema:
         $ref: '#/components/schemas/UserId'
 
@@ -1942,6 +2084,77 @@ components:
           minimum: 0
           description: Number of invalidated session rows
           example: 2
+
+    SessionId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: Public opaque session identifier independent of the secret session token and its hash
+      example: 8f14e45f-ea9a-4a51-9a8d-7d972c3c0e11
+
+    ActiveSessionInfo:
+      type: object
+      required:
+        - session_id
+        - created_at
+        - last_accessed_at
+        - expires_at
+        - is_current
+      properties:
+        session_id:
+          $ref: '#/components/schemas/SessionId'
+        created_at:
+          type: string
+          format: date-time
+          description: UTC timestamp when the session was created
+        last_accessed_at:
+          type: string
+          format: date-time
+          description: UTC timestamp when the session was last accessed
+        expires_at:
+          type: string
+          format: date-time
+          description: UTC timestamp when the session expires
+        user_agent_summary:
+          type: string
+          nullable: true
+          description: Sanitized bounded browser/OS summary derived from the User-Agent header
+          example: Chrome on macOS
+        created_ip:
+          type: string
+          nullable: true
+          description: Canonical client IP address recorded when the session was created
+          example: 203.0.113.10
+        last_seen_ip:
+          type: string
+          nullable: true
+          description: Canonical client IP address recorded on the latest session refresh
+          example: 203.0.113.10
+        is_current:
+          type: boolean
+          description: Whether this session corresponds to the caller's current request cookie
+
+    ActiveSessionListResponse:
+      type: object
+      required:
+        - sessions
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActiveSessionInfo'
+
+    DeleteAccountRequest:
+      type: object
+      required:
+        - current_password
+      properties:
+        current_password:
+          type: string
+          format: password
+          minLength: 1
+          description: Current account password required for re-authentication before permanent deletion (non-empty, max 128 UTF-8 bytes, no NUL characters)
 
     StorageUsageResponse:
       type: object

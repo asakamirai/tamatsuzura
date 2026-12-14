@@ -1584,6 +1584,34 @@ updateClientCore env action = case action of
         UpdateAuth.handleSubmitTrashRetention env
     TrashRetentionSaved a1 a2 a3 ->
         UpdateAuth.handleTrashRetentionSaved env a1 a2 a3
+    RefreshActiveSessions ->
+        UpdateAuth.handleRefreshActiveSessions env
+    ActiveSessionsLoaded a1 a2 a3 ->
+        UpdateAuth.handleActiveSessionsLoaded env a1 a2 a3
+    RevokeActiveSession a1 ->
+        UpdateAuth.handleRevokeActiveSession env a1
+    ActiveSessionRevoked a1 a2 a3 ->
+        UpdateAuth.handleActiveSessionRevoked env a1 a2 a3
+    RequestRevokeOtherSessions ->
+        UpdateAuth.handleRequestRevokeOtherSessions
+    CancelRevokeOtherSessions ->
+        UpdateAuth.handleCancelRevokeOtherSessions
+    ConfirmRevokeOtherSessions ->
+        UpdateAuth.handleConfirmRevokeOtherSessions env
+    OtherSessionsRevoked a1 a2 ->
+        UpdateAuth.handleOtherSessionsRevoked env a1 a2
+    InputDeleteAccountPassword a1 ->
+        UpdateAuth.handleInputDeleteAccountPassword a1
+    ToggleDeleteAccountPasswordVisibility ->
+        UpdateAuth.handleToggleDeleteAccountPasswordVisibility
+    RequestDeleteAccount ->
+        UpdateAuth.handleRequestDeleteAccount env
+    CancelDeleteAccount ->
+        UpdateAuth.handleCancelDeleteAccount
+    ConfirmDeleteAccount ->
+        UpdateAuth.handleConfirmDeleteAccount env
+    AccountDeleted a1 a2 ->
+        UpdateAuth.handleAccountDeleted env a1 a2
     TabBecameVisible ->
         UpdateAuth.handleTabBecameVisible env
     TabBecameHidden ->
