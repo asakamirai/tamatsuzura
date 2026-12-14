@@ -1505,6 +1505,9 @@ viewCommandPaletteModal msgs state =
                         PalKeyExt extId cmdId ->
                             map (formatKeyChordDisplay state.shortcutPlatform)
                                 (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetExtension extId cmdId))
+                        PalKeyMacroRunSlot slotId ->
+                            map (formatKeyChordDisplay state.shortcutPlatform)
+                                (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetMacroSlot slotId))
                         _ -> []
 
                 rightBadges :: [View () () ClientState ClientAction]

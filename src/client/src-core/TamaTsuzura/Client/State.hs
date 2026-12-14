@@ -1490,30 +1490,52 @@ data ShortcutEditorOp
       -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
     | OpImportShortcutsJson
       -- ^ JSON ファイルからカスタムショートカット定義をインポートする
+    | OpUpdateSearchQuery !Text
+      -- ^ ショートカット一覧の検索クエリを更新する (M69 Phase 3)
+    | OpToggleModifiedOnly
+      -- ^ 変更済みショートカットのみ表示フィルタを切り替える (M69 Phase 3)
+    | OpToggleReverseLookup
+      -- ^ 押下キーによる逆引き検索モードの開始／キャンセルを切り替える (M69 Phase 3)
+    | OpClearReverseLookup
+      -- ^ キー逆引きフィルタを解除する (M69 Phase 3)
+    | OpEnableTouchKeyboardCustomize
+      -- ^ 狭幅タッチ端末で外部キーボード利用時のカスタマイズを明示有効化する (M69 Phase 3)
     deriving (Eq)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
 data ShortcutEditorState = ShortcutEditorState
-    { isEditMode         :: !Bool
+    { isEditMode          :: !Bool
       -- ^ カスタマイズ編集モードを有効にしているか
-    , recordingTarget    :: !(Maybe ShortcutTarget)
+    , recordingTarget     :: !(Maybe ShortcutTarget)
       -- ^ 現在キー録音待機中の対象操作
-    , pendingConflict    :: !(Maybe PendingShortcutConflict)
+    , pendingConflict     :: !(Maybe PendingShortcutConflict)
       -- ^ 重複確認バナーで上書き／既定復元可否の選択待ちになっている競合情報
-    , validationError    :: !(Maybe Text)
+    , validationError     :: !(Maybe Text)
       -- ^ 禁止キー・非サポートキー等のインライン検証エラー文言
-    , confirmingResetAll :: !Bool
+    , confirmingResetAll  :: !Bool
       -- ^ 「すべて既定に戻す」の確認バーを表示しているか
+    , searchQuery         :: !Text
+      -- ^ ショートカット検索入力クエリ (M69 Phase 3)
+    , modifiedOnly        :: !Bool
+      -- ^ 変更済み・割り当て済みのみ表示するフィルタ (M69 Phase 3)
+    , reverseLookupActive :: !Bool
+      -- ^ キー逆引き用のキー入力待機中か (M69 Phase 3)
+    , reverseLookupChord  :: !(Maybe KeyChord)
+      -- ^ キー逆引きで絞り込み中のキーコード (M69 Phase 3)
     } deriving (Eq)
 
 -- | ショートカット編集状態の初期値 (閲覧モード・録音なし・エラーなし)。
 emptyShortcutEditorState :: ShortcutEditorState
 emptyShortcutEditorState = ShortcutEditorState
-    { isEditMode         = False
-    , recordingTarget    = Nothing
-    , pendingConflict    = Nothing
-    , validationError    = Nothing
-    , confirmingResetAll = False
+    { isEditMode          = False
+    , recordingTarget     = Nothing
+    , pendingConflict     = Nothing
+    , validationError     = Nothing
+    , confirmingResetAll  = False
+    , searchQuery         = ""
+    , modifiedOnly        = False
+    , reverseLookupActive = False
+    , reverseLookupChord  = Nothing
     }
 
 -- | キーボードマクロの録画・協調リプレイ・回数指定モーダル・複数スロット管理モーダルの実行状態。
@@ -1549,32 +1571,35 @@ data MacroUiState = MacroUiState
       -- ^ 新規名前付きスロット保存欄の入力値
     , macroRenamingSlotId   :: !(Maybe MacroSlotId)
       -- ^ インライン名前変更中のスロット ID
-    , macroRenameInput      :: !Text
+    , macroRenameInput         :: !Text
       -- ^ インライン名前変更欄の入力値
-    , macroManagerError     :: !(Maybe Text)
+    , macroConfirmDeleteSlotId :: !(Maybe MacroSlotId)
+      -- ^ 2 段階削除確認中のスロット ID (M69 Phase 3)
+    , macroManagerError        :: !(Maybe Text)
       -- ^ マクロ管理モーダル内のエラーメッセージ
     } deriving (Eq)
 
 -- | キーボードマクロ実行・UI 状態の初期値。
 emptyMacroUiState :: MacroUiState
 emptyMacroUiState = MacroUiState
-    { macroRecording        = False
-    , macroStepCount        = 0
-    , macroRecordSeq        = 0
-    , macroActiveRecordId   = Nothing
-    , macroRecordingSlot    = Nothing
-    , macroReplaySeq        = 0
-    , macroActiveReplayId   = Nothing
-    , macroRepeatModalOpen  = False
-    , macroRepeatSlotId     = quickSlotId
-    , macroRepeatCountInput = "1"
-    , macroRepeatUntilEnd   = False
-    , macroRepeatError      = Nothing
-    , macroManagerModalOpen = False
-    , macroNewSlotName      = ""
-    , macroRenamingSlotId   = Nothing
-    , macroRenameInput      = ""
-    , macroManagerError     = Nothing
+    { macroRecording           = False
+    , macroStepCount           = 0
+    , macroRecordSeq           = 0
+    , macroActiveRecordId      = Nothing
+    , macroRecordingSlot       = Nothing
+    , macroReplaySeq           = 0
+    , macroActiveReplayId      = Nothing
+    , macroRepeatModalOpen     = False
+    , macroRepeatSlotId        = quickSlotId
+    , macroRepeatCountInput    = "1"
+    , macroRepeatUntilEnd      = False
+    , macroRepeatError         = Nothing
+    , macroManagerModalOpen    = False
+    , macroNewSlotName         = ""
+    , macroRenamingSlotId      = Nothing
+    , macroRenameInput         = ""
+    , macroConfirmDeleteSlotId = Nothing
+    , macroManagerError        = Nothing
     }
 
 -- | JSON バックアップ復元インポートの完了・中断・キャンセル時の実行結果サマリ (M52)。
@@ -2065,7 +2090,9 @@ data ClientState = ClientState
     , isCompactViewport            :: !Bool
       -- ^ 小型スマートフォン幅 (@max-width: 600px@) か (拡張クイックバー自動折りたたみ判定用)
     , hasCoarsePointer             :: !Bool
-      -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か (文書オープン時の自動フォーカス抑止判定用)
+      -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か
+    , hasExternalKeyboard          :: !Bool
+      -- ^ 狭幅タッチ端末等で外付けキーボード利用が検出または明示有効化されているか (M69 Phase 3) (文書オープン時の自動フォーカス抑止判定用)
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
@@ -2338,6 +2365,7 @@ initialClientStateWithBase initBasePath exts =
             , isNarrowViewport             = False
             , isCompactViewport            = False
             , hasCoarsePointer             = False
+            , hasExternalKeyboard          = False
             , shortcutPlatform             = PlatformStandard
             , customShortcuts              = Map.empty
             , macroStore                   = defaultMacroStore

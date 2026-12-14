@@ -32,7 +32,44 @@ import {
 } from "../macro-engine.js";
 import { buildSearchQueryObject, macroReplayAnnotation } from "./extensions.js";
 
+function expandRegexReplacement(template, matchArr) {
+  if (!matchArr || !Array.isArray(matchArr)) {
+    return template;
+  }
+  return template.replace(/\$([$&]|\d\d?)/g, (full, token) => {
+    if (token === "$") {
+      return "$";
+    }
+    if (token === "&") {
+      return matchArr[0] || "";
+    }
+    const idx = Number(token);
+    if (idx > 0 && idx < matchArr.length) {
+      return matchArr[idx] || "";
+    }
+    return full;
+  });
+}
+
 export const macroRunnerMethods = {
+  clearMacroReplayChunkTimer() {
+    if (this.macroReplayChunkTimer) {
+      clearTimeout(this.macroReplayChunkTimer);
+      this.macroReplayChunkTimer = 0;
+    }
+  },
+
+  captureActiveSearchSnapshot() {
+    if (!this.activeSearch || typeof this.activeSearch.query !== "string" || !this.activeSearch.query) {
+      return null;
+    }
+    return {
+      query: this.activeSearch.query,
+      caseSensitive: Boolean(this.activeSearch.caseSensitive),
+      wholeWord: Boolean(this.activeSearch.wholeWord),
+      useRegex: Boolean(this.activeSearch.useRegex),
+    };
+  },
   beginMacroCompositionTracking(view) {
     this.macroPendingComposedText = "";
     const targetView = view || this.view;
@@ -547,7 +584,17 @@ export const macroRunnerMethods = {
     }
 
     if (step.type === "searchMove") {
-      if (!searchQueryObj || !searchQueryObj.valid) {
+      const effectiveQueryObj =
+        step.search && step.search.query
+          ? buildSearchQueryObject({
+              query: step.search.query,
+              replacement: "",
+              caseSensitive: Boolean(step.search.caseSensitive),
+              wholeWord: Boolean(step.search.wholeWord),
+              useRegex: Boolean(step.search.useRegex),
+            })
+          : searchQueryObj;
+      if (!effectiveQueryObj || !effectiveQueryObj.valid) {
         return { state: workState, searchWrapped: true };
       }
       const sel = workState.selection.main;
@@ -555,7 +602,7 @@ export const macroRunnerMethods = {
       const to = Math.max(sel.anchor, sel.head);
       try {
         if (step.forward) {
-          const cursor = searchQueryObj.getCursor(workState, to, workState.doc.length);
+          const cursor = effectiveQueryObj.getCursor(workState, to, workState.doc.length);
           const next = cursor.next();
           if (next.done) {
             return { state: workState, searchWrapped: true };
@@ -566,7 +613,7 @@ export const macroRunnerMethods = {
           return { state: nextState };
         }
         const lastMatch = findLastMatchBefore(workState.doc, from, (start, end) => {
-          const cursor = searchQueryObj.getCursor(workState, start, end);
+          const cursor = effectiveQueryObj.getCursor(workState, start, end);
           let last = null;
           let next = cursor.next();
           while (!next.done) {
@@ -587,6 +634,80 @@ export const macroRunnerMethods = {
       }
     }
 
+    if (step.type === "searchReplace") {
+      const qObj =
+        step.search && step.search.query
+          ? buildSearchQueryObject({
+              query: step.search.query,
+              replacement: step.replacement || "",
+              caseSensitive: Boolean(step.search.caseSensitive),
+              wholeWord: Boolean(step.search.wholeWord),
+              useRegex: Boolean(step.search.useRegex),
+            })
+          : null;
+      if (!qObj || !qObj.valid) {
+        return { state: workState, searchWrapped: true };
+      }
+      const replRaw = typeof step.replacement === "string" ? step.replacement : "";
+      const isRegex = Boolean(step.search.useRegex);
+      try {
+        if (step.replaceAll) {
+          const cursor = qObj.getCursor(workState, 0, workState.doc.length);
+          const changes = [];
+          let count = 0;
+          let next = cursor.next();
+          while (!next.done && count < 100000) {
+            const m = next.value;
+            const insert = isRegex ? expandRegexReplacement(replRaw, m.match) : replRaw;
+            changes.push({ from: m.from, to: m.to, insert });
+            count += 1;
+            next = cursor.next();
+          }
+          if (changes.length === 0) {
+            return { state: workState, searchWrapped: true };
+          }
+          const nextState = workState.update({ changes }).state;
+          if (this.exceedsMacroDocLimit(nextState.doc)) {
+            return { state: workState, sizeLimitExceeded: true };
+          }
+          return { state: nextState };
+        }
+        const sel = workState.selection.main;
+        const from = Math.min(sel.anchor, sel.head);
+        const to = Math.max(sel.anchor, sel.head);
+        let targetMatch = null;
+        if (to > from) {
+          const selCursor = qObj.getCursor(workState, from, to);
+          const firstSel = selCursor.next();
+          if (!firstSel.done && firstSel.value.from === from && firstSel.value.to === to) {
+            targetMatch = firstSel.value;
+          }
+        }
+        if (!targetMatch) {
+          const fwdCursor = qObj.getCursor(workState, from, workState.doc.length);
+          const firstFwd = fwdCursor.next();
+          if (!firstFwd.done) {
+            targetMatch = firstFwd.value;
+          }
+        }
+        if (!targetMatch) {
+          return { state: workState, searchWrapped: true };
+        }
+        const insert = isRegex ? expandRegexReplacement(replRaw, targetMatch.match) : replRaw;
+        const endPos = targetMatch.from + insert.length;
+        const nextState = workState.update({
+          changes: { from: targetMatch.from, to: targetMatch.to, insert },
+          selection: { anchor: endPos, head: endPos },
+        }).state;
+        if (this.exceedsMacroDocLimit(nextState.doc)) {
+          return { state: workState, sizeLimitExceeded: true };
+        }
+        return { state: nextState };
+      } catch (_err) {
+        return { state: workState, searchWrapped: true };
+      }
+    }
+
     if (step.type === "markdownCmd") {
       return this.applyMarkdownActionToVirtualState(workState, step.action, format);
     }
@@ -597,6 +718,7 @@ export const macroRunnerMethods = {
         needExtension: {
           extensionId: step.extensionId,
           commandId: step.commandId,
+          params: step.params || null,
         },
       };
     }
@@ -709,6 +831,10 @@ export const macroRunnerMethods = {
       return;
     }
 
+    const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    const chunkStart = nowMs();
+    let stepsInChunk = 0;
+
     while (this.macroReplaySession === session) {
       if (session.stepIndex === 0) {
         session.iterStartWorkState = session.workState;
@@ -742,7 +868,7 @@ export const macroRunnerMethods = {
         if (outcome.needExtension) {
           session.waitingExtension = true;
           const main = session.workState.selection.main;
-          this.emit({
+          const ev = {
             type: "macroReplayNeedExtension",
             replayId: session.replayId,
             extensionId: outcome.needExtension.extensionId,
@@ -750,10 +876,23 @@ export const macroRunnerMethods = {
             body: session.workState.doc.toString(),
             anchor: main.anchor,
             head: main.head,
-          });
+          };
+          if (outcome.needExtension.params) {
+            ev.params = outcome.needExtension.params;
+          }
+          this.emit(ev);
           return;
         }
         session.stepIndex += 1;
+        stepsInChunk += 1;
+        if (stepsInChunk >= 64 && nowMs() - chunkStart >= 24) {
+          this.clearMacroReplayChunkTimer();
+          this.macroReplayChunkTimer = setTimeout(() => {
+            this.macroReplayChunkTimer = 0;
+            this.runMacroReplayLoop();
+          }, 0);
+          return;
+        }
       }
 
       session.completedIterations += 1;
@@ -772,6 +911,15 @@ export const macroRunnerMethods = {
       });
       if (decision.action === "stop") {
         this.finishMacroReplay(decision.reason, "");
+        return;
+      }
+
+      if (nowMs() - chunkStart >= 24) {
+        this.clearMacroReplayChunkTimer();
+        this.macroReplayChunkTimer = setTimeout(() => {
+          this.macroReplayChunkTimer = 0;
+          this.runMacroReplayLoop();
+        }, 0);
         return;
       }
     }
@@ -820,6 +968,7 @@ export const macroRunnerMethods = {
   },
 
   finishMacroReplay(stopReason, errorDetail) {
+    this.clearMacroReplayChunkTimer();
     const session = this.macroReplaySession;
     if (!session) {
       return;
@@ -877,6 +1026,7 @@ export const macroRunnerMethods = {
   },
 
   cancelMacroReplay(emitFinished) {
+    this.clearMacroReplayChunkTimer();
     const session = this.macroReplaySession;
     if (!session) {
       return;

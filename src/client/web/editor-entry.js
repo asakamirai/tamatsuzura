@@ -163,6 +163,8 @@ class TamaTsuzuraEditorManager {
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.macroReplaySession = null;
+    this.macroReplayChunkTimer = 0;
+    this.hardwareKeyboardDetectedEmitted = false;
     this.imeComposingActive = false;
     this.imeSavedSelectionText = "";
     this.imeSavedWasSingleRange = false;
@@ -1242,6 +1244,7 @@ class TamaTsuzuraEditorManager {
     this.macroComposeSuffixLen = -1;
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
+    this.clearMacroReplayChunkTimer();
     this.macroReplaySession = null;
     if (this.view) {
       const nextState = EditorState.create({

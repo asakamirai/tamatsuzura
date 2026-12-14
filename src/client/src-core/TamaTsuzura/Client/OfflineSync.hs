@@ -1333,6 +1333,7 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
     encodeOverrideMaybe _                 (OverrideChord chord) = Just (Just (encodeKeyChord chord))
     encodeOverrideMaybe TargetBuiltin{}   OverrideDisabled      = Just Nothing
     encodeOverrideMaybe TargetExtension{} OverrideDisabled      = Nothing
+    encodeOverrideMaybe TargetMacroSlot{} OverrideDisabled      = Nothing
 
 -- | サーバから取得した 'UserPreferencesPayload' とバージョン番号から 'UserExtensionPrefs' を復元する。
 -- ローカルのみに存在する未同期仮文書 (@local-*@) の目標文字数は保持する。
@@ -1377,6 +1378,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
     decodeMaybeChord :: ShortcutTarget -> Maybe Text -> Maybe ShortcutOverride
     decodeMaybeChord TargetBuiltin{}   Nothing     = Just OverrideDisabled
     decodeMaybeChord TargetExtension{} Nothing     = Nothing
+    decodeMaybeChord TargetMacroSlot{} Nothing     = Nothing
     decodeMaybeChord _                 (Just rawC) = OverrideChord <$> parseKeyChord rawC
 
 -- | ピン留めクイックバーコマンド一覧を既知コマンド集合と件数上限 ('maxQuickBarCommandsCount') 内へ順序保持・重複除去で正規化する。
@@ -1587,6 +1589,7 @@ encodeUserExtensionPrefsJson uid prefs =
     encodeOverride _                 (OverrideChord chord) = Just (Aeson.String (encodeKeyChord chord))
     encodeOverride TargetBuiltin{}   OverrideDisabled      = Just Aeson.Null
     encodeOverride TargetExtension{} OverrideDisabled      = Nothing
+    encodeOverride TargetMacroSlot{} OverrideDisabled      = Nothing
 
 data UserExtPrefsRecord = UserExtPrefsRecord
     { enabledRaw        :: ![Text]
@@ -1740,6 +1743,7 @@ decodeUserExtensionPrefsJson rawJson =
     decodeOverride :: ShortcutTarget -> Aeson.Value -> Maybe ShortcutOverride
     decodeOverride TargetBuiltin{}   Aeson.Null        = Just OverrideDisabled
     decodeOverride TargetExtension{} Aeson.Null        = Nothing
+    decodeOverride TargetMacroSlot{} Aeson.Null        = Nothing
     decodeOverride _                 (Aeson.String tx) = OverrideChord <$> parseKeyChord tx
     decodeOverride _                 _                 = Nothing
 

@@ -37,12 +37,12 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       const transformCard = page.locator('.tt-ext-card', {
         has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }),
       });
-      await transformCard.locator('input[type="checkbox"]').check();
+      await transformCard.locator('.tt-ext-card-head input[type="checkbox"]').check();
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
       await page.locator('.tt-header').getByRole('button', { name: '拡張機能' }).click();
       await expect(
-        page.locator('.tt-ext-card', { has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) }).locator('input[type="checkbox"]')
+        page.locator('.tt-ext-card', { has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) }).locator('.tt-ext-card-head input[type="checkbox"]')
       ).toBeChecked();
       await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
 

@@ -1424,6 +1424,44 @@ data ShortcutUiMessages = ShortcutUiMessages
       -- ^ 検証エラー: 非サポートキー押下時の冒頭文言
     , errShortcutInvalidKey           :: !Text
       -- ^ 検証エラー: 不正キートークン
+    , shortcutLabelNewDocument        :: !Text
+      -- ^ ショートカット名: 新規文書作成 (M69 Phase 3)
+    , shortcutLabelDiffBeforeSave     :: !Text
+      -- ^ ショートカット名: 保存前差分を確認 (M69 Phase 3)
+    , shortcutLabelToggleVertical     :: !Text
+      -- ^ ショートカット名: 縦書き／横書きプレビュー切替 (M69 Phase 3)
+    , shortcutLabelToggleSidebar      :: !Text
+      -- ^ ショートカット名: サイドバーの開閉 (M69 Phase 3)
+    , shortcutLabelFoldAll            :: !Text
+      -- ^ ショートカット名: すべて折りたたむ (M69 Phase 3)
+    , shortcutLabelUnfoldAll          :: !Text
+      -- ^ ショートカット名: すべて展開 (M69 Phase 3)
+    , shortcutLabelToggleHistory      :: !Text
+      -- ^ ショートカット名: リビジョン履歴パネルの開閉 (M69 Phase 3)
+    , shortcutLabelToggleMetadata     :: !Text
+      -- ^ ショートカット名: 文書整理（フォルダ／タグ）パネルの開閉 (M69 Phase 3)
+    , shortcutsSearchPlaceholder      :: !Text
+      -- ^ ショートカット検索入力のプレースホルダー (M69 Phase 3)
+    , shortcutsModifiedOnlyLabel      :: !Text
+      -- ^ 変更済みのみ表示チェックボックスラベル (M69 Phase 3)
+    , shortcutsReverseLookupStart     :: !Text
+      -- ^ キー逆引き開始ボタンラベル (M69 Phase 3)
+    , shortcutsReverseLookupWaiting   :: !Text
+      -- ^ キー逆引き待機中案内 (M69 Phase 3)
+    , shortcutsReverseLookupActivePfx :: !Text
+      -- ^ キー逆引き中バナー接頭辞 (M69 Phase 3)
+    , shortcutsReverseLookupClear     :: !Text
+      -- ^ キー逆引きクリアボタンラベル (M69 Phase 3)
+    , shortcutsFilterEmpty            :: !Text
+      -- ^ 検索・逆引き・変更済みフィルタで該当 0 件時の案内 (M69 Phase 3)
+    , shortcutsSectionMacros          :: !Text
+      -- ^ ショートカットモーダル: マクロスロット直接実行セクション見出し (M69 Phase 3)
+    , shortcutsMacrosEmpty            :: !Text
+      -- ^ 割り当て可能なマクロスロットが空のときの案内 (M69 Phase 3)
+    , shortcutsTouchEnableExtKbd      :: !Text
+      -- ^ 狭幅タッチ端末向け外部キーボード編集有効化ボタン (M69 Phase 3)
+    , shortcutsTouchExtKbdHint        :: !Text
+      -- ^ 狭幅タッチ端末向け外部キーボード補足文言 (M69 Phase 3)
     } deriving (Eq)
 
 -- | キーボードマクロ録画・再生・複数スロット管理 UI およびショートカット表示用の独立文言レコード。
@@ -1543,6 +1581,32 @@ data MacroUiMessages = MacroUiMessages
       -- ^ 最大スロット数上限エラー
     , errInvalidRepeatCount        :: !Text
       -- ^ 不正な繰り返し回数入力エラー
+    , managerActionDuplicate       :: !Text
+      -- ^ スロット複製ボタン (M69 Phase 3)
+    , managerDuplicateCopySuffix   :: !Text
+      -- ^ 複製スロット名の接尾辞 (M69 Phase 3)
+    , managerDeleteConfirmPrefix   :: !Text
+      -- ^ スロット削除確認メッセージ接頭辞 (M69 Phase 3)
+    , managerDeleteConfirmSuffix   :: !Text
+      -- ^ スロット削除確認メッセージ接尾辞 (M69 Phase 3)
+    , managerDeleteConfirmAction   :: !Text
+      -- ^ スロット削除確定ボタン (M69 Phase 3)
+    , managerStepMoveUpAria        :: !Text
+      -- ^ ステップを上へ移動するボタンの @aria-label@ (M69 Phase 3)
+    , managerStepMoveDownAria      :: !Text
+      -- ^ ステップを下へ移動するボタンの @aria-label@ (M69 Phase 3)
+    , managerStepDeleteAria        :: !Text
+      -- ^ ステップを削除するボタンの @aria-label@ (M69 Phase 3)
+    , managerEmptyStepsHint        :: !Text
+      -- ^ ステップ全削除後に 0 件となったスロットの案内 (M69 Phase 3)
+    , actionCancelReplay           :: !Text
+      -- ^ 再生中断ボタンラベル (M69 Phase 3)
+    , replayingIndicatorLabel      :: !Text
+      -- ^ マクロ再生中インジケータ文言 (M69 Phase 3)
+    , noticeSlotDuplicated         :: !Text
+      -- ^ スロット複製完了通知 (M69 Phase 3)
+    , noticeReplayCancelled        :: !Text
+      -- ^ マクロ再生中断時の通知 (M69 Phase 3)
     } deriving (Eq)
 
 -- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
@@ -3639,6 +3703,25 @@ jaMessages = UiMessages
         , errShortcutReservedKey          = "ブラウザまたは OS の予約キーのため割り当てできません。"
         , errShortcutUnsupportedKey       = "このキーはショートカットとして割り当てできません: "
         , errShortcutInvalidKey           = "無効なキー指定です。"
+        , shortcutLabelNewDocument        = "新規文書を作成"
+        , shortcutLabelDiffBeforeSave     = "保存前差分を確認"
+        , shortcutLabelToggleVertical     = "縦書き／横書きプレビュー切替"
+        , shortcutLabelToggleSidebar      = "サイドバーの開閉"
+        , shortcutLabelFoldAll            = "すべて折りたたむ"
+        , shortcutLabelUnfoldAll          = "すべて展開"
+        , shortcutLabelToggleHistory      = "リビジョン履歴パネルの開閉"
+        , shortcutLabelToggleMetadata     = "文書整理（フォルダ／タグ）の開閉"
+        , shortcutsSearchPlaceholder      = "操作名やキーで検索..."
+        , shortcutsModifiedOnlyLabel      = "変更済みのみ"
+        , shortcutsReverseLookupStart     = "キー逆引き"
+        , shortcutsReverseLookupWaiting   = "調べたいキーを押してください… (Esc で取消)"
+        , shortcutsReverseLookupActivePfx = "逆引き中: "
+        , shortcutsReverseLookupClear     = "逆引き解除"
+        , shortcutsFilterEmpty            = "条件に一致するショートカットはありません。"
+        , shortcutsSectionMacros          = "キーボードマクロ（スロット直接実行）"
+        , shortcutsMacrosEmpty            = "割り当て可能な記録済みマクロスロットはありません。"
+        , shortcutsTouchEnableExtKbd      = "外部キーボードで編集を有効化"
+        , shortcutsTouchExtKbdHint        = "Bluetooth / 外付けキーボードをご利用の場合はカスタマイズを有効にできます。"
         }
     , versionUi                      = VersionUiMessages
         { actionOpenVersionInfo             = "バージョン情報"
@@ -3751,6 +3834,19 @@ jaMessages = UiMessages
         , errSlotNameRequired          = "スロット名を入力してください。"
         , errSlotLimitReached          = "マクロスロットの上限（32 件）に達しています。不要なスロットを削除してください。"
         , errInvalidRepeatCount        = "繰り返し回数は 1〜10000 の整数で入力してください。"
+        , managerActionDuplicate       = "複製"
+        , managerDuplicateCopySuffix   = " のコピー"
+        , managerDeleteConfirmPrefix   = "「"
+        , managerDeleteConfirmSuffix   = "」を削除しますか？（割り当て済みショートカットも解除されます）"
+        , managerDeleteConfirmAction   = "削除を確定"
+        , managerStepMoveUpAria        = "このステップを上へ移動"
+        , managerStepMoveDownAria      = "このステップを下へ移動"
+        , managerStepDeleteAria        = "このステップを削除"
+        , managerEmptyStepsHint        = "ステップがありません。"
+        , actionCancelReplay           = "中断"
+        , replayingIndicatorLabel      = "マクロ再生中…"
+        , noticeSlotDuplicated         = "マクロスロットを複製しました。"
+        , noticeReplayCancelled        = "マクロの再生を中断しました。"
         }
     , writingStatsUi                 = WritingStatsMessages
         { statsSelectionPrefix       = "選択"

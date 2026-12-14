@@ -9,6 +9,7 @@ import {
   isModifierOnlyKey,
   normalizeKeyEvent,
   parseExtensionTarget,
+  parseMacroTarget,
   shouldExcludeBuiltInBinding,
 } from "./shortcut-keymap.js";
 
@@ -216,6 +217,16 @@ test("parseExtensionTarget parses valid ext:<extId>/<cmdId> targets and rejects 
   assert.equal(parseExtensionTarget("ext:/cmd"), null);
   assert.equal(parseExtensionTarget("ext:ext/"), null);
   assert.equal(parseExtensionTarget("ext:ext/a/b"), null);
+});
+
+test("parseMacroTarget parses valid macro:<slotId> targets and rejects malformed ones", () => {
+  assert.deepEqual(parseMacroTarget("macro:quick"), { slotId: "quick" });
+  assert.deepEqual(parseMacroTarget("macro:slot-1"), { slotId: "slot-1" });
+  assert.equal(parseMacroTarget("builtin:bold"), null);
+  assert.equal(parseMacroTarget("macro:"), null);
+  assert.equal(parseMacroTarget("macro:   "), null);
+  assert.equal(parseMacroTarget("macro:bad\nctrl"), null);
+  assert.equal(parseMacroTarget("macro:" + "a".repeat(65)), null);
 });
 
 test("shouldExcludeBuiltInBinding catches OS-specific properties including linux Ctrl-Shift-z and Mod-/", () => {

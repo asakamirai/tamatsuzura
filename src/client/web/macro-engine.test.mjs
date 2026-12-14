@@ -14,6 +14,7 @@ import {
   evaluateReplayContinuation,
   findLastMatchBefore,
   mapKeyEventToEditorCommand,
+  normalizeMacroSearchSnapshot,
   normalizeMacroStep,
   normalizeMacroSteps,
   shouldRecordShortcutTarget,
@@ -607,4 +608,110 @@ test("M47/M48/M50: builtin:toggle_outline, builtin:toggle_zen_mode, and builtin:
   assert.equal(shouldRecordShortcutTarget("builtin:toggle_zen_mode"), false);
   assert.equal(shouldRecordShortcutTarget("builtin:quick_switcher"), false);
   assert.equal(shouldRecordShortcutTarget("builtin:bold"), true);
+});
+
+test("M69 Phase 3: moveLine/copyLine commands, search/replace/params step normalization, and excluded shortcut targets", () => {
+  assert.equal(ALLOWED_EDITOR_COMMANDS.has("moveLineUp"), true);
+  assert.equal(ALLOWED_EDITOR_COMMANDS.has("moveLineDown"), true);
+  assert.equal(ALLOWED_EDITOR_COMMANDS.has("copyLineUp"), true);
+  assert.equal(ALLOWED_EDITOR_COMMANDS.has("copyLineDown"), true);
+
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowUp", altKey: true }, false), "moveLineUp");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowDown", altKey: true }, false), "moveLineDown");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowUp", altKey: true, shiftKey: true }, false), "copyLineUp");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowDown", altKey: true, shiftKey: true }, false), "copyLineDown");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowUp", altKey: true }, true), "moveLineUp");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowDown", altKey: true, shiftKey: true }, true), "copyLineDown");
+
+  const applyChanges = (text, change) => {
+    if (!change) return text;
+    return text.slice(0, change.from) + change.insert + text.slice(change.to);
+  };
+
+  // moveLineUp on line 2
+  const doc1 = makeMockDoc("aaa\nbb\ncc");
+  const upRes = applyEditorCommandToDoc(doc1, { main: { anchor: 5, head: 5 } }, "moveLineUp");
+  assert.equal(applyChanges("aaa\nbb\ncc", upRes.changes), "bb\naaa\ncc");
+  assert.deepEqual(upRes.selection, { anchor: 1, head: 1 });
+  // moveLineUp on line 1 is no-op
+  const upTop = applyEditorCommandToDoc(doc1, { main: { anchor: 1, head: 1 } }, "moveLineUp");
+  assert.equal(upTop.changes, null);
+
+  // moveLineDown on line 2
+  const downRes = applyEditorCommandToDoc(doc1, { main: { anchor: 5, head: 5 } }, "moveLineDown");
+  assert.equal(applyChanges("aaa\nbb\ncc", downRes.changes), "aaa\ncc\nbb");
+  assert.deepEqual(downRes.selection, { anchor: 8, head: 8 });
+  // moveLineDown on last line sets hitLastLineBoundary
+  const downBot = applyEditorCommandToDoc(doc1, { main: { anchor: 8, head: 8 } }, "moveLineDown");
+  assert.equal(downBot.changes, null);
+  assert.equal(downBot.hitLastLineBoundary, true);
+
+  // copyLineUp keeps cursor on upper copy; copyLineDown moves cursor to lower copy
+  const copyUp = applyEditorCommandToDoc(doc1, { main: { anchor: 5, head: 5 } }, "copyLineUp");
+  assert.equal(applyChanges("aaa\nbb\ncc", copyUp.changes), "aaa\nbb\nbb\ncc");
+  assert.deepEqual(copyUp.selection, { anchor: 5, head: 5 });
+
+  const copyDown = applyEditorCommandToDoc(doc1, { main: { anchor: 5, head: 5 } }, "copyLineDown");
+  assert.equal(applyChanges("aaa\nbb\ncc", copyDown.changes), "aaa\nbb\nbb\ncc");
+  assert.deepEqual(copyDown.selection, { anchor: 8, head: 8 });
+
+  // Search snapshot, searchReplace, and extension params normalization
+  assert.equal(normalizeMacroSearchSnapshot({ query: "" }), null);
+  assert.deepEqual(
+    normalizeMacroStep({
+      type: "searchMove",
+      forward: false,
+      search: { query: "foo", caseSensitive: true, wholeWord: false, useRegex: true },
+    }),
+    {
+      type: "searchMove",
+      forward: false,
+      search: { query: "foo", caseSensitive: true, wholeWord: false, useRegex: true },
+    }
+  );
+  assert.deepEqual(
+    normalizeMacroStep({
+      type: "searchReplace",
+      search: { query: "old", caseSensitive: false, wholeWord: true, useRegex: false },
+      replacement: "new",
+      replaceAll: true,
+    }),
+    {
+      type: "searchReplace",
+      search: { query: "old", caseSensitive: false, wholeWord: true, useRegex: false },
+      replacement: "new",
+      replaceAll: true,
+    }
+  );
+  assert.equal(normalizeMacroStep({ type: "searchReplace", search: { query: "" }, replacement: "x" }), null);
+  assert.deepEqual(
+    normalizeMacroStep({
+      type: "extensionCmd",
+      extensionId: "text-transform",
+      commandId: "wrap-lines",
+      params: { prefix: "> ", "bad\nkey": "ignored", nulVal: "a\0b" },
+    }),
+    {
+      type: "extensionCmd",
+      extensionId: "text-transform",
+      commandId: "wrap-lines",
+      params: { prefix: "> ", nulVal: "ab" },
+    }
+  );
+
+  // Newly added builtin shortcuts and macro slots are excluded from macro recording
+  for (const excluded of [
+    "builtin:new_document",
+    "builtin:diff_before_save",
+    "builtin:toggle_vertical_preview",
+    "builtin:toggle_sidebar",
+    "builtin:fold_all",
+    "builtin:unfold_all",
+    "builtin:toggle_history",
+    "builtin:toggle_metadata",
+    "macro:quick",
+    "macro:slot-1",
+  ]) {
+    assert.equal(shouldRecordShortcutTarget(excluded), false, `expected ${excluded} excluded`);
+  }
 });

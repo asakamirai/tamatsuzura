@@ -2717,7 +2717,7 @@ components:
         custom_shortcuts:
           type: object
           maxProperties: 128
-          description: Custom shortcut overrides keyed by target ID (`null` disables a built-in shortcut; max 128 entries)
+          description: Custom shortcut overrides keyed by target ID (`builtin:<id>` across 46 built-in targets, `ext:<extId>/<cmdId>`, or `macro:<slotId>`; `null` disables a built-in shortcut with a default binding; max 128 entries)
           additionalProperties:
             type: string
             nullable: true
@@ -2726,7 +2726,7 @@ components:
         keyboard_macros:
           type: object
           nullable: true
-          description: "Keyboard macro store JSON (`{ activeSlotId, slots: [{ slotId, name, steps }], lastRepeatCount, lastRepeatUntilEnd }`, max 32 unique slots)"
+          description: "Keyboard macro store JSON (`{ activeSlotId, slots: [{ slotId, name, steps }], lastRepeatCount, lastRepeatUntilEnd }`, max 32 unique slots; supports `insertText`, `editorCmd` including line move/copy, `searchMove` with optional `search` snapshot, `searchReplace`, `markdownCmd`, and `extensionCmd` with optional `params` snapshot)"
         writing_goals:
           type: object
           maxProperties: 500

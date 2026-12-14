@@ -20,6 +20,7 @@ module TamaTsuzura.Client.Macro
     , quickSlotId
       -- * コアドメイン型
     , MacroSlotId(..)
+    , MacroSearchSnapshot(..)
     , MacroMarkdownAction(..)
     , MacroStep(..)
     , MacroSlot(..)
@@ -39,10 +40,14 @@ module TamaTsuzura.Client.Macro
     , setActiveMacroSlot
     , upsertRecordedMacro
     , saveMacroAsNewSlot
+    , duplicateMacroSlot
     , renameMacroSlot
     , deleteMacroSlot
+    , deleteMacroStepAt
+    , moveMacroStep
     , updateLastRepeatPrefs
     , summarizeMacroStep
+    , formatMacroStepJapanese
       -- * JSON 互換コーデック
     , encodeMacroStoreValue
     , parseMacroStoreValue
@@ -53,12 +58,15 @@ import qualified Data.Aeson               as Aeson
 import           Data.Aeson.Types         (Parser, parseMaybe)
 import qualified Data.Char                as Char
 import           Data.List                (find)
+import           Data.Map.Strict          (Map)
+import qualified Data.Map.Strict          as Map
 import           Data.Maybe               (fromMaybe, mapMaybe)
 import           Data.Set                 (Set)
 import qualified Data.Set                 as Set
 import           Data.String              (IsString)
 import           Data.Text                (Text)
 import qualified Data.Text                as Txt
+import           TamaTsuzura.Common.Preferences (maxExtensionParamKeyLength, maxExtensionParamValueLength, maxExtensionParamsPerCommand)
 import           TamaTsuzura.Common.Text  (ToText(..))
 import           TamaTsuzura.ExtensionApi (CommandId(..), ExtensionId(..))
 
@@ -217,18 +225,58 @@ instance FromJSON MacroMarkdownAction where
             other ->
                 fail ("Unknown MacroMarkdownAction kind: " <> Txt.unpack other)
 
+-- | マクロ内に記録される検索クエリのスナップショット (M69 Phase 3)。
+-- 検索パネルの現在状態が変わっても記録当時の条件で決定論的に再現できるようにする。
+data MacroSearchSnapshot = MacroSearchSnapshot
+    { query         :: !Text
+      -- ^ 検索語 (1 文字以上・最大 'maxMacroTextChars' 文字・NUL 不可)
+    , caseSensitive :: !Bool
+      -- ^ 大文字・小文字を区別するか
+    , wholeWord     :: !Bool
+      -- ^ 単語単位一致か
+    , useRegex      :: !Bool
+      -- ^ 正規表現モードか
+    } deriving (Eq)
+
+instance ToJSON MacroSearchSnapshot where
+    toJSON snap = Aeson.object
+        [ "query"         Aeson..= Txt.take maxMacroTextChars (Txt.filter (/= '\0') snap.query)
+        , "caseSensitive" Aeson..= snap.caseSensitive
+        , "wholeWord"     Aeson..= snap.wholeWord
+        , "useRegex"      Aeson..= snap.useRegex
+        ]
+
+instance FromJSON MacroSearchSnapshot where
+    parseJSON = Aeson.withObject "MacroSearchSnapshot" $ \ obj -> do
+        q  <- obj Aeson..:  "query"         :: Parser Text
+        cs <- obj Aeson..:? "caseSensitive" Aeson..!= False
+        ww <- obj Aeson..:? "wholeWord"     Aeson..!= False
+        rx <- obj Aeson..:? "useRegex"      Aeson..!= False
+        let cleanQ :: Text
+            cleanQ = Txt.take maxMacroTextChars (Txt.filter (/= '\0') q)
+        if Txt.null cleanQ
+            then fail "Empty MacroSearchSnapshot query"
+            else pure MacroSearchSnapshot
+                { query         = cleanQ
+                , caseSensitive = cs
+                , wholeWord     = ww
+                , useRegex      = rx
+                }
+
 -- | キーボードマクロを構成する 1 操作ステップ。
 data MacroStep
     = MacroInsertText !Text
       -- ^ 文字入力・IME 確定テキスト・貼り付けテキストの挿入
     | MacroEditorCmd !Text
-      -- ^ CodeMirror 6 標準の移動・選択・削除・改行・インデントコマンド識別子
-    | MacroSearchMove !Bool
-      -- ^ 検索移動 ('True': 次の一致, 'False': 前の一致)
+      -- ^ CodeMirror 6 標準の移動・選択・削除・改行・インデント・行移動／複製コマンド識別子
+    | MacroSearchMove !Bool !(Maybe MacroSearchSnapshot)
+      -- ^ 検索移動 ('True': 次の一致, 'False': 前の一致, 任意スナップショット)
+    | MacroSearchReplace !MacroSearchSnapshot !Text !Bool
+      -- ^ 検索置換 (検索条件スナップショット, 置換文字列, 'True' で一括置換)
     | MacroMarkdownCmd !MacroMarkdownAction
       -- ^ Markdown 装飾・構造編集・選択囲み操作
-    | MacroExtensionCmd !ExtensionId !CommandId
-      -- ^ 同梱 Haskell 拡張コマンド実行
+    | MacroExtensionCmd !ExtensionId !CommandId !(Maybe (Map Text Text))
+      -- ^ 同梱 Haskell 拡張コマンド実行 (任意パラメータスナップショット)
     deriving (Eq)
 
 instance ToJSON MacroStep where
@@ -240,19 +288,25 @@ instance ToJSON MacroStep where
         [ "type"    Aeson..= ("editorCmd" :: Text)
         , "command" Aeson..= cmd
         ]
-    toJSON (MacroSearchMove forward) = Aeson.object
+    toJSON (MacroSearchMove forward mSnap) = Aeson.object $
         [ "type"    Aeson..= ("searchMove" :: Text)
         , "forward" Aeson..= forward
+        ] <> maybe [] (\ snap -> ["search" Aeson..= snap]) mSnap
+    toJSON (MacroSearchReplace snap rep replaceAllFlag) = Aeson.object
+        [ "type"        Aeson..= ("searchReplace" :: Text)
+        , "search"      Aeson..= snap
+        , "replacement" Aeson..= Txt.take maxMacroTextChars (Txt.filter (/= '\0') rep)
+        , "replaceAll"  Aeson..= replaceAllFlag
         ]
     toJSON (MacroMarkdownCmd action) = Aeson.object
         [ "type"   Aeson..= ("markdownCmd" :: Text)
         , "action" Aeson..= action
         ]
-    toJSON (MacroExtensionCmd extId cmdId) = Aeson.object
+    toJSON (MacroExtensionCmd extId cmdId mParams) = Aeson.object $
         [ "type"        Aeson..= ("extensionCmd" :: Text)
         , "extensionId" Aeson..= toText extId
         , "commandId"   Aeson..= toText cmdId
-        ]
+        ] <> maybe [] ((\ pm -> ["params" Aeson..= pm | not (Map.null pm)]) . sanitizeMacroParamMap) mParams
 
 instance FromJSON MacroStep where
     parseJSON = Aeson.withObject "MacroStep" $ \ obj -> do
@@ -268,17 +322,31 @@ instance FromJSON MacroStep where
                 if Set.member cmd allowedEditorCommands
                     then pure (MacroEditorCmd cmd)
                     else fail ("Unsupported editor command: " <> Txt.unpack cmd)
-            "searchMove" ->
-                MacroSearchMove <$> obj Aeson..:? "forward" Aeson..!= True
+            "searchMove" -> do
+                fwd   <- obj Aeson..:? "forward" Aeson..!= True
+                mSnap <- obj Aeson..:? "search"
+                pure (MacroSearchMove fwd mSnap)
+            "searchReplace" -> do
+                snap   <- obj Aeson..:  "search"
+                rawRep <- obj Aeson..:? "replacement" Aeson..!= ""
+                repAll <- obj Aeson..:? "replaceAll"  Aeson..!= False
+                let cleanRep :: Text
+                    cleanRep = Txt.take maxMacroTextChars (Txt.filter (/= '\0') rawRep)
+                pure (MacroSearchReplace snap cleanRep repAll)
             "markdownCmd" ->
                 MacroMarkdownCmd <$> obj Aeson..: "action"
             "extensionCmd" -> do
-                extRaw <- Txt.strip <$> obj Aeson..: "extensionId"
-                cmdRaw <- Txt.strip <$> obj Aeson..: "commandId"
+                extRaw     <- Txt.strip <$> obj Aeson..: "extensionId"
+                cmdRaw     <- Txt.strip <$> obj Aeson..: "commandId"
+                mRawParams <- obj Aeson..:? "params" :: Parser (Maybe (Map Text Text))
+                let mCleanParams :: Maybe (Map Text Text)
+                    mCleanParams = case fmap sanitizeMacroParamMap mRawParams of
+                        Just pm | not (Map.null pm) -> Just pm
+                        _                           -> Nothing
                 if Txt.null extRaw || Txt.null cmdRaw
                     || Txt.isInfixOf "/" extRaw || Txt.isInfixOf "/" cmdRaw
                     then fail "Invalid extension command target"
-                    else pure (MacroExtensionCmd (ExtensionId extRaw) (CommandId cmdRaw))
+                    else pure (MacroExtensionCmd (ExtensionId extRaw) (CommandId cmdRaw) mCleanParams)
             other ->
                 fail ("Unknown MacroStep type: " <> Txt.unpack other)
 
@@ -472,7 +540,25 @@ sanitizeMacroSteps =
     normalizeStep :: MacroStep -> MacroStep
     normalizeStep (MacroInsertText txt) =
         MacroInsertText (Txt.take maxMacroTextChars txt)
+    normalizeStep (MacroSearchMove fwd mSnap) =
+        MacroSearchMove fwd (fmap sanitizeSearchSnap mSnap)
+    normalizeStep (MacroSearchReplace snap rep repAll) =
+        MacroSearchReplace (sanitizeSearchSnap snap) (Txt.take maxMacroTextChars (Txt.filter (/= '\0') rep)) repAll
+    normalizeStep (MacroExtensionCmd extId cmdId mParams) =
+        let mClean :: Maybe (Map Text Text)
+            mClean = case fmap sanitizeMacroParamMap mParams of
+                Just pm | not (Map.null pm) -> Just pm
+                _                           -> Nothing
+        in  MacroExtensionCmd extId cmdId mClean
     normalizeStep step = step
+
+    sanitizeSearchSnap :: MacroSearchSnapshot -> MacroSearchSnapshot
+    sanitizeSearchSnap snap = MacroSearchSnapshot
+        { query         = Txt.take maxMacroTextChars (Txt.filter (/= '\0') snap.query)
+        , caseSensitive = snap.caseSensitive
+        , wholeWord     = snap.wholeWord
+        , useRegex      = snap.useRegex
+        }
 
 -- | 'MacroStore' の不変条件 (重複 ID 排除、スロット数上限、存在アクティブ ID 補正、回数クランプ) を保証する。
 sanitizeMacroStore :: MacroStore -> MacroStore
@@ -610,6 +696,83 @@ saveMacroAsNewSlot rawName recordedSteps store
             candidates = [ MacroSlotId ("slot-" <> Txt.pack (show n)) | n <- [1 :: Int .. maxMacroSlots + 10] ]
         in  fromMaybe (MacroSlotId "slot-extra") (find (\ cid -> not (Set.member cid used)) candidates)
 
+-- | 指定スロットを複製して新しい名前付きスロットを作成する (M69 Phase 3)。
+-- 対象未存在・空ステップ・スロット上限到達時は 'Left' を返す。
+duplicateMacroSlot :: MacroSlotId -> Text -> Text -> MacroStore -> Either Text (MacroSlot, MacroStore)
+duplicateMacroSlot targetId defaultQuickName copySuffix store =
+    case findMacroSlot targetId store of
+        Nothing -> Left "slot_not_found"
+        Just srcSlot ->
+            let baseName :: Text
+                baseName
+                    | not (Txt.null (Txt.strip srcSlot.name)) = Txt.strip srcSlot.name
+                    | srcSlot.slotId == quickSlotId           = defaultQuickName
+                    | otherwise                               = toText srcSlot.slotId
+                maxBaseLen :: Int
+                maxBaseLen = max 1 (maxMacroNameLength - Txt.length copySuffix)
+                dupName :: Text
+                dupName = Txt.take maxBaseLen baseName <> copySuffix
+            in  saveMacroAsNewSlot dupName srcSlot.steps store
+
+-- | 指定スロットの指定 0 始まりインデックスのステップを削除する (M69 Phase 3)。
+-- 範囲外や未存在スロットの場合は変更せずそのまま返す。
+deleteMacroStepAt :: MacroSlotId -> Int -> MacroStore -> MacroStore
+deleteMacroStepAt targetId idx store
+    | idx < 0 = store
+    | otherwise =
+        sanitizeMacroStore store
+            { slots = map updateSlot store.slots
+            }
+  where
+    updateSlot :: MacroSlot -> MacroSlot
+    updateSlot slot
+        | slot.slotId /= targetId = slot
+        | otherwise =
+            let (before, after) = splitAt idx slot.steps
+            in  case after of
+                    []       -> slot
+                    (_ : xs) -> MacroSlot
+                        { slotId = slot.slotId
+                        , name   = slot.name
+                        , steps  = before <> xs
+                        }
+
+-- | 指定スロットの指定インデックスにあるステップを @delta@ (@-1@: 上へ / @+1@: 下へ) だけ移動する (M69 Phase 3)。
+-- 移動先が範囲外または未存在スロットの場合は変更せずそのまま返す。
+moveMacroStep :: MacroSlotId -> Int -> Int -> MacroStore -> MacroStore
+moveMacroStep targetId idx delta store
+    | idx < 0 || delta == 0 = store
+    | otherwise =
+        sanitizeMacroStore store
+            { slots = map updateSlot store.slots
+            }
+  where
+    updateSlot :: MacroSlot -> MacroSlot
+    updateSlot slot
+        | slot.slotId /= targetId = slot
+        | otherwise =
+            let total :: Int
+                total = length slot.steps
+                targetIdx :: Int
+                targetIdx = idx + delta
+            in  if idx >= total || targetIdx < 0 || targetIdx >= total
+                    then slot
+                    else MacroSlot
+                        { slotId = slot.slotId
+                        , name   = slot.name
+                        , steps  = moveIndex idx targetIdx slot.steps
+                        }
+
+    moveIndex :: Int -> Int -> [MacroStep] -> [MacroStep]
+    moveIndex fromIdx toIdx xs =
+        case splitAt fromIdx xs of
+            (before, item : after) ->
+                let withoutItem :: [MacroStep]
+                    withoutItem = before <> after
+                    (insBefore, insAfter) = splitAt toIdx withoutItem
+                in  insBefore <> (item : insAfter)
+            _ -> xs
+
 -- | 指定スロットの名前を変更する (空名や未存在 ID は変更せずそのまま返す)。
 renameMacroSlot :: MacroSlotId -> Text -> MacroStore -> MacroStore
 renameMacroSlot targetId rawName store
@@ -656,10 +819,18 @@ summarizeMacroStep step = case step of
         in  "\"" <> escaped <> ellipsis <> "\""
     MacroEditorCmd cmd ->
         cmd
-    MacroSearchMove True ->
+    MacroSearchMove True Nothing ->
         "findNext"
-    MacroSearchMove False ->
+    MacroSearchMove False Nothing ->
         "findPrevious"
+    MacroSearchMove True (Just snap) ->
+        "findNext:\"" <> Txt.take 16 snap.query <> "\""
+    MacroSearchMove False (Just snap) ->
+        "findPrevious:\"" <> Txt.take 16 snap.query <> "\""
+    MacroSearchReplace snap rep repAll ->
+        let prefix :: Text
+            prefix = if repAll then "replaceAll:" else "replace:"
+        in  prefix <> "\"" <> Txt.take 12 snap.query <> "\"->\"" <> Txt.take 12 rep <> "\""
     MacroMarkdownCmd act -> case act of
         MacroInlineFormat fmt      -> "md:" <> fmt
         MacroHeading lvl           -> "md:heading-" <> Txt.pack (show lvl)
@@ -670,8 +841,116 @@ summarizeMacroStep step = case step of
         MacroInsertRuby{}          -> "md:ruby"
         MacroInsertSnippet{}       -> "md:snippet"
         MacroWrapSelection o c     -> "wrap:" <> o <> c
-    MacroExtensionCmd extId cmdId ->
+    MacroExtensionCmd extId cmdId _ ->
         "ext:" <> toText extId <> "/" <> toText cmdId
+
+-- | マクロ 1 ステップをマクロ管理モーダル向けの人間が読みやすい日本語ラベルへ整形する (M69 Phase 3)。
+formatMacroStepJapanese :: MacroStep -> Text
+formatMacroStepJapanese step = case step of
+    MacroInsertText txt ->
+        let escaped :: Text
+            escaped = Txt.replace "\n" "↵" (Txt.take 28 txt)
+            ellipsis :: Text
+            ellipsis = if Txt.length txt > 28 then "…" else ""
+        in  "文字入力「" <> escaped <> ellipsis <> "」"
+    MacroEditorCmd cmd -> case cmd of
+        "cursorCharLeft"          -> "左へ 1 文字移動"
+        "cursorCharRight"         -> "右へ 1 文字移動"
+        "cursorLineUp"            -> "上の行へ移動"
+        "cursorLineDown"          -> "下の行へ移動"
+        "cursorGroupLeft"         -> "前の単語へ移動"
+        "cursorGroupRight"        -> "次の単語へ移動"
+        "cursorLineStart"         -> "行頭へ移動"
+        "cursorLineEnd"           -> "行末へ移動"
+        "cursorLineBoundaryLeft"  -> "行頭へ移動"
+        "cursorLineBoundaryRight" -> "行末へ移動"
+        "cursorDocStart"          -> "文書先頭へ移動"
+        "cursorDocEnd"            -> "文書末尾へ移動"
+        "cursorPageUp"            -> "1 ページ上へ移動"
+        "cursorPageDown"          -> "1 ページ下へ移動"
+        "selectCharLeft"          -> "左へ 1 文字選択"
+        "selectCharRight"         -> "右へ 1 文字選択"
+        "selectLineUp"            -> "上の行まで選択"
+        "selectLineDown"          -> "下の行まで選択"
+        "selectGroupLeft"         -> "前の単語まで選択"
+        "selectGroupRight"        -> "次の単語まで選択"
+        "selectLineStart"         -> "行頭まで選択"
+        "selectLineEnd"           -> "行末まで選択"
+        "selectLineBoundaryLeft"  -> "行頭まで選択"
+        "selectLineBoundaryRight" -> "行末まで選択"
+        "selectDocStart"          -> "文書先頭まで選択"
+        "selectDocEnd"            -> "文書末尾まで選択"
+        "selectPageUp"            -> "1 ページ上まで選択"
+        "selectPageDown"          -> "1 ページ下まで選択"
+        "selectAll"               -> "すべて選択"
+        "deleteCharBackward"      -> "直前の 1 文字を削除"
+        "deleteCharForward"       -> "直後の 1 文字を削除"
+        "deleteGroupBackward"     -> "前の単語を削除"
+        "deleteGroupForward"      -> "次の単語を削除"
+        "deleteToLineEnd"         -> "行末まで削除"
+        "deleteToLineStart"       -> "行頭まで削除"
+        "deleteLine"              -> "現在行を削除"
+        "insertNewlineAndIndent"  -> "改行（字下げ維持）"
+        "insertNewline"           -> "改行"
+        "indentMore"              -> "字下げ（インデント増）"
+        "indentLess"              -> "字上げ（インデント減）"
+        "insertTab"               -> "タブ空白を挿入"
+        "transposeChars"          -> "前後 2 文字を入れ替え"
+        "moveLineUp"              -> "行を上へ移動"
+        "moveLineDown"            -> "行を下へ移動"
+        "copyLineUp"              -> "行を上へ複製"
+        "copyLineDown"            -> "行を下へ複製"
+        other                     -> "エディタ操作: " <> other
+    MacroSearchMove forward mSnap ->
+        let dirLbl :: Text
+            dirLbl = if forward then "次の一致を検索" else "前の一致を検索"
+        in  case mSnap of
+                Nothing   -> dirLbl
+                Just snap -> dirLbl <> "「" <> clipText 20 snap.query <> "」" <> formatSearchFlags snap
+    MacroSearchReplace snap rep repAll ->
+        let kindLbl :: Text
+            kindLbl = if repAll then "すべて置換" else "置換"
+        in  kindLbl <> "「" <> clipText 16 snap.query <> "」→「" <> clipText 16 rep <> "」" <> formatSearchFlags snap
+    MacroMarkdownCmd act -> case act of
+        MacroInlineFormat "bold"          -> "書式: 太字"
+        MacroInlineFormat "italic"        -> "書式: 斜体"
+        MacroInlineFormat "strikethrough" -> "書式: 取り消し線"
+        MacroInlineFormat "code"          -> "書式: インラインコード"
+        MacroInlineFormat "bouten"        -> "書式: 傍点"
+        MacroInlineFormat other           -> "書式: " <> other
+        MacroHeading 0                    -> "段落: 標準テキスト"
+        MacroHeading lvl                  -> "段落: 見出し " <> Txt.pack (show lvl)
+        MacroListFormat "bullet"          -> "リスト: 箇条書き"
+        MacroListFormat "ordered"         -> "リスト: 番号付き"
+        MacroListFormat "checklist"       -> "リスト: チェックリスト"
+        MacroListFormat other             -> "リスト: " <> other
+        MacroToggleBlockquote             -> "段落: 引用トグル"
+        MacroToggleTaskDone               -> "タスク完了状態を切替"
+        MacroInsertLink                   -> "リンクを挿入"
+        MacroInsertRuby{}                 -> "ルビを挿入"
+        MacroInsertSnippet pref suff _    -> "定型文挿入「" <> clipText 12 pref <> "…" <> clipText 12 suff <> "」"
+        MacroWrapSelection o c            -> "選択範囲を " <> o <> c <> " で囲む"
+    MacroExtensionCmd extId cmdId mParams ->
+        let paramNote :: Text
+            paramNote = case mParams of
+                Just pm | not (Map.null pm) ->
+                    "（" <> Txt.intercalate ", " [ k <> "=" <> clipText 12 v | (k, v) <- take 3 (Map.toAscList pm) ] <> "）"
+                _ -> ""
+        in  "拡張実行: " <> toText extId <> "/" <> toText cmdId <> paramNote
+  where
+    clipText :: Int -> Text -> Text
+    clipText n t
+        | Txt.length t > n = Txt.take n t <> "…"
+        | otherwise        = t
+
+    formatSearchFlags :: MacroSearchSnapshot -> Text
+    formatSearchFlags snap =
+        let flags :: [Text]
+            flags =
+                [ "Aa" | snap.caseSensitive ]
+                    <> [ "単語" | snap.wholeWord ]
+                    <> [ "正規表現" | snap.useRegex ]
+        in  if null flags then "" else " [" <> Txt.intercalate "/" flags <> "]"
 
 -- | 'MacroStore' を IndexedDB (@user_ext_prefs@) 保存用 JSON 値へエンコードする。
 encodeMacroStoreValue :: MacroStore -> Aeson.Value
@@ -727,6 +1006,17 @@ clampRepeatCount n
     | n > maxMacroRepeatCount = maxMacroRepeatCount
     | otherwise               = n
 
+sanitizeMacroParamMap :: Map Text Text -> Map Text Text
+sanitizeMacroParamMap rawMap =
+    Map.fromList $ take maxExtensionParamsPerCommand
+        [ (cleanK, Txt.take maxExtensionParamValueLength (Txt.filter (/= '\0') v))
+        | (k, v) <- Map.toAscList rawMap
+        , let cleanK = Txt.strip k
+        , not (Txt.null cleanK)
+        , Txt.length cleanK <= maxExtensionParamKeyLength
+        , not (Txt.any Char.isControl cleanK)
+        ]
+
 allowedEditorCommands :: Set Text
 allowedEditorCommands = Set.fromList
     [ "cursorCharLeft"
@@ -771,10 +1061,15 @@ allowedEditorCommands = Set.fromList
     , "indentLess"
     , "insertTab"
     , "transposeChars"
+    , "moveLineUp"
+    , "moveLineDown"
+    , "copyLineUp"
+    , "copyLineDown"
     ]
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
+deriving instance Show MacroSearchSnapshot
 deriving instance Show MacroMarkdownAction
 deriving instance Show MacroStep
 deriving instance Show MacroSlot

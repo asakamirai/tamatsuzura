@@ -37,17 +37,20 @@ module TamaTsuzura.Client.Shortcuts
     , encodeShortcutTarget
     , parseShortcutTarget
     , defaultKeyChords
+    , hasDefaultShortcut
     , fixedShortcutKeys
     , validateKeyChord
     , effectiveKeyChords
     , effectiveShortcutDisplayKeys
     , effectivePrimaryKey
     , findConflictingTargets
+    , findTargetsByChord
     , findResetConflicts
     , applyShortcutOverride
     , resetShortcutTarget
     , sanitizeCustomShortcuts
     , buildShortcutSyncEntries
+    , buildShortcutSyncEntriesWithMacros
       -- * ショートカット表記・カタログ解決関数
     , shortcutPrimaryKey
     , shortcutKeyBindings
@@ -72,6 +75,7 @@ import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
 import           TamaTsuzura.Client.I18n   (EditorToolsMessages(..), MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
+import           TamaTsuzura.Client.Macro  (MacroSlotId(..))
 import           TamaTsuzura.Common.Text   (ToText(..))
 import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
 
@@ -104,10 +108,14 @@ data ShortcutCategory
       -- ^ キーボードマクロ録画・再生・管理
     deriving (Eq, Ord, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカット (38 操作) の型安全な識別子。
+-- | サポート対象となる全標準ショートカット (46 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
+    | ScNewDocument
+      -- ^ 新規文書を作成 (既定未割当・M69 Phase 3)
+    | ScDiffBeforeSave
+      -- ^ 保存前差分を確認 (既定未割当・M69 Phase 3)
     | ScUndo
       -- ^ 元に戻す
     | ScRedo
@@ -158,14 +166,26 @@ data ShortcutId
       -- ^ 字下げ (インデント増)
     | ScIndentLess
       -- ^ 字上げ (インデント減)
+    | ScFoldAll
+      -- ^ すべて折りたたむ (既定未割当・M69 Phase 3)
+    | ScUnfoldAll
+      -- ^ すべて展開 (既定未割当・M69 Phase 3)
     | ScRuby
       -- ^ ルビ挿入
     | ScBouten
       -- ^ 傍点トグル
     | ScTogglePreview
       -- ^ 編集 / プレビュー切替
+    | ScToggleVerticalPreview
+      -- ^ 縦書き／横書きプレビュー切替 (既定未割当・M69 Phase 3)
     | ScToggleOutline
       -- ^ ライブアウトラインパネルの開閉
+    | ScToggleSidebar
+      -- ^ サイドバーの開閉 (既定未割当・M69 Phase 3)
+    | ScToggleHistory
+      -- ^ リビジョン履歴パネルの開閉 (既定未割当・M69 Phase 3)
+    | ScToggleMetadata
+      -- ^ 文書整理（フォルダ／タグ）パネルの開閉 (既定未割当・M69 Phase 3)
     | ScToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ScQuickSwitcher
@@ -188,44 +208,52 @@ data ShortcutId
 {-# NOINLINE shortcutIdToKey #-}
 shortcutIdToKey :: ShortcutId -> Text
 shortcutIdToKey scId = case scId of
-    ScSave              -> "save"
-    ScUndo              -> "undo"
-    ScRedo              -> "redo"
-    ScFind              -> "find"
-    ScReplace           -> "replace"
-    ScFindNext          -> "find_next"
-    ScFindPrevious      -> "find_previous"
-    ScBold              -> "bold"
-    ScItalic            -> "italic"
-    ScStrikethrough     -> "strikethrough"
-    ScInlineCode        -> "inline_code"
-    ScLink              -> "link"
-    ScNormalText        -> "normal_text"
-    ScHeading1          -> "heading_1"
-    ScHeading2          -> "heading_2"
-    ScHeading3          -> "heading_3"
-    ScHeading4          -> "heading_4"
-    ScHeading5          -> "heading_5"
-    ScHeading6          -> "heading_6"
-    ScOrderedList       -> "ordered_list"
-    ScBulletList        -> "bullet_list"
-    ScChecklist         -> "checklist"
-    ScToggleTaskDone    -> "toggle_task_done"
-    ScBlockquote        -> "blockquote"
-    ScIndentMore        -> "indent_more"
-    ScIndentLess        -> "indent_less"
-    ScRuby              -> "ruby"
-    ScBouten            -> "bouten"
-    ScTogglePreview     -> "toggle_preview"
-    ScToggleOutline     -> "toggle_outline"
-    ScToggleZenMode     -> "toggle_zen_mode"
-    ScQuickSwitcher     -> "quick_switcher"
-    ScCommandPalette    -> "command_palette"
-    ScShortcutsHelp     -> "shortcuts_help"
-    ScMacroToggleRecord -> "macro_toggle_record"
-    ScMacroPlayOnce     -> "macro_play_once"
-    ScMacroPlayRepeat   -> "macro_play_repeat"
-    ScMacroManager      -> "macro_manager"
+    ScSave                  -> "save"
+    ScNewDocument           -> "new_document"
+    ScDiffBeforeSave        -> "diff_before_save"
+    ScUndo                  -> "undo"
+    ScRedo                  -> "redo"
+    ScFind                  -> "find"
+    ScReplace               -> "replace"
+    ScFindNext              -> "find_next"
+    ScFindPrevious          -> "find_previous"
+    ScBold                  -> "bold"
+    ScItalic                -> "italic"
+    ScStrikethrough         -> "strikethrough"
+    ScInlineCode            -> "inline_code"
+    ScLink                  -> "link"
+    ScNormalText            -> "normal_text"
+    ScHeading1              -> "heading_1"
+    ScHeading2              -> "heading_2"
+    ScHeading3              -> "heading_3"
+    ScHeading4              -> "heading_4"
+    ScHeading5              -> "heading_5"
+    ScHeading6              -> "heading_6"
+    ScOrderedList           -> "ordered_list"
+    ScBulletList            -> "bullet_list"
+    ScChecklist             -> "checklist"
+    ScToggleTaskDone        -> "toggle_task_done"
+    ScBlockquote            -> "blockquote"
+    ScIndentMore            -> "indent_more"
+    ScIndentLess            -> "indent_less"
+    ScFoldAll               -> "fold_all"
+    ScUnfoldAll             -> "unfold_all"
+    ScRuby                  -> "ruby"
+    ScBouten                -> "bouten"
+    ScTogglePreview         -> "toggle_preview"
+    ScToggleVerticalPreview -> "toggle_vertical_preview"
+    ScToggleOutline         -> "toggle_outline"
+    ScToggleSidebar         -> "toggle_sidebar"
+    ScToggleHistory         -> "toggle_history"
+    ScToggleMetadata        -> "toggle_metadata"
+    ScToggleZenMode         -> "toggle_zen_mode"
+    ScQuickSwitcher         -> "quick_switcher"
+    ScCommandPalette        -> "command_palette"
+    ScShortcutsHelp         -> "shortcuts_help"
+    ScMacroToggleRecord     -> "macro_toggle_record"
+    ScMacroPlayOnce         -> "macro_play_once"
+    ScMacroPlayRepeat       -> "macro_play_repeat"
+    ScMacroManager          -> "macro_manager"
 
 -- | 永続化・JS 同期用識別子キーから 'ShortcutId' を復元する。
 shortcutIdFromKey :: Text -> Maybe ShortcutId
@@ -278,13 +306,15 @@ data KeyChord = KeyChord
       -- ^ 主キー識別子
     } deriving (Eq, Ord)
 
--- | カスタマイズ対象（標準 38 操作 + 拡張コマンド）。
+-- | カスタマイズ対象（標準 46 操作 + 拡張コマンド + マクロスロット直接実行）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
 data ShortcutTarget
     = TargetBuiltin !ShortcutId
-      -- ^ 標準ショートカット 38 操作
+      -- ^ 標準ショートカット 46 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
+    | TargetMacroSlot !MacroSlotId
+      -- ^ 保存済みマクロスロットの直接 1 回再生 (M69 Phase 3)
     deriving (Eq, Ord)
 
 -- | 1 操作分のユーザーオーバーライド状態。
@@ -438,12 +468,14 @@ formatKeyChordCodeMirror _platform chord =
     cmToken (KeySymbol SymPeriod)       = "."
     cmToken (KeySymbol SymComma)        = ","
 
--- | 'ShortcutTarget' を永続化・JS 同期用テキストキー (@"builtin:..."@ / @"ext:..."@) へ変換する。
+-- | 'ShortcutTarget' を永続化・JS 同期用テキストキー (@"builtin:..."@ / @"ext:..."@ / @"macro:..."@) へ変換する。
 encodeShortcutTarget :: ShortcutTarget -> Text
 encodeShortcutTarget (TargetBuiltin scId) =
     "builtin:" <> shortcutIdToKey scId
 encodeShortcutTarget (TargetExtension extId cmdId) =
     "ext:" <> toText extId <> "/" <> toText cmdId
+encodeShortcutTarget (TargetMacroSlot sid) =
+    "macro:" <> toText sid
 
 -- | 永続化・JS 同期用テキストキーから 'ShortcutTarget' を復元する。
 parseShortcutTarget :: Text -> Maybe ShortcutTarget
@@ -459,6 +491,12 @@ parseShortcutTarget raw
                         && not (Txt.isInfixOf "/" cmdRaw) ->
                         Just (TargetExtension (ExtensionId extRaw) (CommandId cmdRaw))
                 _ -> Nothing
+    | Just rawSlot <- Txt.stripPrefix "macro:" raw =
+        let trimmed :: Text
+            trimmed = Txt.strip rawSlot
+        in  if Txt.null trimmed || Txt.length trimmed > 64 || Txt.any Char.isControl trimmed
+                then Nothing
+                else Just (TargetMacroSlot (MacroSlotId trimmed))
     | otherwise = Nothing
 
 -- | 指定プラットフォームにおける標準操作の既定カスタマイズ対象キー群を返す。
@@ -467,54 +505,66 @@ parseShortcutTarget raw
 {-# NOINLINE defaultKeyChords #-}
 defaultKeyChords :: ShortcutPlatform -> ShortcutId -> [KeyChord]
 defaultKeyChords platform scId = case scId of
-    ScSave              -> [mkMod (KeyLetter 'S')]
-    ScUndo              -> [mkMod (KeyLetter 'Z')]
-    ScRedo              -> case platform of
+    ScSave                  -> [mkMod (KeyLetter 'S')]
+    ScNewDocument           -> []
+    ScDiffBeforeSave        -> []
+    ScUndo                  -> [mkMod (KeyLetter 'Z')]
+    ScRedo                  -> case platform of
         PlatformStandard -> [mkMod (KeyLetter 'Y'), mkModShift (KeyLetter 'Z')]
         PlatformMac      -> [mkModShift (KeyLetter 'Z'), mkMod (KeyLetter 'Y')]
-    ScFind              -> [mkMod (KeyLetter 'F')]
-    ScReplace           -> case platform of
+    ScFind                  -> [mkMod (KeyLetter 'F')]
+    ScReplace               -> case platform of
         PlatformStandard -> [mkMod (KeyLetter 'H')]
         PlatformMac      -> [mkModAlt (KeyLetter 'F'), mkModShift (KeyLetter 'H')]
-    ScFindNext          -> case platform of
+    ScFindNext              -> case platform of
         PlatformStandard -> [mkBare (KeyFunction 3), mkMod (KeyLetter 'G')]
         PlatformMac      -> [mkMod (KeyLetter 'G'), mkBare (KeyFunction 3)]
-    ScFindPrevious      -> case platform of
+    ScFindPrevious          -> case platform of
         PlatformStandard -> [mkShift (KeyFunction 3), mkModShift (KeyLetter 'G')]
         PlatformMac      -> [mkModShift (KeyLetter 'G'), mkShift (KeyFunction 3)]
-    ScBold              -> [mkMod (KeyLetter 'B')]
-    ScItalic            -> [mkMod (KeyLetter 'I')]
-    ScStrikethrough     -> case platform of
+    ScBold                  -> [mkMod (KeyLetter 'B')]
+    ScItalic                -> [mkMod (KeyLetter 'I')]
+    ScStrikethrough         -> case platform of
         PlatformStandard -> [mkAltShift (KeyDigit 5), mkModShift (KeyLetter 'X')]
         PlatformMac      -> [mkModShift (KeyLetter 'X')]
-    ScInlineCode        -> [mkMod (KeyLetter 'E')]
-    ScLink              -> [mkMod (KeyLetter 'K')]
-    ScNormalText        -> [mkModAlt (KeyDigit 0)]
-    ScHeading1          -> [mkModAlt (KeyDigit 1)]
-    ScHeading2          -> [mkModAlt (KeyDigit 2)]
-    ScHeading3          -> [mkModAlt (KeyDigit 3)]
-    ScHeading4          -> [mkModAlt (KeyDigit 4)]
-    ScHeading5          -> [mkModAlt (KeyDigit 5)]
-    ScHeading6          -> [mkModAlt (KeyDigit 6)]
-    ScOrderedList       -> [mkModShift (KeyDigit 7)]
-    ScBulletList        -> [mkModShift (KeyDigit 8)]
-    ScChecklist         -> [mkModShift (KeyDigit 9)]
-    ScToggleTaskDone    -> [mkModAlt (KeyDigit 9)]
-    ScBlockquote        -> [mkModShift (KeySymbol SymPeriod)]
-    ScIndentMore        -> [mkMod (KeySymbol SymBracketRight)]
-    ScIndentLess        -> [mkMod (KeySymbol SymBracketLeft)]
-    ScRuby              -> [mkModAlt (KeyLetter 'R')]
-    ScBouten            -> [mkModAlt (KeyLetter 'D')]
-    ScTogglePreview     -> [mkModAlt (KeyLetter 'P')]
-    ScToggleOutline     -> [mkModAlt (KeyLetter 'O')]
-    ScToggleZenMode     -> [mkModAlt (KeyLetter 'Z')]
-    ScQuickSwitcher     -> [mkModAlt (KeyLetter 'K')]
-    ScCommandPalette    -> [mkModShift (KeyLetter 'P')]
-    ScShortcutsHelp     -> [mkMod (KeySymbol SymSlash)]
-    ScMacroToggleRecord -> [mkModAltShift (KeyLetter 'R')]
-    ScMacroPlayOnce     -> [mkModAlt (KeyLetter 'X')]
-    ScMacroPlayRepeat   -> [mkModAltShift (KeyLetter 'X')]
-    ScMacroManager      -> [mkModAltShift (KeyLetter 'M')]
+    ScInlineCode            -> [mkMod (KeyLetter 'E')]
+    ScLink                  -> [mkMod (KeyLetter 'K')]
+    ScNormalText            -> [mkModAlt (KeyDigit 0)]
+    ScHeading1              -> [mkModAlt (KeyDigit 1)]
+    ScHeading2              -> [mkModAlt (KeyDigit 2)]
+    ScHeading3              -> [mkModAlt (KeyDigit 3)]
+    ScHeading4              -> [mkModAlt (KeyDigit 4)]
+    ScHeading5              -> [mkModAlt (KeyDigit 5)]
+    ScHeading6              -> [mkModAlt (KeyDigit 6)]
+    ScOrderedList           -> [mkModShift (KeyDigit 7)]
+    ScBulletList            -> [mkModShift (KeyDigit 8)]
+    ScChecklist             -> [mkModShift (KeyDigit 9)]
+    ScToggleTaskDone        -> [mkModAlt (KeyDigit 9)]
+    ScBlockquote            -> [mkModShift (KeySymbol SymPeriod)]
+    ScIndentMore            -> [mkMod (KeySymbol SymBracketRight)]
+    ScIndentLess            -> [mkMod (KeySymbol SymBracketLeft)]
+    ScFoldAll               -> []
+    ScUnfoldAll             -> []
+    ScRuby                  -> [mkModAlt (KeyLetter 'R')]
+    ScBouten                -> [mkModAlt (KeyLetter 'D')]
+    ScTogglePreview         -> [mkModAlt (KeyLetter 'P')]
+    ScToggleVerticalPreview -> []
+    ScToggleOutline         -> [mkModAlt (KeyLetter 'O')]
+    ScToggleSidebar         -> []
+    ScToggleHistory         -> []
+    ScToggleMetadata        -> []
+    ScToggleZenMode         -> [mkModAlt (KeyLetter 'Z')]
+    ScQuickSwitcher         -> [mkModAlt (KeyLetter 'K')]
+    ScCommandPalette        -> [mkModShift (KeyLetter 'P')]
+    ScShortcutsHelp         -> [mkMod (KeySymbol SymSlash)]
+    ScMacroToggleRecord     -> [mkModAltShift (KeyLetter 'R')]
+    ScMacroPlayOnce         -> [mkModAlt (KeyLetter 'X')]
+    ScMacroPlayRepeat       -> [mkModAltShift (KeyLetter 'X')]
+    ScMacroManager          -> [mkModAltShift (KeyLetter 'M')]
+
+-- | 指定の標準操作が既定ショートカットキーを持つか判定する (M69 Phase 3)。
+hasDefaultShortcut :: ShortcutPlatform -> ShortcutId -> Bool
+hasDefaultShortcut platform scId = not (null (defaultKeyChords platform scId))
 
 -- | 変更・無効化の対象外として常に維持される基本キー表記を返す。
 -- @ScIndentMore@ / @ScIndentLess@ の @Tab@ / @Shift+Tab@ は CodeMirror の @indentWithTab@ で固定維持する。
@@ -596,6 +646,9 @@ effectiveKeyChords platform customMap target = case target of
     TargetExtension{} -> case Map.lookup target customMap of
         Just (OverrideChord c) -> [c]
         _                      -> []
+    TargetMacroSlot{} -> case Map.lookup target customMap of
+        Just (OverrideChord c) -> [c]
+        _                      -> []
 
 -- | カスタム設定を反映した標準操作の表示用キー表記リスト（固定キー + カスタマイズ対象キー）を返す。
 effectiveShortcutDisplayKeys :: ShortcutPlatform -> CustomShortcutMap -> ShortcutId -> [Text]
@@ -611,7 +664,7 @@ effectivePrimaryKey platform customMap scId =
         (k : _) -> Just k
         []      -> Nothing
 
--- | 指定キーが他の操作（標準 38 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+-- | 指定キーが他の操作（標準 46 操作・既知拡張コマンド・割り当て済みマクロスロット）と衝突する一覧を返す。
 findConflictingTargets ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -626,13 +679,42 @@ findConflictingTargets platform customMap knownExtCmds selfTarget chord =
     , chord `elem` effectiveKeyChords platform customMap t
     ]
   where
+    boundMacroSlots :: [MacroSlotId]
+    boundMacroSlots = Set.toAscList $ Set.fromList
+        [ sid | TargetMacroSlot sid <- Map.keys customMap ]
+
     allTargets :: [ShortcutTarget]
     allTargets =
         [ TargetBuiltin scId | scId <- [minBound .. maxBound] ]
             <> [ TargetExtension extId cmdId | (extId, cmdId) <- Set.toAscList knownExtCmds ]
+            <> [ TargetMacroSlot sid | sid <- boundMacroSlots ]
+
+-- | 指定キーコードが現在割り当てられている全ターゲット一覧を逆引き検索する (M69 Phase 3)。
+findTargetsByChord ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Set (ExtensionId, CommandId)
+    -> [MacroSlotId]
+    -> KeyChord
+    -> [ShortcutTarget]
+findTargetsByChord platform customMap knownExtCmds macroSlotIds chord =
+    [ t
+    | t <- allTargets
+    , chord `elem` effectiveKeyChords platform customMap t
+    ]
+  where
+    allMacroIds :: [MacroSlotId]
+    allMacroIds = Set.toAscList $ Set.fromList $
+        macroSlotIds <> [ sid | TargetMacroSlot sid <- Map.keys customMap ]
+
+    allTargets :: [ShortcutTarget]
+    allTargets =
+        [ TargetBuiltin scId | scId <- [minBound .. maxBound] ]
+            <> [ TargetExtension extId cmdId | (extId, cmdId) <- Set.toAscList knownExtCmds ]
+            <> [ TargetMacroSlot sid | sid <- allMacroIds ]
 
 -- | 対象操作へオーバーライドを適用し、重複する競合元操作を自動的に整理したマップを返す。
--- 競合元が標準操作なら 'OverrideDisabled'、拡張コマンドなら 'Map.delete' でクリアする。
+-- 競合元が既定キーあり標準操作なら 'OverrideDisabled'、それ以外（既定なし標準・拡張・マクロ）は 'Map.delete' でクリアする。
 -- 標準操作で既定単一キーと完全一致する場合はエントリを削除して既定状態へ正規化する。
 applyShortcutOverride ::
        ShortcutPlatform
@@ -644,8 +726,10 @@ applyShortcutOverride ::
 applyShortcutOverride platform customMap knownExtCmds target overrideVal =
     case overrideVal of
         OverrideDisabled -> case target of
-            TargetBuiltin{}   -> Map.insert target OverrideDisabled customMap
-            TargetExtension{} -> Map.delete target customMap
+            TargetBuiltin scId | hasDefaultShortcut platform scId ->
+                Map.insert target OverrideDisabled customMap
+            _ ->
+                Map.delete target customMap
         OverrideChord chord ->
             let conflicts :: [ShortcutTarget]
                 conflicts = findConflictingTargets platform customMap knownExtCmds target chord
@@ -661,11 +745,13 @@ applyShortcutOverride platform customMap knownExtCmds target overrideVal =
   where
     clearConflict :: CustomShortcutMap -> ShortcutTarget -> CustomShortcutMap
     clearConflict acc conflictTarget = case conflictTarget of
-        TargetBuiltin{}   -> Map.insert conflictTarget OverrideDisabled acc
-        TargetExtension{} -> Map.delete conflictTarget acc
+        TargetBuiltin scId | hasDefaultShortcut platform scId ->
+            Map.insert conflictTarget OverrideDisabled acc
+        _ ->
+            Map.delete conflictTarget acc
 
 -- | 指定操作を既定値へリセットした際に、復帰する既定キー群と競合する他操作の一覧を返す。
--- 拡張コマンドの既定状態は未割当のため常に空リストを返す。
+-- 拡張コマンド・マクロスロット・既定未割当標準操作の既定状態は未割当のため常に空リストを返す。
 findResetConflicts ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -674,6 +760,7 @@ findResetConflicts ::
     -> [ShortcutTarget]
 findResetConflicts platform customMap knownExtCmds target = case target of
     TargetExtension{} -> []
+    TargetMacroSlot{} -> []
     TargetBuiltin scId ->
         let defChords :: [KeyChord]
             defChords = defaultKeyChords platform scId
@@ -690,9 +777,8 @@ findResetConflicts platform customMap knownExtCmds target = case target of
             | Set.member item seen = (seen, acc)
             | otherwise            = (Set.insert item seen, acc <> [item])
 
--- | 指定操作のカスタマイズを解除し、既定値（拡張コマンドの場合は未割当）へ戻す。
--- 標準操作の既定キー復帰時に他操作と競合する場合は、競合元を自動的に整理（標準は無効化、拡張は削除）して
--- 一意性不変条件を維持する。
+-- | 指定操作のカスタマイズを解除し、既定値（拡張・マクロスロットの場合は未割当）へ戻す。
+-- 標準操作の既定キー復帰時に他操作と競合する場合は、競合元を自動的に整理して一意性不変条件を維持する。
 resetShortcutTarget ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -701,6 +787,7 @@ resetShortcutTarget ::
     -> CustomShortcutMap
 resetShortcutTarget platform customMap knownExtCmds target = case target of
     TargetExtension{} -> Map.delete target customMap
+    TargetMacroSlot{} -> Map.delete target customMap
     TargetBuiltin{}   ->
         let conflicts :: [ShortcutTarget]
             conflicts = findResetConflicts platform customMap knownExtCmds target
@@ -711,11 +798,13 @@ resetShortcutTarget platform customMap knownExtCmds target = case target of
   where
     clearConflict :: CustomShortcutMap -> ShortcutTarget -> CustomShortcutMap
     clearConflict acc conflictTarget = case conflictTarget of
-        TargetBuiltin{}   -> Map.insert conflictTarget OverrideDisabled acc
-        TargetExtension{} -> Map.delete conflictTarget acc
+        TargetBuiltin scId | hasDefaultShortcut platform scId ->
+            Map.insert conflictTarget OverrideDisabled acc
+        _ ->
+            Map.delete conflictTarget acc
 
 -- | 永続化ストレージから読み込んだカスタムマップをプラットフォーム・拡張カタログ基準でサニタイズする。
--- 禁止キー・未知拡張コマンド・拡張への無効化フラグを除去し、万一の重複（既定復帰時の衝突含む）も
+-- 禁止キー・未知拡張コマンド・拡張/マクロへの無効化フラグを除去し、万一の重複（既定復帰時の衝突含む）も
 -- 決定論的優先順位で解消して、全実効バインドに重複が無い不変条件を保証する。
 sanitizeCustomShortcuts ::
        ShortcutPlatform
@@ -725,24 +814,34 @@ sanitizeCustomShortcuts ::
 sanitizeCustomShortcuts platform knownExtCmds rawMap =
     snd (foldl' acceptEntry (reservedDefaultChords, Map.empty) orderedEntries)
   where
-    -- 禁止キー・未知拡張・拡張無効化を除外した基本フィルタ
+    -- 禁止キー・未知拡張・無効化不可エントリを除外した基本フィルタ
     baseFiltered :: CustomShortcutMap
     baseFiltered = Map.filterWithKey isAllowedEntry rawMap
 
     isAllowedEntry :: ShortcutTarget -> ShortcutOverride -> Bool
     isAllowedEntry target ov = case (target, ov) of
-        (TargetBuiltin{}, OverrideDisabled) -> True
-        (TargetBuiltin{}, OverrideChord c)  -> isRightValidation (validateKeyChord platform c)
+        (TargetBuiltin scId, OverrideDisabled) ->
+            hasDefaultShortcut platform scId
+        (TargetBuiltin{}, OverrideChord c) ->
+            isRightValidation (validateKeyChord platform c)
         (TargetExtension extId cmdId, OverrideChord c) ->
             Set.member (extId, cmdId) knownExtCmds
                 && isRightValidation (validateKeyChord platform c)
         (TargetExtension{}, OverrideDisabled) -> False
+        (TargetMacroSlot sid, OverrideChord c) ->
+            let raw :: Text
+                raw = toText sid
+            in  not (Txt.null (Txt.strip raw))
+                    && Txt.length raw <= 64
+                    && not (Txt.any Char.isControl raw)
+                    && isRightValidation (validateKeyChord platform c)
+        (TargetMacroSlot{}, OverrideDisabled) -> False
 
     isRightValidation :: Either ShortcutValidationError () -> Bool
     isRightValidation (Right ()) = True
     isRightValidation (Left _)   = False
 
-    -- 決定論的優先順位: 標準操作 (ShortcutId 昇順) -> 拡張コマンド ((ExtensionId, CommandId) 昇順)
+    -- 決定論的優先順位: 標準操作 (ShortcutId 昇順) -> 拡張コマンド -> マクロスロット
     orderedEntries :: [(ShortcutTarget, ShortcutOverride)]
     orderedEntries = sortOn fst (Map.toList baseFiltered)
 
@@ -769,12 +868,16 @@ sanitizeCustomShortcuts platform knownExtCmds rawMap =
             | otherwise -> case target of
                 TargetExtension{} ->
                     (usedChords, accMap)
+                TargetMacroSlot{} ->
+                    (usedChords, accMap)
                 TargetBuiltin scId ->
                     let defChords :: [KeyChord]
                         defChords = defaultKeyChords platform scId
-                    in  if all (`Set.notMember` usedChords) defChords
-                            then (foldl' (flip Set.insert) usedChords defChords, accMap)
-                            else (usedChords, Map.insert target OverrideDisabled accMap)
+                    in  if null defChords
+                            then (usedChords, accMap)
+                            else if all (`Set.notMember` usedChords) defChords
+                                then (foldl' (flip Set.insert) usedChords defChords, accMap)
+                                else (usedChords, Map.insert target OverrideDisabled accMap)
 
 -- | JS 側ディスパッチテーブルおよび動的 CodeMirror @guardKeymap@ 用のペイロードを構築する。
 -- @enabledExtCmds@ には現在有効化されている拡張のコマンド @(extId, cmdId, markdownOnly)@ を渡す。
@@ -784,6 +887,16 @@ buildShortcutSyncEntries ::
     -> [(ExtensionId, CommandId, Bool)]
     -> ([ShortcutSyncBinding], [Text])
 buildShortcutSyncEntries platform customMap enabledExtCmds =
+    buildShortcutSyncEntriesWithMacros platform customMap enabledExtCmds []
+
+-- | 標準操作・有効拡張コマンドに加えて、非空のマクロスロット直接ショートカットも含む JS 同期テーブルを構築する (M69 Phase 3)。
+buildShortcutSyncEntriesWithMacros ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> [(ExtensionId, CommandId, Bool)]
+    -> [MacroSlotId]
+    -> ([ShortcutSyncBinding], [Text])
+buildShortcutSyncEntriesWithMacros platform customMap enabledExtCmds activeMacroSlotIds =
     let (bindingsRev, guardRev, _) = foldl' step ([], [], Set.empty) allCandidates
     in  (reverse bindingsRev, reverse guardRev)
   where
@@ -799,8 +912,14 @@ buildShortcutSyncEntries platform customMap enabledExtCmds =
         | (extId, cmdId, mdOnly) <- sortOn (\ (e, c, _) -> (e, c)) enabledExtCmds
         ]
 
+    macroCandidates :: [(ShortcutTarget, Bool, [KeyChord])]
+    macroCandidates =
+        [ (TargetMacroSlot sid, False, effectiveKeyChords platform customMap (TargetMacroSlot sid))
+        | sid <- Set.toAscList (Set.fromList activeMacroSlotIds)
+        ]
+
     allCandidates :: [(ShortcutTarget, Bool, [KeyChord])]
-    allCandidates = builtinCandidates <> extensionCandidates
+    allCandidates = builtinCandidates <> extensionCandidates <> macroCandidates
 
     step ::
            ([ShortcutSyncBinding], [Text], Set Text)
@@ -845,44 +964,52 @@ shortcutKeyBindings platform =
 {-# NOINLINE shortcutLabel #-}
 shortcutLabel :: UiMessages -> ShortcutId -> Text
 shortcutLabel msgs scId = case scId of
-    ScSave              -> msgs.shortcutLabelSave
-    ScUndo              -> msgs.shortcutLabelUndo
-    ScRedo              -> msgs.shortcutLabelRedo
-    ScFind              -> msgs.shortcutLabelFind
-    ScReplace           -> msgs.shortcutLabelReplace
-    ScFindNext          -> msgs.shortcutLabelFindNext
-    ScFindPrevious      -> msgs.shortcutLabelFindPrev
-    ScBold              -> msgs.shortcutLabelBold
-    ScItalic            -> msgs.shortcutLabelItalic
-    ScStrikethrough     -> msgs.shortcutLabelStrikethrough
-    ScInlineCode        -> msgs.shortcutLabelInlineCode
-    ScLink              -> msgs.shortcutLabelLink
-    ScNormalText        -> msgs.shortcutLabelNormalText
-    ScHeading1          -> msgs.shortcutLabelHeading1
-    ScHeading2          -> msgs.shortcutLabelHeading2
-    ScHeading3          -> msgs.shortcutLabelHeading3
-    ScHeading4          -> msgs.shortcutLabelHeading4
-    ScHeading5          -> msgs.shortcutLabelHeading5
-    ScHeading6          -> msgs.shortcutLabelHeading6
-    ScOrderedList       -> msgs.shortcutLabelOrderedList
-    ScBulletList        -> msgs.shortcutLabelBulletList
-    ScChecklist         -> msgs.shortcutLabelChecklist
-    ScToggleTaskDone    -> msgs.shortcutLabelToggleTaskDone
-    ScBlockquote        -> msgs.shortcutLabelBlockquote
-    ScIndentMore        -> msgs.shortcutLabelIndentMore
-    ScIndentLess        -> msgs.shortcutLabelIndentLess
-    ScRuby              -> msgs.shortcutLabelRuby
-    ScBouten            -> msgs.shortcutLabelBouten
-    ScTogglePreview     -> msgs.shortcutLabelTogglePreview
-    ScToggleOutline     -> msgs.editorToolsUi.shortcutLabelToggleOutline
-    ScToggleZenMode     -> msgs.editorToolsUi.shortcutLabelToggleZenMode
-    ScQuickSwitcher     -> msgs.editorToolsUi.shortcutLabelQuickSwitcher
-    ScCommandPalette    -> msgs.shortcutLabelCommandPalette
-    ScShortcutsHelp     -> msgs.shortcutLabelShortcutsHelp
-    ScMacroToggleRecord -> msgs.macroUi.shortcutLabelToggleRecord
-    ScMacroPlayOnce     -> msgs.macroUi.shortcutLabelPlayOnce
-    ScMacroPlayRepeat   -> msgs.macroUi.shortcutLabelPlayRepeat
-    ScMacroManager      -> msgs.macroUi.shortcutLabelManager
+    ScSave                  -> msgs.shortcutLabelSave
+    ScNewDocument           -> msgs.shortcutUi.shortcutLabelNewDocument
+    ScDiffBeforeSave        -> msgs.shortcutUi.shortcutLabelDiffBeforeSave
+    ScUndo                  -> msgs.shortcutLabelUndo
+    ScRedo                  -> msgs.shortcutLabelRedo
+    ScFind                  -> msgs.shortcutLabelFind
+    ScReplace               -> msgs.shortcutLabelReplace
+    ScFindNext              -> msgs.shortcutLabelFindNext
+    ScFindPrevious          -> msgs.shortcutLabelFindPrev
+    ScBold                  -> msgs.shortcutLabelBold
+    ScItalic                -> msgs.shortcutLabelItalic
+    ScStrikethrough         -> msgs.shortcutLabelStrikethrough
+    ScInlineCode            -> msgs.shortcutLabelInlineCode
+    ScLink                  -> msgs.shortcutLabelLink
+    ScNormalText            -> msgs.shortcutLabelNormalText
+    ScHeading1              -> msgs.shortcutLabelHeading1
+    ScHeading2              -> msgs.shortcutLabelHeading2
+    ScHeading3              -> msgs.shortcutLabelHeading3
+    ScHeading4              -> msgs.shortcutLabelHeading4
+    ScHeading5              -> msgs.shortcutLabelHeading5
+    ScHeading6              -> msgs.shortcutLabelHeading6
+    ScOrderedList           -> msgs.shortcutLabelOrderedList
+    ScBulletList            -> msgs.shortcutLabelBulletList
+    ScChecklist             -> msgs.shortcutLabelChecklist
+    ScToggleTaskDone        -> msgs.shortcutLabelToggleTaskDone
+    ScBlockquote            -> msgs.shortcutLabelBlockquote
+    ScIndentMore            -> msgs.shortcutLabelIndentMore
+    ScIndentLess            -> msgs.shortcutLabelIndentLess
+    ScFoldAll               -> msgs.shortcutUi.shortcutLabelFoldAll
+    ScUnfoldAll             -> msgs.shortcutUi.shortcutLabelUnfoldAll
+    ScRuby                  -> msgs.shortcutLabelRuby
+    ScBouten                -> msgs.shortcutLabelBouten
+    ScTogglePreview         -> msgs.shortcutLabelTogglePreview
+    ScToggleVerticalPreview -> msgs.shortcutUi.shortcutLabelToggleVertical
+    ScToggleOutline         -> msgs.editorToolsUi.shortcutLabelToggleOutline
+    ScToggleSidebar         -> msgs.shortcutUi.shortcutLabelToggleSidebar
+    ScToggleHistory         -> msgs.shortcutUi.shortcutLabelToggleHistory
+    ScToggleMetadata        -> msgs.shortcutUi.shortcutLabelToggleMetadata
+    ScToggleZenMode         -> msgs.editorToolsUi.shortcutLabelToggleZenMode
+    ScQuickSwitcher         -> msgs.editorToolsUi.shortcutLabelQuickSwitcher
+    ScCommandPalette        -> msgs.shortcutLabelCommandPalette
+    ScShortcutsHelp         -> msgs.shortcutLabelShortcutsHelp
+    ScMacroToggleRecord     -> msgs.macroUi.shortcutLabelToggleRecord
+    ScMacroPlayOnce         -> msgs.macroUi.shortcutLabelPlayOnce
+    ScMacroPlayRepeat       -> msgs.macroUi.shortcutLabelPlayRepeat
+    ScMacroManager          -> msgs.macroUi.shortcutLabelManager
 
 -- | ショートカット検証エラーをユーザー向けのローカライズ文言へ変換する。
 formatShortcutValidationError :: UiMessages -> ShortcutValidationError -> Text
@@ -970,13 +1097,15 @@ shortcutCatalogWithCustom ::
     -> [ShortcutSection]
 shortcutCatalogWithCustom msgs platform customMap =
     [ mkSection ShortcutCatGeneral
-        [ mkEntry ShortcutCatGeneral ScSave         msgs.shortcutLabelSave     Nothing
-        , mkEntry ShortcutCatGeneral ScUndo         msgs.shortcutLabelUndo     Nothing
-        , mkEntry ShortcutCatGeneral ScRedo         msgs.shortcutLabelRedo     Nothing
-        , mkEntry ShortcutCatGeneral ScFind         msgs.shortcutLabelFind     Nothing
-        , mkEntry ShortcutCatGeneral ScReplace      msgs.shortcutLabelReplace  Nothing
-        , mkEntry ShortcutCatGeneral ScFindNext     msgs.shortcutLabelFindNext Nothing
-        , mkEntry ShortcutCatGeneral ScFindPrevious msgs.shortcutLabelFindPrev Nothing
+        [ mkEntry ShortcutCatGeneral ScSave           msgs.shortcutLabelSave                     Nothing
+        , mkEntry ShortcutCatGeneral ScNewDocument    msgs.shortcutUi.shortcutLabelNewDocument   Nothing
+        , mkEntry ShortcutCatGeneral ScDiffBeforeSave msgs.shortcutUi.shortcutLabelDiffBeforeSave Nothing
+        , mkEntry ShortcutCatGeneral ScUndo           msgs.shortcutLabelUndo                     Nothing
+        , mkEntry ShortcutCatGeneral ScRedo           msgs.shortcutLabelRedo                     Nothing
+        , mkEntry ShortcutCatGeneral ScFind           msgs.shortcutLabelFind                     Nothing
+        , mkEntry ShortcutCatGeneral ScReplace        msgs.shortcutLabelReplace                  Nothing
+        , mkEntry ShortcutCatGeneral ScFindNext       msgs.shortcutLabelFindNext                 Nothing
+        , mkEntry ShortcutCatGeneral ScFindPrevious   msgs.shortcutLabelFindPrev                 Nothing
         ]
     , mkSection ShortcutCatInline
         [ mkEntry ShortcutCatInline ScBold          msgs.shortcutLabelBold          Nothing
@@ -986,32 +1115,38 @@ shortcutCatalogWithCustom msgs platform customMap =
         , mkEntry ShortcutCatInline ScLink          msgs.shortcutLabelLink          Nothing
         ]
     , mkSection ShortcutCatBlock
-        [ mkEntry ShortcutCatBlock ScNormalText  msgs.shortcutLabelNormalText  Nothing
-        , mkEntry ShortcutCatBlock ScHeading1    msgs.shortcutLabelHeading1    Nothing
-        , mkEntry ShortcutCatBlock ScHeading2    msgs.shortcutLabelHeading2    Nothing
-        , mkEntry ShortcutCatBlock ScHeading3    msgs.shortcutLabelHeading3    Nothing
-        , mkEntry ShortcutCatBlock ScHeading4    msgs.shortcutLabelHeading4    Nothing
-        , mkEntry ShortcutCatBlock ScHeading5    msgs.shortcutLabelHeading5    Nothing
-        , mkEntry ShortcutCatBlock ScHeading6    msgs.shortcutLabelHeading6    Nothing
-        , mkEntry ShortcutCatBlock ScOrderedList msgs.shortcutLabelOrderedList Nothing
-        , mkEntry ShortcutCatBlock ScBulletList  msgs.shortcutLabelBulletList  Nothing
-        , mkEntry ShortcutCatBlock ScChecklist      msgs.shortcutLabelChecklist      Nothing
-        , mkEntry ShortcutCatBlock ScToggleTaskDone msgs.shortcutLabelToggleTaskDone Nothing
-        , mkEntry ShortcutCatBlock ScBlockquote     msgs.shortcutLabelBlockquote     Nothing
-        , mkEntry ShortcutCatBlock ScIndentMore  msgs.shortcutLabelIndentMore  (Just msgs.shortcutNoteIndentFallback)
-        , mkEntry ShortcutCatBlock ScIndentLess  msgs.shortcutLabelIndentLess  (Just msgs.shortcutNoteIndentFallback)
+        [ mkEntry ShortcutCatBlock ScNormalText     msgs.shortcutLabelNormalText       Nothing
+        , mkEntry ShortcutCatBlock ScHeading1       msgs.shortcutLabelHeading1         Nothing
+        , mkEntry ShortcutCatBlock ScHeading2       msgs.shortcutLabelHeading2         Nothing
+        , mkEntry ShortcutCatBlock ScHeading3       msgs.shortcutLabelHeading3         Nothing
+        , mkEntry ShortcutCatBlock ScHeading4       msgs.shortcutLabelHeading4         Nothing
+        , mkEntry ShortcutCatBlock ScHeading5       msgs.shortcutLabelHeading5         Nothing
+        , mkEntry ShortcutCatBlock ScHeading6       msgs.shortcutLabelHeading6         Nothing
+        , mkEntry ShortcutCatBlock ScOrderedList    msgs.shortcutLabelOrderedList      Nothing
+        , mkEntry ShortcutCatBlock ScBulletList     msgs.shortcutLabelBulletList       Nothing
+        , mkEntry ShortcutCatBlock ScChecklist      msgs.shortcutLabelChecklist        Nothing
+        , mkEntry ShortcutCatBlock ScToggleTaskDone msgs.shortcutLabelToggleTaskDone   Nothing
+        , mkEntry ShortcutCatBlock ScBlockquote     msgs.shortcutLabelBlockquote       Nothing
+        , mkEntry ShortcutCatBlock ScIndentMore     msgs.shortcutLabelIndentMore       (Just msgs.shortcutNoteIndentFallback)
+        , mkEntry ShortcutCatBlock ScIndentLess     msgs.shortcutLabelIndentLess       (Just msgs.shortcutNoteIndentFallback)
+        , mkEntry ShortcutCatBlock ScFoldAll        msgs.shortcutUi.shortcutLabelFoldAll   Nothing
+        , mkEntry ShortcutCatBlock ScUnfoldAll      msgs.shortcutUi.shortcutLabelUnfoldAll Nothing
         ]
     , mkSection ShortcutCatRuby
         [ mkEntry ShortcutCatRuby ScRuby   msgs.shortcutLabelRuby   Nothing
         , mkEntry ShortcutCatRuby ScBouten msgs.shortcutLabelBouten Nothing
         ]
     , mkSection ShortcutCatViewTools
-        [ mkEntry ShortcutCatViewTools ScTogglePreview  msgs.shortcutLabelTogglePreview               Nothing
-        , mkEntry ShortcutCatViewTools ScToggleOutline  msgs.editorToolsUi.shortcutLabelToggleOutline Nothing
-        , mkEntry ShortcutCatViewTools ScToggleZenMode  msgs.editorToolsUi.shortcutLabelToggleZenMode Nothing
-        , mkEntry ShortcutCatViewTools ScQuickSwitcher  msgs.editorToolsUi.shortcutLabelQuickSwitcher (Just msgs.editorToolsUi.shortcutNoteQuickSwitcher)
-        , mkEntry ShortcutCatViewTools ScCommandPalette msgs.shortcutLabelCommandPalette              (Just msgs.shortcutNotePaletteFallback)
-        , mkEntry ShortcutCatViewTools ScShortcutsHelp  msgs.shortcutLabelShortcutsHelp               Nothing
+        [ mkEntry ShortcutCatViewTools ScTogglePreview         msgs.shortcutLabelTogglePreview               Nothing
+        , mkEntry ShortcutCatViewTools ScToggleVerticalPreview msgs.shortcutUi.shortcutLabelToggleVertical   Nothing
+        , mkEntry ShortcutCatViewTools ScToggleOutline         msgs.editorToolsUi.shortcutLabelToggleOutline Nothing
+        , mkEntry ShortcutCatViewTools ScToggleSidebar         msgs.shortcutUi.shortcutLabelToggleSidebar    Nothing
+        , mkEntry ShortcutCatViewTools ScToggleHistory         msgs.shortcutUi.shortcutLabelToggleHistory    Nothing
+        , mkEntry ShortcutCatViewTools ScToggleMetadata        msgs.shortcutUi.shortcutLabelToggleMetadata   Nothing
+        , mkEntry ShortcutCatViewTools ScToggleZenMode         msgs.editorToolsUi.shortcutLabelToggleZenMode Nothing
+        , mkEntry ShortcutCatViewTools ScQuickSwitcher         msgs.editorToolsUi.shortcutLabelQuickSwitcher (Just msgs.editorToolsUi.shortcutNoteQuickSwitcher)
+        , mkEntry ShortcutCatViewTools ScCommandPalette        msgs.shortcutLabelCommandPalette              (Just msgs.shortcutNotePaletteFallback)
+        , mkEntry ShortcutCatViewTools ScShortcutsHelp         msgs.shortcutLabelShortcutsHelp               Nothing
         ]
     , mkSection ShortcutCatMacro
         [ mkEntry ShortcutCatMacro ScMacroToggleRecord msgs.macroUi.shortcutLabelToggleRecord Nothing
@@ -1051,7 +1186,7 @@ shortcutCatalogWithCustom msgs platform customMap =
                 , isCustomized     = case mOverride of
                     Nothing -> False
                     Just _  -> True
-                , isDisabled       = mOverride == Just OverrideDisabled
+                , isDisabled       = mOverride == Just OverrideDisabled && hasDefaultShortcut platform scId
                 , note             = mNote
                 }
 

@@ -89,6 +89,12 @@ module TamaTsuzura.Client.Update.Editor
     , handleConfirmRenameMacroSlot
     , handleCancelRenameMacroSlot
     , handleDeleteMacroSlotAct
+    , handleRequestDeleteMacroSlot
+    , handleCancelDeleteMacroSlot
+    , handleDuplicateMacroSlotAct
+    , handleDeleteMacroStepAct
+    , handleMoveMacroStepAct
+    , handleCancelMacroReplay
     , handleExportMacrosJson
     , handleMacrosJsonExported
     , handleRequestImportMacrosJson
@@ -153,9 +159,12 @@ import           TamaTsuzura.Client.Macro
     , MacroStep(..)
     , MacroStore(..)
     , deleteMacroSlot
+    , deleteMacroStepAt
+    , duplicateMacroSlot
     , findMacroSlot
     , getActiveMacroSlot
     , maxMacroRepeatCount
+    , moveMacroStep
     , renameMacroSlot
     , sanitizeMacroStore
     , saveMacroAsNewSlot
@@ -220,6 +229,7 @@ import           TamaTsuzura.Client.QuickPalette
     )
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
+    , ShortcutId(..)
     , ShortcutOverride(..)
     , ShortcutTarget(..)
     , applyShortcutOverride
@@ -587,8 +597,26 @@ handleEditorEventReceived dispatch env evt = case evt of
         when isEligible (dispatch.runActionCore (RunExtensionCommand extId cmdId))
     EvtShortcutKeyRecorded rawChord -> do
         st <- get
-        case (st.shortcutsModalOpen, st.shortcutEditor.recordingTarget) of
-            (True, Just recTarget) -> do
+        case (st.shortcutsModalOpen, st.shortcutEditor.reverseLookupActive, st.shortcutEditor.recordingTarget) of
+            (True, True, _) -> do
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                case parseKeyChord rawChord of
+                    Nothing ->
+                        modify $ \ s -> s
+                            { shortcutEditor = s.shortcutEditor
+                                { reverseLookupActive = False
+                                , validationError     = Just env.messages.shortcutUi.errShortcutInvalidKey
+                                }
+                            }
+                    Just chord ->
+                        modify $ \ s -> s
+                            { shortcutEditor = s.shortcutEditor
+                                { reverseLookupActive = False
+                                , reverseLookupChord  = Just chord
+                                , validationError     = Nothing
+                                }
+                            }
+            (True, False, Just recTarget) -> do
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                 case parseKeyChord rawChord of
                     Nothing ->
@@ -653,19 +681,21 @@ handleEditorEventReceived dispatch env evt = case evt of
     EvtShortcutRecordCancelled -> do
         modify $ \ s -> s
             { shortcutEditor = s.shortcutEditor
-                { recordingTarget = Nothing
-                , validationError = Nothing
+                { recordingTarget     = Nothing
+                , reverseLookupActive = False
+                , validationError     = Nothing
                 }
             }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     EvtShortcutRecordUnsupported rawKey -> do
         st <- get
-        when (st.shortcutsModalOpen && isJust st.shortcutEditor.recordingTarget) $
+        when (st.shortcutsModalOpen && (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive)) $
             modify $ \ s -> s
                 { shortcutEditor = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Just (env.messages.shortcutUi.errShortcutUnsupportedKey <> rawKey)
+                    { recordingTarget     = Nothing
+                    , reverseLookupActive = False
+                    , pendingConflict     = Nothing
+                    , validationError     = Just (env.messages.shortcutUi.errShortcutUnsupportedKey <> rawKey)
                     }
                 }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
@@ -677,6 +707,34 @@ handleEditorEventReceived dispatch env evt = case evt of
         dispatch.runActionCore (OpenMacroRepeatModal Nothing)
     EvtMacroOpenManagerShortcut ->
         dispatch.runActionCore OpenMacroManagerModal
+    EvtMacroPlaySlotShortcut sid ->
+        startMacroReplayForSlot env sid (MacroPlayCount 1)
+    EvtHardwareKeyboardDetected ->
+        modify (\ s -> s { hasExternalKeyboard = True })
+    EvtBuiltinShortcut scId -> do
+        st <- get
+        case scId of
+            ScNewDocument ->
+                dispatch.runAction RequestCreateDocument
+            ScDiffBeforeSave ->
+                dispatch.runAction OpenDiffBeforeSaveModal
+            ScToggleVerticalPreview ->
+                let nextDir :: PreviewWritingDirection
+                    nextDir = case st.displaySettings.previewWritingDirection of
+                        WritingHorizontal -> WritingVertical
+                        WritingVertical   -> WritingHorizontal
+                in  dispatch.runAction (SetPreviewWritingDirection nextDir)
+            ScToggleSidebar ->
+                dispatch.runAction ToggleDesktopSidebar
+            ScFoldAll ->
+                dispatch.runAction FoldAllEditor
+            ScUnfoldAll ->
+                dispatch.runAction UnfoldAllEditor
+            ScToggleHistory ->
+                dispatch.runAction ToggleRevisionHistory
+            ScToggleMetadata ->
+                dispatch.runAction ToggleMetadataPanel
+            _ -> pure ()
     EvtMacroRecordingStateChanged recId isRec cnt -> do
         st <- get
         when (isJust (currentUserId st) && st.macroUiState.macroActiveRecordId == Just recId) $
@@ -721,7 +779,8 @@ handleEditorEventReceived dispatch env evt = case evt of
                             }
                         }
                     persistCurrentUserPrefs env
-    EvtMacroReplayNeedExtension rid extId cmdId bodyTx anc hd -> do
+                    syncEditorShortcuts env
+    EvtMacroReplayNeedExtension rid extId cmdId mStepParams bodyTx anc hd -> do
         st <- get
         when (st.macroUiState.macroActiveReplayId == Just rid) $ do
             let extRes :: MacroReplayExtResult
@@ -731,6 +790,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                     rid
                     extId
                     cmdId
+                    mStepParams
                     bodyTx
                     anc
                     hd
@@ -2094,7 +2154,11 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                             when shouldClearStaleDiags $
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics []))
                             when (st.macroUiState.macroRecording && isNothing st.macroUiState.macroActiveReplayId && not isDiagResult) $
-                                io_ (env.sendEditorCmd (CmdMacroAppendStep (MacroExtensionCmd extId cmdId)))
+                                let effectiveParams :: Map Text Text
+                                    effectiveParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams) mOverrideParams
+                                    mSnapParams :: Maybe (Map Text Text)
+                                    mSnapParams = if Map.null effectiveParams then Nothing else Just effectiveParams
+                                in  io_ (env.sendEditorCmd (CmdMacroAppendStep (MacroExtensionCmd extId cmdId mSnapParams)))
         _ -> pure ()
 
 -- | 'CopyPreviewCode' アクションを処理する: Markdown プレビュー内コードブロックの本文をクリップボードへコピーする
@@ -2453,10 +2517,11 @@ handleOpenMacroManagerModal = do
             , shortcutsModalOpen  = False
             , exportModalOpen     = False
             , macroUiState       = s.macroUiState
-                { macroManagerModalOpen = True
-                , macroRenamingSlotId   = Nothing
-                , macroRenameInput      = ""
-                , macroManagerError     = Nothing
+                { macroManagerModalOpen    = True
+                , macroRenamingSlotId      = Nothing
+                , macroRenameInput         = ""
+                , macroConfirmDeleteSlotId = Nothing
+                , macroManagerError        = Nothing
                 }
             }
 
@@ -2465,10 +2530,11 @@ handleCloseMacroManagerModal :: Effect () () ClientState ClientAction
 handleCloseMacroManagerModal =
     modify $ \ s -> s
         { macroUiState = s.macroUiState
-            { macroManagerModalOpen = False
-            , macroRenamingSlotId   = Nothing
-            , macroRenameInput      = ""
-            , macroManagerError     = Nothing
+            { macroManagerModalOpen    = False
+            , macroRenamingSlotId      = Nothing
+            , macroRenameInput         = ""
+            , macroConfirmDeleteSlotId = Nothing
+            , macroManagerError        = Nothing
             }
         }
 
@@ -2517,6 +2583,7 @@ handleSaveActiveMacroAsNewSlot env = do
                     }
                 }
             persistCurrentUserPrefs env
+            syncEditorShortcuts env
 
 -- | 'StartRenameMacroSlot' アクションを処理する: 指定マクロスロットの名前変更を開始する
 handleStartRenameMacroSlot :: MacroSlotId -> Effect () () ClientState ClientAction
@@ -2576,7 +2643,7 @@ handleCancelRenameMacroSlot =
             }
         }
 
--- | 'DeleteMacroSlotAct' アクションを処理する: 指定マクロスロットを削除する
+-- | 'DeleteMacroSlotAct' アクションを処理する: 指定マクロスロットを削除し、割り当て済み直接ショートカットも整理する
 handleDeleteMacroSlotAct :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
 handleDeleteMacroSlotAct env sid = do
     st <- get
@@ -2587,18 +2654,108 @@ handleDeleteMacroSlotAct env sid = do
         io_ (env.sendEditorCmd CmdMacroCancelRecording)
     modify $ \ s -> setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted s
         { macroStore           = deleteMacroSlot sid s.macroStore
+        , customShortcuts      = Map.delete (TargetMacroSlot sid) s.customShortcuts
         , recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.recentCmdKeys
         , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
         , macroUiState         = s.macroUiState
-            { macroRecording      = not deletingRecordingSlot && s.macroUiState.macroRecording
-            , macroStepCount      = if deletingRecordingSlot then 0 else s.macroUiState.macroStepCount
-            , macroActiveRecordId = if deletingRecordingSlot then Nothing else s.macroUiState.macroActiveRecordId
-            , macroRecordingSlot  = if deletingRecordingSlot then Nothing else s.macroUiState.macroRecordingSlot
-            , macroRenamingSlotId = if s.macroUiState.macroRenamingSlotId == Just sid then Nothing else s.macroUiState.macroRenamingSlotId
-            , macroManagerError   = Nothing
+            { macroRecording           = not deletingRecordingSlot && s.macroUiState.macroRecording
+            , macroStepCount           = if deletingRecordingSlot then 0 else s.macroUiState.macroStepCount
+            , macroActiveRecordId      = if deletingRecordingSlot then Nothing else s.macroUiState.macroActiveRecordId
+            , macroRecordingSlot       = if deletingRecordingSlot then Nothing else s.macroUiState.macroRecordingSlot
+            , macroRenamingSlotId      = if s.macroUiState.macroRenamingSlotId == Just sid then Nothing else s.macroUiState.macroRenamingSlotId
+            , macroConfirmDeleteSlotId = if s.macroUiState.macroConfirmDeleteSlotId == Just sid then Nothing else s.macroUiState.macroConfirmDeleteSlotId
+            , macroManagerError        = Nothing
             }
         }
     persistCurrentUserPrefs env
+    syncEditorShortcuts env
+
+-- | 'RequestDeleteMacroSlot' アクションを処理する: 指定マクロスロットの 2 段階削除確認を表示する (M69 Phase 3)。
+handleRequestDeleteMacroSlot :: MacroSlotId -> Effect () () ClientState ClientAction
+handleRequestDeleteMacroSlot sid =
+    modify $ \ s -> s
+        { macroUiState = s.macroUiState
+            { macroConfirmDeleteSlotId = Just sid
+            , macroRenamingSlotId      = Nothing
+            , macroRenameInput         = ""
+            , macroManagerError        = Nothing
+            }
+        }
+
+-- | 'CancelDeleteMacroSlot' アクションを処理する: マクロスロット削除確認を閉じる (M69 Phase 3)。
+handleCancelDeleteMacroSlot :: Effect () () ClientState ClientAction
+handleCancelDeleteMacroSlot =
+    modify $ \ s -> s
+        { macroUiState = s.macroUiState
+            { macroConfirmDeleteSlotId = Nothing
+            }
+        }
+
+-- | 'DuplicateMacroSlotAct' アクションを処理する: 指定マクロスロットを別名複製する (M69 Phase 3)。
+handleDuplicateMacroSlotAct :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
+handleDuplicateMacroSlotAct env sid = do
+    st <- get
+    let ui :: MacroUiMessages
+        ui = env.messages.macroUi
+    case duplicateMacroSlot sid ui.quickSlotDefaultName ui.managerDuplicateCopySuffix st.macroStore of
+        Left "empty_steps" ->
+            modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just ui.noticeReplayEmpty } })
+        Left "slot_limit_reached" ->
+            modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just ui.errSlotLimitReached } })
+        Left _ ->
+            pure ()
+        Right (_, nextStore) -> do
+            modify $ \ s -> setAutoDismissNotice ui.noticeSlotDuplicated s
+                { macroStore           = nextStore
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , macroUiState         = s.macroUiState
+                    { macroConfirmDeleteSlotId = Nothing
+                    , macroManagerError        = Nothing
+                    }
+                }
+            persistCurrentUserPrefs env
+            syncEditorShortcuts env
+
+-- | 'DeleteMacroStepAct' アクションを処理する: 指定マクロスロットの指定ステップを削除する (M69 Phase 3)。
+handleDeleteMacroStepAct :: ClientEnv -> MacroSlotId -> Int -> Effect () () ClientState ClientAction
+handleDeleteMacroStepAct env sid idx = do
+    st <- get
+    let nextStore :: MacroStore
+        nextStore = deleteMacroStepAt sid idx st.macroStore
+    when (nextStore /= st.macroStore) $ do
+        modify $ \ s -> s
+            { macroStore           = nextStore
+            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            , macroUiState         = s.macroUiState { macroManagerError = Nothing }
+            }
+        persistCurrentUserPrefs env
+        syncEditorShortcuts env
+
+-- | 'MoveMacroStepAct' アクションを処理する: 指定マクロスロットの指定ステップを上下移動する (M69 Phase 3)。
+handleMoveMacroStepAct :: ClientEnv -> MacroSlotId -> Int -> Int -> Effect () () ClientState ClientAction
+handleMoveMacroStepAct env sid idx delta = do
+    st <- get
+    let nextStore :: MacroStore
+        nextStore = moveMacroStep sid idx delta st.macroStore
+    when (nextStore /= st.macroStore) $ do
+        modify $ \ s -> s
+            { macroStore           = nextStore
+            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            , macroUiState         = s.macroUiState { macroManagerError = Nothing }
+            }
+        persistCurrentUserPrefs env
+
+-- | 'CancelMacroReplay' アクションを処理する: 進行中のマクロ再生を明示中断する (M69 Phase 3)。
+handleCancelMacroReplay :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelMacroReplay env = do
+    st <- get
+    when (isJust st.macroUiState.macroActiveReplayId) $ do
+        modify $ \ s -> setAutoDismissNotice env.messages.macroUi.noticeReplayCancelled s
+            { macroUiState = s.macroUiState
+                { macroActiveReplayId = Nothing
+                }
+            }
+        io_ (env.sendEditorCmd CmdMacroCancelReplay)
 
 -- | 'ExportMacrosJson' アクションを処理する: 登録済みキーボードマクロ定義を JSON ファイルへエクスポートする
 handleExportMacrosJson :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2850,12 +3007,14 @@ applyImportedMacrosFile env rawContent = do
                                 , macroStepCount      = 0
                                 , macroActiveRecordId = Nothing
                                 , macroRecordingSlot  = Nothing
-                                , macroRenamingSlotId = Nothing
-                                , macroRenameInput    = ""
-                                , macroManagerError   = Nothing
+                                , macroRenamingSlotId      = Nothing
+                                , macroRenameInput         = ""
+                                , macroConfirmDeleteSlotId = Nothing
+                                , macroManagerError        = Nothing
                                 }
                             }
                         persistCurrentUserPrefs env
+                        syncEditorShortcuts env
 
 applyImportedShortcutsFile :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 applyImportedShortcutsFile env rawContent = do

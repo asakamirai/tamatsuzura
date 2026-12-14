@@ -358,6 +358,7 @@ buildShortcutsExportSpec now customMap =
     encodeOverride _                 (OverrideChord chord) = Just (Aeson.String (encodeKeyChord chord))
     encodeOverride TargetBuiltin{}   OverrideDisabled      = Just Aeson.Null
     encodeOverride TargetExtension{} OverrideDisabled      = Nothing
+    encodeOverride TargetMacroSlot{} OverrideDisabled      = Nothing
 
 -- | カスタムショートカット定義 JSON テキストを厳格検証し、
 -- 現在のプラットフォームおよび拡張カタログ基準でサニタイズした 'CustomShortcutMap' を返す。
@@ -411,6 +412,7 @@ parseShortcutsImportJson platform knownExtCmds rawInput = do
     decodeOverrideValue :: ShortcutTarget -> Aeson.Value -> Maybe ShortcutOverride
     decodeOverrideValue TargetBuiltin{}   Aeson.Null        = Just OverrideDisabled
     decodeOverrideValue TargetExtension{} Aeson.Null        = Nothing
+    decodeOverrideValue TargetMacroSlot{} Aeson.Null        = Nothing
     decodeOverrideValue _                 (Aeson.String s)  = OverrideChord <$> parseKeyChord s
     decodeOverrideValue _                 _                 = Nothing
 

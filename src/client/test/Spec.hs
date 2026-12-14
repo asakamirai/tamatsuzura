@@ -610,6 +610,7 @@ import           TamaTsuzura.Client.Macro
     , MacroReplayExtResult(..)
     , MacroReplayFinishedPayload(..)
     , MacroReplayRequest(..)
+    , MacroSearchSnapshot(..)
     , MacroSlot(..)
     , MacroSlotId(..)
     , MacroStep(..)
@@ -617,12 +618,16 @@ import           TamaTsuzura.Client.Macro
     , MacroStore(..)
     , defaultMacroStore
     , deleteMacroSlot
+    , deleteMacroStepAt
+    , duplicateMacroSlot
     , encodeMacroStoreValue
     , findMacroSlot
+    , formatMacroStepJapanese
     , getActiveMacroSlot
     , maxMacroRepeatCount
     , maxMacroSlots
     , maxMacroSteps
+    , moveMacroStep
     , parseMacroStoreValue
     , quickSlotId
     , renameMacroSlot
@@ -734,6 +739,7 @@ import           TamaTsuzura.Client.Shortcuts
     , ShortcutValidationError(..)
     , applyShortcutOverride
     , buildShortcutSyncEntries
+    , buildShortcutSyncEntriesWithMacros
     , defaultKeyChords
     , effectiveKeyChords
     , effectivePrimaryKey
@@ -742,12 +748,14 @@ import           TamaTsuzura.Client.Shortcuts
     , encodeShortcutTarget
     , findConflictingTargets
     , findResetConflicts
+    , findTargetsByChord
     , formatEditorPlaceholder
     , formatEditorPlaceholderWithCustom
     , formatKeyChordCodeMirror
     , formatKeyChordDisplay
     , formatTitleWithCustomShortcut
     , formatTitleWithShortcut
+    , hasDefaultShortcut
     , parseKeyChord
     , parseShortcutTarget
     , resetShortcutTarget
@@ -11376,8 +11384,8 @@ spec = do
             Set.fromList (map (.shortcutId) stdEntries) `shouldBe` Set.fromList allIds
             length stdEntries `shouldBe` length allIds
             Set.fromList (map (.shortcutId) macEntries) `shouldBe` Set.fromList allIds
-            all (\ e -> not (null e.keys) && not (any Txt.null e.keys)) stdEntries `shouldBe` True
-            all (\ e -> not (null e.keys) && not (any Txt.null e.keys)) macEntries `shouldBe` True
+            all (\ e -> (not (hasDefaultShortcut PlatformStandard e.shortcutId) || not (null e.keys)) && not (any Txt.null e.keys)) stdEntries `shouldBe` True
+            all (\ e -> (not (hasDefaultShortcut PlatformMac e.shortcutId) || not (null e.keys)) && not (any Txt.null e.keys)) macEntries `shouldBe` True
 
             -- Verify Google Docs alignment and Mod+K -> Link / Mod+Shift+P -> Command Palette migration
             shortcutPrimaryKey PlatformStandard ScLink `shouldBe` "Ctrl+K"
@@ -11735,7 +11743,7 @@ spec = do
                     (\ scId -> do
                         let chords :: [KeyChord]
                             chords = defaultKeyChords plat scId
-                        chords `shouldSatisfy` (not . null)
+                        when (hasDefaultShortcut plat scId) (chords `shouldSatisfy` (not . null))
                         mapM_ (\ c -> do
                             parseKeyChord (encodeKeyChord c) `shouldBe` Just c
                             validateKeyChord plat c `shouldBe` Right ()
@@ -12351,7 +12359,7 @@ spec = do
                     , draft              = draftFromDocument doc
                     , customShortcuts    = customMap
                     , shortcutsModalOpen = True
-                    , shortcutEditor     = ShortcutEditorState
+                    , shortcutEditor     = emptyShortcutEditorState
                         { isEditMode         = True
                         , recordingTarget    = Just (TargetBuiltin ScItalic)
                         , pendingConflict    = Just (PendingShortcutConflict (TargetBuiltin ScBold) (KeyChord True False False (KeyLetter 'I')) [TargetBuiltin ScItalic] False)
@@ -14078,9 +14086,9 @@ spec = do
                 step3 :: MacroStep
                 step3 = MacroMarkdownCmd (MacroInlineFormat "bold")
                 step4 :: MacroStep
-                step4 = MacroSearchMove True
+                step4 = MacroSearchMove True Nothing
                 step5 :: MacroStep
-                step5 = MacroExtensionCmd (ExtensionId "text-transform") (CommandId "to-upper")
+                step5 = MacroExtensionCmd (ExtensionId "text-transform") (CommandId "to-upper") Nothing
                 recorded :: [MacroStep]
                 recorded = [step1, step2, step3, step4, step5]
 
@@ -14204,7 +14212,7 @@ spec = do
                 replayReq = MacroReplayRequest
                     { replayId = 7
                     , slotId   = quickSlotId
-                    , steps    = [MacroInsertText "ok", MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")]
+                    , steps    = [MacroInsertText "ok", MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing]
                     , playMode = MacroPlayUntilEnd
                     }
             encodeEditorCommandJson (CmdMacroStartRecording 1 quickSlotId)
@@ -14226,7 +14234,7 @@ spec = do
             decodeEditorEventJson "{\"type\":\"macroRecorded\",\"recordId\":2,\"slotId\":\"quick\",\"steps\":[{\"type\":\"insertText\",\"text\":\"hi\"},{\"type\":\"editorCmd\",\"command\":\"badCmd\"}],\"truncated\":false}"
                 `shouldBe` Right (EvtMacroRecorded 2 quickSlotId [MacroInsertText "hi"] False)
             decodeEditorEventJson "{\"type\":\"macroReplayNeedExtension\",\"replayId\":7,\"extensionId\":\"ruby-tools\",\"commandId\":\"strip-ruby\",\"body\":\"abc\",\"anchor\":1,\"head\":2}"
-                `shouldBe` Right (EvtMacroReplayNeedExtension 7 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "abc" 1 2)
+                `shouldBe` Right (EvtMacroReplayNeedExtension 7 (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing "abc" 1 2)
             decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":7,\"slotId\":\"quick\",\"completedIterations\":4,\"stopReason\":\"reached_end\",\"changed\":true}}"
                 `shouldBe` Right (EvtMacroReplayFinished (MacroReplayFinishedPayload 7 quickSlotId 4 MacroStopReachedEnd True))
             decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":8,\"slotId\":\"quick\",\"completedIterations\":1,\"stopReason\":\"extension_error\",\"error\":\"unsupported\",\"changed\":false}}"
@@ -14326,7 +14334,7 @@ spec = do
                 stRec1
             stRecExt.draft.body `shouldBe` DocumentBody "漢字"
             cmdsExt <- readIORef cmdRef
-            elem (CmdMacroAppendStep (MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby"))) cmdsExt
+            elem (CmdMacroAppendStep (MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing)) cmdsExt
                 `shouldBe` True
 
             -- 3. Switching to ModePreview auto-sends CmdMacroStopRecording and clears recording flag
@@ -14341,7 +14349,7 @@ spec = do
             let recordedSteps :: [MacroStep]
                 recordedSteps =
                     [ MacroInsertText "- "
-                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing
                     , MacroEditorCmd "cursorLineDown"
                     ]
             -- Stale recordId is ignored
@@ -14374,7 +14382,7 @@ spec = do
 
             writeIORef cmdRef []
             (stNeedExt, _) <- runActionQueue env
-                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "｜猫《ねこ》" 0 0) ]
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing "｜猫《ねこ》" 0 0) ]
                 stPlaying
             cmdsExtRes <- readIORef cmdRef
             elem (CmdMacroReplayExtResult (MacroReplayExtResult 1 True (Just "猫") Nothing Nothing)) cmdsExtRes
@@ -14388,7 +14396,7 @@ spec = do
                 stExtDisabled = stNeedExt { enabledExtensions = Set.empty }
             writeIORef cmdRef []
             (_, _) <- runActionQueue env
-                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "｜猫《ねこ》" 0 0) ]
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing "｜猫《ねこ》" 0 0) ]
                 stExtDisabled
             cmdsExtErr <- readIORef cmdRef
             any isExtReplayErr cmdsExtErr `shouldBe` True
@@ -14397,7 +14405,7 @@ spec = do
             (stPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stNeedExt
             writeIORef cmdRef []
             (_, _) <- runActionQueue env
-                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "markdown-formatter") (CommandId "format-markdown") "# h" 0 0) ]
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "markdown-formatter") (CommandId "format-markdown") Nothing "# h" 0 0) ]
                 stPlain
             cmdsPlainErr <- readIORef cmdRef
             any isExtReplayErr cmdsPlainErr `shouldBe` True
@@ -14505,7 +14513,7 @@ spec = do
                 stepsSample =
                     [ MacroInsertText "- "
                     , MacroEditorCmd "cursorLineDown"
-                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing
                     ]
                 storeWithSlots :: MacroStore
                 storeWithSlots = case saveMacroAsNewSlot "見出し整形" stepsSample (upsertRecordedMacro quickSlotId "クイックスロット" stepsSample defaultMacroStore) of
@@ -14578,7 +14586,7 @@ spec = do
             htmlManager `shouldSatisfy` Txt.isInfixOf "見出し整形"
             htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-active-badge"
             htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-step-chip"
-            htmlManager `shouldSatisfy` Txt.isInfixOf "ext:ruby-tools/strip-ruby"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "ルビを一括除去"
             htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-rename-form"
             htmlManager `shouldSatisfy` Txt.isInfixOf "role=\"group\""
 
@@ -16920,7 +16928,7 @@ spec = do
                 let allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
                 ScQuickSwitcher `shouldSatisfy` (`elem` allIds)
                 ScToggleTaskDone `shouldSatisfy` (`elem` allIds)
-                length allIds `shouldBe` 38
+                length allIds `shouldBe` 46
 
             -- App.hs closes overflow menus and avoids unnecessary preview/stats/selectedDoc work on EvtOpenQuickSwitcher
             (env, _, _, _, _, _) <- mkFullMockClientEnv
@@ -20411,7 +20419,7 @@ spec = do
                             , name   = "強調と拡張"
                             , steps  =
                                 [ MacroMarkdownCmd (MacroInlineFormat "bold")
-                                , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "normalize-ruby")
+                                , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "normalize-ruby") Nothing
                                 ]
                             }
                         ]
@@ -27748,6 +27756,341 @@ spec = do
             stCleared.lintPanelOpen `shouldBe` False
             cmdsClear <- readIORef editorCmdsRef
             any (\case CmdSetDiagnostics [] -> True; _ -> False) cmdsClear `shouldBe` True
+
+    describe "M69 Phase 3: Macro Manager Enhancements, TargetMacroSlot, Snapshots & Shortcut Filtering" $ do
+        it "supports full macro step operations, Japanese labels, search/replace/params snapshots, and backward-compatible JSON" $ do
+            let snap :: MacroSearchSnapshot
+                snap = MacroSearchSnapshot
+                    { query         = "旧表記"
+                    , caseSensitive = True
+                    , wholeWord     = False
+                    , useRegex      = False
+                    }
+                extParamsMap :: Map.Map Text Text
+                extParamsMap = Map.fromList [("prefix", ">> "), ("suffix", " <<")]
+                stepsAll :: [MacroStep]
+                stepsAll =
+                    [ MacroInsertText "冒頭"
+                    , MacroEditorCmd "moveLineUp"
+                    , MacroEditorCmd "moveLineDown"
+                    , MacroEditorCmd "copyLineUp"
+                    , MacroEditorCmd "copyLineDown"
+                    , MacroSearchMove True (Just snap)
+                    , MacroSearchReplace snap "新表記" False
+                    , MacroSearchReplace snap "全置換" True
+                    , MacroExtensionCmd (ExtensionId "text-transform") (CommandId "wrap-lines") (Just extParamsMap)
+                    ]
+                store0 :: MacroStore
+                store0 = upsertRecordedMacro quickSlotId "クイックスロット" stepsAll defaultMacroStore
+                encoded :: Aeson.Value
+                encoded = encodeMacroStoreValue store0
+                decoded :: MacroStore
+                decoded = parseMacroStoreValue (Just encoded)
+            decoded `shouldBe` store0
+
+            -- Japanese step labels cover line move/copy, search snapshot, replace, and extension params
+            formatMacroStepJapanese (MacroEditorCmd "moveLineUp") `shouldBe` "行を上へ移動"
+            formatMacroStepJapanese (MacroEditorCmd "moveLineDown") `shouldBe` "行を下へ移動"
+            formatMacroStepJapanese (MacroEditorCmd "copyLineUp") `shouldBe` "行を上へ複製"
+            formatMacroStepJapanese (MacroEditorCmd "copyLineDown") `shouldBe` "行を下へ複製"
+            formatMacroStepJapanese (MacroSearchMove True (Just snap)) `shouldSatisfy` Txt.isInfixOf "旧表記"
+            formatMacroStepJapanese (MacroSearchReplace snap "新表記" False) `shouldSatisfy` Txt.isInfixOf "新表記"
+            formatMacroStepJapanese (MacroSearchReplace snap "全置換" True) `shouldSatisfy` Txt.isInfixOf "全置換"
+            formatMacroStepJapanese (MacroExtensionCmd (ExtensionId "text-transform") (CommandId "wrap-lines") (Just extParamsMap))
+                `shouldSatisfy` Txt.isInfixOf "prefix=>> "
+
+            -- Slot duplicate, step move up/down, and step delete
+            (dupSlot, storeDup) <- expectRight (duplicateMacroSlot quickSlotId "クイックスロット" " (コピー)" store0)
+            dupSlot.name `shouldBe` "クイックスロット (コピー)"
+            dupSlot.steps `shouldBe` stepsAll
+            storeDup.activeSlotId `shouldBe` dupSlot.slotId
+
+            let storeMoved :: MacroStore
+                storeMoved = moveMacroStep dupSlot.slotId 0 1 storeDup
+            fmap (take 2 . (.steps)) (findMacroSlot dupSlot.slotId storeMoved)
+                `shouldBe` Just [MacroEditorCmd "moveLineUp", MacroInsertText "冒頭"]
+
+            let storeDelStep :: MacroStore
+                storeDelStep = deleteMacroStepAt dupSlot.slotId 0 storeMoved
+            fmap (length . (.steps)) (findMacroSlot dupSlot.slotId storeDelStep)
+                `shouldBe` Just (length stepsAll - 1)
+
+        it "supports TargetMacroSlot, 8 new optional-default builtins, reverse lookup, and PrefsTransfer/OfflineSync roundtrip" $ do
+            let optBuiltins :: [ShortcutId]
+                optBuiltins =
+                    [ ScNewDocument
+                    , ScDiffBeforeSave
+                    , ScFoldAll
+                    , ScUnfoldAll
+                    , ScToggleVerticalPreview
+                    , ScToggleSidebar
+                    , ScToggleHistory
+                    , ScToggleMetadata
+                    ]
+                knownExts :: Set.Set (ExtensionId, CommandId)
+                knownExts = Set.singleton (ExtensionId "ruby-tools", CommandId "strip-ruby")
+                slotTarget :: ShortcutTarget
+                slotTarget = TargetMacroSlot (MacroSlotId "slot-1")
+                chordF8 :: KeyChord
+                chordF8 = KeyChord False False False (KeyFunction 8)
+                chordNewDoc :: KeyChord
+                chordNewDoc = KeyChord True True False (KeyLetter 'N')
+
+            not (any (hasDefaultShortcut PlatformStandard) optBuiltins) `shouldBe` True
+            all (null . defaultKeyChords PlatformStandard) optBuiltins `shouldBe` True
+            encodeShortcutTarget slotTarget `shouldBe` "macro:slot-1"
+            parseShortcutTarget "macro:slot-1" `shouldBe` Just slotTarget
+            parseShortcutTarget "macro:" `shouldBe` Nothing
+
+            -- Assign TargetMacroSlot and optional-default builtin, then verify reverse lookup and sync payload
+            let m1 :: CustomShortcutMap
+                m1 = applyShortcutOverride PlatformStandard Map.empty knownExts slotTarget (OverrideChord chordF8)
+                m2 :: CustomShortcutMap
+                m2 = applyShortcutOverride PlatformStandard m1 knownExts (TargetBuiltin ScNewDocument) (OverrideChord chordNewDoc)
+            effectiveKeyChords PlatformStandard m2 slotTarget `shouldBe` [chordF8]
+            effectiveKeyChords PlatformStandard m2 (TargetBuiltin ScNewDocument) `shouldBe` [chordNewDoc]
+            findTargetsByChord PlatformStandard m2 knownExts [MacroSlotId "slot-1"] chordF8 `shouldBe` [slotTarget]
+            findTargetsByChord PlatformStandard m2 knownExts [MacroSlotId "slot-1"] chordNewDoc `shouldBe` [TargetBuiltin ScNewDocument]
+
+            -- Disabling optional-default builtin or macro target deletes entry cleanly instead of storing OverrideDisabled
+            let mCleared :: CustomShortcutMap
+                mCleared = applyShortcutOverride PlatformStandard m2 knownExts (TargetBuiltin ScNewDocument) OverrideDisabled
+            Map.lookup (TargetBuiltin ScNewDocument) mCleared `shouldBe` Nothing
+
+            -- Sync payload includes macro slot only when passed in active macroSlotIds
+            let syncWithMacro :: [ShortcutSyncBinding]
+                syncWithMacro = fst (buildShortcutSyncEntriesWithMacros PlatformStandard m2 [(ExtensionId "ruby-tools", CommandId "strip-ruby", False)] [MacroSlotId "slot-1"])
+                syncWithoutMacro :: [ShortcutSyncBinding]
+                syncWithoutMacro = fst (buildShortcutSyncEntries PlatformStandard m2 [(ExtensionId "ruby-tools", CommandId "strip-ruby", False)])
+            any (\ b -> b.actionTarget == "macro:slot-1" && b.chord == "F8") syncWithMacro `shouldBe` True
+            any (\ b -> b.actionTarget == "macro:slot-1") syncWithoutMacro `shouldBe` False
+
+            -- OfflineSync UserExtensionPrefs & PrefsTransfer JSON preserve TargetMacroSlot and new builtins
+            uid <- mkSampleUserId "user-m69p3-prefs"
+            let prefs :: UserExtensionPrefs
+                prefs = defaultUserExtensionPrefs
+                    { enabledIds      = defaultUserExtensionPrefs.enabledIds
+                    , customShortcuts = m2
+                    }
+                wrappedPrefsJson :: Text
+                wrappedPrefsJson = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uid prefs <> "}"
+            mDecodedPrefs <- expectRight (decodeUserExtensionPrefsJson wrappedPrefsJson)
+            fmap (.customShortcuts) mDecodedPrefs `shouldBe` Just m2
+            let scExportSpec :: ExportSpec
+                scExportSpec = buildShortcutsExportSpec sampleUtcTime m2
+            parsedSc <- expectRight (parseShortcutsImportJson PlatformStandard knownExts scExportSpec.content)
+            parsedSc.importedShortcuts `shouldBe` m2
+
+        it "renders >8 macro steps in Japanese, enforces 2-step delete with shortcut cleanup, replays param snapshots, and handles replay cancel" $ do
+            doc <- mkSampleDocument "doc-m69p3-macro" "マクロ強化テスト"
+            let docWithBody :: Document
+                docWithBody = withDocBody (DocumentBody "hello") doc
+            authBase <- mkAuthenticatedState
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let tenSteps :: [MacroStep]
+                tenSteps =
+                    [ MacroInsertText ("s" <> Txt.pack (show i))
+                    | i <- [1 .. 10 :: Int]
+                    ]
+                store0 :: MacroStore
+                store0 = case saveMacroAsNewSlot "長大マクロ" tenSteps defaultMacroStore of
+                    Right (_, s) -> s
+                    Left _       -> defaultMacroStore
+                namedSlotId :: MacroSlotId
+                namedSlotId = store0.activeSlotId
+                macroChord :: KeyChord
+                macroChord = KeyChord False False False (KeyFunction 9)
+                st0 :: ClientState
+                st0 = authBase
+                    { selectedDocument = Just docWithBody
+                    , draft            = draftFromDocument docWithBody
+                    , macroStore       = store0
+                    , customShortcuts  = Map.singleton (TargetMacroSlot namedSlotId) (OverrideChord macroChord)
+                    , enabledExtensions = Set.singleton (ExtensionId "text-transform")
+                    , extensionParams  = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "【"), ("suffix", "】"), ("skip_blank", "true")])
+                    , macroUiState     = emptyMacroUiState { macroManagerModalOpen = True }
+                    }
+                renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+            -- All 10 steps rendered (no +N truncation), bound shortcut kbd shown on slot card
+            let htmlMgr :: Text
+                htmlMgr = renderHtml st0
+            Txt.isInfixOf "tt-macro-step-list" htmlMgr `shouldBe` True
+            Txt.isInfixOf "文字入力「s10」" htmlMgr `shouldBe` True
+            Txt.isInfixOf "tt-macro-step-more" htmlMgr `shouldBe` False
+            Txt.isInfixOf "tt-macro-slot-kbd" htmlMgr `shouldBe` True
+            Txt.isInfixOf "F9" htmlMgr `shouldBe` True
+
+            -- Step reorder & delete actions mutate store
+            (stMoved, _) <- runActionQueue env [MoveMacroStepAct namedSlotId 0 1] st0
+            fmap (take 2 . (.steps)) (findMacroSlot namedSlotId stMoved.macroStore)
+                `shouldBe` Just [MacroInsertText "s2", MacroInsertText "s1"]
+            (stStepDel, _) <- runActionQueue env [DeleteMacroStepAct namedSlotId 0] stMoved
+            fmap (length . (.steps)) (findMacroSlot namedSlotId stStepDel.macroStore) `shouldBe` Just 9
+
+            -- Slot duplicate creates a new slot
+            (stDup, _) <- runActionQueue env [DuplicateMacroSlotAct namedSlotId] stStepDel
+            length stDup.macroStore.slots `shouldBe` 2
+
+            -- 2-step delete confirm: Request -> shows banner -> Cancel clears -> Request -> Delete removes slot AND TargetMacroSlot shortcut
+            (stAskDel, _) <- runActionQueue env [RequestDeleteMacroSlot namedSlotId] stDup
+            stAskDel.macroUiState.macroConfirmDeleteSlotId `shouldBe` Just namedSlotId
+            Txt.isInfixOf "tt-macro-delete-confirm" (renderHtml stAskDel) `shouldBe` True
+            (stCancelDel, _) <- runActionQueue env [CancelDeleteMacroSlot] stAskDel
+            stCancelDel.macroUiState.macroConfirmDeleteSlotId `shouldBe` Nothing
+            (stDeleted, _) <- runActionQueue env [RequestDeleteMacroSlot namedSlotId, DeleteMacroSlotAct namedSlotId] stCancelDel
+            findMacroSlot namedSlotId stDeleted.macroStore `shouldBe` Nothing
+            Map.lookup (TargetMacroSlot namedSlotId) stDeleted.customShortcuts `shouldBe` Nothing
+
+            -- Direct macro slot shortcut triggers CmdMacroPlay for that slot
+            writeIORef cmdRef []
+            (stSlotPlay, _) <- runActionQueue env [EditorEventReceived (EvtMacroPlaySlotShortcut namedSlotId)] st0
+            stSlotPlay.macroUiState.macroActiveReplayId `shouldBe` Just 1
+            cmdsSlotPlay <- readIORef cmdRef
+            any (\case CmdMacroPlay req -> req.slotId == namedSlotId; _ -> False) cmdsSlotPlay `shouldBe` True
+            -- Status bar shows replaying pill & CancelMacroReplay sends CmdMacroCancelReplay
+            Txt.isInfixOf "tt-macro-replaying-pill" (renderHtml stSlotPlay) `shouldBe` True
+            writeIORef cmdRef []
+            (stCancelled, _) <- runActionQueue env [CancelMacroReplay] stSlotPlay
+            stCancelled.macroUiState.macroActiveReplayId `shouldBe` Nothing
+            cmdsCancel <- readIORef cmdRef
+            elem CmdMacroCancelReplay cmdsCancel `shouldBe` True
+
+            -- Recording extension command snapshots active params, and replay uses snapshot even if live params change
+            writeIORef cmdRef []
+            let stRecording :: ClientState
+                stRecording = st0
+                    { macroUiState = emptyMacroUiState { macroRecording = True, macroActiveRecordId = Just 1 } }
+            (stRecExt, _) <- runActionQueue env
+                [ RunExtensionCommand (ExtensionId "text-transform") (CommandId "prefix-suffix-lines")
+                , ConfirmExtensionParamPrompt
+                ]
+                stRecording
+            cmdsRecExt <- readIORef cmdRef
+            let expectedSnap :: Map.Map Text Text
+                expectedSnap = Map.fromList [("prefix", "【"), ("suffix", "】"), ("skip_blank", "true")]
+            elem (CmdMacroAppendStep (MacroExtensionCmd (ExtensionId "text-transform") (CommandId "prefix-suffix-lines") (Just expectedSnap))) cmdsRecExt
+                `shouldBe` True
+            -- Change live params to different markers, then replay with recorded snapshot -> must use 【】!
+            let stChangedLiveParams :: ClientState
+                stChangedLiveParams = stRecExt
+                    { extensionParams = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "("), ("suffix", ")"), ("skip_blank", "true")])
+                    , macroUiState    = emptyMacroUiState { macroActiveReplayId = Just 5 }
+                    }
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 5 (ExtensionId "text-transform") (CommandId "prefix-suffix-lines") (Just expectedSnap) "line" 0 0) ]
+                stChangedLiveParams
+            cmdsSnapReplay <- readIORef cmdRef
+            elem (CmdMacroReplayExtResult (MacroReplayExtResult 5 True (Just "【line】") Nothing Nothing)) cmdsSnapReplay
+                `shouldBe` True
+
+        it "filters shortcuts modal by query, modified-only, reverse lookup, dispatches new builtin shortcuts, and unlocks narrow-touch external keyboard" $ do
+            doc <- mkSampleDocument "doc-m69p3-sc" "ショートカット強化"
+            authBase <- mkAuthenticatedState
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let macroSlot :: MacroSlot
+                macroSlot = MacroSlot (MacroSlotId "slot-a") "定型署名" [MacroInsertText "-- end"]
+                macroStore1 :: MacroStore
+                macroStore1 = defaultMacroStore { slots = [macroSlot], activeSlotId = macroSlot.slotId }
+                customMap :: CustomShortcutMap
+                customMap = Map.fromList
+                    [ (TargetBuiltin ScToggleSidebar, OverrideChord (KeyChord True True False (KeyLetter 'B')))
+                    , (TargetMacroSlot macroSlot.slotId, OverrideChord (KeyChord False False False (KeyFunction 8)))
+                    ]
+                stModal :: ClientState
+                stModal = authBase
+                    { selectedDocument   = Just doc
+                    , draft              = draftFromDocument doc
+                    , macroStore         = macroStore1
+                    , customShortcuts    = customMap
+                    , shortcutsModalOpen = True
+                    }
+                renderHtml :: ClientState -> Text
+                renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+            -- Search filter narrows rows; unmatched search shows empty filter notice
+            (stSearch, _) <- runActionQueue env [ShortcutEditorAct (OpUpdateSearchQuery "サイドバー")] stModal
+            let htmlSearch :: Text
+                htmlSearch = renderHtml stSearch
+            Txt.isInfixOf "data-shortcut-target=\"builtin:toggle_sidebar\"" htmlSearch `shouldBe` True
+            Txt.isInfixOf "data-shortcut-target=\"builtin:bold\"" htmlSearch `shouldBe` False
+
+            (stEmptySearch, _) <- runActionQueue env [ShortcutEditorAct (OpUpdateSearchQuery "存在しないショートカットxyz")] stModal
+            Txt.isInfixOf "tt-shortcuts-empty-filter" (renderHtml stEmptySearch) `shouldBe` True
+
+            -- Modified-only filter shows customized builtin and bound macro slot, hides unmodified defaults
+            (stModOnly, _) <- runActionQueue env [ShortcutEditorAct OpToggleModifiedOnly] stModal
+            let htmlMod :: Text
+                htmlMod = renderHtml stModOnly
+            Txt.isInfixOf "data-shortcut-target=\"builtin:toggle_sidebar\"" htmlMod `shouldBe` True
+            Txt.isInfixOf "data-shortcut-target=\"macro:slot-a\"" htmlMod `shouldBe` True
+            Txt.isInfixOf "data-shortcut-target=\"builtin:bold\"" htmlMod `shouldBe` False
+
+            -- Reverse lookup captures chord, filters to matching target, and clears cleanly
+            writeIORef cmdRef []
+            (stRevWait, _) <- runActionQueue env [ShortcutEditorAct OpToggleReverseLookup] stModal
+            stRevWait.shortcutEditor.reverseLookupActive `shouldBe` True
+            cmdsRevOn <- readIORef cmdRef
+            elem (CmdSetShortcutRecording True) cmdsRevOn `shouldBe` True
+            writeIORef cmdRef []
+            (stRevHit, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "F8")] stRevWait
+            stRevHit.shortcutEditor.reverseLookupActive `shouldBe` False
+            stRevHit.shortcutEditor.reverseLookupChord `shouldBe` Just (KeyChord False False False (KeyFunction 8))
+            let htmlRev :: Text
+                htmlRev = renderHtml stRevHit
+            Txt.isInfixOf "tt-shortcuts-reverse-banner" htmlRev `shouldBe` True
+            Txt.isInfixOf "data-shortcut-target=\"macro:slot-a\"" htmlRev `shouldBe` True
+            Txt.isInfixOf "data-shortcut-target=\"builtin:save\"" htmlRev `shouldBe` False
+            (stRevClear, _) <- runActionQueue env [ShortcutEditorAct OpClearReverseLookup] stRevHit
+            stRevClear.shortcutEditor.reverseLookupChord `shouldBe` Nothing
+
+            -- Narrow touch hides edit toggle by default but shows opt-in button; opt-in & hardware detect unlock editing
+            let stTouch :: ClientState
+                stTouch = stModal { isNarrowViewport = True, hasCoarsePointer = True }
+                htmlTouchBefore :: Text
+                htmlTouchBefore = renderHtml stTouch
+            Txt.isInfixOf "tt-shortcuts-ext-kbd-enable" htmlTouchBefore `shouldBe` True
+            Txt.isInfixOf "tt-shortcuts-edit-toggle" htmlTouchBefore `shouldBe` False
+
+            (stTouchOptIn, _) <- runActionQueue env [ShortcutEditorAct OpEnableTouchKeyboardCustomize] stTouch
+            stTouchOptIn.hasExternalKeyboard `shouldBe` True
+            stTouchOptIn.shortcutEditor.isEditMode `shouldBe` True
+            Txt.isInfixOf "tt-shortcuts-edit-toggle" (renderHtml stTouchOptIn) `shouldBe` True
+
+            (stTouchHwDetect, _) <- runActionQueue env [EditorEventReceived EvtHardwareKeyboardDetected] stTouch
+            stTouchHwDetect.hasExternalKeyboard `shouldBe` True
+            Txt.isInfixOf "tt-shortcuts-edit-toggle" (renderHtml stTouchHwDetect) `shouldBe` True
+
+            -- New builtin shortcut events dispatch properly
+            let stEditor :: ClientState
+                stEditor = stModal { shortcutsModalOpen = False }
+            (stSide, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleSidebar)] stEditor
+            stSide.displaySettings.sidebarCollapsed `shouldBe` True
+            (stMeta, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleMetadata)] stEditor
+            stMeta.metadataPanelOpen `shouldBe` True
+            (stVert, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleVerticalPreview)] stEditor
+            stVert.displaySettings.previewWritingDirection `shouldBe` WritingVertical
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScFoldAll), EditorEventReceived (EvtBuiltinShortcut ScUnfoldAll)] stEditor
+            cmdsFold <- readIORef cmdRef
+            elem CmdFoldAll cmdsFold `shouldBe` True
+            elem CmdUnfoldAll cmdsFold `shouldBe` True
+
+            -- Command palette displays custom shortcut badge for bound macro slot & newly bound builtin
+            let stPal :: ClientState
+                stPal = stEditor { commandPaletteOpen = True }
+                htmlPal :: Text
+                htmlPal = renderHtml stPal
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">F8</kbd>" htmlPal `shouldBe` True
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">Ctrl+Alt+B</kbd>" htmlPal `shouldBe` True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

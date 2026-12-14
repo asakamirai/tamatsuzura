@@ -72,6 +72,7 @@ module TamaTsuzura.Client.State.Helpers
     , buildEditorSyncPayloadForOpen
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
+    , canCustomizeShortcuts
     , safeIndexList
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
@@ -169,7 +170,10 @@ import           TamaTsuzura.Client.I18n
     , formatValidationError
     )
 import           TamaTsuzura.Client.Macro
-    ( defaultMacroStore
+    ( MacroSlot(..)
+    , MacroSlotId
+    , MacroStore(..)
+    , defaultMacroStore
     )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
@@ -218,7 +222,7 @@ import           TamaTsuzura.Client.QuickPalette
     , resolveEffectivePaletteInput
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( buildShortcutSyncEntries
+    ( buildShortcutSyncEntriesWithMacros
     , formatEditorPlaceholderWithCustom
     )
 import           TamaTsuzura.Common.Api
@@ -1460,7 +1464,7 @@ buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case st
         , autoFocus           = False
         }
 
--- | 現在のプラットフォーム・有効拡張・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
+-- | 現在のプラットフォーム・有効拡張・非空マクロスロット・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
 buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload
 buildShortcutSyncPayload msgs state =
     let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
@@ -1471,12 +1475,24 @@ buildShortcutSyncPayload msgs state =
             , cmd <- entry.commands
             ]
 
-        (bs, gks) = buildShortcutSyncEntries state.shortcutPlatform state.customShortcuts enabledExtCmds
+        activeMacroSlots :: [MacroSlotId]
+        activeMacroSlots =
+            [ slot.slotId
+            | slot <- state.macroStore.slots
+            , not (null slot.steps)
+            ]
+
+        (bs, gks) = buildShortcutSyncEntriesWithMacros state.shortcutPlatform state.customShortcuts enabledExtCmds activeMacroSlots
     in  ShortcutSyncPayload
             { bindings    = bs
             , guardKeys   = gks
             , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
             }
+
+-- | 現在のビューポート・ポインタ種別・外部キーボード検出状態からショートカットカスタマイズ可否を判定する (M69 Phase 3)。
+canCustomizeShortcuts :: ClientState -> Bool
+canCustomizeShortcuts state =
+    not (state.isNarrowViewport && state.hasCoarsePointer) || state.hasExternalKeyboard
 
 -- | 範囲外でも例外を投げない安全なリスト添字参照。
 safeIndexList :: Int -> [a] -> Maybe a

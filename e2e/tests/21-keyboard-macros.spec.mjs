@@ -418,12 +418,11 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
       await expect(managerModal.locator('.tt-macro-slot-card')).toHaveCount(2);
       await expect(managerModal.locator('.tt-macro-slot-card-active')).toContainText('タスク化');
 
-      // Delete "タスク化" slot and verify quick slot remains
-      await managerModal
-        .locator('.tt-macro-slot-card')
-        .filter({ hasText: 'タスク化' })
-        .getByRole('button', { name: '削除' })
-        .click();
+      // Delete "タスク化" slot via M69 2-step delete confirmation and verify quick slot remains
+      const taskCard = managerModal.locator('.tt-macro-slot-card').filter({ hasText: 'タスク化' });
+      await taskCard.locator('.tt-macro-delete-btn').click();
+      await expect(taskCard.locator('.tt-macro-delete-confirm')).toBeVisible();
+      await taskCard.locator('.tt-macro-delete-confirm-btn').click();
       await expect(managerModal.locator('.tt-macro-slot-card')).toHaveCount(1);
       await managerModal.getByRole('button', { name: '閉じる' }).click();
       await expect(managerModal).toHaveCount(0);

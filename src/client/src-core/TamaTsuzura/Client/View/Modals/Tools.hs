@@ -10,7 +10,8 @@ module TamaTsuzura.Client.View.Modals.Tools
     ) where
 
 import qualified Data.Map.Strict                as Map
-import           Data.Maybe                     (isJust)
+import           Data.Maybe                     (isJust, mapMaybe)
+import           Data.Set                       (Set)
 import qualified Data.Set                       as Set
 import           Data.Text                      (Text)
 import qualified Data.Text                      as Txt
@@ -34,6 +35,7 @@ import           TamaTsuzura.Client.App
     , PendingShortcutConflict(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , canCustomizeShortcuts
     , currentUserProfile
     , isEditorEditableForMacro
     )
@@ -48,20 +50,24 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
     , MacroSlotId(..)
-    , MacroStep
+    , MacroStep(..)
     , MacroStore(..)
+    , findMacroSlot
+    , formatMacroStepJapanese
     , getActiveMacroSlot
     , quickSlotId
-    , summarizeMacroStep
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( ShortcutEntry(..)
+    ( KeyChord
+    , ShortcutEntry(..)
     , ShortcutPlatform
     , ShortcutSection(..)
     , ShortcutTarget(..)
     , effectiveKeyChords
     , encodeShortcutTarget
+    , findTargetsByChord
     , formatKeyChordDisplay
+    , hasDefaultShortcut
     , shortcutCatalogWithCustom
     , shortcutLabel
     )
@@ -142,14 +148,27 @@ viewShortcutsHelpModal msgs state =
                         ]
                    | isJust (currentUserProfile state)
                    ]
+                <> [ H.div_ [ HP.class_ "tt-shortcuts-ext-kbd-bar", HP.role_ "note" ]
+                        [ H.span_ [ HP.class_ "tt-shortcuts-ext-kbd-hint" ] [ text (ms scUi.shortcutsTouchExtKbdHint) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-ext-kbd-enable"
+                            , HE.onClick (ShortcutEditorAct OpEnableTouchKeyboardCustomize)
+                            ]
+                            [ text (ms scUi.shortcutsTouchEnableExtKbd) ]
+                        ]
+                   | not canCustomize
+                   ]
+                <> [ renderFilterToolbar ]
+                <> maybe [] renderReverseLookupBanner state.shortcutEditor.reverseLookupChord
                 <> maybe [] renderTransferError state.shortcutsTransferError
                 <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
                 <> (if canCustomize && state.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
                 <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
-                <> [ H.div_ [ HP.class_ "tt-shortcuts-grid" ]
-                        ( map renderSection (shortcutCatalogWithCustom msgs platform state.customShortcuts)
-                            <> renderExtensionsSection
-                        )
+                <> [ if null gridItems && hasAnyFilter
+                        then H.p_ [ HP.class_ "tt-shortcuts-empty-filter", HP.role_ "status" ]
+                            [ text (ms scUi.shortcutsFilterEmpty) ]
+                        else H.div_ [ HP.class_ "tt-shortcuts-grid" ] gridItems
                    , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
                         [ text (ms msgs.shortcutsBrowserReservedNote) ]
                    ]
@@ -166,10 +185,137 @@ viewShortcutsHelpModal msgs state =
     platform = state.shortcutPlatform
 
     canCustomize :: Bool
-    canCustomize = not (state.isNarrowViewport && state.hasCoarsePointer)
+    canCustomize = canCustomizeShortcuts state
 
     isEditMode :: Bool
     isEditMode = canCustomize && state.shortcutEditor.isEditMode
+
+    searchNeedle :: Text
+    searchNeedle = Txt.toCaseFold (Txt.strip state.shortcutEditor.searchQuery)
+
+    hasSearch :: Bool
+    hasSearch = not (Txt.null searchNeedle)
+
+    onlyModified :: Bool
+    onlyModified = state.shortcutEditor.modifiedOnly
+
+    knownExtCmds :: Set (ExtensionId, CommandId)
+    knownExtCmds = Set.fromList
+        [ (entry.metadata.extensionId, cmd.commandId)
+        | entry <- state.extensionCatalog
+        , cmd <- entry.commands
+        ]
+
+    allMacroSlotIds :: [MacroSlotId]
+    allMacroSlotIds = map (.slotId) state.macroStore.slots
+
+    mRevTargets :: Maybe (Set ShortcutTarget)
+    mRevTargets = fmap
+        (Set.fromList . findTargetsByChord platform state.customShortcuts knownExtCmds allMacroSlotIds)
+        state.shortcutEditor.reverseLookupChord
+
+    hasAnyFilter :: Bool
+    hasAnyFilter = hasSearch || onlyModified || isJust mRevTargets
+
+    matchesSearch :: [Text] -> Bool
+    matchesSearch fields =
+        not hasSearch || any (\ haystack -> searchNeedle `Txt.isInfixOf` Txt.toCaseFold haystack) fields
+
+    matchesRev :: ShortcutTarget -> Bool
+    matchesRev target = maybe True (Set.member target) mRevTargets
+
+    filteredSections :: [ShortcutSection]
+    filteredSections = mapMaybe filterSection (shortcutCatalogWithCustom msgs platform state.customShortcuts)
+      where
+        filterSection :: ShortcutSection -> Maybe ShortcutSection
+        filterSection sec =
+            let kept :: [ShortcutEntry]
+                kept = filter (matchesBuiltin sec.title) sec.entries
+            in  if null kept
+                    then Nothing
+                    else Just ShortcutSection
+                        { category = sec.category
+                        , title    = sec.title
+                        , entries  = kept
+                        }
+
+        matchesBuiltin :: Text -> ShortcutEntry -> Bool
+        matchesBuiltin secTitle entry =
+            let target :: ShortcutTarget
+                target = TargetBuiltin entry.shortcutId
+            in  matchesRev target
+                    && (not onlyModified || entry.isCustomized)
+                    && matchesSearch ([secTitle, entry.label] <> entry.keys <> maybe [] pure entry.note)
+
+    gridItems :: [View () () ClientState ClientAction]
+    gridItems =
+        map renderSection filteredSections
+            <> renderExtensionsSection
+            <> renderMacroSlotsSection
+
+    renderFilterToolbar :: View () () ClientState ClientAction
+    renderFilterToolbar =
+        let revActive :: Bool
+            revActive = state.shortcutEditor.reverseLookupActive
+
+            revBtnClass :: Text
+            revBtnClass =
+                if revActive
+                    then "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-reverse-btn"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reverse-btn"
+
+            revBtnLabel :: Text
+            revBtnLabel =
+                if revActive
+                    then scUi.shortcutsReverseLookupWaiting
+                    else scUi.shortcutsReverseLookupStart
+        in  H.div_ [ HP.class_ "tt-shortcuts-toolbar" ]
+                ( [ H.input_
+                        [ HP.id_ "tt-shortcuts-search-input"
+                        , HP.type_ "search"
+                        , HP.class_ "tt-input tt-input-compact tt-shortcuts-search-input"
+                        , HP.placeholder_ (ms scUi.shortcutsSearchPlaceholder)
+                        , HP.aria_ "label" (ms scUi.shortcutsSearchPlaceholder)
+                        , HP.value_ (ms state.shortcutEditor.searchQuery)
+                        , HE.onInput (ShortcutEditorAct . OpUpdateSearchQuery . toTextFromMiso)
+                        ]
+                  ]
+                    <> [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ (ms revBtnClass)
+                            , HP.aria_ "pressed" (if revActive then "true" else "false")
+                            , HE.onClick (ShortcutEditorAct OpToggleReverseLookup)
+                            ]
+                            [ text (ms revBtnLabel) ]
+                       | canCustomize
+                       ]
+                    <> [ H.label_ [ HP.class_ "tt-shortcuts-modified-toggle" ]
+                            [ H.input_
+                                [ HP.type_ "checkbox"
+                                , HP.class_ "tt-shortcuts-modified-checkbox"
+                                , HP.checked_ onlyModified
+                                , HE.onChecked (\ (Checked _) -> ShortcutEditorAct OpToggleModifiedOnly)
+                                ]
+                            , H.span_ [] [ text (ms scUi.shortcutsModifiedOnlyLabel) ]
+                            ]
+                       ]
+                )
+
+    renderReverseLookupBanner :: KeyChord -> [View () () ClientState ClientAction]
+    renderReverseLookupBanner revChord =
+        [ H.div_ [ HP.class_ "tt-shortcuts-reverse-banner", HP.role_ "status" ]
+            [ H.span_ [ HP.class_ "tt-shortcuts-reverse-label" ]
+                [ text (ms scUi.shortcutsReverseLookupActivePfx)
+                , H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms (formatKeyChordDisplay platform revChord)) ]
+                ]
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-reverse-clear"
+                , HE.onClick (ShortcutEditorAct OpClearReverseLookup)
+                ]
+                [ text (ms scUi.shortcutsReverseLookupClear) ]
+            ]
+        ]
 
     modalCardClass :: Text
     modalCardClass =
@@ -197,6 +343,9 @@ viewShortcutsHelpModal msgs state =
 
     describeTarget :: ShortcutTarget -> Text
     describeTarget (TargetBuiltin scId) = shortcutLabel msgs scId
+    describeTarget (TargetMacroSlot sid) = case findMacroSlot sid state.macroStore of
+        Just slot -> scUi.shortcutsSectionMacros <> ": " <> macroSlotDisplayName msgs.macroUi slot
+        Nothing   -> scUi.shortcutsSectionMacros <> ": " <> toText sid
     describeTarget (TargetExtension extId cmdId) =
         let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
             found = case
@@ -326,6 +475,9 @@ viewShortcutsHelpModal msgs state =
                        | entry.isCustomized && not entry.isDisabled
                        ]
 
+            hasDef :: Bool
+            hasDef = hasDefaultShortcut platform entry.shortcutId
+
             keysView :: [View () () ClientState ClientAction]
             keysView
                 | isRecording =
@@ -334,6 +486,8 @@ viewShortcutsHelpModal msgs state =
                     ]
                 | entry.isDisabled && null entry.fixedKeys =
                     [ H.span_ [ HP.class_ "tt-shortcuts-empty-key" ] [ text (ms scUi.shortcutsBadgeDisabled) ] ]
+                | null entry.fixedKeys && null entry.customizableKeys =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-empty-key" ] [ text (ms scUi.shortcutsBadgeUnassigned) ] ]
                 | otherwise =
                     renderEntryKeys entry.fixedKeys entry.customizableKeys
 
@@ -364,8 +518,8 @@ viewShortcutsHelpModal msgs state =
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-disable"
                                     , HE.onClick (ShortcutEditorAct (OpDisableTarget target))
                                     ]
-                                    [ text (ms scUi.shortcutsActionDisable) ]
-                               | not entry.isDisabled
+                                    [ text (ms (if hasDef then scUi.shortcutsActionDisable else scUi.shortcutsActionClear)) ]
+                               | (hasDef && not entry.isDisabled) || (not hasDef && entry.isCustomized)
                                ]
                             <> [ H.button_
                                     [ HP.type_ "button"
@@ -373,7 +527,7 @@ viewShortcutsHelpModal msgs state =
                                     , HE.onClick (ShortcutEditorAct (OpResetTarget target))
                                     ]
                                     [ text (ms scUi.shortcutsActionResetOne) ]
-                               | entry.isCustomized
+                               | hasDef && entry.isCustomized
                                ]
                         )
                     ]
@@ -417,23 +571,169 @@ viewShortcutsHelpModal msgs state =
                 , cmd <- entry.commands
                 ]
 
+            matchesExt :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> Bool
+            matchesExt (entry, cmd) =
+                let extId :: ExtensionId
+                    extId = entry.metadata.extensionId
+
+                    cmdId :: CommandId
+                    cmdId = cmd.commandId
+
+                    target :: ShortcutTarget
+                    target = TargetExtension extId cmdId
+
+                    chords :: [Text]
+                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+
+                    hasBinding :: Bool
+                    hasBinding = not (null chords)
+
+                    lbl :: Text
+                    lbl = localizeCommandLabel msgs extId cmd
+
+                    extName :: Text
+                    extName = localizeExtensionName msgs entry.metadata
+                in  (isEditMode || hasAnyFilter || hasBinding)
+                        && matchesRev target
+                        && (not onlyModified || hasBinding)
+                        && matchesSearch ([scUi.shortcutsSectionExtensions, lbl, extName, toText extId, toText cmdId] <> chords)
+
             visibleExtCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-            visibleExtCommands
-                | isEditMode = allExtCommands
-                | otherwise =
-                    filter
-                        (\ (entry, cmd) ->
-                            not (null (effectiveKeyChords platform state.customShortcuts (TargetExtension entry.metadata.extensionId cmd.commandId)))
-                        )
-                        allExtCommands
+            visibleExtCommands = filter matchesExt allExtCommands
         in  [ H.section_ [ HP.class_ "tt-shortcuts-section tt-shortcuts-ext-section" ]
                 [ H.h3_ [ HP.class_ "tt-shortcuts-section-title" ] [ text (ms scUi.shortcutsSectionExtensions) ]
                 , if null visibleExtCommands
                     then H.p_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms scUi.shortcutsExtensionsEmpty) ]
                     else H.ul_ [ HP.class_ "tt-shortcuts-list" ] (map renderExtensionRow visibleExtCommands)
                 ]
-            | isEditMode || not (null visibleExtCommands)
+            | (isEditMode && not hasAnyFilter) || not (null visibleExtCommands)
             ]
+
+    renderMacroSlotsSection :: [View () () ClientState ClientAction]
+    renderMacroSlotsSection =
+        let candidateSlots :: [MacroSlot]
+            candidateSlots =
+                filter
+                    (\ slot ->
+                        not (null slot.steps)
+                            || not (null (effectiveKeyChords platform state.customShortcuts (TargetMacroSlot slot.slotId)))
+                    )
+                    state.macroStore.slots
+
+            matchesMacro :: MacroSlot -> Bool
+            matchesMacro slot =
+                let target :: ShortcutTarget
+                    target = TargetMacroSlot slot.slotId
+
+                    chords :: [Text]
+                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+
+                    hasBinding :: Bool
+                    hasBinding = not (null chords)
+
+                    slotName :: Text
+                    slotName = macroSlotDisplayName msgs.macroUi slot
+                in  (isEditMode || hasAnyFilter || hasBinding)
+                        && matchesRev target
+                        && (not onlyModified || hasBinding)
+                        && matchesSearch ([scUi.shortcutsSectionMacros, slotName, toText slot.slotId] <> chords)
+
+            visibleMacroSlots :: [MacroSlot]
+            visibleMacroSlots = filter matchesMacro candidateSlots
+        in  [ H.section_ [ HP.class_ "tt-shortcuts-section tt-shortcuts-macro-section" ]
+                [ H.h3_ [ HP.class_ "tt-shortcuts-section-title" ] [ text (ms scUi.shortcutsSectionMacros) ]
+                , if null visibleMacroSlots
+                    then H.p_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms scUi.shortcutsMacrosEmpty) ]
+                    else H.ul_ [ HP.class_ "tt-shortcuts-list" ] (map renderMacroSlotRow visibleMacroSlots)
+                ]
+            | (isEditMode && not hasAnyFilter) || not (null visibleMacroSlots)
+            ]
+
+    renderMacroSlotRow :: MacroSlot -> View () () ClientState ClientAction
+    renderMacroSlotRow slot =
+        let target :: ShortcutTarget
+            target = TargetMacroSlot slot.slotId
+
+            chords :: [Text]
+            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+
+            hasBinding :: Bool
+            hasBinding = not (null chords)
+
+            isRecording :: Bool
+            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+
+            rowAttrs :: [Attribute ClientState ClientAction]
+            rowAttrs =
+                [ HP.class_ (if isRecording then "tt-shortcuts-row tt-shortcuts-row-recording" else "tt-shortcuts-row")
+                , textProp "data-shortcut-target" (ms (encodeShortcutTarget target))
+                ]
+                    <> [ textProp "data-shortcut-recording" "true" | isRecording ]
+
+            slotName :: Text
+            slotName = macroSlotDisplayName msgs.macroUi slot
+
+            stepNote :: Text
+            stepNote = Txt.pack (show (length slot.steps)) <> msgs.macroUi.recStepsSuffix
+
+            badges :: [View () () ClientState ClientAction]
+            badges =
+                [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-custom" ] [ text (ms scUi.shortcutsBadgeCustomized) ]
+                | hasBinding
+                ]
+
+            keysView :: [View () () ClientState ClientAction]
+            keysView
+                | isRecording =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-recording-pill" ]
+                        [ text (ms scUi.shortcutsRecordingPrompt) ]
+                    ]
+                | hasBinding = renderKeys chords
+                | otherwise =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-empty-key" ] [ text (ms scUi.shortcutsBadgeUnassigned) ] ]
+
+            editActions :: [View () () ClientState ClientAction]
+            editActions
+                | not isEditMode = []
+                | isRecording =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-cancel"
+                            , HE.onClick (ShortcutEditorAct OpCancelRecording)
+                            ]
+                            [ text (ms scUi.shortcutsActionCancelRecord) ]
+                        ]
+                    ]
+                | otherwise =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-change"
+                                , HE.onClick (ShortcutEditorAct (OpStartRecording target))
+                                ]
+                                [ text (ms scUi.shortcutsActionChange) ]
+                          ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-disable"
+                                    , HE.onClick (ShortcutEditorAct (OpDisableTarget target))
+                                    ]
+                                    [ text (ms scUi.shortcutsActionClear) ]
+                               | hasBinding
+                               ]
+                        )
+                    ]
+        in  H.li_ rowAttrs
+                ( [ H.div_ [ HP.class_ "tt-shortcuts-row-main" ]
+                        [ H.span_ [ HP.class_ "tt-shortcuts-label" ]
+                            (text (ms slotName) : badges)
+                        , H.span_ [ HP.class_ "tt-shortcuts-keys" ] keysView
+                        ]
+                  , H.div_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms stepNote) ]
+                  ]
+                    <> editActions
+                )
 
     renderExtensionRow :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
     renderExtensionRow (entry, cmd) =
@@ -694,25 +994,85 @@ viewMacroManagerModal msgs state =
         hasActiveSteps :: Bool
         hasActiveSteps = maybe False (not . null . (.steps)) (getActiveMacroSlot state.macroStore)
 
-        renderStepChips :: [MacroStep] -> View () () ClientState ClientAction
-        renderStepChips steps =
-            let shown :: [MacroStep]
-                shown = take 8 steps
-                extra :: Int
-                extra = max 0 (length steps - length shown)
-            in  H.div_
-                    [ HP.class_ "tt-macro-step-preview"
-                    , HP.role_ "group"
-                    , HP.aria_ "label" (ms ui.managerPreviewLabel)
-                    ]
-                    ( [ H.code_ [ HP.class_ "tt-macro-step-chip" ] [ text (ms (summarizeMacroStep stp)) ]
-                      | stp <- shown
-                      ]
-                        <> [ H.span_ [ HP.class_ "tt-macro-step-more" ]
-                                [ text (ms ("+" <> Txt.pack (show extra))) ]
-                           | extra > 0
-                           ]
-                    )
+        formatStepLabel :: MacroStep -> Text
+        formatStepLabel step@(MacroExtensionCmd extId cmdId mParams) =
+            let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
+                found = case
+                    [ (entry, cmd)
+                    | entry <- state.extensionCatalog
+                    , entry.metadata.extensionId == extId
+                    , cmd <- entry.commands
+                    , cmd.commandId == cmdId
+                    ] of
+                    (pair : _) -> Just pair
+                    []         -> Nothing
+
+                paramSuffix :: Text
+                paramSuffix = case mParams of
+                    Just mp | not (Map.null mp) ->
+                        " [引数 " <> Txt.pack (show (Map.size mp)) <> "件]"
+                    _ -> ""
+            in  case found of
+                    Just (entry, cmd) ->
+                        "拡張: "
+                            <> localizeCommandLabel msgs extId cmd
+                            <> " ("
+                            <> localizeExtensionName msgs entry.metadata
+                            <> ")"
+                            <> paramSuffix
+                    Nothing -> formatMacroStepJapanese step
+        formatStepLabel step = formatMacroStepJapanese step
+
+        renderStepList :: MacroSlot -> View () () ClientState ClientAction
+        renderStepList slot
+            | null slot.steps =
+                H.p_ [ HP.class_ "tt-macro-empty-hint tt-macro-steps-empty" ]
+                    [ text (ms ui.managerEmptyStepsHint) ]
+            | otherwise =
+                let totalSteps :: Int
+                    totalSteps = length slot.steps
+
+                    renderStepRow :: Int -> MacroStep -> View () () ClientState ClientAction
+                    renderStepRow idx stp =
+                        H.li_ [ HP.class_ "tt-macro-step-item tt-macro-step-chip" ]
+                            [ H.span_ [ HP.class_ "tt-macro-step-idx" ]
+                                [ text (ms (Txt.pack (show (idx + 1)) <> ".")) ]
+                            , H.span_ [ HP.class_ "tt-macro-step-label" ]
+                                [ text (ms (formatStepLabel stp)) ]
+                            , H.div_ [ HP.class_ "tt-macro-step-controls" ]
+                                [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-macro-step-move-up"
+                                      , HP.aria_ "label" (ms ui.managerStepMoveUpAria)
+                                      , HP.title_ (ms ui.managerStepMoveUpAria)
+                                      , HE.onClick (MoveMacroStepAct slot.slotId idx (-1))
+                                      ] <> disabledAttr (idx <= 0)
+                                    )
+                                    [ text "↑" ]
+                                , H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-macro-step-move-down"
+                                      , HP.aria_ "label" (ms ui.managerStepMoveDownAria)
+                                      , HP.title_ (ms ui.managerStepMoveDownAria)
+                                      , HE.onClick (MoveMacroStepAct slot.slotId idx 1)
+                                      ] <> disabledAttr (idx >= totalSteps - 1)
+                                    )
+                                    [ text "↓" ]
+                                , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-step-delete"
+                                    , HP.aria_ "label" (ms ui.managerStepDeleteAria)
+                                    , HP.title_ (ms ui.managerStepDeleteAria)
+                                    , HE.onClick (DeleteMacroStepAct slot.slotId idx)
+                                    ]
+                                    [ text "×" ]
+                                ]
+                            ]
+                in  H.ol_
+                        [ HP.class_ "tt-macro-step-list tt-macro-step-preview"
+                        , HP.aria_ "label" (ms ui.managerPreviewLabel)
+                        ]
+                        (zipWith renderStepRow [0 ..] slot.steps)
 
         renderSlotCard :: MacroSlot -> View () () ClientState ClientAction
         renderSlotCard slot =
@@ -720,6 +1080,8 @@ viewMacroManagerModal msgs state =
                 isActive = slot.slotId == state.macroStore.activeSlotId
                 isRenaming :: Bool
                 isRenaming = msUi.macroRenamingSlotId == Just slot.slotId
+                isConfirmingDelete :: Bool
+                isConfirmingDelete = msUi.macroConfirmDeleteSlotId == Just slot.slotId
                 cardClass :: Text
                 cardClass =
                     if isActive
@@ -727,81 +1089,119 @@ viewMacroManagerModal msgs state =
                         else "tt-macro-slot-card"
                 stepBadgeTxt :: Text
                 stepBadgeTxt = Txt.pack (show (length slot.steps)) <> ui.recStepsSuffix
-            in  H.li_ [ HP.class_ (ms cardClass) ]
-                    [ H.div_ [ HP.class_ "tt-macro-slot-head" ]
-                        [ H.strong_ [ HP.class_ "tt-macro-slot-name" ]
-                            [ text (ms (macroSlotDisplayName ui slot)) ]
-                        , H.div_ [ HP.class_ "tt-macro-slot-badges" ]
-                            ( [ H.span_ [ HP.class_ "tt-badge tt-macro-active-badge" ] [ text (ms ui.managerBadgeActive) ]
-                              | isActive
-                              ]
-                                <> [ H.span_ [ HP.class_ "tt-badge tt-macro-count-badge" ] [ text (ms stepBadgeTxt) ] ]
-                            )
-                        ]
-                    , renderStepChips slot.steps
-                    , if isRenaming
-                        then H.form_
-                            [ HP.class_ "tt-macro-rename-form"
-                            , boolProp "noValidate" True
-                            , HE.onSubmit ConfirmRenameMacroSlot
+                shortcutKeys :: [Text]
+                shortcutKeys = map
+                    (formatKeyChordDisplay state.shortcutPlatform)
+                    (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetMacroSlot slot.slotId))
+            in  H.li_
+                    [ HP.class_ (ms cardClass)
+                    , textProp "data-macro-slot-id" (ms (toText slot.slotId))
+                    ]
+                    ( [ H.div_ [ HP.class_ "tt-macro-slot-head" ]
+                            [ H.strong_ [ HP.class_ "tt-macro-slot-name" ]
+                                [ text (ms (macroSlotDisplayName ui slot)) ]
+                            , H.div_ [ HP.class_ "tt-macro-slot-badges" ]
+                                ( [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd tt-macro-slot-kbd" ] [ text (ms k) ]
+                                  | k <- shortcutKeys
+                                  ]
+                                    <> [ H.span_ [ HP.class_ "tt-badge tt-macro-active-badge" ] [ text (ms ui.managerBadgeActive) ]
+                                       | isActive
+                                       ]
+                                    <> [ H.span_ [ HP.class_ "tt-badge tt-macro-count-badge" ] [ text (ms stepBadgeTxt) ] ]
+                                )
                             ]
-                            [ H.input_
-                                [ HP.type_ "text"
-                                , HP.class_ "tt-input tt-input-compact"
-                                , HP.aria_ "label" (ms ui.managerActionRename)
-                                , HP.value_ (ms msUi.macroRenameInput)
-                                , HE.onInput (UpdateMacroRenameInput . toTextFromMiso)
+                      , renderStepList slot
+                      , if isRenaming
+                            then H.form_
+                                [ HP.class_ "tt-macro-rename-form"
+                                , boolProp "noValidate" True
+                                , HE.onSubmit ConfirmRenameMacroSlot
                                 ]
-                            , H.button_
-                                [ HP.type_ "submit"
-                                , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                                ]
-                                [ text (ms ui.managerActionRenameApply) ]
-                            , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                , HE.onClick CancelRenameMacroSlot
-                                ]
-                                [ text (ms ui.managerActionRenameCancel) ]
-                            ]
-                        else H.div_ [ HP.class_ "tt-macro-slot-actions" ]
-                            ( [ H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                    , HE.onClick (SelectMacroSlot slot.slotId)
+                                [ H.input_
+                                    [ HP.type_ "text"
+                                    , HP.class_ "tt-input tt-input-compact"
+                                    , HP.aria_ "label" (ms ui.managerActionRename)
+                                    , HP.value_ (ms msUi.macroRenameInput)
+                                    , HE.onInput (UpdateMacroRenameInput . toTextFromMiso)
                                     ]
-                                    [ text (ms ui.managerActionSelect) ]
-                              | not isActive
-                              ]
-                                <> [ H.button_
-                                        ( [ HP.type_ "button"
-                                          , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                                          , HE.onClick (PlayMacroSlotOnce slot.slotId)
-                                          ] <> disabledAttr (not canEditEditor || null slot.steps)
-                                        )
-                                        [ text (ms ui.managerActionPlay) ]
-                                   , H.button_
-                                        ( [ HP.type_ "button"
-                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                          , HE.onClick (OpenMacroRepeatModal (Just slot.slotId))
-                                          ] <> disabledAttr (not canEditEditor || null slot.steps)
-                                        )
-                                        [ text (ms ui.managerActionRepeat) ]
-                                   , H.button_
+                                , H.button_
+                                    [ HP.type_ "submit"
+                                    , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                                    ]
+                                    [ text (ms ui.managerActionRenameApply) ]
+                                , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                    , HE.onClick CancelRenameMacroSlot
+                                    ]
+                                    [ text (ms ui.managerActionRenameCancel) ]
+                                ]
+                            else H.div_ [ HP.class_ "tt-macro-slot-actions" ]
+                                ( [ H.button_
                                         [ HP.type_ "button"
-                                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                        , HE.onClick (StartRenameMacroSlot slot.slotId)
+                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                        , HE.onClick (SelectMacroSlot slot.slotId)
                                         ]
-                                        [ text (ms ui.managerActionRename) ]
-                                   , H.button_
+                                        [ text (ms ui.managerActionSelect) ]
+                                  | not isActive
+                                  ]
+                                    <> [ H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                                              , HE.onClick (PlayMacroSlotOnce slot.slotId)
+                                              ] <> disabledAttr (not canEditEditor || null slot.steps)
+                                            )
+                                            [ text (ms ui.managerActionPlay) ]
+                                       , H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                              , HE.onClick (OpenMacroRepeatModal (Just slot.slotId))
+                                              ] <> disabledAttr (not canEditEditor || null slot.steps)
+                                            )
+                                            [ text (ms ui.managerActionRepeat) ]
+                                       , H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-macro-dup-btn"
+                                              , HE.onClick (DuplicateMacroSlotAct slot.slotId)
+                                              ] <> disabledAttr (null slot.steps)
+                                            )
+                                            [ text (ms ui.managerActionDuplicate) ]
+                                       , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                            , HE.onClick (StartRenameMacroSlot slot.slotId)
+                                            ]
+                                            [ text (ms ui.managerActionRename) ]
+                                       , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-delete-btn"
+                                            , HE.onClick (RequestDeleteMacroSlot slot.slotId)
+                                            ]
+                                            [ text (ms ui.managerActionDelete) ]
+                                       ]
+                                )
+                      ]
+                        <> [ H.div_ [ HP.class_ "tt-macro-delete-confirm", HP.role_ "alert" ]
+                                [ H.p_ [ HP.class_ "tt-macro-delete-confirm-msg" ]
+                                    [ text (ms (ui.managerDeleteConfirmPrefix <> macroSlotDisplayName ui slot <> ui.managerDeleteConfirmSuffix)) ]
+                                , H.div_ [ HP.class_ "tt-macro-delete-confirm-actions" ]
+                                    [ H.button_
                                         [ HP.type_ "button"
-                                        , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
+                                        , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-macro-delete-confirm-btn"
                                         , HE.onClick (DeleteMacroSlotAct slot.slotId)
                                         ]
-                                        [ text (ms ui.managerActionDelete) ]
-                                   ]
-                            )
-                    ]
+                                        [ text (ms ui.managerDeleteConfirmAction) ]
+                                    , H.button_
+                                        [ HP.type_ "button"
+                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-macro-delete-cancel-btn"
+                                        , HE.onClick CancelDeleteMacroSlot
+                                        ]
+                                        [ text (ms ui.managerActionRenameCancel) ]
+                                    ]
+                                ]
+                           | isConfirmingDelete
+                           ]
+                    )
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
@@ -814,6 +1214,17 @@ viewMacroManagerModal msgs state =
                   , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
                   , viewMacroModalError msUi.macroManagerError
                   ]
+                    <> [ H.div_ [ HP.class_ "tt-macro-replay-banner", HP.role_ "status" ]
+                            [ H.span_ [] [ text (ms ui.replayingIndicatorLabel) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-macro-replay-cancel-btn"
+                                , HE.onClick CancelMacroReplay
+                                ]
+                                [ text (ms ui.actionCancelReplay) ]
+                            ]
+                       | isJust msUi.macroActiveReplayId
+                       ]
                     <> [ H.div_
                             [ HP.class_ "tt-prefs-transfer-bar"
                             , HP.role_ "group"

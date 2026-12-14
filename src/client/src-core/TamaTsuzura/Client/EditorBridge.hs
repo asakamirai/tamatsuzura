@@ -63,6 +63,7 @@ import qualified Data.Char                   as Char
 import qualified Data.IntMap.Strict          as IntMap
 import qualified Data.IntSet                 as IntSet
 import qualified Data.List                   as List
+import           Data.Map.Strict             (Map)
 import           Data.Maybe                  (catMaybes, fromMaybe, mapMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
@@ -78,7 +79,7 @@ import           TamaTsuzura.Client.Macro
     , quickSlotId
     , sanitizeMacroSteps
     )
-import           TamaTsuzura.Client.Shortcuts (ShortcutSyncBinding(..))
+import           TamaTsuzura.Client.Shortcuts (ShortcutId, ShortcutSyncBinding(..), shortcutIdFromKey)
 import           TamaTsuzura.Common.DocLink  (ParsedWikiLink(..), parseWikiLinkAt)
 import           TamaTsuzura.Common.Document (DocumentFormat(..))
 import           TamaTsuzura.Common.Ruby     (isRubyKanjiChar, stripRubyText)
@@ -1714,12 +1715,18 @@ data EditorEvent
       -- ^ マクロ回数指定 / 末尾まで再生ショートカットが押された
     | EvtMacroOpenManagerShortcut
       -- ^ マクロ管理モーダルを開くショートカットが押された
+    | EvtMacroPlaySlotShortcut !MacroSlotId
+      -- ^ 保存済みマクロスロットへ直接割り当てたショートカットが押された (M69 Phase 3)
+    | EvtBuiltinShortcut !ShortcutId
+      -- ^ 追加割り当て可能なアプリ標準ショートカット（新規作成・縦書き・保存前差分・サイドバー・全折畳／展開・履歴／整理等）が押された (M69 Phase 3)
+    | EvtHardwareKeyboardDetected
+      -- ^ 狭幅タッチ端末等で外付け／物理キーボード入力が検出された (M69 Phase 3)
     | EvtMacroRecordingStateChanged !Int !Bool !Int
       -- ^ マクロ録画状態の更新通知 (録画世代 ID, 録画中か, 現在の記録ステップ数)
     | EvtMacroRecorded !Int !MacroSlotId ![MacroStep] !Bool
       -- ^ マクロ録画停止時の記録ステップ確定通知 (録画世代 ID, 対象スロット ID, 記録済みステップ列, 上限切り詰めが発生したか)
-    | EvtMacroReplayNeedExtension !Int !ExtensionId !CommandId !Text !Int !Int
-      -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 現在本文, anchor, head)
+    | EvtMacroReplayNeedExtension !Int !ExtensionId !CommandId !(Maybe (Map Text Text)) !Text !Int !Int
+      -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 任意パラメータスナップショット, 現在本文, anchor, head)
     | EvtMacroReplayFinished !MacroReplayFinishedPayload
       -- ^ マクロ再生の完了または安全停止通知
     deriving (Eq)
@@ -1830,6 +1837,15 @@ instance FromJSON EditorEvent where
                 pure EvtMacroPlayRepeatShortcut
             "macroOpenManagerShortcut" ->
                 pure EvtMacroOpenManagerShortcut
+            "macroPlaySlotShortcut" ->
+                EvtMacroPlaySlotShortcut <$> obj Aeson..: "slotId"
+            "builtinShortcut" -> do
+                rawKey <- obj Aeson..: "shortcutId" :: Parser Text
+                case shortcutIdFromKey rawKey of
+                    Just scId -> pure (EvtBuiltinShortcut scId)
+                    Nothing   -> fail ("Unknown builtin shortcutId: " <> Txt.unpack rawKey)
+            "hardwareKeyboardDetected" ->
+                pure EvtHardwareKeyboardDetected
             "macroRecordingState" ->
                 EvtMacroRecordingStateChanged
                     <$> obj Aeson..:? "recordId"  Aeson..!= 0
@@ -1844,13 +1860,14 @@ instance FromJSON EditorEvent where
                     parsedSteps = sanitizeMacroSteps (mapMaybe (parseMaybe parseJSON) rawSteps)
                 pure (EvtMacroRecorded recId sid parsedSteps truncated)
             "macroReplayNeedExtension" -> do
-                rid    <- obj Aeson..: "replayId"
-                extRaw <- obj Aeson..: "extensionId"
-                cmdRaw <- obj Aeson..: "commandId"
-                bodyTx <- obj Aeson..: "body"
-                anc    <- obj Aeson..:? "anchor" Aeson..!= 0
-                hd     <- obj Aeson..:? "head"   Aeson..!= 0
-                pure (EvtMacroReplayNeedExtension rid (ExtensionId extRaw) (CommandId cmdRaw) bodyTx anc hd)
+                rid     <- obj Aeson..:  "replayId"
+                extRaw  <- obj Aeson..:  "extensionId"
+                cmdRaw  <- obj Aeson..:  "commandId"
+                mParams <- obj Aeson..:? "params"
+                bodyTx  <- obj Aeson..:  "body"
+                anc     <- obj Aeson..:? "anchor" Aeson..!= 0
+                hd      <- obj Aeson..:? "head"   Aeson..!= 0
+                pure (EvtMacroReplayNeedExtension rid (ExtensionId extRaw) (CommandId cmdRaw) mParams bodyTx anc hd)
             "macroReplayFinished" ->
                 EvtMacroReplayFinished <$> obj Aeson..: "payload"
             other ->

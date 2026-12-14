@@ -2315,6 +2315,115 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M68 Revision notes, snapshot labels, search, ?context= & metadata API (MT-90)", test_m68_revision_metadata_search_context)
 
+    # 4.13. M69 User Preferences Extension v2 & Macro/Shortcut Sync API (MT-92..MT-94)
+    def test_m69_preferences_sync() -> str:
+        g_pref = alice.request("GET", "/api/auth/preferences")
+        expect_status(g_pref, 200, "M69 GET /api/auth/preferences")
+        g_data = g_pref.json()
+        orig_ver = g_data["version"]
+        latest_ver = orig_ver
+        orig_prefs = dict(g_data["preferences"])
+        try:
+            next_prefs = dict(orig_prefs)
+            next_prefs["enabled_extensions"] = [
+                "markdown-formatter",
+                "ruby-tools",
+                "trim-trailing-spaces",
+                "japanese-manuscript-formatter",
+                "markdown-table-tools",
+                "markdown-structure-tools",
+                "japanese-prose-lint",
+            ]
+            next_prefs["quick_bar_commands"] = [
+                "japanese-manuscript-formatter/indent-paragraphs",
+                "japanese-manuscript-formatter/fix-ellipsis-dash",
+                "markdown-table-tools/align-table",
+            ]
+            next_prefs["save_hook_commands"] = ["trim-trailing-spaces/trim-trailing-spaces"]
+            next_prefs["custom_shortcuts"] = {
+                "builtin:toggle_sidebar": "Mod+Alt+B",
+                "macro:slot-m69": "F8",
+            }
+            next_prefs["keyboard_macros"] = {
+                "activeSlotId": "slot-m69",
+                "slots": [
+                    {
+                        "slotId": "slot-m69",
+                        "name": "M69同期マクロ",
+                        "steps": [
+                            {"type": "editorCmd", "command": "moveLineDown"},
+                            {
+                                "type": "searchReplace",
+                                "search": {"query": "旧", "caseSensitive": True, "wholeWord": False, "useRegex": False},
+                                "replacement": "新",
+                                "replaceAll": False,
+                            },
+                            {
+                                "type": "extensionCmd",
+                                "extensionId": "text-transform",
+                                "commandId": "prefix-suffix-lines",
+                                "params": {"prefix": "【", "suffix": "】", "skip_blank": "true"},
+                            },
+                        ],
+                    }
+                ],
+                "lastRepeatCount": 1,
+                "lastRepeatUntilEnd": False,
+            }
+            p_pref = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_ver, "preferences": next_prefs},
+                include_csrf=True,
+            )
+            expect_status(p_pref, 200, "M69 PUT /api/auth/preferences")
+            latest_ver = p_pref.json()["version"]
+
+            g_pref2 = alice.request("GET", "/api/auth/preferences")
+            expect_status(g_pref2, 200, "M69 GET /api/auth/preferences verify")
+            p2 = g_pref2.json().get("preferences", {})
+            expect(
+                p2.get("quick_bar_commands") == next_prefs["quick_bar_commands"],
+                f"quick_bar_commands mismatch: {p2.get('quick_bar_commands')}",
+            )
+            expect(
+                p2.get("save_hook_commands") == next_prefs["save_hook_commands"],
+                f"save_hook_commands mismatch: {p2.get('save_hook_commands')}",
+            )
+            expect(
+                p2.get("custom_shortcuts", {}).get("macro:slot-m69") == "F8"
+                and p2.get("custom_shortcuts", {}).get("builtin:toggle_sidebar") == "Mod+Alt+B",
+                f"M69 custom_shortcuts mismatch: {p2.get('custom_shortcuts')}",
+            )
+            slots = p2.get("keyboard_macros", {}).get("slots", [])
+            expect(
+                len(slots) == 1 and len(slots[0].get("steps", [])) == 3,
+                f"M69 keyboard_macros mismatch: {slots}",
+            )
+            return "quick_bar_commands, save_hook_commands, macro:* & builtin:toggle_sidebar shortcuts, extended macro steps ok"
+        finally:
+            if latest_ver != orig_ver:
+                try:
+                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
+                    restore_prefs = dict(orig_prefs)
+                    if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
+                        restore_prefs["enabled_extensions"] = [
+                            "markdown-formatter",
+                            "ruby-tools",
+                            "trim-trailing-spaces",
+                        ]
+                    alice.request(
+                        "PUT",
+                        "/api/auth/preferences",
+                        json_body={"base_version": cur_ver, "preferences": restore_prefs},
+                        include_csrf=True,
+                    )
+                except Exception:
+                    pass
+
+    run_step(ctx, "M69 Preferences sync (quick_bar, save_hook, TargetMacroSlot & extended macros, MT-92..MT-94)", test_m69_preferences_sync)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")

@@ -29,6 +29,7 @@ import {
   isModifierOnlyKey,
   normalizeKeyEvent,
   parseExtensionTarget,
+  parseMacroTarget,
 } from "../shortcut-keymap.js";
 import { getMarkdownFoldIndex, isImeComposing, isMacPlatform, isNativeInputTarget } from "./extensions.js";
 
@@ -401,6 +402,19 @@ export const shortcutMethods = {
       return;
     }
 
+    // 0. One-shot hardware keyboard detection (enables shortcut customization on narrow touch devices
+    // once the user presses a modifier, navigation, or function key on an external keyboard).
+    if (!this.hardwareKeyboardDetectedEmitted && event.isTrusted !== false) {
+      const k = typeof event.key === "string" ? event.key : "";
+      const isHardwareSignal =
+        Boolean(event.ctrlKey || event.metaKey || event.altKey) ||
+        /^(F([1-9]|1[0-2])|Escape|Tab|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)$/.test(k);
+      if (isHardwareSignal) {
+        this.hardwareKeyboardDetectedEmitted = true;
+        this.emit({ type: "hardwareKeyboardDetected" });
+      }
+    }
+
     // 1. Shortcut key recording mode (O(1) boolean check, zero DOM queries on normal typing).
     if (this.isRecordingShortcut) {
       if (event.repeat || isModifierOnlyKey(event)) {
@@ -428,8 +442,20 @@ export const shortcutMethods = {
       return;
     }
 
-    // 2. Non-customizable search panel Escape / Enter controls.
+    // 2. Non-customizable active macro replay cancel & search panel Escape / Enter controls.
     if (event.key === "Escape") {
+      if (
+        this.macroReplaySession &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelMacroReplay(true);
+        return;
+      }
       const target = event.target;
       const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
       const editorVisible = this.isEditorVisibleForSearch();
@@ -494,14 +520,23 @@ export const shortcutMethods = {
           if (this.hasValidActiveSearch()) {
             event.preventDefault();
             event.stopPropagation();
+            const snap = this.captureActiveSearchSnapshot();
             if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
               replaceNext(this.view);
+              if (snap) {
+                this.recordMacroStep({
+                  type: "searchReplace",
+                  search: snap,
+                  replacement: (this.activeSearch && this.activeSearch.replacement) || "",
+                  replaceAll: false,
+                });
+              }
             } else if (event.shiftKey) {
               findPrevious(this.view);
-              this.recordMacroStep({ type: "searchMove", forward: false });
+              this.recordMacroStep(snap ? { type: "searchMove", forward: false, search: snap } : { type: "searchMove", forward: false });
             } else {
               findNext(this.view);
-              this.recordMacroStep({ type: "searchMove", forward: true });
+              this.recordMacroStep(snap ? { type: "searchMove", forward: true, search: snap } : { type: "searchMove", forward: true });
             }
             this.emitSearchStatus(this.view.state);
             return;
@@ -657,6 +692,89 @@ export const shortcutMethods = {
       return;
     }
 
+    // Direct macro slot shortcut (M69 Phase 3)
+    const macroTarget = parseMacroTarget(actionTarget);
+    if (macroTarget) {
+      if (!inNativeInput && this.isEditorEditableForShortcuts()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "macroPlaySlotShortcut", slotId: macroTarget.slotId });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:new_document") {
+      if (isAuthenticatedUi) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "builtinShortcut", shortcutId: "new_document" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:toggle_sidebar") {
+      if (isAuthenticatedUi) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_sidebar" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:diff_before_save") {
+      if (hasVisibleEditorShell && !hasSidePanelOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "builtinShortcut", shortcutId: "diff_before_save" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:toggle_vertical_preview") {
+      if (hasVisibleEditorShell && !hasSidePanelOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_vertical_preview" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:toggle_history") {
+      if (hasVisibleEditorShell) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_history" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:toggle_metadata") {
+      if (hasVisibleEditorShell) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_metadata" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:fold_all" || actionTarget === "builtin:unfold_all") {
+      if (hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({
+          type: "builtinShortcut",
+          shortcutId: actionTarget === "builtin:fold_all" ? "fold_all" : "unfold_all",
+        });
+      }
+      return;
+    }
+
     if (actionTarget === "builtin:toggle_preview") {
       if (hasVisibleEditorShell && !hasSidePanelOpen) {
         event.preventDefault();
@@ -721,12 +839,13 @@ export const shortcutMethods = {
         if (this.hasValidActiveSearch()) {
           event.preventDefault();
           event.stopPropagation();
+          const snap = this.captureActiveSearchSnapshot();
           if (actionTarget === "builtin:find_previous") {
             findPrevious(this.view);
-            this.recordMacroStep({ type: "searchMove", forward: false });
+            this.recordMacroStep(snap ? { type: "searchMove", forward: false, search: snap } : { type: "searchMove", forward: false });
           } else {
             findNext(this.view);
-            this.recordMacroStep({ type: "searchMove", forward: true });
+            this.recordMacroStep(snap ? { type: "searchMove", forward: true, search: snap } : { type: "searchMove", forward: true });
           }
           this.emitSearchStatus(this.view.state);
         }

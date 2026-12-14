@@ -53,7 +53,8 @@ export const commandDispatchMethods = {
         this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findNext(this.view);
-          this.recordMacroStep({ type: "searchMove", forward: true });
+          const snap = this.captureActiveSearchSnapshot();
+          this.recordMacroStep(snap ? { type: "searchMove", forward: true, search: snap } : { type: "searchMove", forward: true });
           this.emitSearchStatus(this.view.state);
         }
         break;
@@ -61,7 +62,8 @@ export const commandDispatchMethods = {
         this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findPrevious(this.view);
-          this.recordMacroStep({ type: "searchMove", forward: false });
+          const snap = this.captureActiveSearchSnapshot();
+          this.recordMacroStep(snap ? { type: "searchMove", forward: false, search: snap } : { type: "searchMove", forward: false });
           this.emitSearchStatus(this.view.state);
         }
         break;
@@ -69,6 +71,15 @@ export const commandDispatchMethods = {
         this.flushPendingSearch();
         if (this.view && !this.currentReadOnly && this.hasValidActiveSearch()) {
           replaceNext(this.view);
+          const snap = this.captureActiveSearchSnapshot();
+          if (snap) {
+            this.recordMacroStep({
+              type: "searchReplace",
+              search: snap,
+              replacement: (this.activeSearch && this.activeSearch.replacement) || "",
+              replaceAll: false,
+            });
+          }
           this.emitSearchStatus(this.view.state);
         }
         break;
@@ -76,6 +87,15 @@ export const commandDispatchMethods = {
         this.flushPendingSearch();
         if (this.view && !this.currentReadOnly && this.hasValidActiveSearch()) {
           replaceAll(this.view);
+          const snap = this.captureActiveSearchSnapshot();
+          if (snap) {
+            this.recordMacroStep({
+              type: "searchReplace",
+              search: snap,
+              replacement: (this.activeSearch && this.activeSearch.replacement) || "",
+              replaceAll: true,
+            });
+          }
           this.emitSearchStatus(this.view.state);
         }
         break;

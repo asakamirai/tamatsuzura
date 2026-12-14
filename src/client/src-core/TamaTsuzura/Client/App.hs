@@ -152,6 +152,7 @@ module TamaTsuzura.Client.App
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
     , buildShortcutSyncPayload
+    , canCustomizeShortcuts
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
     , buildDocLinkCandidatesForState
@@ -469,6 +470,7 @@ import           TamaTsuzura.Client.State.Helpers
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
     , buildShortcutSyncPayload
+    , canCustomizeShortcuts
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
     , buildDocLinkCandidatesForState
@@ -665,14 +667,33 @@ updateClient env action = do
                 || fmap (.updatedAt) stFinal0.selectedDocument /= fmap (.updatedAt) st0.selectedDocument)) $
         modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
     stFinal <- get
-    let shouldClearShortcutEditor :: Bool
-        shouldClearShortcutEditor =
-            (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen)
-                || (stFinal.isNarrowViewport && stFinal.hasCoarsePointer && stFinal.shortcutEditor /= emptyShortcutEditorState)
-    when shouldClearShortcutEditor $ do
+    let closedShortcutsModal :: Bool
+        closedShortcutsModal = st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen
+
+        lostCustomizeCapability :: Bool
+        lostCustomizeCapability =
+            not (canCustomizeShortcuts stFinal)
+                && (stFinal.shortcutEditor.isEditMode
+                        || isJust stFinal.shortcutEditor.recordingTarget
+                        || stFinal.shortcutEditor.reverseLookupActive
+                        || isJust stFinal.shortcutEditor.pendingConflict
+                        || isJust stFinal.shortcutEditor.validationError
+                        || stFinal.shortcutEditor.confirmingResetAll)
+    when closedShortcutsModal $ do
         modify (\ s -> s { shortcutEditor = emptyShortcutEditorState })
-        when (isJust st0.shortcutEditor.recordingTarget || isJust stFinal.shortcutEditor.recordingTarget || (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen)) $
-            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    when (not closedShortcutsModal && lostCustomizeCapability) $ do
+        modify $ \ s -> s
+            { shortcutEditor = s.shortcutEditor
+                { isEditMode          = False
+                , recordingTarget     = Nothing
+                , reverseLookupActive = False
+                , pendingConflict     = Nothing
+                , validationError     = Nothing
+                , confirmingResetAll  = False
+                }
+            }
+        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     when (not stFinal.shortcutsModalOpen && isJust stFinal.shortcutsTransferError) $
         modify (\ s -> s { shortcutsTransferError = Nothing })
     let nextGuard :: Bool
@@ -1612,6 +1633,18 @@ updateClientCore env action = case action of
         UpdateEditor.handleCancelRenameMacroSlot
     DeleteMacroSlotAct a1 ->
         UpdateEditor.handleDeleteMacroSlotAct env a1
+    RequestDeleteMacroSlot a1 ->
+        UpdateEditor.handleRequestDeleteMacroSlot a1
+    CancelDeleteMacroSlot ->
+        UpdateEditor.handleCancelDeleteMacroSlot
+    DuplicateMacroSlotAct a1 ->
+        UpdateEditor.handleDuplicateMacroSlotAct env a1
+    DeleteMacroStepAct a1 a2 ->
+        UpdateEditor.handleDeleteMacroStepAct env a1 a2
+    MoveMacroStepAct a1 a2 a3 ->
+        UpdateEditor.handleMoveMacroStepAct env a1 a2 a3
+    CancelMacroReplay ->
+        UpdateEditor.handleCancelMacroReplay env
     ExportMacrosJson ->
         UpdateEditor.handleExportMacrosJson env
     MacrosJsonExported a1 a2 ->

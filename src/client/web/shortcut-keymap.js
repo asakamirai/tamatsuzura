@@ -332,6 +332,23 @@ export function parseExtensionTarget(target) {
   return { extensionId, commandId };
 }
 
+export function parseMacroTarget(target) {
+  if (typeof target !== "string" || !target.startsWith("macro:")) {
+    return null;
+  }
+  const slotId = target.slice(6).trim();
+  if (!slotId || slotId.length > 64) {
+    return null;
+  }
+  for (let i = 0; i < slotId.length; i += 1) {
+    const code = slotId.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return null;
+    }
+  }
+  return { slotId };
+}
+
 // Filter CodeMirror built-in keymap entries across all OS-specific properties
 // (key / mac / win / linux) and optional command function references so remapped
 // or disabled default shortcuts never leak through CodeMirror's built-in bindings.

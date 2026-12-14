@@ -256,8 +256,94 @@
   max-width: 820px;
 }
 
-.tt-shortcuts-ext-section {
+.tt-shortcuts-ext-section,
+.tt-shortcuts-macro-section {
   grid-column: 1 / -1;
+}
+
+.tt-shortcuts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.tt-shortcuts-search-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tt-shortcuts-modified-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--tt-text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tt-shortcuts-modified-checkbox {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--tt-primary);
+}
+
+.tt-shortcuts-reverse-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 7px;
+  background: var(--tt-primary-soft);
+  border: 1px solid var(--tt-primary-border, var(--tt-border));
+  font-size: 0.8rem;
+  color: var(--tt-text);
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-reverse-label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.tt-shortcuts-ext-kbd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 7px;
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-ext-kbd-hint {
+  flex: 1 1 160px;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.tt-shortcuts-empty-filter {
+  margin: 0;
+  padding: 1rem 0.75rem;
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--tt-muted);
+  border: 1px dashed var(--tt-border);
+  border-radius: 8px;
 }
 
 .tt-shortcuts-error-box,

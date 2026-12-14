@@ -614,19 +614,20 @@ splitAtUtf16Advance targetU16 input
                 in  go (u16 + w) (cp + 1) more
 
 -- | 協調マクロリプレイ中の 1 拡張ステップを純粋に実行し、JS 側へ返す結果ペイロードを生成する。
--- 有効化状態・コマンド存在・フォーマット制約 (@markdownOnly@)・コマンドパラメータを検証する。
+-- 有効化状態・コマンド存在・フォーマット制約 (@markdownOnly@)・コマンドパラメータ（記録時スナップショット優先）を検証する。
 runExtensionCommandForMacroReplay ::
        UiMessages
     -> [Extension]
     -> Int
     -> ExtensionId
     -> CommandId
+    -> Maybe (Map Text Text)
     -> Text
     -> Int
     -> Int
     -> ClientState
     -> MacroReplayExtResult
-runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId currentBody anc hd state
+runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepParams currentBody anc hd state
     | not (Set.member targetExtId state.enabledExtensions) =
         MacroReplayExtResult
             { replayId  = rid
@@ -645,12 +646,16 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId currentB
                 , errDetail = Just (formatExtensionError msgs (ExtensionCommandNotFound targetExtId targetCmdId))
                 }
         Just ext ->
-            let ctx :: ExtensionContext
+            let baseParams :: Map Text Text
+                baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+                effectiveParams :: Map Text Text
+                effectiveParams = fromMaybe baseParams mStepParams
+                ctx :: ExtensionContext
                 ctx = ExtensionContext
                     { body      = DocumentBody currentBody
                     , format    = state.draft.format
                     , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
-                    , params    = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+                    , params    = effectiveParams
                     , docMeta   = Just (buildExtensionDocumentMeta state.draft)
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
@@ -2215,6 +2220,12 @@ applyEditorEvent evt state = case evt of
         state
     EvtMacroOpenManagerShortcut ->
         state
+    EvtMacroPlaySlotShortcut{} ->
+        state
+    EvtBuiltinShortcut{} ->
+        state
+    EvtHardwareKeyboardDetected ->
+        state { hasExternalKeyboard = True }
     EvtMacroRecordingStateChanged{} ->
         state
     EvtMacroRecorded{} ->

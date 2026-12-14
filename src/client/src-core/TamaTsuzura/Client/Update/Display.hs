@@ -116,6 +116,9 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , formatApiClientError
     )
+import           TamaTsuzura.Client.Macro
+    ( findMacroSlot
+    )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
     , MarkdownBlock
@@ -200,11 +203,11 @@ import           TamaTsuzura.Client.State
     , PendingShortcutConflict(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
-    , emptyShortcutEditorState
     , ClientState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
-    ( isExtQuickBarExpanded
+    ( canCustomizeShortcuts
+    , isExtQuickBarExpanded
     , isListFiltersExpanded
     , resetQuickSwitcherSearchState
     , dismissError
@@ -1089,7 +1092,7 @@ handleShortcutEditorOp env op = do
     st <- get
     let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
         stopRecordingIfNeeded =
-            when (isJust st.shortcutEditor.recordingTarget) $
+            when (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive) $
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
 
         commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
@@ -1099,10 +1102,11 @@ handleShortcutEditorOp env op = do
                 , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
                 , shortcutsTransferError = Nothing
                 , shortcutEditor         = s.shortcutEditor
-                    { recordingTarget    = Nothing
-                    , pendingConflict    = Nothing
-                    , validationError    = Nothing
-                    , confirmingResetAll = False
+                    { recordingTarget     = Nothing
+                    , reverseLookupActive = False
+                    , pendingConflict     = Nothing
+                    , validationError     = Nothing
+                    , confirmingResetAll  = False
                     }
                 }
             stopRecordingIfNeeded
@@ -1112,40 +1116,50 @@ handleShortcutEditorOp env op = do
         OpToggleEditMode ->
             when st.shortcutsModalOpen $ do
                 let canEnter :: Bool
-                    canEnter = not (st.isNarrowViewport && st.hasCoarsePointer)
+                    canEnter = canCustomizeShortcuts st
 
                     nextEdit :: Bool
                     nextEdit = not st.shortcutEditor.isEditMode && canEnter
                 modify $ \ s -> s
-                    { shortcutEditor         = emptyShortcutEditorState { isEditMode = nextEdit }
+                    { shortcutEditor         = s.shortcutEditor
+                        { isEditMode          = nextEdit
+                        , recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , pendingConflict     = Nothing
+                        , validationError     = Nothing
+                        , confirmingResetAll  = False
+                        }
                     , shortcutsTransferError = Nothing
                     }
                 stopRecordingIfNeeded
         OpStartRecording target -> do
             let canEdit :: Bool
-                canEdit = st.shortcutsModalOpen && not (st.isNarrowViewport && st.hasCoarsePointer)
+                canEdit = st.shortcutsModalOpen && canCustomizeShortcuts st
 
                 knownTarget :: Bool
                 knownTarget = case target of
                     TargetBuiltin{}             -> True
                     TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
+                    TargetMacroSlot sid         -> isJust (findMacroSlot sid st.macroStore)
             when (canEdit && knownTarget) $ do
                 modify $ \ s -> s
-                    { shortcutEditor = ShortcutEditorState
-                        { isEditMode         = True
-                        , recordingTarget    = Just target
-                        , pendingConflict    = Nothing
-                        , validationError    = Nothing
-                        , confirmingResetAll = False
+                    { shortcutEditor = s.shortcutEditor
+                        { isEditMode          = True
+                        , recordingTarget     = Just target
+                        , reverseLookupActive = False
+                        , pendingConflict     = Nothing
+                        , validationError     = Nothing
+                        , confirmingResetAll  = False
                         }
                     }
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
         OpCancelRecording ->
-            when (isJust st.shortcutEditor.recordingTarget) $ do
+            when (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive) $ do
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
-                        { recordingTarget = Nothing
-                        , validationError = Nothing
+                        { recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , validationError     = Nothing
                         }
                     }
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
@@ -1196,6 +1210,7 @@ handleShortcutEditorOp env op = do
                         let mConflictChord :: Maybe KeyChord
                             mConflictChord = case target of
                                 TargetExtension{} -> Nothing
+                                TargetMacroSlot{} -> Nothing
                                 TargetBuiltin scId ->
                                     let defChords :: [KeyChord]
                                         defChords = defaultKeyChords st.shortcutPlatform scId
@@ -1220,15 +1235,16 @@ handleShortcutEditorOp env op = do
                                 stopRecordingIfNeeded
                                 modify $ \ s -> s
                                     { shortcutEditor = s.shortcutEditor
-                                        { recordingTarget    = Nothing
-                                        , pendingConflict    = Just PendingShortcutConflict
+                                        { recordingTarget     = Nothing
+                                        , reverseLookupActive = False
+                                        , pendingConflict     = Just PendingShortcutConflict
                                             { conflictTarget     = target
                                             , conflictChord      = chord
                                             , conflictingTargets = conflicts
                                             , conflictIsReset    = True
                                             }
-                                        , validationError    = Nothing
-                                        , confirmingResetAll = False
+                                        , validationError     = Nothing
+                                        , confirmingResetAll  = False
                                         }
                                     }
         OpRequestResetAll ->
@@ -1236,10 +1252,11 @@ handleShortcutEditorOp env op = do
                 stopRecordingIfNeeded
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
-                        { recordingTarget    = Nothing
-                        , pendingConflict    = Nothing
-                        , validationError    = Nothing
-                        , confirmingResetAll = True
+                        { recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , pendingConflict     = Nothing
+                        , validationError     = Nothing
+                        , confirmingResetAll  = True
                         }
                     }
         OpCancelResetAll ->
@@ -1260,8 +1277,9 @@ handleShortcutEditorOp env op = do
                 modify $ \ s -> s
                     { shortcutsTransferError = Nothing
                     , shortcutEditor         = s.shortcutEditor
-                        { recordingTarget    = Nothing
-                        , confirmingResetAll = False
+                        { recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , confirmingResetAll  = False
                         }
                     }
                 stopRecordingIfNeeded
@@ -1274,12 +1292,69 @@ handleShortcutEditorOp env op = do
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
-                        { recordingTarget    = Nothing
-                        , confirmingResetAll = False
+                        { recordingTarget     = Nothing
+                        , reverseLookupActive = False
+                        , confirmingResetAll  = False
                         }
                     }
                 stopRecordingIfNeeded
                 io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+        OpUpdateSearchQuery rawQ ->
+            when st.shortcutsModalOpen $
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { searchQuery = Txt.take 128 rawQ
+                        }
+                    }
+        OpToggleModifiedOnly ->
+            when st.shortcutsModalOpen $
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { modifiedOnly = not s.shortcutEditor.modifiedOnly
+                        }
+                    }
+        OpToggleReverseLookup ->
+            when st.shortcutsModalOpen $
+                if st.shortcutEditor.reverseLookupActive
+                    then do
+                        modify $ \ s -> s
+                            { shortcutEditor = s.shortcutEditor
+                                { reverseLookupActive = False
+                                , validationError     = Nothing
+                                }
+                            }
+                        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    else when (canCustomizeShortcuts st) $ do
+                        modify $ \ s -> s
+                            { shortcutEditor = s.shortcutEditor
+                                { recordingTarget     = Nothing
+                                , reverseLookupActive = True
+                                , pendingConflict     = Nothing
+                                , validationError     = Nothing
+                                , confirmingResetAll  = False
+                                }
+                            }
+                        io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+        OpClearReverseLookup ->
+            when st.shortcutsModalOpen $ do
+                let wasWaiting :: Bool
+                    wasWaiting = st.shortcutEditor.reverseLookupActive
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { reverseLookupActive = False
+                        , reverseLookupChord  = Nothing
+                        , validationError     = Nothing
+                        }
+                    }
+                when wasWaiting (io_ (env.sendEditorCmd (CmdSetShortcutRecording False)))
+        OpEnableTouchKeyboardCustomize ->
+            when st.shortcutsModalOpen $
+                modify $ \ s -> s
+                    { hasExternalKeyboard = True
+                    , shortcutEditor      = s.shortcutEditor
+                        { isEditMode = True
+                        }
+                    }
 
 determineServerVersionState :: ClientState -> ServerVersionLoadState
 determineServerVersionState st

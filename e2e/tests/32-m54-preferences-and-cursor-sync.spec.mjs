@@ -302,7 +302,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await expect(extPanelA).toBeVisible({ timeout: 10_000 });
       const transformCheckboxA = extPanelA
         .locator('.tt-ext-card', { has: pageA.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) })
-        .locator('input[type="checkbox"]');
+        .locator('.tt-ext-card-head input[type="checkbox"]');
       if (!(await transformCheckboxA.isChecked())) {
         await transformCheckboxA.check();
       }
@@ -409,7 +409,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await expect(
         extPanelB
           .locator('.tt-ext-card', { has: pageB.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) })
-          .locator('input[type="checkbox"]')
+          .locator('.tt-ext-card-head input[type="checkbox"]')
       ).toBeChecked({ timeout: 10_000 });
       await extPanelB.getByRole('button', { name: '閉じる' }).click();
 
@@ -546,9 +546,11 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await badMacroChooser.setFiles(invalidJsonPath);
       await expect(macroModalA.locator('.tt-macro-error')).toBeVisible({ timeout: 10_000 });
 
-      // Delete named macro then restore via JSON import
+      // Delete named macro via M69 2-step delete confirmation then restore via JSON import
       const namedMacroCardA = macroModalA.locator('.tt-macro-slot-card').filter({ hasText: 'M54同期マクロ' });
-      await namedMacroCardA.getByRole('button', { name: '削除' }).click();
+      await namedMacroCardA.locator('.tt-macro-delete-btn').click();
+      await expect(namedMacroCardA.locator('.tt-macro-delete-confirm')).toBeVisible();
+      await namedMacroCardA.locator('.tt-macro-delete-confirm-btn').click();
       await expect(macroModalA.locator('.tt-macro-slot-card').filter({ hasText: 'M54同期マクロ' })).toHaveCount(0);
 
       const [goodMacroChooser] = await Promise.all([

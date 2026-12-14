@@ -1095,7 +1095,19 @@ data ClientAction
     | CancelRenameMacroSlot
       -- ^ マクロスロット名前変更をキャンセルする
     | DeleteMacroSlotAct !MacroSlotId
-      -- ^ 指定マクロスロットを削除する
+      -- ^ 指定マクロスロットを削除する (確定実行)
+    | RequestDeleteMacroSlot !MacroSlotId
+      -- ^ 指定マクロスロットの 2 段階削除確認を表示する (M69 Phase 3)
+    | CancelDeleteMacroSlot
+      -- ^ マクロスロット削除確認をキャンセルする (M69 Phase 3)
+    | DuplicateMacroSlotAct !MacroSlotId
+      -- ^ 指定マクロスロットを別名複製する (M69 Phase 3)
+    | DeleteMacroStepAct !MacroSlotId !Int
+      -- ^ 指定マクロスロットの指定 0 始まりステップを削除する (M69 Phase 3)
+    | MoveMacroStepAct !MacroSlotId !Int !Int
+      -- ^ 指定マクロスロットの指定ステップを上下移動する (slotId, index, delta) (M69 Phase 3)
+    | CancelMacroReplay
+      -- ^ 進行中のマクロ再生を明示中断する (M69 Phase 3)
     | ExportMacrosJson
       -- ^ 登録済みキーボードマクロ定義を JSON ファイルへエクスポートする
     | MacrosJsonExported !Int !(Either Text ())
@@ -1379,13 +1391,13 @@ buildPaletteCommands msgs state =
             [ mkApp AppCmdOpenQuickSwitcher PalCatDocument pUi.catDocument pUi.cmdOpenQuickSwitcher pUi.cmdOpenQuickSwitcherDesc
                 ["quick", "switch", "open", "doc", "file", "クイック", "切替"] (Just ScQuickSwitcher)
             , mkApp AppCmdNewDocument PalCatDocument pUi.catDocument pUi.cmdNewDocument pUi.cmdNewDocumentDesc
-                ["new", "create", "doc", "新規", "作成"] Nothing
+                ["new", "create", "doc", "新規", "作成"] (Just ScNewDocument)
             , mkApp AppCmdOpenTemplateModal PalCatDocument pUi.catDocument msgs.templateUi.cmdOpenTemplateModal msgs.templateUi.cmdOpenTemplateModalDesc
                 ["template", "new", "create", "snippet", "テンプレート", "雛形", "新規"] Nothing
             , mkApp AppCmdSaveDocument PalCatDocument pUi.catDocument pUi.cmdSaveDocument pUi.cmdSaveDocumentDesc
                 ["save", "保存"] (Just ScSave)
             , mkApp AppCmdOpenDiffBeforeSave PalCatDocument pUi.catDocument msgs.diffUi.cmdOpenDiffBeforeSave msgs.diffUi.cmdOpenDiffBeforeSaveDesc
-                ["diff", "save", "changes", "compare", "preview", "差分", "保存前", "変更"] Nothing
+                ["diff", "save", "changes", "compare", "preview", "差分", "保存前", "変更"] (Just ScDiffBeforeSave)
             , mkApp AppCmdTogglePinDocument PalCatDocument pUi.catDocument pUi.cmdTogglePinDocument pUi.cmdTogglePinDocumentDesc
                 ["pin", "unpin", "favorite", "star", "ピン", "ピン留め", "固定", "お気に入り"] Nothing
             , mkApp AppCmdDuplicateDocument PalCatDocument pUi.catDocument pUi.cmdDuplicateDocument pUi.cmdDuplicateDocumentDesc
@@ -1411,15 +1423,15 @@ buildPaletteCommands msgs state =
             , mkApp AppCmdGoToLine PalCatEditor pUi.catEditor pUi.cmdGoToLine pUi.cmdGoToLineDesc
                 ["goto", "line", "jump", "row", ":", "行", "ジャンプ", "移動"] Nothing
             , mkApp AppCmdToggleMetadata PalCatEditor pUi.catEditor pUi.cmdToggleMetadata pUi.cmdToggleMetadataDesc
-                ["metadata", "folder", "tag", "整理", "フォルダ", "タグ"] Nothing
+                ["metadata", "folder", "tag", "整理", "フォルダ", "タグ"] (Just ScToggleMetadata)
             , mkApp AppCmdToggleHistory PalCatEditor pUi.catEditor pUi.cmdToggleHistory pUi.cmdToggleHistoryDesc
-                ["history", "revision", "diff", "履歴", "差分"] Nothing
+                ["history", "revision", "diff", "履歴", "差分"] (Just ScToggleHistory)
             , mkApp AppCmdToggleExtensions PalCatEditor pUi.catEditor pUi.cmdToggleExtensions pUi.cmdToggleExtensionsDesc
                 ["extensions", "plugin", "拡張"] Nothing
             , mkApp AppCmdFoldAll PalCatEditor pUi.catEditor pUi.cmdFoldAll pUi.cmdFoldAllDesc
-                ["fold", "collapse", "折畳", "折りたたむ"] Nothing
+                ["fold", "collapse", "折畳", "折りたたむ"] (Just ScFoldAll)
             , mkApp AppCmdUnfoldAll PalCatEditor pUi.catEditor pUi.cmdUnfoldAll pUi.cmdUnfoldAllDesc
-                ["unfold", "expand", "展開"] Nothing
+                ["unfold", "expand", "展開"] (Just ScUnfoldAll)
             , mkApp AppCmdToggleTaskDone PalCatEditor pUi.catEditor pUi.cmdToggleTaskDone pUi.cmdToggleTaskDoneDesc
                 ["task", "todo", "check", "done", "toggle", "タスク", "完了", "チェック"] (Just ScToggleTaskDone)
             , mkApp AppCmdInsertTable PalCatEditor pUi.catEditor pUi.cmdInsertTable pUi.cmdInsertTableDesc
@@ -1443,11 +1455,11 @@ buildPaletteCommands msgs state =
             , mkApp AppCmdToggleOutline PalCatView pUi.catView pUi.cmdToggleOutline pUi.cmdToggleOutlineDesc
                 ["outline", "headings", "toc", "アウトライン", "見出し"] (Just ScToggleOutline)
             , mkApp AppCmdToggleVerticalPreview PalCatView pUi.catView pUi.cmdToggleVerticalPreview pUi.cmdToggleVerticalPreviewDesc
-                ["vertical", "tategaki", "writing", "縦書き", "横書き", "組版"] Nothing
+                ["vertical", "tategaki", "writing", "縦書き", "横書き", "組版"] (Just ScToggleVerticalPreview)
             , mkApp AppCmdToggleZenMode PalCatView pUi.catView pUi.cmdToggleZenMode pUi.cmdToggleZenModeDesc
                 ["zen", "focus", "集中"] (Just ScToggleZenMode)
             , mkApp AppCmdToggleDesktopSidebar PalCatView pUi.catView pUi.cmdToggleDesktopSidebar pUi.cmdToggleDesktopSidebarDesc
-                ["sidebar", "list", "サイドバー", "一覧"] Nothing
+                ["sidebar", "list", "サイドバー", "一覧"] (Just ScToggleSidebar)
             , mkApp AppCmdCycleTheme PalCatView pUi.catView pUi.cmdCycleTheme pUi.cmdCycleThemeDesc
                 ["theme", "dark", "light", "テーマ", "ダーク", "ライト"] Nothing
             , mkApp AppCmdCycleLayoutDensity PalCatView pUi.catView pUi.cmdCycleLayoutDensity pUi.cmdCycleLayoutDensityDesc
@@ -1621,6 +1633,8 @@ requiresPendingBodyFlush action = case action of
     EditorEventReceived EvtToggleOutline          -> True
     ToggleOutlinePanel                            -> True
     EditorEventReceived EvtRunExtensionShortcut{} -> True
+    EditorEventReceived EvtMacroPlaySlotShortcut{} -> True
+    EditorEventReceived EvtBuiltinShortcut{}      -> True
     SetEditorViewMode ModePreview        -> True
     SetEditorViewMode ModeSplit          -> True
     ExportCurrentDocument                -> True
@@ -1697,6 +1711,8 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtMacroPlayOnceShortcut        -> False
     EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
     EditorEventReceived EvtMacroOpenManagerShortcut     -> False
+    EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
+    EditorEventReceived EvtHardwareKeyboardDetected     -> False
     EditorEventReceived EvtMacroRecordingStateChanged{} -> False
     EditorEventReceived EvtMacroRecorded{}              -> False
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
@@ -1974,6 +1990,12 @@ mayAffectPreview action = case action of
     CopyRevisionBody                      -> False
     RevisionBodyCopied{}                  -> False
     ExportRevisionBody                    -> False
+    RequestDeleteMacroSlot{}              -> False
+    CancelDeleteMacroSlot                 -> False
+    DuplicateMacroSlotAct{}               -> False
+    DeleteMacroStepAct{}                  -> False
+    MoveMacroStepAct{}                    -> False
+    CancelMacroReplay                     -> False
     BulkOrganizeAct{}                     -> False
     _                                     -> True
 
@@ -2133,6 +2155,13 @@ mayAffectWritingStats action = case action of
     AppCacheRebuildCompleted{}                     -> False
     FlushSplitPreview{}                            -> False
     FlushWritingStats{}                            -> False
+    RequestDeleteMacroSlot{}                       -> False
+    CancelDeleteMacroSlot                          -> False
+    DuplicateMacroSlotAct{}                        -> False
+    DeleteMacroStepAct{}                           -> False
+    MoveMacroStepAct{}                             -> False
+    CancelMacroReplay                              -> False
+    EditorEventReceived EvtHardwareKeyboardDetected -> False
     BulkOrganizeAct{}                              -> False
     TemplateAct{}                                  -> False
     TemplatePreviewTimeLoaded{}                    -> False
@@ -2201,6 +2230,7 @@ shouldCloseOverflowMenus action = case action of
     OpenMacroManagerModal                           -> True
     EditorEventReceived EvtMacroOpenManagerShortcut -> True
     EditorEventReceived EvtMacroPlayRepeatShortcut  -> True
+    EditorEventReceived EvtBuiltinShortcut{}        -> True
     ExportCurrentDocument    -> True
     PrintCurrentDocument     -> True
     OpenExportModal          -> True
@@ -2286,6 +2316,8 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtMacroPlayOnceShortcut        -> False
     EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
     EditorEventReceived EvtMacroOpenManagerShortcut     -> False
+    EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
+    EditorEventReceived EvtHardwareKeyboardDetected     -> False
     EditorEventReceived EvtMacroRecordingStateChanged{} -> False
     EditorEventReceived EvtMacroRecorded{}              -> False
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
@@ -2551,6 +2583,12 @@ mayChangeSelectedDocument action = case action of
     ConfirmRenameMacroSlot                    -> False
     CancelRenameMacroSlot                     -> False
     DeleteMacroSlotAct{}                      -> False
+    RequestDeleteMacroSlot{}                  -> False
+    CancelDeleteMacroSlot                     -> False
+    DuplicateMacroSlotAct{}                   -> False
+    DeleteMacroStepAct{}                      -> False
+    MoveMacroStepAct{}                        -> False
+    CancelMacroReplay                         -> False
     ExportMacrosJson                          -> False
     MacrosJsonExported{}                      -> False
     RequestImportMacrosJson                   -> False

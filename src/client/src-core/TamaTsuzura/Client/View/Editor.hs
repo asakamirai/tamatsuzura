@@ -2031,6 +2031,7 @@ viewEditorStatusBar msgs state readOnly =
     H.footer_ [ HP.class_ (ms statusBarClass) ]
         [ H.div_ [ HP.class_ "tt-status-metrics" ]
             ( macroRecordingIndicator
+                <> macroReplayingIndicator
                 <> revisionBadge
                 <> [ H.span_ [ HP.class_ "tt-status-metric" ]
                         [ text (ms (showInt stats.lineCount <> msgs.statsLinesUnit)) ]
@@ -2191,6 +2192,24 @@ viewEditorStatusBar msgs state readOnly =
                         , HE.onClick StopMacroRecording
                         ]
                         [ text (ms ui.actionStopRecord) ]
+                    ]
+                ]
+
+    macroReplayingIndicator :: [View () () ClientState ClientAction]
+    macroReplayingIndicator
+        | isNothing state.macroUiState.macroActiveReplayId = []
+        | otherwise =
+            let ui :: MacroUiMessages
+                ui = msgs.macroUi
+            in  [ H.span_ [ HP.class_ "tt-macro-replaying-pill", HP.role_ "status" ]
+                    [ H.strong_ [ HP.class_ "tt-macro-replaying-label" ] [ text (ms ui.replayingIndicatorLabel) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs tt-macro-replay-cancel-btn"
+                        , textProp "data-keep-editor-focus" "true"
+                        , HE.onClick CancelMacroReplay
+                        ]
+                        [ text (ms ui.actionCancelReplay) ]
                     ]
                 ]
 
