@@ -51,7 +51,7 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , validateDocumentBody
     )
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , maxDocumentTitleLength

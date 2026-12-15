@@ -96,7 +96,22 @@ import           TamaTsuzura.Common.DocLink
     , extractInternalDocumentIdFromUrl
     , parseWikiLinkAt
     )
-import           TamaTsuzura.Common.Document      (DocumentId)
+import           TamaTsuzura.Common.Document        (DocumentId)
+import           TamaTsuzura.Common.Markdown.Inline (stripSingleCodePadding)
+import           TamaTsuzura.Common.Markdown.Slug
+    ( assignUniqueSlug
+    , headingAnchorPrefix
+    , slugifyHeading
+    , toHeadingAnchorId
+    )
+import           TamaTsuzura.Common.Markdown.Syntax
+    ( isCommonMarkFenceClose
+    , isThematicBreak
+    , measureIndent
+    , normalizeLineEndings
+    , parseCommonMarkFenceOpen
+    , stripUpTo3Spaces
+    )
 import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
     , MatchOutcome(..)
@@ -113,13 +128,7 @@ import           TamaTsuzura.Common.Ruby
     , matchKanjiShorthandRubyAt
     , maxRubyBaseLength
     )
-import           TamaTsuzura.Common.Text
-    ( ToText(..)
-    , assignUniqueSlug
-    , headingAnchorPrefix
-    , slugifyHeading
-    , toHeadingAnchorId
-    )
+import           TamaTsuzura.Common.ToText          (ToText(..))
 
 -- | XSS 対策として許可済みスキームまたは安全な相対パスのみを保持する検証済み URL 型。
 -- コンストラクタを非公開とすることで、'javascript:' や 'data:' 等の危険な URI が
@@ -1438,7 +1447,7 @@ activeOutlineHeadingIndex cursorLine headings
 splitNormalizedLines :: Text -> [Text]
 splitNormalizedLines raw =
     let normalized :: Text
-        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" raw)
+        normalized = normalizeLineEndings raw
     in  if Txt.null normalized
             then []
             else Txt.splitOn "\n" normalized
@@ -1559,28 +1568,7 @@ parseBlocksLocatedWithClose pEnv hasClose lineNo (line : rest)
         in  nextLn `seq` (locBlock : parseBlocksLocatedWithClose pEnv nextHc nextLn afterPara)
 
 parseFenceOpen :: Text -> Maybe (Char, Int, Maybe Text)
-parseFenceOpen line =
-    let trimmedLeft :: Text
-        trimmedLeft = stripUpTo3Spaces line
-    in  case Txt.uncons trimmedLeft of
-            Just (ch, _)
-                | ch == '`' || ch == '~' ->
-                    let (fence, afterFence) = Txt.span (== ch) trimmedLeft
-                        fenceLen :: Int
-                        fenceLen = Txt.length fence
-
-                        info :: Text
-                        info = Txt.strip afterFence
-
-                        invalidBacktickInfo :: Bool
-                        invalidBacktickInfo = ch == '`' && Txt.any (== '`') info
-                    in  if fenceLen >= 3 && not invalidBacktickInfo
-                            then Just (ch, fenceLen, if Txt.null info then Nothing else Just (firstWord info))
-                            else Nothing
-            _ -> Nothing
-  where
-    firstWord :: Text -> Text
-    firstWord = Txt.takeWhile (not . Char.isSpace)
+parseFenceOpen = parseCommonMarkFenceOpen
 
 collectFencedCodeCount :: Char -> Int -> [Text] -> ([Text], Int, [Text])
 collectFencedCodeCount fenceChar fenceLen = go [] (0 :: Int)
@@ -1595,22 +1583,7 @@ collectFencedCodeCount fenceChar fenceLen = go [] (0 :: Int)
             in  nextN `seq` go (l : acc) nextN ls
 
 isFenceClose :: Char -> Int -> Text -> Bool
-isFenceClose fenceChar minLen line =
-    let trimmedLeft :: Text
-        trimmedLeft = stripUpTo3Spaces line
-
-        (fence, rest) = Txt.span (== fenceChar) trimmedLeft
-    in  Txt.length fence >= minLen && Txt.null (Txt.strip rest)
-
-isThematicBreak :: Text -> Bool
-isThematicBreak line =
-    let compact :: Text
-        compact = Txt.filter (\ ch -> ch /= ' ' && ch /= '\t') (stripUpTo3Spaces line)
-    in  case Txt.uncons compact of
-            Just (ch, _)
-                | ch == '-' || ch == '*' || ch == '_' ->
-                    Txt.length compact >= 3 && Txt.all (== ch) compact
-            _ -> False
+isFenceClose = isCommonMarkFenceClose
 
 parseAtxHeading :: Text -> Maybe (Int, Text)
 parseAtxHeading line =
@@ -1865,22 +1838,6 @@ data ParsedListLine = ParsedListLine
 -- | 極端な深さのネスト入力による DOM 肥大化を防ぐため、リストのネスト上限を設ける。
 maxListNestDepth :: Int
 maxListNestDepth = 32
-
--- | 行頭の空白およびタブを 4 列単位のタブストップとしてインデント幅へ換算する。
-measureIndent :: Text -> (Int, Text)
-measureIndent = go (0 :: Int)
-  where
-    go :: Int -> Text -> (Int, Text)
-    go col remaining = case Txt.uncons remaining of
-        Just (' ', rest)  ->
-            let nextCol :: Int
-                nextCol = col + 1
-            in  nextCol `seq` go nextCol rest
-        Just ('\t', rest) ->
-            let nextCol :: Int
-                nextCol = col + (4 - (col `mod` 4))
-            in  nextCol `seq` go nextCol rest
-        _                 -> (col, remaining)
 
 parseListLineHeader :: Text -> Maybe (Int, ListKind)
 parseListLineHeader line
@@ -2706,17 +2663,8 @@ parseInlineCodeRun tickLen afterOpen
                 else
                     let (run, afterRun) = Txt.span (== '`') rest
                     in  if Txt.length run == targetLen
-                            then Just (stripCodePadding (Txt.concat (reverse acc1)), afterRun)
+                            then Just (stripSingleCodePadding (Txt.concat (reverse acc1)), afterRun)
                             else findExactClosingTicks targetLen (run : acc1) afterRun
-
-    stripCodePadding :: Text -> Text
-    stripCodePadding raw
-        | Txt.length raw >= 2
-            && Txt.isPrefixOf " " raw
-            && Txt.isSuffixOf " " raw
-            && not (Txt.all (== ' ') raw) =
-            Txt.drop 1 (Txt.dropEnd 1 raw)
-        | otherwise = raw
 
 -- | 区切り記号 (例: @**@, @_@) で囲まれたインライン区間を切り出す。
 -- 各区切りヒット時に @Txt.concat (reverse acc)@ を反復しない O(n) 走査とし、
@@ -3003,16 +2951,6 @@ mergeAdjacentText (InlineText first : rest) =
     collectTexts acc xs                  = (acc, xs)
 mergeAdjacentText (item : rest) =
     item : mergeAdjacentText rest
-
-stripUpTo3Spaces :: Text -> Text
-stripUpTo3Spaces = go (0 :: Int)
-  where
-    go :: Int -> Text -> Text
-    go n s
-        | n >= 3    = s
-        | otherwise = case Txt.uncons s of
-            Just (' ', rest) -> go (n + 1) rest
-            _                -> s
 
 -- | プレビュー内フェンスドコードブロックへ言語ラベルおよびコピーボタンを付与するための設定。
 data CodeBlockCopyConfig action = CodeBlockCopyConfig
@@ -4148,7 +4086,7 @@ renderBlockWithSlugs opts tocHeadings extraAttrs used other =
     (renderBlock opts tocHeadings extraAttrs other, used)
 
 -- | パース済みインライン AST リストからプレーンな表示テキストを抽出する。
--- 'TamaTsuzura.Common.Text.stripInlineMarkdownForSlug' と同一の文字列を返し、
+-- 'TamaTsuzura.Common.Markdown.Slug.stripInlineMarkdownForSlug' と同一の文字列を返し、
 -- プレビュー見出し DOM @id@ と TOC アンカーリンクの一致を保証する。
 inlinesPlainText :: [MarkdownInline] -> Text
 inlinesPlainText = Txt.concat . map go
@@ -4781,7 +4719,7 @@ renderPlainTextAsHtmlBodyFragmentWithOptions boutenStyle writingDir rawBody =
         useTcy = writingDir == HtmlWritingVertical
 
         normalized :: Text
-        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
+        normalized = normalizeLineEndings rawBody
 
         paragraphs :: [[Text]]
         paragraphs = splitNonEmptyParagraphs (Txt.splitOn "\n" normalized)

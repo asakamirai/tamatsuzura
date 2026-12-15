@@ -94,7 +94,7 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkTag
     )
-import           TamaTsuzura.Common.Text     (ToText(..))
+import           TamaTsuzura.Common.ToText   (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( maxSearchQueryLength
     , maxTagsPerDocument

@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -24,7 +25,7 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -37,7 +38,7 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
-    , TextSelection(..)
+    , TextSelection
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
@@ -45,19 +46,23 @@ import           TamaTsuzura.ExtensionApi
     , mkSelectParam
     , mkTextParam
     , parseBoolParam
-    , selectionRange
     )
 import           TamaTsuzura.Extensions.Internal
-    ( FenceState
+    ( BacktickRuns
+    , FenceState
+    , consumeBacktickRun
+    , countBacktickRuns
+    , decrementBacktickRuns
     , formatCountEn
     , isClosingFence
     , isEnglishLocale
     , joinLinesPreservingEnd
     , mapLinesPreservingEnd
-    , normalizeLineEndings
+    , matchExactBacktickSpan
     , parseOpeningFence
     , splitLinesPreservingEnd
     , transformSelectedRange
+    , transformSelectionWithContext
     )
 
 -- | 汎用テキスト変換コマンド群を提供する同梱拡張 (オプトイン既定無効)。
@@ -213,83 +218,11 @@ runNormalizeFullwidthAlnum ::
     -> Maybe TextSelection
     -> DocumentBody
     -> (DocumentBody, Maybe TextSelection, Int)
-runNormalizeFullwidthAlnum protectContext mSel body = case mSel of
-    Just sel ->
-        let raw :: Text
-            raw = normalizeLineEndings (toText body)
-
-            totalUtf16 :: Int
-            totalUtf16 = utf16Length raw
-
-            (rawStart, rawEnd) = selectionRange sel
-
-            startU16 :: Int
-            startU16 = min totalUtf16 rawStart
-
-            endU16 :: Int
-            endU16 = min totalUtf16 rawEnd
-        in  if startU16 < endU16
-                then
-                    let (before, rest) = splitAtUtf16 startU16 raw
-                        (selected, after) = splitAtUtf16 (endU16 - startU16) rest
-                        startsAtBol :: Bool
-                        startsAtBol = Txt.null before || "\n" `Txt.isSuffixOf` before
-                        initFence :: Maybe FenceState
-                        initFence =
-                            if protectContext
-                                then fenceStateBeforePrefix before
-                                else Nothing
-                        (DocumentBody replaced, converted) =
-                            normalizeFullwidthAlnumCounted protectContext initFence startsAtBol (DocumentBody selected)
-                        nextStart :: Int
-                        nextStart = utf16Length before
-                        nextEnd :: Int
-                        nextEnd = nextStart + utf16Length replaced
-                    in  (DocumentBody (before <> replaced <> after), Just (TextSelection nextStart nextEnd), converted)
-                else
-                    let (nextBody, converted) = normalizeFullwidthAlnumCounted protectContext Nothing True body
-                    in  (nextBody, Nothing, converted)
-    Nothing ->
-        let (nextBody, converted) = normalizeFullwidthAlnumCounted protectContext Nothing True body
-        in  (nextBody, Nothing, converted)
-  where
-    charUtf16Units :: Char -> Int
-    charUtf16Units ch = if Char.ord ch > 0xFFFF then 2 else 1
-
-    utf16Length :: Text -> Int
-    utf16Length = Txt.foldl' (\ acc ch -> acc + charUtf16Units ch) 0
-
-    splitAtUtf16 :: Int -> Text -> (Text, Text)
-    splitAtUtf16 targetUnits txt =
-        Txt.splitAt (go 0 0 txt) txt
-      where
-        go :: Int -> Int -> Text -> Int
-        go u16Acc cpAcc remTxt
-            | u16Acc >= targetUnits = cpAcc
-            | otherwise = case Txt.uncons remTxt of
-                Nothing -> cpAcc
-                Just (ch, restTxt) ->
-                    let nextU16 :: Int
-                        nextU16 = u16Acc + charUtf16Units ch
-                    in  if nextU16 > targetUnits
-                            then cpAcc
-                            else go nextU16 (cpAcc + 1) restTxt
-
-    fenceStateBeforePrefix :: Text -> Maybe FenceState
-    fenceStateBeforePrefix prefix =
-        let completedLines :: [Text]
-            completedLines = case Txt.breakOnEnd "\n" prefix of
-                ("", _)      -> []
-                (withNl, _)  ->
-                    let (ls, _) = splitLinesPreservingEnd withNl
-                    in  ls
-        in  foldl' stepFence Nothing completedLines
-
-    stepFence :: Maybe FenceState -> Text -> Maybe FenceState
-    stepFence Nothing line = parseOpeningFence line
-    stepFence (Just fence) line
-        | isClosingFence fence line = Nothing
-        | otherwise                 = Just fence
+runNormalizeFullwidthAlnum protectContext mSel =
+    transformSelectionWithContext
+        mSel
+        protectContext
+        (\ initFence startsAtBol _ -> normalizeFullwidthAlnumCounted protectContext initFence startsAtBol)
 
 normalizeFullwidthAlnumCounted ::
        Bool
@@ -302,25 +235,22 @@ normalizeFullwidthAlnumCounted False _ _ body =
     in  (DocumentBody convertedTxt, cnt)
 normalizeFullwidthAlnumCounted True initFence firstLineAtBol body =
     let (ls, hadTrailingNewline) = splitLinesPreservingEnd (toText body)
-        (outLines, totalCount) = goLines initFence firstLineAtBol ls
+        (outLines, totalCount) = goLines initFence firstLineAtBol 0 [] ls
     in  (DocumentBody (joinLinesPreservingEnd outLines hadTrailingNewline), totalCount)
   where
-    goLines :: Maybe FenceState -> Bool -> [Text] -> ([Text], Int)
-    goLines _ _ [] = ([], 0)
-    goLines mFence atBol (line : rest) = case mFence of
+    goLines :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
+    goLines _      _     !cntAcc acc [] = (reverse acc, cntAcc)
+    goLines mFence atBol !cntAcc acc (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if atBol && isClosingFence fence line then Nothing else Just fence
-                (restOut, restCnt) = goLines nextFence True rest
-            in  (line : restOut, restCnt)
+            in  goLines nextFence True cntAcc (line : acc) rest
         Nothing
             | atBol, Just opened <- parseOpeningFence line ->
-                let (restOut, restCnt) = goLines (Just opened) True rest
-                in  (line : restOut, restCnt)
+                goLines (Just opened) True cntAcc (line : acc) rest
             | otherwise ->
-                let (convertedLine, lineCnt) = convertProtectedLine atBol line
-                    (restOut, restCnt) = goLines Nothing True rest
-                in  (convertedLine : restOut, lineCnt + restCnt)
+                let (convertedLine, !lineCnt) = convertProtectedLine atBol line
+                in  goLines Nothing True (cntAcc + lineCnt) (convertedLine : acc) rest
 
     convertProtectedLine :: Bool -> Text -> (Text, Int)
     convertProtectedLine atBol line =
@@ -335,26 +265,31 @@ normalizeFullwidthAlnumCounted True initFence firstLineAtBol body =
     isIndentSpace ch = ch == '\x3000' || ch == ' ' || ch == '\t'
 
     scanProtectedSegments :: Bool -> Text -> (Text, Int)
-    scanProtectedSegments = go [] 0
+    scanProtectedSegments initBoundary bodyPart =
+        go (countBacktickRuns bodyPart) [] 0 initBoundary bodyPart
       where
-        go :: [Text] -> Int -> Bool -> Text -> (Text, Int)
-        go acc !cnt _ remTxt | Txt.null remTxt =
+        go :: BacktickRuns -> [Text] -> Int -> Bool -> Text -> (Text, Int)
+        go !_ acc !cnt _ remTxt | Txt.null remTxt =
             (Txt.concat (reverse acc), cnt)
-        go acc !cnt prevBoundary remTxt = case Txt.uncons remTxt of
+        go !runs acc !cnt prevBoundary remTxt = case Txt.uncons remTxt of
             Nothing -> (Txt.concat (reverse acc), cnt)
             Just ('`', _) ->
                 let (ticks, afterOpen) = Txt.span (== '`') remTxt
                     tickLen :: Int
                     tickLen = Txt.length ticks
-                in  case findClosingTicks tickLen afterOpen of
-                        Just (insideAndClose, afterClose) ->
-                            go ((ticks <> insideAndClose) : acc) cnt True afterClose
+                    runsAfterOpen :: BacktickRuns
+                    runsAfterOpen = consumeBacktickRun tickLen runs
+                in  case matchExactBacktickSpan tickLen runsAfterOpen afterOpen of
+                        Just (codeBody, afterClose, nextRuns) ->
+                            go nextRuns ((ticks <> codeBody <> ticks) : acc) cnt True afterClose
                         Nothing ->
-                            go (ticks : acc) cnt True afterOpen
+                            go runsAfterOpen (ticks : acc) cnt True afterOpen
             Just (ch, rest)
                 | prevBoundary && isHttpUrlStart remTxt ->
                     let (urlToken, afterUrl) = takeUrlToken remTxt
-                    in  go (urlToken : acc) cnt True afterUrl
+                        nextRuns :: BacktickRuns
+                        nextRuns = decrementBacktickRuns urlToken runs
+                    in  go nextRuns (urlToken : acc) cnt True afterUrl
                 | otherwise ->
                     let converted :: Char
                         converted = convertFullwidthChar ch
@@ -362,30 +297,14 @@ normalizeFullwidthAlnumCounted True initFence firstLineAtBol body =
                         nextCnt = if converted /= ch then cnt + 1 else cnt
                         nextBoundary :: Bool
                         nextBoundary = not (Char.isAscii ch && (Char.isAlphaNum ch || ch == '_'))
-                    in  go (Txt.singleton converted : acc) nextCnt nextBoundary rest
-
-    findClosingTicks :: Int -> Text -> Maybe (Text, Text)
-    findClosingTicks targetLen = search ""
-      where
-        search :: Text -> Text -> Maybe (Text, Text)
-        search prefix remTxt =
-            let (nonTicks, atTicks) = Txt.break (== '`') remTxt
-            in  if Txt.null atTicks
-                    then Nothing
-                    else
-                        let (ticks, afterTicks) = Txt.span (== '`') atTicks
-                            consumed :: Text
-                            consumed = prefix <> nonTicks <> ticks
-                        in  if Txt.length ticks == targetLen
-                                then Just (consumed, afterTicks)
-                                else search consumed afterTicks
+                    in  go runs (Txt.singleton converted : acc) nextCnt nextBoundary rest
 
     isHttpUrlStart :: Text -> Bool
     isHttpUrlStart txt =
         let lowered :: Text
             lowered = Txt.toLower (Txt.take 8 txt)
-        in  ("http://" `Txt.isPrefixOf` lowered && Txt.length txt > 7)
-                || ("https://" `Txt.isPrefixOf` lowered && Txt.length txt > 8)
+        in  ("http://" `Txt.isPrefixOf` lowered && Txt.compareLength txt 7 == GT)
+                || ("https://" `Txt.isPrefixOf` lowered && Txt.compareLength txt 8 == GT)
 
     takeUrlToken :: Text -> (Text, Text)
     takeUrlToken txt =
@@ -429,7 +348,7 @@ convertUnprotectedText txt =
     let converted :: Text
         converted = Txt.map convertFullwidthChar txt
         cnt :: Int
-        cnt = Txt.foldl' (\ acc ch -> if convertFullwidthChar ch /= ch then acc + 1 else acc) 0 txt
+        cnt = Txt.foldl' (\ !acc ch -> if convertFullwidthChar ch /= ch then acc + 1 else acc) 0 txt
     in  (converted, cnt)
 
 convertFullwidthChar :: Char -> Char

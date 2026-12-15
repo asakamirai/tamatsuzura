@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -28,15 +29,16 @@ module TamaTsuzura.Common.Search
     , splitSnippetHighlights
     ) where
 
-import           Data.Aeson                  (FromJSON(..), ToJSON(..))
-import qualified Data.Aeson                  as Aeson
-import qualified Data.Char                   as Char
-import           Data.Set                    (Set)
-import qualified Data.Set                    as Set
-import           Data.Text                   (Text)
-import qualified Data.Text                   as Txt
-import           TamaTsuzura.Common.Document (FolderPath, TagSet, tagSetToList)
-import           TamaTsuzura.Common.Text     (ToText(..))
+import           Data.Aeson                         (FromJSON(..), ToJSON(..))
+import qualified Data.Aeson                         as Aeson
+import qualified Data.Char                          as Char
+import           Data.Set                           (Set)
+import qualified Data.Set                           as Set
+import           Data.Text                          (Text)
+import qualified Data.Text                          as Txt
+import           TamaTsuzura.Common.Document        (FolderPath, TagSet, tagSetToList)
+import           TamaTsuzura.Common.Markdown.Syntax (normalizeLineEndings)
+import           TamaTsuzura.Common.ToText          (ToText(..))
 
 -- | 単一検索クエリから展開して評価する最大検索語数 (肯定語・除外語の合計)。
 -- 過大な語数分割による SQLite クエリ膨張およびクライアント側反復負荷を防ぐため上限を設ける。
@@ -124,8 +126,11 @@ isEmptyParsedSearchQuery pq = null pq.includeTerms && null pq.excludeTerms
 -- | オンライン (SQLite 標準 @lower()@ および FTS5 @trigram case_sensitive 1@) と
 -- オフライン (Haskell / JS) の双方で 100% 一致させるための検索テキスト正規化関数。
 -- ASCII 大文字 (@A@〜@Z@) のみを小文字へ変換し、非 ASCII 文字 (日本語・全角・アクセント付き文字) は保持する。
+-- ASCII 大文字を含まないテキストでは再割り当てを省略してそのまま返す。
 normalizeSearchText :: Text -> Text
-normalizeSearchText = Txt.map toAsciiLowerChar
+normalizeSearchText txt
+    | Txt.any Char.isAsciiUpper txt = Txt.map toAsciiLowerChar txt
+    | otherwise                     = txt
   where
     toAsciiLowerChar :: Char -> Char
     toAsciiLowerChar ch
@@ -239,16 +244,17 @@ escapeFts5Phrase normTerm = "\"" <> Txt.replace "\"" "\"\"" normTerm <> "\""
 canUseFts5Trigram :: SearchTerm -> Bool
 canUseFts5Trigram term = Txt.length term.normalizedText >= minFts5TrigramChars
 
--- | 単一の検索語が対象 4 フィールド (タイトル・本文・フォルダ・タグ) のいずれかに部分一致するかを判定する。
+-- | 単一の検索語が対象 4 フィールド (タイトル・フォルダ・タグ・本文) のいずれかに部分一致するかを判定する。
+-- 軽量なメタデータフィールドを先に評価することで、一致時に巨大な本文の正規化・走査を回避できる。
 -- 引数の各フィールド文字列は事前に 'normalizeSearchText' 済みであることを前提とする。
 matchesSearchTermInFields :: SearchTerm -> Text -> Text -> Text -> [Text] -> Bool
 matchesSearchTermInFields term normTitle normBody normFolder normTags =
     let needle :: Text
         needle = term.normalizedText
     in  Txt.isInfixOf needle normTitle
-            || Txt.isInfixOf needle normBody
             || Txt.isInfixOf needle normFolder
             || any (Txt.isInfixOf needle) normTags
+            || Txt.isInfixOf needle normBody
 
 -- | 文書の全 4 フィールド (タイトル・本文・フォルダ・タグ) が 'ParsedSearchQuery' に一致するかを判定する。
 -- オンライン (SQLite) とオフライン (キャッシュ) 双方の検索仕様の正本として機能する。
@@ -304,7 +310,7 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
     | null pq.includeTerms = Nothing
     | otherwise =
         let lfBody :: Text
-            lfBody = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
+            lfBody = normalizeLineEndings rawBody
 
             normBody :: Text
             normBody = normalizeSearchText lfBody
@@ -339,11 +345,7 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
                             , firstHitLine = Nothing
                             }
                     Just firstPos ->
-                        let hitLine :: Int
-                            hitLine = 1 + Txt.count "\n" (Txt.take firstPos normBody)
-
-                            extracted :: Text
-                            extracted = extractBodySnippet lfBody firstPos
+                        let (hitLine, extracted) = extractBodySnippetAndLine lfBody firstPos
                         in  Just SearchMatchInfo
                                 { snippet      = extracted
                                 , matchCount   = totalHits
@@ -351,21 +353,35 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
                                 }
   where
     stepBody :: Text -> (Int, Maybe Int) -> Text -> (Int, Maybe Int)
-    stepBody normBody (!accHits, mEarliest) needle =
-        let remainingCap :: Int
-            remainingCap = max 0 (maxSearchMatchCountCap - accHits)
+    stepBody normBody (!accHits, mEarliest) needle
+        | accHits >= maxSearchMatchCountCap =
+            case mEarliest of
+                Just 0 -> (accHits, mEarliest)
+                Just earliest ->
+                    let boundLen :: Int
+                        boundLen = earliest + Txt.length needle - 1
+                        prefixSearch :: Text
+                        prefixSearch = Txt.take boundLen normBody
+                        (_, mPos) = countTermOccurrences 1 needle prefixSearch
+                    in  (accHits, maybe mEarliest (Just . min earliest) mPos)
+                Nothing ->
+                    let (_, mPos) = countTermOccurrences 1 needle normBody
+                    in  (accHits, mPos)
+        | otherwise =
+            let remainingCap :: Int
+                remainingCap = maxSearchMatchCountCap - accHits
 
-            (hits, mPos) = countTermOccurrences (max 1 remainingCap) needle normBody
+                (hits, mPos) = countTermOccurrences remainingCap needle normBody
 
-            nextHits :: Int
-            nextHits = min maxSearchMatchCountCap (accHits + hits)
+                nextHits :: Int
+                nextHits = min maxSearchMatchCountCap (accHits + hits)
 
-            nextEarliest :: Maybe Int
-            nextEarliest = case (mEarliest, mPos) of
-                (Nothing, p)       -> p
-                (p, Nothing)       -> p
-                (Just a, Just b)   -> Just (min a b)
-        in  (nextHits, nextEarliest)
+                nextEarliest :: Maybe Int
+                nextEarliest = case (mEarliest, mPos) of
+                    (Nothing, p)     -> p
+                    (p, Nothing)     -> p
+                    (Just a, Just b) -> Just (min a b)
+            in  (nextHits, nextEarliest)
 
     stepMeta :: Text -> Text -> [Text] -> Int -> Text -> Int
     stepMeta normTitle normFolder normTags !accHits needle
@@ -387,44 +403,53 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
     countTermOccurrences :: Int -> Text -> Text -> (Int, Maybe Int)
     countTermOccurrences cap needle haystack
         | Txt.null needle || cap <= 0 = (0, Nothing)
-        | otherwise = go 0 0 Nothing haystack
+        | otherwise =
+            let (before0, after0) = Txt.breakOn needle haystack
+            in  if Txt.null after0
+                    then (0, Nothing)
+                    else
+                        let firstPos :: Int
+                            firstPos = Txt.length before0
+                        in  if cap <= 1
+                                then (1, Just firstPos)
+                                else
+                                    let needleLen :: Int
+                                        needleLen = Txt.length needle
+                                        total :: Int
+                                        total = countMore needleLen 1 (Txt.drop needleLen after0)
+                                    in  (total, Just firstPos)
       where
-        needleLen :: Int
-        needleLen = Txt.length needle
-
-        go :: Int -> Int -> Maybe Int -> Text -> (Int, Maybe Int)
-        go !acc !charOffset mFirst remTxt
-            | acc >= cap = (acc, mFirst)
+        countMore :: Int -> Int -> Text -> Int
+        countMore !needleLen !acc remTxt
+            | acc >= cap = acc
             | otherwise =
-                let (before, after) = Txt.breakOn needle remTxt
+                let (_, after) = Txt.breakOn needle remTxt
                 in  if Txt.null after
-                        then (acc, mFirst)
-                        else
-                            let hitPos :: Int
-                                hitPos = charOffset + Txt.length before
+                        then acc
+                        else countMore needleLen (acc + 1) (Txt.drop needleLen after)
 
-                                nextFirst :: Maybe Int
-                                nextFirst = case mFirst of
-                                    Just _  -> mFirst
-                                    Nothing -> Just hitPos
-
-                                restAfter :: Text
-                                restAfter = Txt.drop needleLen after
-                            in  go (acc + 1) (hitPos + needleLen) nextFirst restAfter
-
-    extractBodySnippet :: Text -> Int -> Text
-    extractBodySnippet lfBody firstPos =
-        let totalLen :: Int
-            totalLen = Txt.length lfBody
-
-            winStart :: Int
+    -- | 本文全体長を走査せず、先頭一致位置の前後ウィンドウまでの有界スライスのみで
+    -- 行番号と抜粋スニペットを同時に算出する。
+    extractBodySnippetAndLine :: Text -> Int -> (Int, Text)
+    extractBodySnippetAndLine lfBody firstPos =
+        let winStart :: Int
             winStart = max 0 (firstPos - snippetContextBefore)
 
-            winEnd :: Int
-            winEnd = min totalLen (firstPos + snippetContextAfter)
+            (beforeWin, fromWin) = Txt.splitAt winStart lfBody
 
-            rawSlice :: Text
-            rawSlice = Txt.take (winEnd - winStart) (Txt.drop winStart lfBody)
+            leadInWin :: Int
+            leadInWin = firstPos - winStart
+
+            beforeHitInWin :: Text
+            beforeHitInWin = Txt.take leadInWin fromWin
+
+            hitLine :: Int
+            hitLine = 1 + Txt.count "\n" beforeWin + Txt.count "\n" beforeHitInWin
+
+            winLen :: Int
+            winLen = leadInWin + snippetContextAfter
+
+            (rawSlice, afterWin) = Txt.splitAt winLen fromWin
 
             collapsed :: Text
             collapsed = Txt.unwords (Txt.words rawSlice)
@@ -433,10 +458,14 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
             prefix = if winStart > 0 then "…" else ""
 
             suffix :: Text
-            suffix = if winEnd < totalLen then "…" else ""
-        in  if Txt.null collapsed
-                then ""
-                else prefix <> collapsed <> suffix
+            suffix = if not (Txt.null afterWin) then "…" else ""
+
+            extracted :: Text
+            extracted =
+                if Txt.null collapsed
+                    then ""
+                    else prefix <> collapsed <> suffix
+        in  (hitLine, extracted)
 
 -- | 任意の表示テキスト（スニペット・タイトル等）を肯定語の一致箇所と非一致箇所の列へ分割する。
 -- @Txt.concat (map snd (splitSnippetHighlights pq txt)) == txt@ を常に満たし、

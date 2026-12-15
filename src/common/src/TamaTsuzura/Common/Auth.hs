@@ -50,7 +50,7 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , maxCsrfTokenLength

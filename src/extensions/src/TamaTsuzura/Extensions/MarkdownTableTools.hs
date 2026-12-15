@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -16,14 +17,13 @@ module TamaTsuzura.Extensions.MarkdownTableTools
     ) where
 
 import qualified Data.Char                       as Char
-import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe, isJust)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
 import           TamaTsuzura.Common.Ruby         (MatchOutcome(..), matchBraceRubyAt)
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -43,8 +43,12 @@ import           TamaTsuzura.ExtensionApi
     , mkSelectParam
     )
 import           TamaTsuzura.Extensions.Internal
-    ( FenceState
+    ( BacktickRuns
+    , FenceState
+    , consumeBacktickRun
+    , consumeEscapedBacktick
     , countBacktickRuns
+    , decrementBacktickRuns
     , formatCountEn
     , isClosingFence
     , isEnglishLocale
@@ -254,8 +258,8 @@ alignMarkdownTablesWithCtx initFence startsAtBol allowFm body =
     in  (DocumentBody (joinLinesPreservingEnd outLines hadTrailing), cnt)
   where
     alignLines :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
-    alignLines _      _     cnt acc [] = (reverse acc, cnt)
-    alignLines mFence isBol cnt acc (line : rest) = case mFence of
+    alignLines _      _     !cnt acc [] = (reverse acc, cnt)
+    alignLines mFence isBol !cnt acc (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if isBol && isClosingFence fence line then Nothing else Just fence
@@ -360,8 +364,8 @@ markdownTableToCsvTsvWithCtx delim initFence startsAtBol allowFm body =
             else Right (DocumentBody (joinLinesPreservingEnd outLines hadTrailing))
   where
     convertLines :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
-    convertLines _      _     cnt acc [] = (reverse acc, cnt)
-    convertLines mFence isBol cnt acc (line : rest) = case mFence of
+    convertLines _      _     !cnt acc [] = (reverse acc, cnt)
+    convertLines mFence isBol !cnt acc (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if isBol && isClosingFence fence line then Nothing else Just fence
@@ -452,22 +456,24 @@ stripUnescapedTrailingPipe txt =
 splitUnescapedPipes :: Text -> [Text]
 splitUnescapedPipes inputTxt = go (countBacktickRuns inputTxt) False [] [] inputTxt
   where
-    go :: Map Int Int -> Bool -> [Text] -> [Text] -> Text -> [Text]
-    go _ _ curRev acc remTxt | Txt.null remTxt =
+    go :: BacktickRuns -> Bool -> [Text] -> [Text] -> Text -> [Text]
+    go !_ _ curRev acc remTxt | Txt.null remTxt =
         reverse (Txt.concat (reverse curRev) : acc)
-    go runs escaped curRev acc remTxt = case Txt.uncons remTxt of
+    go !runs escaped curRev acc remTxt = case Txt.uncons remTxt of
         Nothing -> reverse (Txt.concat (reverse curRev) : acc)
         Just (c, rs)
             | escaped ->
-                go runs False (Txt.singleton c : curRev) acc rs
+                let nextRuns :: BacktickRuns
+                    nextRuns = if c == '`' then consumeEscapedBacktick remTxt runs else runs
+                in  go nextRuns False (Txt.singleton c : curRev) acc rs
             | c == '\\' ->
                 go runs True ("\\" : curRev) acc rs
             | c == '`' ->
                 let (ticks, afterTicks) = Txt.span (== '`') remTxt
                     tLen :: Int
                     tLen = Txt.length ticks
-                    runsAfterOpen :: Map Int Int
-                    runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                    runsAfterOpen :: BacktickRuns
+                    runsAfterOpen = consumeBacktickRun tLen runs
                 in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                         Just (codeBody, restAfter, nextRuns) ->
                             go nextRuns False ((ticks <> codeBody <> ticks) : curRev) acc restAfter
@@ -477,11 +483,8 @@ splitUnescapedPipes inputTxt = go (countBacktickRuns inputTxt) False [] [] input
                 , MatchFound (baseTxt, rubyTxt) restAfter <- matchBraceRubyAt remTxt ->
                     let consumed :: Text
                         consumed = "{" <> baseTxt <> "|" <> rubyTxt <> "}"
-                        nextRuns :: Map Int Int
-                        nextRuns =
-                            if Txt.any (== '`') consumed
-                                then decrementRuns consumed runs
-                                else runs
+                        nextRuns :: BacktickRuns
+                        nextRuns = decrementBacktickRuns consumed runs
                     in  go nextRuns False (consumed : curRev) acc restAfter
             | c == '|' ->
                 go runs False [] (Txt.concat (reverse curRev) : acc) rs
@@ -490,10 +493,6 @@ splitUnescapedPipes inputTxt = go (countBacktickRuns inputTxt) False [] [] input
                 in  if Txt.null plain
                         then go runs False (Txt.singleton c : curRev) acc rs
                         else go runs False (plain : curRev) acc restAfter
-
-    decrementRuns :: Text -> Map Int Int -> Map Int Int
-    decrementRuns skipped runsMap =
-        Map.foldlWithKey' (\ m k n -> Map.adjust (\ cur -> max 0 (cur - n)) k m) runsMap (countBacktickRuns skipped)
 
 parseTableDelimiterRow :: Text -> Maybe [ColumnAlign]
 parseTableDelimiterRow line = do
@@ -533,26 +532,27 @@ normalizeCellCount n cells
 
 formatGfmTable :: [Text] -> [ColumnAlign] -> [[Text]] -> [Text]
 formatGfmTable headerCells aligns bodyRows =
-    let allRows :: [[Text]]
-        allRows = headerCells : bodyRows
+    let colCount :: Int
+        colCount = length aligns
+
+        measureRow :: [Text] -> [(Text, Int)]
+        measureRow row =
+            map (\ c -> let !w = eastAsianTextWidth c in (c, w)) (normalizeCellCount colCount row)
+
+        measuredHeader :: [(Text, Int)]
+        measuredHeader = measureRow headerCells
+
+        measuredBody :: [[(Text, Int)]]
+        measuredBody = map measureRow bodyRows
+
+        initWidths :: [Int]
+        initWidths = map minAlignWidth aligns
 
         colWidths :: [Int]
-        colWidths = zipWith computeColWidth [0 :: Int ..] aligns
-          where
-            computeColWidth :: Int -> ColumnAlign -> Int
-            computeColWidth idx al =
-                let minW :: Int
-                    minW = case al of
-                        AlignCenter -> 5
-                        AlignLeft   -> 4
-                        AlignRight  -> 4
-                        AlignNone   -> 3
-                    cellMax :: Int
-                    cellMax = foldl' (\ acc row -> max acc (eastAsianTextWidth (indexOrEmpty idx row))) 0 allRows
-                in  max minW cellMax
+        colWidths = foldl' updateWidths initWidths (measuredHeader : measuredBody)
 
         headerLine :: Text
-        headerLine = formatRow colWidths aligns headerCells
+        headerLine = formatRow colWidths aligns measuredHeader
 
         delimLine :: Text
         delimLine =
@@ -561,25 +561,31 @@ formatGfmTable headerCells aligns bodyRows =
                 <> " |"
 
         bodyLines :: [Text]
-        bodyLines = map (formatRow colWidths aligns) bodyRows
+        bodyLines = map (formatRow colWidths aligns) measuredBody
     in  headerLine : delimLine : bodyLines
   where
-    indexOrEmpty :: Int -> [Text] -> Text
-    indexOrEmpty idx xs = case drop idx xs of
-        (v : _) -> v
-        []      -> ""
+    minAlignWidth :: ColumnAlign -> Int
+    minAlignWidth AlignCenter = 5
+    minAlignWidth AlignLeft   = 4
+    minAlignWidth AlignRight  = 4
+    minAlignWidth AlignNone   = 3
 
-    formatRow :: [Int] -> [ColumnAlign] -> [Text] -> Text
+    updateWidths :: [Int] -> [(Text, Int)] -> [Int]
+    updateWidths []       _              = []
+    updateWidths ws       []             = ws
+    updateWidths (w : ws) ((_, cw) : cs) =
+        let !m = max w cw
+        in  m : updateWidths ws cs
+
+    formatRow :: [Int] -> [ColumnAlign] -> [(Text, Int)] -> Text
     formatRow widths als cells =
         "| "
             <> Txt.intercalate " | " (zipWith3 padCell widths als cells)
             <> " |"
 
-    padCell :: Int -> ColumnAlign -> Text -> Text
-    padCell targetW al cell =
-        let w :: Int
-            w = eastAsianTextWidth cell
-            pad :: Int
+    padCell :: Int -> ColumnAlign -> (Text, Int) -> Text
+    padCell targetW al (cell, w) =
+        let pad :: Int
             pad = max 0 (targetW - w)
         in  case al of
                 AlignRight -> Txt.replicate pad " " <> cell

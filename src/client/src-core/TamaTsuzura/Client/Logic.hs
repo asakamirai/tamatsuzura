@@ -44,7 +44,6 @@ module TamaTsuzura.Client.Logic
     , applyEditorEvent
     ) where
 
-import qualified Data.Char                       as Char
 import           Data.Function                   ((&))
 import           Data.List                       (find, sortOn)
 import           Data.Map.Strict                 (Map)
@@ -138,6 +137,10 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Markdown.Syntax
+    ( splitAtUtf16Advance
+    , utf16Length
+    )
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
@@ -145,7 +148,7 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
     , DiagnosticQuickFix(..)
@@ -602,28 +605,8 @@ replaceUtf16Range txt rawStart rawEnd replacement =
         (prefix, afterStart, actualStart) = splitAtUtf16Advance startU16 txt
         (_, suffix, _) = splitAtUtf16Advance (max 0 (endU16 - actualStart)) afterStart
         repU16 :: Int
-        repU16 = utf16LenText replacement
+        repU16 = utf16Length replacement
     in  (prefix <> replacement <> suffix, actualStart, actualStart + repU16)
-  where
-    utf16LenText :: Text -> Int
-    utf16LenText = Txt.foldl' (\ acc ch -> acc + if Char.ord ch > 0xFFFF then 2 else 1) 0
-
-splitAtUtf16Advance :: Int -> Text -> (Text, Text, Int)
-splitAtUtf16Advance targetU16 input
-    | targetU16 <= 0 = ("", input, 0)
-    | otherwise      = go 0 0 input
-  where
-    go :: Int -> Int -> Text -> (Text, Text, Int)
-    go !u16 !cp remT
-        | u16 >= targetU16 =
-            let (pref, suff) = Txt.splitAt cp input
-            in  (pref, suff, u16)
-        | otherwise = case Txt.uncons remT of
-            Nothing -> (input, "", u16)
-            Just (ch, more) ->
-                let w :: Int
-                    w = if Char.ord ch > 0xFFFF then 2 else 1
-                in  go (u16 + w) (cp + 1) more
 
 -- | 協調マクロリプレイ中の 1 拡張ステップを純粋に実行し、JS 側へ返す結果ペイロードを生成する。
 -- 有効化状態・コマンド存在・フォーマット制約 (@markdownOnly@)・コマンドパラメータ（記録時スナップショット優先）を検証する。

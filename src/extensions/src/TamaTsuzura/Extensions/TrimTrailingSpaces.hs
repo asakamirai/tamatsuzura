@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -37,6 +38,7 @@ import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , isClosingFence
     , isEnglishLocale
+    , isHorizontalSpace
     , mapLinesPreservingEnd
     , parseOpeningFence
     , transformSelectedRange
@@ -104,13 +106,7 @@ trimTrailingSpacesExtension = Extension
 -- | 本文各行の末尾から水平空白を除去する純粋関数 (CRLF は LF へ正規化する)。
 -- 末尾改行の有無を保持するため、行リストと末尾改行フラグを分離して処理する。
 trimTrailingSpaces :: DocumentBody -> DocumentBody
-trimTrailingSpaces = mapLinesPreservingEnd (map trimLine)
-  where
-    trimLine :: Text -> Text
-    trimLine = Txt.dropWhileEnd isHorizontalSpace
-
-    isHorizontalSpace :: Char -> Bool
-    isHorizontalSpace ch = ch == ' ' || ch == '\t'
+trimTrailingSpaces = mapLinesPreservingEnd (map (Txt.dropWhileEnd isHorizontalSpace))
 
 -- | 2 行以上連続する空行を最大 1 行へ圧縮し、末尾の連続空行を取り除く純粋関数 (CRLF は LF へ正規化する)。
 normalizeBlankLines :: DocumentBody -> DocumentBody
@@ -126,7 +122,7 @@ normalizeBlankLinesPreservingTrailing = normalizeBlankLinesInternal False
 
 normalizeBlankLinesInternal :: Bool -> Int -> DocumentBody -> DocumentBody
 normalizeBlankLinesInternal shouldDropTrailing maxBlanks =
-    mapLinesPreservingEnd ((if shouldDropTrailing then dropTrailingBlanks else id) . collapseBlanks Nothing 0)
+    mapLinesPreservingEnd ((if shouldDropTrailing then dropTrailingBlanks else id) . collapseBlanks Nothing 0 [])
   where
     limit :: Int
     limit = max 1 maxBlanks
@@ -134,24 +130,24 @@ normalizeBlankLinesInternal shouldDropTrailing maxBlanks =
     isBlankLine :: Text -> Bool
     isBlankLine = Txt.null . Txt.strip
 
-    collapseBlanks :: Maybe FenceState -> Int -> [Text] -> [Text]
-    collapseBlanks _      _          []            = []
-    collapseBlanks mFence blankCount (line : rest) = case mFence of
+    collapseBlanks :: Maybe FenceState -> Int -> [Text] -> [Text] -> [Text]
+    collapseBlanks _      !_          acc []            = reverse acc
+    collapseBlanks mFence !blankCount acc (line : rest) = case mFence of
         Just fence
             | isClosingFence fence line ->
-                line : collapseBlanks Nothing 0 rest
+                collapseBlanks Nothing 0 (line : acc) rest
             | otherwise ->
-                line : collapseBlanks (Just fence) 0 rest
+                collapseBlanks (Just fence) 0 (line : acc) rest
         Nothing -> case parseOpeningFence line of
             Just fence ->
-                line : collapseBlanks (Just fence) 0 rest
+                collapseBlanks (Just fence) 0 (line : acc) rest
             Nothing
                 | isBlankLine line ->
                     if blankCount >= limit
-                        then collapseBlanks Nothing blankCount rest
-                        else "" : collapseBlanks Nothing (blankCount + 1) rest
+                        then collapseBlanks Nothing blankCount acc rest
+                        else collapseBlanks Nothing (blankCount + 1) ("" : acc) rest
                 | otherwise ->
-                    line : collapseBlanks Nothing 0 rest
+                    collapseBlanks Nothing 0 (line : acc) rest
 
     dropTrailingBlanks :: [Text] -> [Text]
     dropTrailingBlanks = reverse . dropWhile isBlankLine . reverse

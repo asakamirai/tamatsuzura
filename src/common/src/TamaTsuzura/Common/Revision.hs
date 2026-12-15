@@ -53,7 +53,7 @@ import           TamaTsuzura.Common.Document
     , nextRevisionNumber
     , revisionNumberValue
     )
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , contentHashHexLength

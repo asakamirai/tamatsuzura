@@ -27,6 +27,10 @@ library
     TamaTsuzura.Common.DocLink
     TamaTsuzura.Common.Document
     TamaTsuzura.Common.InlineDiff
+    TamaTsuzura.Common.Markdown.Frontmatter
+    TamaTsuzura.Common.Markdown.Inline
+    TamaTsuzura.Common.Markdown.Slug
+    TamaTsuzura.Common.Markdown.Syntax
     TamaTsuzura.Common.Merge
     TamaTsuzura.Common.Preferences
     TamaTsuzura.Common.Revision
@@ -35,6 +39,7 @@ library
     TamaTsuzura.Common.Share
     TamaTsuzura.Common.Template
     TamaTsuzura.Common.Text
+    TamaTsuzura.Common.ToText
     TamaTsuzura.Common.Validation
   build-depends:
       aeson      >= 2.1  && < 2.3

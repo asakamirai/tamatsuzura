@@ -44,13 +44,16 @@ import           TamaTsuzura.Extensions.JapaneseManuscriptFormatter
     , unifyPunctuationBody
     )
 import           TamaTsuzura.Extensions.JapaneseProseLint
-    ( defaultProseLintOptions
+    ( ProseLintOptions(..)
+    , defaultProseLintOptions
     , japaneseProseLintExtension
     , lintJapaneseProse
     , lintJapaneseProseWithLocale
+    , maxProseDiagnostics
     )
 import           TamaTsuzura.Extensions.MarkdownFormatter
     ( formatMarkdownBody
+    , formatMarkdownBodyWithMarker
     , insertOrUpdateToc
     , markdownFormatterExtension
     )
@@ -65,6 +68,7 @@ import           TamaTsuzura.Extensions.MarkdownStructureTools
 import           TamaTsuzura.Extensions.MarkdownTableTools
     ( TableDelimiter(..)
     , alignMarkdownTablesBody
+    , alignMarkdownTablesCounted
     , csvTsvToMarkdownTable
     , eastAsianTextWidth
     , markdownTableToCsvTsv
@@ -1150,6 +1154,125 @@ spec = do
                     res.summary `shouldSatisfy` maybe False (Txt.isInfixOf "Lint complete:")
                     all (\ d -> not (Txt.isInfixOf "ら抜き" d.message)) res.diagnostics `shouldBe` True
                 Left err -> fail ("Expected English lint success, got: " <> show err)
+
+        it "M75 Phase 2: preserves YAML Frontmatter in MarkdownFormatter even when listMarker is '*'" $ do
+            let docWithFm :: DocumentBody
+                docWithFm = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: Frontmatter Test"
+                    , "tags:"
+                    , "  - alpha"
+                    , "  - beta"
+                    , "---"
+                    , ""
+                    , "#  見出し  "
+                    , ""
+                    , "- 項目1  "
+                    , "+ 項目2"
+                    ]
+                formatted :: DocumentBody
+                formatted = formatMarkdownBodyWithMarker "*" docWithFm
+            toText formatted `shouldBe` Txt.unlines
+                [ "---"
+                , "title: Frontmatter Test"
+                , "tags:"
+                , "  - alpha"
+                , "  - beta"
+                , "---"
+                , ""
+                , "# 見出し"
+                , ""
+                , "* 項目1"
+                , "* 項目2"
+                ]
+            formatMarkdownBodyWithMarker "*" formatted `shouldBe` formatted
+
+        it "M75 Phase 2: handles pathological unclosed Markdown inputs in linear time across structure, transform, and table tools" $ do
+            -- Unclosed emphasis delimiters and brackets in stripMarkdownBody & convertInlineLinksToRefsBody
+            let unclosedDelims :: DocumentBody
+                unclosedDelims = DocumentBody (Txt.replicate 3000 "*a " <> "**bold** " <> Txt.replicate 3000 "[x" <> "\n")
+                stripped :: Text
+                stripped = toText (stripMarkdownBody True True unclosedDelims)
+            stripped `shouldSatisfy` Txt.isInfixOf "bold"
+            stripped `shouldSatisfy` (not . Txt.isInfixOf "**bold**")
+            -- Escaped backtick run split protects inline code span in stripMarkdownBody
+            toText (stripMarkdownBody True True (DocumentBody "\\``*code*`\n")) `shouldBe` "`*code*\n"
+            -- Emphasis after HTML comment containing an odd backtick must still be stripped
+            toText (stripMarkdownBody True True (DocumentBody "*<!-- ` --> *b*`\n")) `shouldBe` "* b`\n"
+            -- Linked image preserves alt text and deeply nested brackets remain linear
+            toText (stripMarkdownBody True True (DocumentBody "[![Logo](logo.png)](https://example.com)\n")) `shouldBe` "Logo\n"
+            let nestedLinks :: DocumentBody
+                nestedLinks = DocumentBody (Txt.replicate 2000 "[" <> "leaf" <> Txt.replicate 2000 "](u)" <> "\n")
+            toText (stripMarkdownBody True True nestedLinks) `shouldSatisfy` Txt.isInfixOf "leaf"
+
+            let unclosedLinks :: DocumentBody
+                unclosedLinks = DocumentBody (Txt.replicate 3000 "[a" <> "[ok](https://example.com)\n")
+                (refDoc, linkCnt, defCnt) = convertInlineLinksToRefsBody False unclosedLinks
+            linkCnt `shouldBe` 1
+            defCnt `shouldBe` 1
+            toText refDoc `shouldSatisfy` Txt.isInfixOf "[ok][1]"
+
+            -- Unclosed backticks in TextTransform
+            let unclosedTicks :: DocumentBody
+                unclosedTicks = DocumentBody (Txt.replicate 3000 "`Ａ " <> "\n")
+                normTicks :: Text
+                normTicks = toText (normalizeFullwidthAlnumWithProtection True unclosedTicks)
+            normTicks `shouldSatisfy` Txt.isInfixOf "`A "
+
+            -- Wide GFM table (40x40) aligns cleanly and idempotently
+            let cols :: Int
+                cols = 40
+                hdr :: Text
+                hdr = "| " <> Txt.intercalate " | " [ "列" <> Txt.pack (show i) | i <- [1 .. cols] ] <> " |"
+                sep :: Text
+                sep = "| " <> Txt.intercalate " | " (replicate cols "---") <> " |"
+                row :: Int -> Text
+                row r = "| " <> Txt.intercalate " | " [ Txt.pack (show r) <> "-" <> Txt.pack (show c) | c <- [1 .. cols] ] <> " |"
+                wideTable :: DocumentBody
+                wideTable = DocumentBody (Txt.unlines (hdr : sep : [ row r | r <- [1 .. cols] ]))
+                (aligned1, tblCnt) = alignMarkdownTablesCounted True wideTable
+                (aligned2, _) = alignMarkdownTablesCounted True aligned1
+            tblCnt `shouldBe` 1
+            aligned2 `shouldBe` aligned1
+
+        it "M75 Phase 2: JapaneseProseLint single-pass scanner preserves exact variant totals under diagnostic capping and handles multi-paragraph emoji/ruby accurately" $ do
+            -- 260x "できる" and 220x "出来る" -> exact counts 260 & 220 reported even though output is capped at 200
+            let variantHeavy :: DocumentBody
+                variantHeavy = DocumentBody (Txt.replicate 260 "できる。" <> "\n\n" <> Txt.replicate 220 "出来る。" <> "\n")
+                varDiags :: [ExtensionDiagnostic]
+                varDiags = lintJapaneseProse defaultProseLintOptions FormatPlainText variantHeavy
+            length varDiags `shouldBe` maxProseDiagnostics
+            let variantOnly :: [ExtensionDiagnostic]
+                variantOnly = filter (\ d -> d.ruleId == "orthography-variant") varDiags
+            any (\ d -> Txt.isInfixOf "260回" d.message && Txt.isInfixOf "220回" d.message) variantOnly `shouldBe` True
+
+            -- Long sentence with ruby (stripped length <= threshold must NOT warn) vs without ruby (> threshold MUST warn)
+            let rubySentence :: Text
+                rubySentence = Txt.replicate 30 "｜漢字《かんじかんじ》" <> "。" -- 30*2=60 net chars (<= 120) despite 30*11=330 raw chars
+                plainLong :: Text
+                plainLong = "😀" <> Txt.replicate 125 "あ" <> "。"
+                sentenceDoc :: DocumentBody
+                sentenceDoc = DocumentBody (rubySentence <> "\n\n" <> plainLong <> "\n")
+                longDiags :: [ExtensionDiagnostic]
+                longDiags = filter (\ d -> d.ruleId == "long-sentence") (lintJapaneseProse defaultProseLintOptions FormatPlainText sentenceDoc)
+            length longDiags `shouldBe` 1
+            case longDiags of
+                [d] -> do
+                    d.range.line `shouldBe` 3
+                    d.range.column `shouldBe` 1
+                    -- "😀" (2 UTF-16) + 125 "あ" + "。" (1) = 128 UTF-16 units
+                    (d.range.endUtf16 - d.range.startUtf16) `shouldBe` 128
+                other -> fail ("Expected 1 long-sentence diagnostic, got: " <> show other)
+
+            -- Mismatched bracket storm (10,000 unclosed '「' followed by 10,000 stray '）') stays linear O(N)
+            let bracketStorm :: DocumentBody
+                bracketStorm = DocumentBody (Txt.replicate 10000 "「" <> Txt.replicate 10000 "）" <> "\n")
+                stormOpts :: ProseLintOptions
+                stormOpts = defaultProseLintOptions { maxSentenceChars = 30000 }
+                stormDiags :: [ExtensionDiagnostic]
+                stormDiags = lintJapaneseProse stormOpts FormatPlainText bracketStorm
+            length stormDiags `shouldBe` maxProseDiagnostics
+            all (\ d -> d.ruleId == "unmatched-bracket") stormDiags `shouldBe` True
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
 isCommandFailed (Left ExtensionCommandFailed{}) = True

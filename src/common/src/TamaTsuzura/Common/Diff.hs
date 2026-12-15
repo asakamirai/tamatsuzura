@@ -42,15 +42,15 @@ import qualified Data.Array              as Arr
 import           Data.Array.ST           (STUArray)
 import qualified Data.Array.ST           as STArr
 import           Data.Array.Unboxed      (UArray)
-import qualified Data.Array.Unboxed      as UArr
-import qualified Data.Char               as Char
-import           Data.Map.Strict         (Map)
-import qualified Data.Map.Strict         as Map
-import           Data.STRef              (STRef, newSTRef, readSTRef, writeSTRef)
-import           Data.String             (IsString)
-import           Data.Text               (Text)
-import qualified Data.Text               as Txt
-import           TamaTsuzura.Common.Text (ToText(..))
+import qualified Data.Array.Unboxed        as UArr
+import qualified Data.Char                 as Char
+import           Data.Map.Strict           (Map)
+import qualified Data.Map.Strict           as Map
+import           Data.STRef                (STRef, newSTRef, readSTRef, writeSTRef)
+import           Data.String               (IsString)
+import           Data.Text                 (Text)
+import qualified Data.Text                 as Txt
+import           TamaTsuzura.Common.ToText (ToText(..))
 
 -- | unified diff 形式の文字列表現を包む newtype。
 -- 変更が存在しない場合は空文字列 ('emptyUnifiedDiff') で表現する。

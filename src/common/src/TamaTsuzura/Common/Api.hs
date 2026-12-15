@@ -115,7 +115,7 @@ import           TamaTsuzura.Common.Revision
     , SnapshotLabel
     )
 import           TamaTsuzura.Common.Search     (SearchMatchInfo)
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , defaultListLimit

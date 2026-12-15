@@ -46,9 +46,9 @@ module TamaTsuzura.Common.Validation
     , validationErrorField
     ) where
 
-import           Data.Text               (Text)
-import qualified Data.Text               as Txt
-import           TamaTsuzura.Common.Text (ToText(..))
+import           Data.Text                 (Text)
+import qualified Data.Text                 as Txt
+import           TamaTsuzura.Common.ToText (ToText(..))
 
 -- | 文書 ID の最大文字数 (UUID 36 文字や将来的なプレフィックス付き ID を収容する上限)。
 maxDocumentIdLength :: Int

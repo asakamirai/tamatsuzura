@@ -25,7 +25,7 @@ import           TamaTsuzura.Common.Ruby
     , normalizeRubyTextInUtf16Range
     , stripRubyTextInUtf16Range
     )
-import           TamaTsuzura.Common.Text     (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)

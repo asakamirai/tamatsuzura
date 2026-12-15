@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -24,16 +25,18 @@ module TamaTsuzura.Common.DocLink
     , extractDocumentLinksWithSnippets
     ) where
 
-import           Data.Aeson                    (FromJSON(..), ToJSON(..), (.!=), (.:), (.:?), (.=))
-import qualified Data.Aeson                    as Aeson
-import qualified Data.Char                     as Char
-import qualified Data.List                     as List
-import           Data.Maybe                    (fromMaybe)
-import           Data.Set                      (Set)
-import qualified Data.Set                      as Set
-import           Data.Text                     (Text)
-import qualified Data.Text                     as Txt
-import           Data.Time.Clock               (UTCTime)
+import           Data.Aeson                              (FromJSON(..), ToJSON(..), (.!=), (.:), (.:?), (.=))
+import qualified Data.Aeson                              as Aeson
+import qualified Data.Char                               as Char
+import qualified Data.IntMap.Strict                      as IntMap
+import qualified Data.List                               as List
+import           Data.Maybe                              (fromMaybe)
+import           Data.Set                                (Set)
+import qualified Data.Set                                as Set
+import           Data.Text                               (Text)
+import qualified Data.Text                               as Txt
+import qualified Data.Text.Foreign                       as TxtForeign
+import           Data.Time.Clock                         (UTCTime)
 import           TamaTsuzura.Common.Document
     ( DocumentFormat(..)
     , DocumentId
@@ -41,12 +44,26 @@ import           TamaTsuzura.Common.Document
     , FolderPath
     , mkDocumentId
     )
-import           TamaTsuzura.Common.Search     (normalizeSearchText)
-import           TamaTsuzura.Common.Text
-    ( ParsedWikiLink(..)
-    , parseWikiLinkAtWithMax
+import           TamaTsuzura.Common.Markdown.Frontmatter (splitLeadingFrontmatter)
+import           TamaTsuzura.Common.Markdown.Inline
+    ( BacktickRuns
+    , ParsedWikiLink(..)
+    , consumeBacktickRun
+    , consumeEscapedBacktick
+    , countBacktickRuns
+    , decrementBacktickRuns
+    , hasUnclosedBacktick
+    , matchExactBacktickSpan
+    , parseWikiLinkAt
     )
-import           TamaTsuzura.Common.Validation (maxDocumentTitleLength)
+import           TamaTsuzura.Common.Markdown.Syntax
+    ( FenceState
+    , isClosingFence
+    , normalizeLineEndings
+    , parseOpeningFence
+    , stripUpTo3Spaces
+    )
+import           TamaTsuzura.Common.Search               (normalizeSearchText)
 
 -- | 文書本文から抽出された他文書へのリンク参照先。
 data ExtractedDocLink
@@ -134,12 +151,6 @@ maxBacklinkSnippetChars = 160
 normalizeDocLinkTitle :: Text -> Text
 normalizeDocLinkTitle = normalizeSearchText . Txt.strip
 
--- | 先頭が @[[@ で始まるテキストから Wiki リンク (@[[タイトル]]@ / @[[タイトル|表示名]]@ /
--- @[[タイトル#見出し|表示名]]@) を 1 件解析する。
--- @[[_TOC_]]@ マーカー、空タイトル、ネストした @[@/@]@、改行・制御文字、上限超のタイトルは拒否する。
-parseWikiLinkAt :: Text -> Maybe (ParsedWikiLink, Text)
-parseWikiLinkAt = parseWikiLinkAtWithMax maxDocumentTitleLength
-
 -- | リンク URL がアプリ内文書ルート (@/documents/<docId>@ または @<appBase>/documents/<docId>@) を
 -- 指している場合、検証済みの 'DocumentId' を抽出する。
 -- クエリ文字列 (@?...@)・フラグメント (@#...@)・末尾スラッシュを安全に除去し、
@@ -182,13 +193,6 @@ extractInternalDocumentIdFromUrl rawAppBase rawUrl =
                                         Right docId -> Just docId
                                         Left _      -> Nothing
 
--- | フェンスドコードブロックの状態。
-data FenceState = FenceState
-    { fChar   :: !Char
-    , fLen    :: !Int
-    , fIndent :: !Int
-    } deriving (Eq)
-
 -- | 重複排除キー（@LinkByDocId@ と正規化済み @LinkByTitle@ を区別）。
 data LinkDedupKey
     = DedupDocId !DocumentId
@@ -204,13 +208,13 @@ extractDocumentLinksWithSnippets :: DocumentFormat -> Text -> [(ExtractedDocLink
 extractDocumentLinksWithSnippets FormatPlainText _ = []
 extractDocumentLinksWithSnippets FormatMarkdown rawInput =
     let normalized :: Text
-        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawInput)
+        normalized = normalizeLineEndings rawInput
 
         allLines :: [Text]
         allLines = Txt.splitOn "\n" normalized
 
         bodyLines :: [Text]
-        bodyLines = stripYamlFrontmatterLines allLines
+        bodyLines = maybe allLines snd (splitLeadingFrontmatter allLines)
 
         indexedBodyLines :: [(Int, Text)]
         indexedBodyLines = zip [1 :: Int ..] bodyLines
@@ -310,32 +314,47 @@ extractDocumentLinksWithSnippets FormatMarkdown rawInput =
         -> [(ExtractedDocLink, Text)]
         -> (Set LinkDedupKey, Int, [(ExtractedDocLink, Text)])
     scanSingleLine fullLine seg seen0 cnt0 acc0 =
-        goInline seen0 cnt0 acc0 seg
+        goInline (countBacktickRuns seg) seen0 cnt0 acc0 seg
       where
         lineSnippet :: Text
         lineSnippet = buildBacklinkSnippet fullLine
 
+        decrementPrefix :: Text -> Text -> BacktickRuns -> BacktickRuns
+        decrementPrefix before after runs
+            | IntMap.null runs = runs
+            | otherwise =
+                let consumedBytes :: Int
+                    consumedBytes = max 0 (TxtForeign.lengthWord8 before - TxtForeign.lengthWord8 after)
+                    consumed :: Text
+                    consumed = TxtForeign.takeWord8 (fromIntegral consumedBytes) before
+                in  decrementBacktickRuns consumed runs
+
         goInline ::
-               Set LinkDedupKey
+               BacktickRuns
+            -> Set LinkDedupKey
             -> Int
             -> [(ExtractedDocLink, Text)]
             -> Text
             -> (Set LinkDedupKey, Int, [(ExtractedDocLink, Text)])
-        goInline seen !cnt acc remTxt
+        goInline !runs seen !cnt acc remTxt
             | Txt.null remTxt || cnt >= maxExtractedLinksPerDocument = (seen, cnt, acc)
             | otherwise = case Txt.uncons remTxt of
                 Nothing -> (seen, cnt, acc)
                 Just ('\\', afterSlash) ->
                     case Txt.uncons afterSlash of
-                        Just (_, afterEsc) -> goInline seen cnt acc afterEsc
+                        Just ('`', afterEsc) ->
+                            goInline (consumeEscapedBacktick afterSlash runs) seen cnt acc afterEsc
+                        Just (_, afterEsc) -> goInline runs seen cnt acc afterEsc
                         Nothing            -> (seen, cnt, acc)
                 Just ('`', _) ->
                     let (ticks, afterTicks) = Txt.span (== '`') remTxt
                         tickLen :: Int
                         tickLen = Txt.length ticks
-                    in  case skipInlineCodeSpan tickLen afterTicks of
-                            Just afterCode -> goInline seen cnt acc afterCode
-                            Nothing        -> goInline seen cnt acc afterTicks
+                        runsAfterOpen :: BacktickRuns
+                        runsAfterOpen = consumeBacktickRun tickLen runs
+                    in  case matchExactBacktickSpan tickLen runsAfterOpen afterTicks of
+                            Just (_, afterCode, nextRuns) -> goInline nextRuns seen cnt acc afterCode
+                            Nothing                       -> goInline runsAfterOpen seen cnt acc afterTicks
                 Just ('!', afterBang)
                     | Txt.isPrefixOf "[" afterBang ->
                         case splitBalancedBracket (Txt.drop 1 afterBang) of
@@ -343,12 +362,13 @@ extractDocumentLinksWithSnippets FormatMarkdown rawInput =
                                 case Txt.stripPrefix "(" afterClose of
                                     Just afterParen ->
                                         case extractLinkDestInParens afterParen of
-                                            Just (_, afterImg) -> goInline seen cnt acc afterImg
-                                            Nothing            -> goInline seen cnt acc afterBang
-                                    Nothing -> goInline seen cnt acc afterBang
-                            Nothing -> goInline seen cnt acc afterBang
+                                            Just (_, afterImg) ->
+                                                goInline (decrementPrefix remTxt afterImg runs) seen cnt acc afterImg
+                                            Nothing -> goInline runs seen cnt acc afterBang
+                                    Nothing -> goInline runs seen cnt acc afterBang
+                            Nothing -> goInline runs seen cnt acc afterBang
                     | otherwise ->
-                        goInline seen cnt acc afterBang
+                        goInline runs seen cnt acc afterBang
                 Just ('[', _)
                     | Txt.isPrefixOf "[[" remTxt ->
                         case parseWikiLinkAt remTxt of
@@ -356,19 +376,19 @@ extractDocumentLinksWithSnippets FormatMarkdown rawInput =
                                 let key :: LinkDedupKey
                                     key = DedupTitleNorm (normalizeDocLinkTitle wl.wikiTargetTitle)
                                     (seen1, cnt1, acc1) = addLink key (LinkByTitle wl.wikiTargetTitle) lineSnippet seen cnt acc
-                                in  goInline seen1 cnt1 acc1 afterClose
+                                in  goInline (decrementPrefix remTxt afterClose runs) seen1 cnt1 acc1 afterClose
                             Nothing ->
-                                goInline seen cnt acc (Txt.drop 2 remTxt)
+                                goInline runs seen cnt acc (Txt.drop 2 remTxt)
                     | otherwise ->
                         case parseInlineMarkdownInternalLink remTxt of
                             Just (docId, afterLink) ->
                                 let (seen1, cnt1, acc1) = addLink (DedupDocId docId) (LinkByDocId docId) lineSnippet seen cnt acc
-                                in  goInline seen1 cnt1 acc1 afterLink
+                                in  goInline (decrementPrefix remTxt afterLink runs) seen1 cnt1 acc1 afterLink
                             Nothing ->
-                                goInline seen cnt acc (Txt.drop 1 remTxt)
+                                goInline runs seen cnt acc (Txt.drop 1 remTxt)
                 Just (_, rest) ->
                     let (_, nextSpecial) = Txt.break isInlineSpecial rest
-                    in  goInline seen cnt acc nextSpecial
+                    in  goInline runs seen cnt acc nextSpecial
 
     isInlineSpecial :: Char -> Bool
     isInlineSpecial ch = ch == '\\' || ch == '`' || ch == '!' || ch == '['
@@ -498,74 +518,3 @@ extractDocumentLinksWithSnippets FormatMarkdown rawInput =
         in  if Txt.length collapsed <= maxBacklinkSnippetChars
                 then collapsed
                 else Txt.take (maxBacklinkSnippetChars - 1) collapsed <> "…"
-
-    hasUnclosedBacktick :: Text -> Bool
-    hasUnclosedBacktick = goBt
-      where
-        goBt :: Text -> Bool
-        goBt s =
-            let (_, rest) = Txt.break (== '`') s
-            in  not (Txt.null rest)
-                    && let (ticks, afterTicks) = Txt.span (== '`') rest
-                       in  maybe True goBt (skipInlineCodeSpan (Txt.length ticks) afterTicks)
-
-    skipInlineCodeSpan :: Int -> Text -> Maybe Text
-    skipInlineCodeSpan targetLen = scanCode
-      where
-        scanCode :: Text -> Maybe Text
-        scanCode remTxt =
-            let (_, rest) = Txt.break (== '`') remTxt
-            in  if Txt.null rest
-                    then Nothing
-                    else
-                        let (run, afterRun) = Txt.span (== '`') rest
-                        in  if Txt.length run == targetLen
-                                then Just afterRun
-                                else scanCode afterRun
-
-    stripYamlFrontmatterLines :: [Text] -> [Text]
-    stripYamlFrontmatterLines (firstL : rest)
-        | firstL == "---" || Txt.stripEnd firstL == "---" =
-            case List.break (\ l -> let s = Txt.stripEnd l in s == "---" || s == "...") rest of
-                (_, _ : afterClose) -> afterClose
-                _                   -> firstL : rest
-    stripYamlFrontmatterLines other = other
-
-    stripUpTo3Spaces :: Text -> Text
-    stripUpTo3Spaces = goSp (3 :: Int)
-      where
-        goSp :: Int -> Text -> Text
-        goSp 0 t = t
-        goSp n t = case Txt.stripPrefix " " t of
-            Just rest -> goSp (n - 1) rest
-            Nothing   -> t
-
-    measureIndent :: Text -> (Int, Text)
-    measureIndent = goInd 0
-      where
-        goInd :: Int -> Text -> (Int, Text)
-        goInd !acc s = case Txt.uncons s of
-            Just (' ', rest)  -> goInd (acc + 1) rest
-            Just ('\t', rest) -> goInd (acc + (4 - (acc `mod` 4))) rest
-            _                 -> (acc, s)
-
-    parseOpeningFence :: Text -> Maybe FenceState
-    parseOpeningFence line =
-        let (ind, stripped) = measureIndent line
-        in  case Txt.uncons stripped of
-                Just (ch, _) | ch == '`' || ch == '~' ->
-                    let (ticks, info) = Txt.span (== ch) stripped
-                        len :: Int
-                        len = Txt.length ticks
-                    in  if len >= 3 && not (ch == '`' && Txt.any (== '`') info)
-                            then Just FenceState { fChar = ch, fLen = len, fIndent = ind }
-                            else Nothing
-                _ -> Nothing
-
-    isClosingFence :: FenceState -> Text -> Bool
-    isClosingFence fence line =
-        let (ind, stripped) = measureIndent line
-            (ticks, rest) = Txt.span (== fence.fChar) stripped
-        in  ind <= fence.fIndent + 3
-                && Txt.length ticks >= fence.fLen
-                && Txt.all (\ c -> c == ' ' || c == '\t') rest

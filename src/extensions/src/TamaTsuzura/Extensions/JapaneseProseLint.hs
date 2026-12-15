@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -6,7 +7,8 @@
 -- | 日本語文章・小説原稿向けの純粋な校正・診断（Lint）を行う同梱拡張 (M69 Phase 2)。
 -- 括弧の対応漏れ、ら抜き言葉、文末連続、長文警告、表記揺れ、カスタム禁止・注意語を検出し、
 -- CodeMirror 6 互換の UTF-16 範囲と任意の Quick Fix を 'ExtensionDiagnostic' として返す。
--- Markdown 文書では YAML Frontmatter・フェンスドコードブロック・インラインコード・URL・HTML コメントを保護する。
+-- Markdown 文書では YAML Frontmatter・フェンスドコードブロック・インラインコード・URL・HTML コメントを保護し、
+-- 先頭文字ディスパッチテーブルによる単一パス走査とゼロ 4-タプル文分割で大規模文書でも高速に完結する。
 module TamaTsuzura.Extensions.JapaneseProseLint
     ( japaneseProseLintExtension
     , ProseLintOptions(..)
@@ -17,16 +19,20 @@ module TamaTsuzura.Extensions.JapaneseProseLint
     ) where
 
 import qualified Data.Char                       as Char
+import           Data.IntMap.Strict              (IntMap)
+import qualified Data.IntMap.Strict              as IntMap
+import           Data.IntSet                     (IntSet)
+import qualified Data.IntSet                     as IntSet
 import           Data.List                       (sortOn)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe, isNothing)
+import           Data.Maybe                      (fromMaybe)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..), DocumentFormat(..))
 import           TamaTsuzura.Common.Ruby         (stripRubyText)
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -52,8 +58,12 @@ import           TamaTsuzura.ExtensionApi
     , parseIntParam
     )
 import           TamaTsuzura.Extensions.Internal
-    ( FenceState
+    ( BacktickRuns
+    , FenceState
+    , charUtf16Units
+    , consumeBacktickRun
     , countBacktickRuns
+    , decrementBacktickRuns
     , formatCountEn
     , isClosingFence
     , isEnglishLocale
@@ -62,6 +72,7 @@ import           TamaTsuzura.Extensions.Internal
     , normalizeLineEndings
     , parseOpeningFence
     , splitLeadingFrontmatter
+    , utf16Length
     )
 
 -- | 1 回の校正実行で返す診断結果の最大件数（大規模文書での描画負荷を抑制）。
@@ -243,30 +254,15 @@ lintJapaneseProseWithLocale isEn opts fmt body =
         allSegments :: [ProseSegment]
         allSegments = concatMap (.ilSegments) (filter (not . (.ilSkipAll)) indexed)
 
-        bracketDiags :: [ExtensionDiagnostic]
-        bracketDiags = checkUnmatchedBrackets isEn allSegments
-
-        ranukiDiags :: [ExtensionDiagnostic]
-        ranukiDiags = if opts.checkRanuki then checkRanukiKotoba isEn allSegments else []
+        segmentDiags :: [ExtensionDiagnostic]
+        segmentDiags = runSegmentRules isEn opts allSegments
 
         sentenceDiags :: [ExtensionDiagnostic]
         sentenceDiags = checkParagraphSentences isEn opts indexed
 
-        variantDiags :: [ExtensionDiagnostic]
-        variantDiags = if opts.checkVariants then checkOrthographyVariants isEn allSegments else []
-
-        ngWordDiags :: [ExtensionDiagnostic]
-        ngWordDiags = checkCustomNgWords isEn opts.customNgWords allSegments
-
         combined :: [ExtensionDiagnostic]
-        combined = bracketDiags <> ranukiDiags <> sentenceDiags <> variantDiags <> ngWordDiags
+        combined = segmentDiags <> sentenceDiags
     in  take maxProseDiagnostics (sortOn (\ d -> (d.range.startUtf16, d.range.endUtf16, d.ruleId)) combined)
-
-utf16Width :: Char -> Int
-utf16Width ch = if Char.ord ch > 0xFFFF then 2 else 1
-
-textUtf16Len :: Text -> Int
-textUtf16Len = Txt.foldl' (\ acc ch -> acc + utf16Width ch) 0
 
 buildIndexedLines :: Bool -> Text -> [IndexedLine]
 buildIndexedLines isMd normalized =
@@ -284,15 +280,15 @@ buildIndexedLines isMd normalized =
         lastCommentCloseLine :: Int
         lastCommentCloseLine =
             if isMd
-                then foldl' (\ best (ln, l) -> if "-->" `Txt.isInfixOf` l then ln else best) 0 (zip [1 :: Int ..] rawLines)
+                then foldl' (\ !best (ln, l) -> if "-->" `Txt.isInfixOf` l then ln else best) 0 (zip [1 :: Int ..] rawLines)
                 else 0
     in  go 1 0 Nothing False fmSkipCount lastCommentCloseLine rawLines
   where
     go :: Int -> Int -> Maybe FenceState -> Bool -> Int -> Int -> [Text] -> [IndexedLine]
     go _ _ _ _ _ _ [] = []
-    go !lnNo !u16Start mFence inHtmlComment fmRemain lastCloseLn (ln : rest) =
+    go !lnNo !u16Start mFence inHtmlComment !fmRemain !lastCloseLn (ln : rest) =
         let nextU16 :: Int
-            nextU16 = u16Start + textUtf16Len ln + 1
+            nextU16 = u16Start + utf16Length ln + 1
         in  if fmRemain > 0
                 then IndexedLine lnNo u16Start ln True True []
                     : go (lnNo + 1) nextU16 mFence inHtmlComment (fmRemain - 1) lastCloseLn rest
@@ -367,7 +363,7 @@ isMarkdownStructuralLine ln =
 
 extractPlainLineSegments :: Int -> Int -> Text -> [ProseSegment]
 extractPlainLineSegments lnNo u16Start ln =
-    snd (scanUnprotected False False lnNo u16Start 1 Map.empty [] ln)
+    snd (scanUnprotected False False lnNo u16Start 1 IntMap.empty [] ln)
 
 extractMarkdownLineSegments :: Int -> Int -> Bool -> Bool -> Text -> (Bool, [ProseSegment])
 extractMarkdownLineSegments lnNo u16Start inComment hasLaterClose ln
@@ -381,58 +377,98 @@ extractMarkdownLineSegments lnNo u16Start inComment hasLaterClose ln
                         afterClose :: Text
                         afterClose = Txt.drop 3 closeRest
                         nextU16 :: Int
-                        nextU16 = u16Start + textUtf16Len skipped
+                        nextU16 = u16Start + utf16Length skipped
                         nextCol :: Int
                         nextCol = 1 + Txt.length skipped
                     in  scanUnprotected True hasLaterClose lnNo nextU16 nextCol (countBacktickRuns afterClose) [] afterClose
     | otherwise =
         scanUnprotected True hasLaterClose lnNo u16Start 1 (countBacktickRuns ln) [] ln
 
+-- | チャンク分割 (@Txt.break@) ベースで保護対象（インラインコード・HTML コメント・URL）を除外し、
+-- '[Char]' を経由せずに直接 'ProseSegment' 列を構築する。
 scanUnprotected ::
        Bool
     -> Bool
     -> Int
     -> Int
     -> Int
-    -> Map.Map Int Int
+    -> BacktickRuns
     -> [ProseSegment]
     -> Text
     -> (Bool, [ProseSegment])
 scanUnprotected isMd hasLaterClose lnNo = go [] 0 0
   where
-    flushBuf :: [Char] -> Int -> Int -> [ProseSegment] -> [ProseSegment]
-    flushBuf [] _ _ acc = acc
-    flushBuf revBuf segU16 segCol acc =
-        ProseSegment lnNo segU16 segCol (Txt.pack (reverse revBuf)) : acc
+    isStopChar :: Char -> Bool
+    isStopChar ch
+        | isMd      = ch == '`' || ch == '<' || ch == 'h'
+        | otherwise = ch == 'h'
+
+    flushBuf :: [Text] -> Int -> Int -> [ProseSegment] -> [ProseSegment]
+    flushBuf []       _      _      acc = acc
+    flushBuf [single] segU16 segCol acc =
+        ProseSegment lnNo segU16 segCol single : acc
+    flushBuf revBuf   segU16 segCol acc =
+        ProseSegment lnNo segU16 segCol (Txt.concat (reverse revBuf)) : acc
 
     go ::
-           [Char]
+           [Text]
         -> Int
         -> Int
         -> Int
         -> Int
-        -> Map.Map Int Int
+        -> BacktickRuns
         -> [ProseSegment]
         -> Text
         -> (Bool, [ProseSegment])
     go buf !bufU16 !bufCp !u16 !col !runs acc remTxt
         | Txt.null remTxt =
             (False, reverse (flushBuf buf (u16 - bufU16) (col - bufCp) acc))
+        | otherwise =
+            let (plain, rest) = Txt.break isStopChar remTxt
+            in  if not (Txt.null plain)
+                    then
+                        let pU16 :: Int
+                            pU16 = utf16Length plain
+                            pCp :: Int
+                            pCp = Txt.length plain
+                        in  handleStop (plain : buf) (bufU16 + pU16) (bufCp + pCp) (u16 + pU16) (col + pCp) runs acc rest
+                    else
+                        handleStop buf bufU16 bufCp u16 col runs acc rest
+
+    handleStop ::
+           [Text]
+        -> Int
+        -> Int
+        -> Int
+        -> Int
+        -> BacktickRuns
+        -> [ProseSegment]
+        -> Text
+        -> (Bool, [ProseSegment])
+    handleStop buf !bufU16 !bufCp !u16 !col !runs acc remTxt
+        | Txt.null remTxt =
+            (False, reverse (flushBuf buf (u16 - bufU16) (col - bufCp) acc))
         | isMd && Txt.isPrefixOf "`" remTxt =
             let (ticks, afterTicks) = Txt.span (== '`') remTxt
                 tLen :: Int
                 tLen = Txt.length ticks
-                runsAfterOpen :: Map.Map Int Int
-                runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                runsAfterOpen :: BacktickRuns
+                runsAfterOpen = consumeBacktickRun tLen runs
             in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                     Just (codeBody, restAfter, nextRuns) ->
                         let acc1 :: [ProseSegment]
                             acc1 = flushBuf buf (u16 - bufU16) (col - bufCp) acc
-                            skipped :: Text
-                            skipped = ticks <> codeBody <> ticks
-                        in  go [] 0 0 (u16 + textUtf16Len skipped) (col + Txt.length skipped) nextRuns acc1 restAfter
+                            bodyU16 :: Int
+                            bodyU16 = utf16Length codeBody
+                            bodyCp :: Int
+                            bodyCp = Txt.length codeBody
+                            skipU16 :: Int
+                            skipU16 = tLen + bodyU16 + tLen
+                            skipCp :: Int
+                            skipCp = tLen + bodyCp + tLen
+                        in  go [] 0 0 (u16 + skipU16) (col + skipCp) nextRuns acc1 restAfter
                     Nothing ->
-                        go (reverse (Txt.unpack ticks) <> buf) (bufU16 + tLen) (bufCp + tLen) (u16 + tLen) (col + tLen) runsAfterOpen acc afterTicks
+                        go (ticks : buf) (bufU16 + tLen) (bufCp + tLen) (u16 + tLen) (col + tLen) runsAfterOpen acc afterTicks
         | isMd && Txt.isPrefixOf "<!--" remTxt =
             let afterOpen :: Text
                 afterOpen = Txt.drop 4 remTxt
@@ -440,7 +476,7 @@ scanUnprotected isMd hasLaterClose lnNo = go [] 0 0
             in  if Txt.null closeRest
                     then if hasLaterClose
                         then (True, reverse (flushBuf buf (u16 - bufU16) (col - bufCp) acc))
-                        else go (reverse ("<!--" :: String) <> buf) (bufU16 + 4) (bufCp + 4) (u16 + 4) (col + 4) runs acc afterOpen
+                        else go ("<!--" : buf) (bufU16 + 4) (bufCp + 4) (u16 + 4) (col + 4) runs acc afterOpen
                     else
                         let acc1 :: [ProseSegment]
                             acc1 = flushBuf buf (u16 - bufU16) (col - bufCp) acc
@@ -448,27 +484,29 @@ scanUnprotected isMd hasLaterClose lnNo = go [] 0 0
                             skipped = "<!--" <> beforeClose <> "-->"
                             afterClose :: Text
                             afterClose = Txt.drop 3 closeRest
-                        in  go [] 0 0 (u16 + textUtf16Len skipped) (col + Txt.length skipped) (decrementRuns skipped runs) acc1 afterClose
+                            skipU16 :: Int
+                            skipU16 = utf16Length skipped
+                            skipCp :: Int
+                            skipCp = Txt.length skipped
+                        in  go [] 0 0 (u16 + skipU16) (col + skipCp) (decrementBacktickRuns skipped runs) acc1 afterClose
         | Txt.isPrefixOf "https://" remTxt || Txt.isPrefixOf "http://" remTxt =
             let (urlTxt, restAfter) = Txt.break isUrlStopChar remTxt
                 acc1 :: [ProseSegment]
                 acc1 = flushBuf buf (u16 - bufU16) (col - bufCp) acc
-                nextRuns :: Map.Map Int Int
-                nextRuns = if isMd then decrementRuns urlTxt runs else runs
-            in  go [] 0 0 (u16 + textUtf16Len urlTxt) (col + Txt.length urlTxt) nextRuns acc1 restAfter
+                nextRuns :: BacktickRuns
+                nextRuns = if isMd then decrementBacktickRuns urlTxt runs else runs
+                urlU16 :: Int
+                urlU16 = utf16Length urlTxt
+                urlCp :: Int
+                urlCp = Txt.length urlTxt
+            in  go [] 0 0 (u16 + urlU16) (col + urlCp) nextRuns acc1 restAfter
         | otherwise = case Txt.uncons remTxt of
             Nothing ->
                 (False, reverse (flushBuf buf (u16 - bufU16) (col - bufCp) acc))
             Just (ch, restAfter) ->
                 let w :: Int
-                    w = utf16Width ch
-                in  go (ch : buf) (bufU16 + w) (bufCp + 1) (u16 + w) (col + 1) runs acc restAfter
-
-    decrementRuns :: Text -> Map.Map Int Int -> Map.Map Int Int
-    decrementRuns skipped runsMap
-        | Txt.any (== '`') skipped =
-            Map.foldlWithKey' (\ m k n -> Map.adjust (\ cur -> max 0 (cur - n)) k m) runsMap (countBacktickRuns skipped)
-        | otherwise = runsMap
+                    w = charUtf16Units ch
+                in  go (Txt.singleton ch : buf) (bufU16 + w) (bufCp + 1) (u16 + w) (col + 1) runs acc restAfter
 
     isUrlStopChar :: Char -> Bool
     isUrlStopChar ch =
@@ -476,7 +514,7 @@ scanUnprotected isMd hasLaterClose lnNo = go [] 0 0
             || ch `elem` (">)]\"'`」』）】〉》、。" :: String)
 
 -- =============================================================================
--- ルール 1: 括弧対応漏れ (unmatched-bracket, DiagError)
+-- 事前コンパイル済みルール辞書（ルール 1・2・5・6 単一パス統合走査）
 -- =============================================================================
 
 bracketPairs :: [(Char, Char)]
@@ -489,82 +527,22 @@ bracketPairs =
     , ('《', '》')
     ]
 
-checkUnmatchedBrackets :: Bool -> [ProseSegment] -> [ExtensionDiagnostic]
-checkUnmatchedBrackets isEn segs =
-    let (finalStack, revErrors) = foldl' scanSeg ([], []) segs
-        unclosedDiags :: [ExtensionDiagnostic]
-        unclosedDiags = map mkUnclosedDiag (reverse finalStack)
-    in  reverse revErrors <> unclosedDiags
-  where
-    mkUnclosedDiag :: (Char, Char, DiagnosticRange) -> ExtensionDiagnostic
-    mkUnclosedDiag (openCh, closeCh, rng) = ExtensionDiagnostic
-        { ruleId   = "unmatched-bracket"
-        , severity = DiagError
-        , range    = rng
-        , message  =
-            if isEn
-                then "Missing closing bracket \"" <> Txt.singleton closeCh <> "\" for opening bracket \"" <> Txt.singleton openCh <> "\"."
-                else "開き括弧「" <> Txt.singleton openCh <> "」に対応する閉じ括弧「" <> Txt.singleton closeCh <> "」が見つかりません。"
-        , quickFix = Nothing
-        }
+bracketOpenMap :: IntMap Char
+bracketOpenMap = IntMap.fromList [ (Char.ord op, cl) | (op, cl) <- bracketPairs ]
 
-    mkStrayCloseDiag :: Char -> DiagnosticRange -> ExtensionDiagnostic
-    mkStrayCloseDiag closeCh rng = ExtensionDiagnostic
-        { ruleId   = "unmatched-bracket"
-        , severity = DiagError
-        , range    = rng
-        , message  =
-            if isEn
-                then "Unmatched closing bracket \"" <> Txt.singleton closeCh <> "\" without an opening bracket."
-                else "対応する開き括弧のない閉じ括弧「" <> Txt.singleton closeCh <> "」があります。"
-        , quickFix = Nothing
-        }
+bracketCloseSet :: IntSet
+bracketCloseSet = IntSet.fromList [ Char.ord cl | (_, cl) <- bracketPairs ]
 
-    scanSeg ::
-           ([(Char, Char, DiagnosticRange)], [ExtensionDiagnostic])
-        -> ProseSegment
-        -> ([(Char, Char, DiagnosticRange)], [ExtensionDiagnostic])
-    scanSeg state seg = goChars state seg.segStartUtf16 seg.segStartCol seg.segText
-      where
-        goChars ::
-               ([(Char, Char, DiagnosticRange)], [ExtensionDiagnostic])
-            -> Int
-            -> Int
-            -> Text
-            -> ([(Char, Char, DiagnosticRange)], [ExtensionDiagnostic])
-        goChars acc !_ !_ txt | Txt.null txt = acc
-        goChars (stk, errs) !u16 !col txt = case Txt.uncons txt of
-            Nothing -> (stk, errs)
-            Just (ch, rest) ->
-                let w :: Int
-                    w = utf16Width ch
-                    rng :: DiagnosticRange
-                    rng = DiagnosticRange u16 (u16 + w) seg.segLine col
-                in  case lookup ch bracketPairs of
-                        Just expectedClose ->
-                            goChars ((ch, expectedClose, rng) : stk, errs) (u16 + w) (col + 1) rest
-                        Nothing
-                            | any (\ (_, cl) -> cl == ch) bracketPairs ->
-                                let (nextStk, addedErrs) = matchCloser ch rng stk
-                                in  goChars (nextStk, addedErrs <> errs) (u16 + w) (col + 1) rest
-                            | otherwise ->
-                                goChars (stk, errs) (u16 + w) (col + 1) rest
+data RanukiStemEntry = RanukiStemEntry
+    { rsMatchPrefix :: !Text
+    , rsFixedPrefix :: !Text
+    , rsMatchU16    :: !Int
+    }
 
-    matchCloser ::
-           Char
-        -> DiagnosticRange
-        -> [(Char, Char, DiagnosticRange)]
-        -> ([(Char, Char, DiagnosticRange)], [ExtensionDiagnostic])
-    matchCloser closeCh rng stk =
-        let (unmatchedInner, restStk) = break (\ (_, expected, _) -> expected == closeCh) stk
-        in  case restStk of
-                [] -> (stk, [mkStrayCloseDiag closeCh rng])
-                (_ : remaining) ->
-                    (remaining, map mkUnclosedDiag unmatchedInner)
-
--- =============================================================================
--- ルール 2: ら抜き言葉 (ranuki-kotoba, DiagWarning + Quick Fix)
--- =============================================================================
+data RanukiInflEntry = RanukiInflEntry
+    { riText :: !Text
+    , riU16  :: !Int
+    }
 
 ranukiStems :: [Text]
 ranukiStems =
@@ -593,260 +571,42 @@ ranukiStems =
     ]
 
 -- | 仮定形（「見れば」「食べれば」）は標準日本語のため除外し、可能形のら抜き活用のみを検出する。
-ranukiInflections :: [Text]
+ranukiInflections :: [RanukiInflEntry]
 ranukiInflections =
-    [ "る"
-    , "た"
-    , "て"
-    , "ない"
-    , "なく"
-    , "なかっ"
-    , "ず"
-    , "ます"
-    , "まし"
-    , "ませ"
-    ]
+    map
+        (\ t -> RanukiInflEntry t (utf16Length t))
+        [ "る"
+        , "た"
+        , "て"
+        , "ない"
+        , "なく"
+        , "なかっ"
+        , "ず"
+        , "ます"
+        , "まし"
+        , "ませ"
+        ]
 
-checkRanukiKotoba :: Bool -> [ProseSegment] -> [ExtensionDiagnostic]
-checkRanukiKotoba isEn = concatMap scanSegment
+-- | 語幹ごとの @"語幹れ"@ / @"語幹られ"@ をモジュール初期化時に一度だけ事前生成し、
+-- 先頭文字のコードポイントで索引化することで走査中の文字列結合アロケーションをゼロにする。
+ranukiFirstCharMap :: IntMap [RanukiStemEntry]
+ranukiFirstCharMap = foldr insertStem IntMap.empty ranukiStems
   where
-    scanSegment :: ProseSegment -> [ExtensionDiagnostic]
-    scanSegment seg = go seg.segStartUtf16 seg.segStartCol seg.segText
-      where
-        go :: Int -> Int -> Text -> [ExtensionDiagnostic]
-        go !_ !_ remTxt | Txt.null remTxt = []
-        go !u16 !col remTxt =
-            case matchRanukiAt remTxt of
-                Just (matchedTxt, fixedTxt) ->
-                    let mU16 :: Int
-                        mU16 = textUtf16Len matchedTxt
-                        mCp :: Int
-                        mCp = Txt.length matchedTxt
-                        diag :: ExtensionDiagnostic
-                        diag = ExtensionDiagnostic
-                            { ruleId   = "ranuki-kotoba"
-                            , severity = DiagWarning
-                            , range    = DiagnosticRange u16 (u16 + mU16) seg.segLine col
-                            , message  =
-                                if isEn
-                                    then "Possible ra-nuki verb form (\"" <> matchedTxt <> "\" -> \"" <> fixedTxt <> "\")."
-                                    else "ら抜き言葉の可能性があります（「" <> matchedTxt <> "」→「" <> fixedTxt <> "」）。"
-                            , quickFix = Just DiagnosticQuickFix
-                                { fixTitle    = if isEn then "Replace with \"" <> fixedTxt <> "\"" else "「" <> fixedTxt <> "」へ修正"
-                                , replacement = fixedTxt
-                                }
-                            }
-                    in  diag : go (u16 + mU16) (col + mCp) (Txt.drop mCp remTxt)
-                Nothing -> case Txt.uncons remTxt of
-                    Nothing         -> []
-                    Just (ch, rest) -> go (u16 + utf16Width ch) (col + 1) rest
-
-    matchRanukiAt :: Text -> Maybe (Text, Text)
-    matchRanukiAt txt = goStems ranukiStems
-      where
-        goStems :: [Text] -> Maybe (Text, Text)
-        goStems [] = Nothing
-        goStems (stem : more) =
-            case Txt.stripPrefix (stem <> "れ") txt of
-                Just afterRe ->
-                    case firstPrefix ranukiInflections afterRe of
-                        Just infl -> Just (stem <> "れ" <> infl, stem <> "られ" <> infl)
-                        Nothing   -> goStems more
-                Nothing -> goStems more
-
-    firstPrefix :: [Text] -> Text -> Maybe Text
-    firstPrefix [] _ = Nothing
-    firstPrefix (p : ps) t
-        | Txt.isPrefixOf p t = Just p
-        | otherwise          = firstPrefix ps t
-
--- =============================================================================
--- ルール 3 & 4: 文末連続 (repeated-sentence-ending) ・ 長文警告 (long-sentence)
--- =============================================================================
-
-data SentenceSpan = SentenceSpan
-    { ssStartLine  :: !Int
-    , ssStartCol   :: !Int
-    , ssStartUtf16 :: !Int
-    , ssEndUtf16   :: !Int
-    , ssText       :: !Text
-    , ssHasKuten   :: !Bool
-    , ssEndLine    :: !Int
-    , ssEndCol     :: !Int
-    } deriving (Eq, Show)
-
-sentenceEndingClasses :: [Text]
-sentenceEndingClasses =
-    [ "だった"
-    , "ている"
-    , "ていた"
-    , "でした"
-    , "ました"
-    , "です"
-    , "ます"
-    , "ない"
-    , "た"
-    , "だ"
-    ]
-
-checkParagraphSentences :: Bool -> ProseLintOptions -> [IndexedLine] -> [ExtensionDiagnostic]
-checkParagraphSentences isEn opts = concatMap checkParagraph . splitProseParagraphs
-  where
-    splitProseParagraphs :: [IndexedLine] -> [[IndexedLine]]
-    splitProseParagraphs [] = []
-    splitProseParagraphs ls =
-        let rest1 :: [IndexedLine]
-            rest1 = dropWhile (\ il -> il.ilSkipAll || il.ilSkipProse) ls
-        in  case rest1 of
-                [] -> []
-                _  ->
-                    let (para, afterPara) = break (\ il -> il.ilSkipAll || il.ilSkipProse) rest1
-                    in  para : splitProseParagraphs afterPara
-
-    checkParagraph :: [IndexedLine] -> [ExtensionDiagnostic]
-    checkParagraph paraLines =
-        let sentences :: [SentenceSpan]
-            sentences = extractSentencesFromParagraph paraLines
-        in  checkLongSentences opts.maxSentenceChars sentences
-                <> checkRepeatedEndings opts.maxConsecutiveEndings sentences
-
-    extractSentencesFromParagraph :: [IndexedLine] -> [SentenceSpan]
-    extractSentencesFromParagraph paraLines =
-        let units :: [(Int, Int, Int, Char)]
-            units = concatMap lineToUnits paraLines
-        in  splitUnits 0 Nothing [] units
-      where
-        lineToUnits :: IndexedLine -> [(Int, Int, Int, Char)]
-        lineToUnits il = concatMap segToUnits il.ilSegments
-
-        segToUnits :: ProseSegment -> [(Int, Int, Int, Char)]
-        segToUnits seg = go seg.segStartUtf16 seg.segStartCol (Txt.unpack seg.segText)
-          where
-            go :: Int -> Int -> [Char] -> [(Int, Int, Int, Char)]
-            go !_ !_ [] = []
-            go !u !c (ch : cs) = (seg.segLine, c, u, ch) : go (u + utf16Width ch) (c + 1) cs
-
-        isQuoteOpen :: Char -> Bool
-        isQuoteOpen c = c == '「' || c == '『' || c == '（'
-
-        isQuoteClose :: Char -> Bool
-        isQuoteClose c = c == '」' || c == '』' || c == '）'
-
-        splitUnits ::
-               Int
-            -> Maybe (Int, Int, Int)
-            -> [(Int, Int, Int, Char)]
-            -> [(Int, Int, Int, Char)]
-            -> [SentenceSpan]
-        splitUnits !_ mStart revBuf [] = case (mStart, revBuf) of
-            (Just (sLn, sCol, sU16), (eLn, eCol, eU16, eCh) : _) ->
-                let txt :: Text
-                    txt = Txt.pack (map (\ (_, _, _, c) -> c) (reverse revBuf))
-                in  [ SentenceSpan sLn sCol sU16 (eU16 + utf16Width eCh) txt False eLn eCol
-                    | not (Txt.null (Txt.strip txt))
-                    ]
-            _ -> []
-        splitUnits !qDepth mStart revBuf (u@(ln, col, u16, ch) : rest)
-            | isNothing mStart && Char.isSpace ch =
-                splitUnits qDepth Nothing [] rest
-            | otherwise =
-                let nextStart :: Maybe (Int, Int, Int)
-                    nextStart = case mStart of
-                        Just st -> Just st
-                        Nothing -> Just (ln, col, u16)
-                    nextDepth :: Int
-                    nextDepth
-                        | isQuoteOpen ch               = qDepth + 1
-                        | isQuoteClose ch && qDepth > 0 = qDepth - 1
-                        | otherwise                    = qDepth
-                    nextBuf :: [(Int, Int, Int, Char)]
-                    nextBuf = u : revBuf
-                in  if ch == '。' && nextDepth == 0
-                        then case nextStart of
-                            Just (sLn, sCol, sU16) ->
-                                let txt :: Text
-                                    txt = Txt.pack (map (\ (_, _, _, c) -> c) (reverse nextBuf))
-                                    spanItem :: SentenceSpan
-                                    spanItem = SentenceSpan sLn sCol sU16 (u16 + utf16Width ch) txt True ln col
-                                in  spanItem : splitUnits 0 Nothing [] rest
-                            Nothing -> splitUnits 0 Nothing [] rest
-                        else splitUnits nextDepth nextStart nextBuf rest
-
-    checkLongSentences :: Int -> [SentenceSpan] -> [ExtensionDiagnostic]
-    checkLongSentences threshold = concatMap checkOne
-      where
-        checkOne :: SentenceSpan -> [ExtensionDiagnostic]
-        checkOne sp =
-            let netText :: Text
-                netText = Txt.filter (not . Char.isSpace) (stripRubyText True sp.ssText)
-                charCnt :: Int
-                charCnt = Txt.length netText
-            in  [ ExtensionDiagnostic
-                    { ruleId   = "long-sentence"
-                    , severity = DiagInfo
-                    , range    = DiagnosticRange sp.ssStartUtf16 sp.ssEndUtf16 sp.ssStartLine sp.ssStartCol
-                    , message  =
-                        if isEn
-                            then "Sentence is " <> formatCountEn charCnt "character" "characters" <> " long (threshold: " <> Txt.pack (show threshold) <> "). Consider splitting it."
-                            else "1文が " <> Txt.pack (show charCnt) <> " 文字あります（しきい値: " <> Txt.pack (show threshold) <> " 文字）。文の分割を検討してください。"
-                    , quickFix = Nothing
+    insertStem :: Text -> IntMap [RanukiStemEntry] -> IntMap [RanukiStemEntry]
+    insertStem stem acc = case Txt.uncons stem of
+        Nothing -> acc
+        Just (firstCh, _) ->
+            let matchPref :: Text
+                matchPref = stem <> "れ"
+                fixedPref :: Text
+                fixedPref = stem <> "られ"
+                entry :: RanukiStemEntry
+                entry = RanukiStemEntry
+                    { rsMatchPrefix = matchPref
+                    , rsFixedPrefix = fixedPref
+                    , rsMatchU16    = utf16Length matchPref
                     }
-                | charCnt > threshold
-                ]
-
-    checkRepeatedEndings :: Int -> [SentenceSpan] -> [ExtensionDiagnostic]
-    checkRepeatedEndings threshold = go Nothing 0
-      where
-        go :: Maybe Text -> Int -> [SentenceSpan] -> [ExtensionDiagnostic]
-        go _ _ [] = []
-        go prevEnd !runLen (sp : rest) =
-            case classifyEnding sp of
-                Nothing -> go Nothing 0 rest
-                Just endCls ->
-                    let nextRun :: Int
-                        nextRun = if prevEnd == Just endCls then runLen + 1 else 1
-                        emitted :: [ExtensionDiagnostic]
-                        emitted
-                            | nextRun >= threshold =
-                                let endLabel :: Text
-                                    endLabel = endCls <> "。"
-                                    endU16Len :: Int
-                                    endU16Len = textUtf16Len endLabel
-                                    endStartU16 :: Int
-                                    endStartU16 = max sp.ssStartUtf16 (sp.ssEndUtf16 - endU16Len)
-                                    endStartCol :: Int
-                                    endStartCol = max 1 (sp.ssEndCol - Txt.length endCls)
-                                in  [ ExtensionDiagnostic
-                                        { ruleId   = "repeated-sentence-ending"
-                                        , severity = DiagWarning
-                                        , range    = DiagnosticRange endStartU16 sp.ssEndUtf16 sp.ssEndLine endStartCol
-                                        , message  =
-                                            if isEn
-                                                then "Sentence ending \"" <> endLabel <> "\" repeats " <> formatCountEn nextRun "time" "times" <> " in a row. Consider varying sentence endings."
-                                                else "文末「" <> endLabel <> "」が " <> Txt.pack (show nextRun) <> " 回連続しています。語尾に変化をつけることを検討してください。"
-                                        , quickFix = Nothing
-                                        }
-                                    ]
-                            | otherwise = []
-                    in  emitted <> go (Just endCls) nextRun rest
-
-        classifyEnding :: SentenceSpan -> Maybe Text
-        classifyEnding sp
-            | not sp.ssHasKuten = Nothing
-            | otherwise =
-                let beforeKuten :: Text
-                    beforeKuten = fromMaybe sp.ssText (Txt.stripSuffix "。" (Txt.stripEnd sp.ssText))
-                in  matchEndingClass sentenceEndingClasses beforeKuten
-
-        matchEndingClass :: [Text] -> Text -> Maybe Text
-        matchEndingClass [] _ = Nothing
-        matchEndingClass (cls : more) t
-            | Txt.isSuffixOf cls t = Just cls
-            | otherwise            = matchEndingClass more t
-
--- =============================================================================
--- ルール 5: 表記揺れ (orthography-variant, DiagInfo + Quick Fix)
--- =============================================================================
+            in  IntMap.insertWith (<>) (Char.ord firstCh) [entry] acc
 
 data VariantPair = VariantPair
     { vpFormA          :: !Text
@@ -878,111 +638,672 @@ orthographyPairs =
     , VariantPair "カテゴリ" "カテゴリー" True
     ]
 
-checkOrthographyVariants :: Bool -> [ProseSegment] -> [ExtensionDiagnostic]
-checkOrthographyVariants isEn segs = concatMap checkPair orthographyPairs
+indexedVariantPairs :: [(Int, VariantPair)]
+indexedVariantPairs = zip [0 :: Int ..] orthographyPairs
+
+data VariantNeedle = VariantNeedle
+    { vnId                   :: !Int
+    , vnNeedle               :: !Text
+    , vnU16                  :: !Int
+    , vnRejectFollowingChoon :: !Bool
+    }
+
+variantFirstCharMap :: IntMap [VariantNeedle]
+variantFirstCharMap = foldr insertPair IntMap.empty indexedVariantPairs
   where
-    checkPair :: VariantPair -> [ExtensionDiagnostic]
-    checkPair pair =
-        let occA :: [DiagnosticRange]
-            occA = findOccurrences pair.vpFormA pair.vpCheckLongVowel segs
-            occB :: [DiagnosticRange]
-            occB = findOccurrences pair.vpFormB False segs
-            cntA :: Int
-            cntA = length occA
-            cntB :: Int
-            cntB = length occB
-        in  if cntA > 0 && cntB > 0
-                then
-                    let (domForm, domCnt, minForm, minCnt, minRanges) =
-                            if cntA >= cntB
-                                then (pair.vpFormA, cntA, pair.vpFormB, cntB, occB)
-                                else (pair.vpFormB, cntB, pair.vpFormA, cntA, occA)
-                    in  map (mkVariantDiag domForm domCnt minForm minCnt) minRanges
+    insertPair :: (Int, VariantPair) -> IntMap [VariantNeedle] -> IntMap [VariantNeedle]
+    insertPair (idx, pair) acc =
+        let needleA :: VariantNeedle
+            needleA = VariantNeedle (idx * 2) pair.vpFormA (utf16Length pair.vpFormA) pair.vpCheckLongVowel
+            needleB :: VariantNeedle
+            needleB = VariantNeedle (idx * 2 + 1) pair.vpFormB (utf16Length pair.vpFormB) False
+        in  insertNeedle needleA (insertNeedle needleB acc)
+
+    insertNeedle :: VariantNeedle -> IntMap [VariantNeedle] -> IntMap [VariantNeedle]
+    insertNeedle vn acc = case Txt.uncons vn.vnNeedle of
+        Nothing           -> acc
+        Just (firstCh, _) -> IntMap.insertWith (<>) (Char.ord firstCh) [vn] acc
+
+data CustomNgNeedle = CustomNgNeedle
+    { ngId   :: !Int
+    , ngWord :: !Text
+    , ngU16  :: !Int
+    }
+
+buildCustomNgMap :: [Text] -> IntMap [CustomNgNeedle]
+buildCustomNgMap wordsList = foldr insertWord IntMap.empty (zip [0 :: Int ..] wordsList)
+  where
+    insertWord :: (Int, Text) -> IntMap [CustomNgNeedle] -> IntMap [CustomNgNeedle]
+    insertWord (idx, word) acc = case Txt.uncons word of
+        Nothing -> acc
+        Just (firstCh, _) ->
+            let entry :: CustomNgNeedle
+                entry = CustomNgNeedle idx word (utf16Length word)
+            in  IntMap.insertWith (<>) (Char.ord firstCh) [entry] acc
+
+data VariantAcc = VariantAcc
+    { vaTotalCount  :: !Int
+    , vaStoredCount :: !Int
+    , vaRevRanges   :: ![DiagnosticRange]
+    }
+
+data SegScanState = SegScanState
+    { stBracketStack      :: ![(Char, Char, DiagnosticRange)]
+    , stBracketOpenCounts :: !(IntMap Int)
+    , stBracketErrs       :: ![ExtensionDiagnostic]
+    , stStrayCloseCnt     :: !Int
+    , stRanukiNextU16     :: !Int
+    , stRanukiCount       :: !Int
+    , stRanukiDiags       :: ![ExtensionDiagnostic]
+    , stVarNextU16        :: !(IntMap Int)
+    , stVarAccs           :: !(IntMap VariantAcc)
+    , stNgNextU16         :: !(IntMap Int)
+    , stNgCounts          :: !(IntMap Int)
+    , stNgDiags           :: ![ExtensionDiagnostic]
+    }
+
+emptySegScanState :: SegScanState
+emptySegScanState = SegScanState
+    { stBracketStack      = []
+    , stBracketOpenCounts = IntMap.empty
+    , stBracketErrs       = []
+    , stStrayCloseCnt     = 0
+    , stRanukiNextU16     = 0
+    , stRanukiCount       = 0
+    , stRanukiDiags       = []
+    , stVarNextU16        = IntMap.empty
+    , stVarAccs           = IntMap.empty
+    , stNgNextU16         = IntMap.empty
+    , stNgCounts          = IntMap.empty
+    , stNgDiags           = []
+    }
+
+-- | ルール 1（括弧漏れ）・2（ら抜き言葉）・5（表記揺れ）・6（カスタム注意語）を
+-- 単一の 'ProseSegment' 列走査で同時に評価する。
+-- トリガー先頭文字以外の文字は 'Txt.break' で塊スキップし、各ストリームの保持件数は
+-- 'maxProseDiagnostics' で有界化しつつ表記揺れの文書全体出現回数は厳密に計上する。
+runSegmentRules :: Bool -> ProseLintOptions -> [ProseSegment] -> [ExtensionDiagnostic]
+runSegmentRules isEn opts segs =
+    let finalSt :: SegScanState
+        finalSt = foldl' scanSegment emptySegScanState segs
+
+        unclosedDiags :: [ExtensionDiagnostic]
+        unclosedDiags = map mkUnclosedDiag (reverse finalSt.stBracketStack)
+
+        bracketDiags :: [ExtensionDiagnostic]
+        bracketDiags = reverse finalSt.stBracketErrs <> unclosedDiags
+
+        ranukiDiags :: [ExtensionDiagnostic]
+        ranukiDiags = reverse finalSt.stRanukiDiags
+
+        variantDiags :: [ExtensionDiagnostic]
+        variantDiags =
+            if opts.checkVariants
+                then buildVariantDiags finalSt.stVarAccs
                 else []
 
-    mkVariantDiag :: Text -> Int -> Text -> Int -> DiagnosticRange -> ExtensionDiagnostic
-    mkVariantDiag domForm domCnt minForm minCnt rng = ExtensionDiagnostic
-        { ruleId   = "orthography-variant"
-        , severity = DiagInfo
+        ngWordDiags :: [ExtensionDiagnostic]
+        ngWordDiags = reverse finalSt.stNgDiags
+    in  bracketDiags <> ranukiDiags <> variantDiags <> ngWordDiags
+  where
+    ngMap :: IntMap [CustomNgNeedle]
+    ngMap = buildCustomNgMap opts.customNgWords
+
+    hasNgWords :: Bool
+    hasNgWords = not (IntMap.null ngMap)
+
+    triggerCharSet :: IntSet
+    triggerCharSet =
+        IntSet.unions
+            [ IntMap.keysSet bracketOpenMap
+            , bracketCloseSet
+            , if opts.checkRanuki then IntMap.keysSet ranukiFirstCharMap else IntSet.empty
+            , if opts.checkVariants then IntMap.keysSet variantFirstCharMap else IntSet.empty
+            , IntMap.keysSet ngMap
+            ]
+
+    isTriggerChar :: Char -> Bool
+    isTriggerChar ch = IntSet.member (Char.ord ch) triggerCharSet
+
+    scanSegment :: SegScanState -> ProseSegment -> SegScanState
+    scanSegment st0 seg = go st0 seg.segStartUtf16 seg.segStartCol seg.segText
+      where
+        go :: SegScanState -> Int -> Int -> Text -> SegScanState
+        go !st !_ !_ remTxt | Txt.null remTxt = st
+        go !st !u16 !col remTxt =
+            let (skipped, atTrigger) = Txt.break isTriggerChar remTxt
+            in  if Txt.null atTrigger
+                    then st
+                    else
+                        let !curU16 = if Txt.null skipped then u16 else u16 + utf16Length skipped
+                            !curCol = if Txt.null skipped then col else col + Txt.length skipped
+                        in  case Txt.uncons atTrigger of
+                                Nothing -> st
+                                Just (ch, afterCh) ->
+                                    let !ordCh = Char.ord ch
+                                        !chW = charUtf16Units ch
+                                        !st1 = stepBracket st seg.segLine curU16 curCol ch ordCh chW
+                                        !st2 =
+                                            if opts.checkRanuki
+                                                then stepRanuki st1 seg.segLine curU16 curCol ordCh atTrigger
+                                                else st1
+                                        !st3 =
+                                            if opts.checkVariants
+                                                then stepVariants st2 seg.segLine curU16 curCol ordCh atTrigger
+                                                else st2
+                                        !st4 =
+                                            if hasNgWords
+                                                then stepCustomNg st3 seg.segLine curU16 curCol ordCh atTrigger
+                                                else st3
+                                    in  go st4 (curU16 + chW) (curCol + 1) afterCh
+
+    stepBracket :: SegScanState -> Int -> Int -> Int -> Char -> Int -> Int -> SegScanState
+    stepBracket st lnNo u16 col ch ordCh chW =
+        case IntMap.lookup ordCh bracketOpenMap of
+            Just expectedClose ->
+                let rng :: DiagnosticRange
+                    rng = DiagnosticRange u16 (u16 + chW) lnNo col
+                    expectedOrd :: Int
+                    expectedOrd = Char.ord expectedClose
+                in  st
+                        { stBracketStack      = (ch, expectedClose, rng) : st.stBracketStack
+                        , stBracketOpenCounts = IntMap.insertWith (+) expectedOrd 1 st.stBracketOpenCounts
+                        }
+            Nothing
+                | IntSet.member ordCh bracketCloseSet ->
+                    let rng :: DiagnosticRange
+                        rng = DiagnosticRange u16 (u16 + chW) lnNo col
+                    in  if IntMap.findWithDefault 0 ordCh st.stBracketOpenCounts <= 0
+                            then
+                                if st.stStrayCloseCnt < maxProseDiagnostics
+                                    then st
+                                        { stBracketErrs   = mkStrayCloseDiag ch rng : st.stBracketErrs
+                                        , stStrayCloseCnt = st.stStrayCloseCnt + 1
+                                        }
+                                    else st
+                            else
+                                let (unmatchedInner, restStk) = break (\ (_, expected, _) -> expected == ch) st.stBracketStack
+                                in  case restStk of
+                                        [] ->
+                                            if st.stStrayCloseCnt < maxProseDiagnostics
+                                                then st
+                                                    { stBracketErrs   = mkStrayCloseDiag ch rng : st.stBracketErrs
+                                                    , stStrayCloseCnt = st.stStrayCloseCnt + 1
+                                                    }
+                                                else st
+                                        (_ : remaining) ->
+                                            let innerErrs :: [ExtensionDiagnostic]
+                                                innerErrs = map mkUnclosedDiag unmatchedInner
+                                                decCount :: IntMap Int -> Int -> IntMap Int
+                                                decCount m k = IntMap.adjust (\ n -> max 0 (n - 1)) k m
+                                                countsAfterMatch :: IntMap Int
+                                                countsAfterMatch =
+                                                    foldl'
+                                                        (\ m (_, expCh, _) -> decCount m (Char.ord expCh))
+                                                        (decCount st.stBracketOpenCounts ordCh)
+                                                        unmatchedInner
+                                            in  st
+                                                    { stBracketStack      = remaining
+                                                    , stBracketOpenCounts = countsAfterMatch
+                                                    , stBracketErrs       = innerErrs <> st.stBracketErrs
+                                                    }
+                | otherwise -> st
+
+    mkUnclosedDiag :: (Char, Char, DiagnosticRange) -> ExtensionDiagnostic
+    mkUnclosedDiag (openCh, closeCh, rng) = ExtensionDiagnostic
+        { ruleId   = "unmatched-bracket"
+        , severity = DiagError
         , range    = rng
         , message  =
             if isEn
-                then "Spelling variant: both \""
-                    <> domForm
-                    <> "\" ("
-                    <> Txt.pack (show domCnt)
-                    <> "x) and \""
-                    <> minForm
-                    <> "\" ("
-                    <> Txt.pack (show minCnt)
-                    <> "x) appear in this document."
-                else "表記揺れ: 文書内に「"
-                    <> domForm
-                    <> "」（"
-                    <> Txt.pack (show domCnt)
-                    <> "回）と「"
-                    <> minForm
-                    <> "」（"
-                    <> Txt.pack (show minCnt)
-                    <> "回）が混在しています。"
-        , quickFix = Just DiagnosticQuickFix
-            { fixTitle    = if isEn then "Unify to \"" <> domForm <> "\"" else "「" <> domForm <> "」へ統一"
-            , replacement = domForm
-            }
+                then "Missing closing bracket \"" <> Txt.singleton closeCh <> "\" for opening bracket \"" <> Txt.singleton openCh <> "\"."
+                else "開き括弧「" <> Txt.singleton openCh <> "」に対応する閉じ括弧「" <> Txt.singleton closeCh <> "」が見つかりません。"
+        , quickFix = Nothing
         }
 
-findOccurrences :: Text -> Bool -> [ProseSegment] -> [DiagnosticRange]
-findOccurrences needle rejectFollowingChoon = concatMap scanSeg
-  where
-    needleU16 :: Int
-    needleU16 = textUtf16Len needle
+    mkStrayCloseDiag :: Char -> DiagnosticRange -> ExtensionDiagnostic
+    mkStrayCloseDiag closeCh rng = ExtensionDiagnostic
+        { ruleId   = "unmatched-bracket"
+        , severity = DiagError
+        , range    = rng
+        , message  =
+            if isEn
+                then "Unmatched closing bracket \"" <> Txt.singleton closeCh <> "\" without an opening bracket."
+                else "対応する開き括弧のない閉じ括弧「" <> Txt.singleton closeCh <> "」があります。"
+        , quickFix = Nothing
+        }
 
-    needleCp :: Int
-    needleCp = Txt.length needle
+    stepRanuki :: SegScanState -> Int -> Int -> Int -> Int -> Text -> SegScanState
+    stepRanuki st lnNo u16 col ordCh atTrigger
+        | st.stRanukiCount >= maxProseDiagnostics || u16 < st.stRanukiNextU16 = st
+        | otherwise = case IntMap.lookup ordCh ranukiFirstCharMap of
+            Nothing -> st
+            Just stems -> case matchRanukiFromStems stems atTrigger of
+                Nothing -> st
+                Just (matchedTxt, fixedTxt, mU16) ->
+                    let diag :: ExtensionDiagnostic
+                        diag = ExtensionDiagnostic
+                            { ruleId   = "ranuki-kotoba"
+                            , severity = DiagWarning
+                            , range    = DiagnosticRange u16 (u16 + mU16) lnNo col
+                            , message  =
+                                if isEn
+                                    then "Possible ra-nuki verb form (\"" <> matchedTxt <> "\" -> \"" <> fixedTxt <> "\")."
+                                    else "ら抜き言葉の可能性があります（「" <> matchedTxt <> "」→「" <> fixedTxt <> "」）。"
+                            , quickFix = Just DiagnosticQuickFix
+                                { fixTitle    = if isEn then "Replace with \"" <> fixedTxt <> "\"" else "「" <> fixedTxt <> "」へ修正"
+                                , replacement = fixedTxt
+                                }
+                            }
+                    in  st
+                            { stRanukiNextU16 = u16 + mU16
+                            , stRanukiCount   = st.stRanukiCount + 1
+                            , stRanukiDiags   = diag : st.stRanukiDiags
+                            }
 
-    scanSeg :: ProseSegment -> [DiagnosticRange]
-    scanSeg seg
-        | Txt.null needle = []
-        | otherwise       = go seg.segStartUtf16 seg.segStartCol seg.segText
+    matchRanukiFromStems :: [RanukiStemEntry] -> Text -> Maybe (Text, Text, Int)
+    matchRanukiFromStems [] _ = Nothing
+    matchRanukiFromStems (entry : more) txt =
+        case Txt.stripPrefix entry.rsMatchPrefix txt of
+            Just afterRe ->
+                case matchInflection ranukiInflections afterRe of
+                    Just infl ->
+                        Just
+                            ( entry.rsMatchPrefix <> infl.riText
+                            , entry.rsFixedPrefix <> infl.riText
+                            , entry.rsMatchU16 + infl.riU16
+                            )
+                    Nothing -> matchRanukiFromStems more txt
+            Nothing -> matchRanukiFromStems more txt
+
+    matchInflection :: [RanukiInflEntry] -> Text -> Maybe RanukiInflEntry
+    matchInflection [] _ = Nothing
+    matchInflection (e : es) t
+        | Txt.isPrefixOf e.riText t = Just e
+        | otherwise                 = matchInflection es t
+
+    stepVariants :: SegScanState -> Int -> Int -> Int -> Int -> Text -> SegScanState
+    stepVariants st lnNo u16 col ordCh atTrigger =
+        case IntMap.lookup ordCh variantFirstCharMap of
+            Nothing      -> st
+            Just needles -> foldl' checkOneNeedle st needles
       where
-        go :: Int -> Int -> Text -> [DiagnosticRange]
-        go !_ !_ remTxt | Txt.null remTxt = []
-        go !u16 !col remTxt =
-            let (beforeHit, hitRest) = Txt.breakOn needle remTxt
-            in  if Txt.null hitRest
-                    then []
-                    else
-                        let hitU16 :: Int
-                            hitU16 = u16 + textUtf16Len beforeHit
-                            hitCol :: Int
-                            hitCol = col + Txt.length beforeHit
-                            afterHit :: Text
-                            afterHit = Txt.drop needleCp hitRest
-                            blockedByChoon :: Bool
-                            blockedByChoon = rejectFollowingChoon && Txt.isPrefixOf "ー" afterHit
-                        in  if blockedByChoon
-                                then go (hitU16 + needleU16) (hitCol + needleCp) afterHit
-                                else DiagnosticRange hitU16 (hitU16 + needleU16) seg.segLine hitCol
-                                    : go (hitU16 + needleU16) (hitCol + needleCp) afterHit
+        checkOneNeedle :: SegScanState -> VariantNeedle -> SegScanState
+        checkOneNeedle !curSt vn
+            | u16 < IntMap.findWithDefault 0 vn.vnId curSt.stVarNextU16 = curSt
+            | otherwise = case Txt.stripPrefix vn.vnNeedle atTrigger of
+                Nothing -> curSt
+                Just afterHit ->
+                    let nextAllowed :: IntMap Int
+                        nextAllowed = IntMap.insert vn.vnId (u16 + vn.vnU16) curSt.stVarNextU16
+                        blockedByChoon :: Bool
+                        blockedByChoon = vn.vnRejectFollowingChoon && Txt.isPrefixOf "ー" afterHit
+                    in  if blockedByChoon
+                            then curSt { stVarNextU16 = nextAllowed }
+                            else
+                                let rng :: DiagnosticRange
+                                    rng = DiagnosticRange u16 (u16 + vn.vnU16) lnNo col
+                                    updateAcc :: Maybe VariantAcc -> Maybe VariantAcc
+                                    updateAcc Nothing =
+                                        Just (VariantAcc 1 1 [rng])
+                                    updateAcc (Just va)
+                                        | va.vaStoredCount < maxProseDiagnostics =
+                                            Just (VariantAcc (va.vaTotalCount + 1) (va.vaStoredCount + 1) (rng : va.vaRevRanges))
+                                        | otherwise =
+                                            Just (va { vaTotalCount = va.vaTotalCount + 1 })
+                                in  curSt
+                                        { stVarNextU16 = nextAllowed
+                                        , stVarAccs    = IntMap.alter updateAcc vn.vnId curSt.stVarAccs
+                                        }
 
--- =============================================================================
--- ルール 6: カスタム禁止・注意語 (custom-ng-word, DiagWarning)
--- =============================================================================
+    buildVariantDiags :: IntMap VariantAcc -> [ExtensionDiagnostic]
+    buildVariantDiags varAccs = concatMap buildPair indexedVariantPairs
+      where
+        buildPair :: (Int, VariantPair) -> [ExtensionDiagnostic]
+        buildPair (idx, pair) =
+            let mAccA :: Maybe VariantAcc
+                mAccA = IntMap.lookup (idx * 2) varAccs
+                mAccB :: Maybe VariantAcc
+                mAccB = IntMap.lookup (idx * 2 + 1) varAccs
+            in  case (mAccA, mAccB) of
+                    (Just accA, Just accB)
+                        | accA.vaTotalCount > 0 && accB.vaTotalCount > 0 ->
+                            let (domForm, domCnt, minForm, minCnt, minRanges) =
+                                    if accA.vaTotalCount >= accB.vaTotalCount
+                                        then (pair.vpFormA, accA.vaTotalCount, pair.vpFormB, accB.vaTotalCount, reverse accB.vaRevRanges)
+                                        else (pair.vpFormB, accB.vaTotalCount, pair.vpFormA, accA.vaTotalCount, reverse accA.vaRevRanges)
+                            in  map (mkVariantDiag domForm domCnt minForm minCnt) minRanges
+                    _ -> []
 
-checkCustomNgWords :: Bool -> [Text] -> [ProseSegment] -> [ExtensionDiagnostic]
-checkCustomNgWords isEn ngWords segs = concatMap checkWord ngWords
-  where
-    checkWord :: Text -> [ExtensionDiagnostic]
-    checkWord word =
-        [ ExtensionDiagnostic
-            { ruleId   = "custom-ng-word"
-            , severity = DiagWarning
+        mkVariantDiag :: Text -> Int -> Text -> Int -> DiagnosticRange -> ExtensionDiagnostic
+        mkVariantDiag domForm domCnt minForm minCnt rng = ExtensionDiagnostic
+            { ruleId   = "orthography-variant"
+            , severity = DiagInfo
             , range    = rng
             , message  =
                 if isEn
-                    then "Contains custom watchword \"" <> word <> "\"."
-                    else "カスタム注意語「" <> word <> "」が含まれています。"
-            , quickFix = Nothing
+                    then "Spelling variant: both \""
+                        <> domForm
+                        <> "\" ("
+                        <> Txt.pack (show domCnt)
+                        <> "x) and \""
+                        <> minForm
+                        <> "\" ("
+                        <> Txt.pack (show minCnt)
+                        <> "x) appear in this document."
+                    else "表記揺れ: 文書内に「"
+                        <> domForm
+                        <> "」（"
+                        <> Txt.pack (show domCnt)
+                        <> "回）と「"
+                        <> minForm
+                        <> "」（"
+                        <> Txt.pack (show minCnt)
+                        <> "回）が混在しています。"
+            , quickFix = Just DiagnosticQuickFix
+                { fixTitle    = if isEn then "Unify to \"" <> domForm <> "\"" else "「" <> domForm <> "」へ統一"
+                , replacement = domForm
+                }
             }
-        | rng <- findOccurrences word False segs
-        ]
+
+    stepCustomNg :: SegScanState -> Int -> Int -> Int -> Int -> Text -> SegScanState
+    stepCustomNg st lnNo u16 col ordCh atTrigger =
+        case IntMap.lookup ordCh ngMap of
+            Nothing      -> st
+            Just needles -> foldl' checkOneNg st needles
+      where
+        checkOneNg :: SegScanState -> CustomNgNeedle -> SegScanState
+        checkOneNg !curSt ng =
+            let curCnt :: Int
+                curCnt = IntMap.findWithDefault 0 ng.ngId curSt.stNgCounts
+            in  if curCnt >= maxProseDiagnostics || u16 < IntMap.findWithDefault 0 ng.ngId curSt.stNgNextU16
+                    then curSt
+                    else if Txt.isPrefixOf ng.ngWord atTrigger
+                        then
+                            let diag :: ExtensionDiagnostic
+                                diag = ExtensionDiagnostic
+                                    { ruleId   = "custom-ng-word"
+                                    , severity = DiagWarning
+                                    , range    = DiagnosticRange u16 (u16 + ng.ngU16) lnNo col
+                                    , message  =
+                                        if isEn
+                                            then "Contains custom watchword \"" <> ng.ngWord <> "\"."
+                                            else "カスタム注意語「" <> ng.ngWord <> "」が含まれています。"
+                                    , quickFix = Nothing
+                                    }
+                            in  curSt
+                                    { stNgNextU16 = IntMap.insert ng.ngId (u16 + ng.ngU16) curSt.stNgNextU16
+                                    , stNgCounts  = IntMap.insert ng.ngId (curCnt + 1) curSt.stNgCounts
+                                    , stNgDiags   = diag : curSt.stNgDiags
+                                    }
+                        else curSt
+
+-- =============================================================================
+-- ルール 3 & 4: 文末連続 (repeated-sentence-ending) ・ 長文警告 (long-sentence)
+-- =============================================================================
+
+data SentenceSpan = SentenceSpan
+    { ssStartLine  :: !Int
+    , ssStartCol   :: !Int
+    , ssStartUtf16 :: !Int
+    , ssEndUtf16   :: !Int
+    , ssText       :: !Text
+    , ssHasKuten   :: !Bool
+    , ssEndLine    :: !Int
+    , ssEndCol     :: !Int
+    } deriving (Eq, Show)
+
+sentenceEndingClasses :: [Text]
+sentenceEndingClasses =
+    [ "だった"
+    , "ている"
+    , "ていた"
+    , "でした"
+    , "ました"
+    , "です"
+    , "ます"
+    , "ない"
+    , "た"
+    , "だ"
+    ]
+
+checkParagraphSentences :: Bool -> ProseLintOptions -> [IndexedLine] -> [ExtensionDiagnostic]
+checkParagraphSentences isEn opts indexed =
+    let (revLong, revRep) = goParagraphs 0 [] 0 [] (splitProseParagraphs indexed)
+    in  reverse revLong <> reverse revRep
+  where
+    splitProseParagraphs :: [IndexedLine] -> [[IndexedLine]]
+    splitProseParagraphs [] = []
+    splitProseParagraphs ls =
+        let rest1 :: [IndexedLine]
+            rest1 = dropWhile (\ il -> il.ilSkipAll || il.ilSkipProse) ls
+        in  case rest1 of
+                [] -> []
+                _  ->
+                    let (para, afterPara) = break (\ il -> il.ilSkipAll || il.ilSkipProse) rest1
+                    in  para : splitProseParagraphs afterPara
+
+    goParagraphs ::
+           Int
+        -> [ExtensionDiagnostic]
+        -> Int
+        -> [ExtensionDiagnostic]
+        -> [[IndexedLine]]
+        -> ([ExtensionDiagnostic], [ExtensionDiagnostic])
+    goParagraphs !_ revLong !_ revRep [] = (revLong, revRep)
+    goParagraphs !longCnt revLong !repCnt revRep (para : moreParas)
+        | longCnt >= maxProseDiagnostics && repCnt >= maxProseDiagnostics =
+            (revLong, revRep)
+        | otherwise =
+            let sentences :: [SentenceSpan]
+                sentences = extractSentencesFromParagraph para
+
+                (nextLongCnt, nextRevLong) =
+                    if longCnt < maxProseDiagnostics
+                        then collectLongSentences opts.maxSentenceChars longCnt revLong sentences
+                        else (longCnt, revLong)
+
+                (nextRepCnt, nextRevRep) =
+                    if repCnt < maxProseDiagnostics
+                        then collectRepeatedEndings opts.maxConsecutiveEndings repCnt revRep sentences
+                        else (repCnt, revRep)
+            in  goParagraphs nextLongCnt nextRevLong nextRepCnt nextRevRep moreParas
+
+    -- | 4-タプル文字展開を行わず、'[ProseSegment]' から直接 'Txt.break' ベースで文境界を抽出する。
+    extractSentencesFromParagraph :: [IndexedLine] -> [SentenceSpan]
+    extractSentencesFromParagraph paraLines =
+        let segs :: [ProseSegment]
+            segs = concatMap (.ilSegments) paraLines
+        in  reverse (walkSegs 0 Nothing (0, 0, 0) [] [] segs)
+      where
+        isQuoteOpen :: Char -> Bool
+        isQuoteOpen c = c == '「' || c == '『' || c == '（'
+
+        isQuoteClose :: Char -> Bool
+        isQuoteClose c = c == '」' || c == '』' || c == '）'
+
+        isSentenceStop :: Char -> Bool
+        isSentenceStop c =
+            c == '。' || isQuoteOpen c || isQuoteClose c
+
+        buildChunkText :: [Text] -> Text
+        buildChunkText [single] = single
+        buildChunkText revCs    = Txt.concat (reverse revCs)
+
+        walkSegs ::
+               Int
+            -> Maybe (Int, Int, Int)
+            -> (Int, Int, Int)
+            -> [Text]
+            -> [SentenceSpan]
+            -> [ProseSegment]
+            -> [SentenceSpan]
+        walkSegs !_ mStart (eLn, eCol, eEndU16) revChunks accSpans [] =
+            case mStart of
+                Just (sLn, sCol, sU16)
+                    | not (null revChunks) ->
+                        let txt :: Text
+                            txt = buildChunkText revChunks
+                        in  if Txt.null (Txt.strip txt)
+                                then accSpans
+                                else SentenceSpan sLn sCol sU16 eEndU16 txt False eLn eCol : accSpans
+                _ -> accSpans
+        walkSegs !qDepth mStart lastEnd revChunks accSpans (seg : moreSegs) =
+            walkText seg.segLine seg.segStartUtf16 seg.segStartCol seg.segText qDepth mStart lastEnd revChunks accSpans moreSegs
+
+        walkText ::
+               Int
+            -> Int
+            -> Int
+            -> Text
+            -> Int
+            -> Maybe (Int, Int, Int)
+            -> (Int, Int, Int)
+            -> [Text]
+            -> [SentenceSpan]
+            -> [ProseSegment]
+            -> [SentenceSpan]
+        walkText lnNo !u16 !col remTxt !qDepth mStart lastEnd revChunks accSpans moreSegs
+            | Txt.null remTxt =
+                walkSegs qDepth mStart lastEnd revChunks accSpans moreSegs
+            | Nothing <- mStart =
+                let (leadSpaces, afterSpaces) = Txt.span Char.isSpace remTxt
+                in  if Txt.null afterSpaces
+                        then walkSegs qDepth Nothing lastEnd [] accSpans moreSegs
+                        else
+                            let !nextU16 = if Txt.null leadSpaces then u16 else u16 + utf16Length leadSpaces
+                                !nextCol = if Txt.null leadSpaces then col else col + Txt.length leadSpaces
+                            in  walkText lnNo nextU16 nextCol afterSpaces qDepth (Just (lnNo, nextCol, nextU16)) lastEnd [] accSpans moreSegs
+            | Just startPos@(sLn, sCol, sU16) <- mStart =
+                let (plain, rest) = Txt.break isSentenceStop remTxt
+                in  if not (Txt.null plain)
+                        then
+                            let !pU16 = utf16Length plain
+                                !pCp = Txt.length plain
+                                !endU16 = u16 + pU16
+                                !endCol = col + pCp - 1
+                                !nextLast = (lnNo, endCol, endU16)
+                                nextChunks :: [Text]
+                                nextChunks = plain : revChunks
+                            in  walkText lnNo endU16 (col + pCp) rest qDepth (Just startPos) nextLast nextChunks accSpans moreSegs
+                        else case Txt.uncons rest of
+                            Nothing ->
+                                walkSegs qDepth (Just startPos) lastEnd revChunks accSpans moreSegs
+                            Just (ch, afterCh) ->
+                                let !w = charUtf16Units ch
+                                    !endU16 = u16 + w
+                                    !nextDepth
+                                        | isQuoteOpen ch                = qDepth + 1
+                                        | isQuoteClose ch && qDepth > 0 = qDepth - 1
+                                        | otherwise                     = qDepth
+                                    nextChunks :: [Text]
+                                    nextChunks = Txt.singleton ch : revChunks
+                                in  if ch == '。' && nextDepth == 0
+                                        then
+                                            let txt :: Text
+                                                txt = buildChunkText nextChunks
+                                                spanItem :: SentenceSpan
+                                                spanItem = SentenceSpan sLn sCol sU16 endU16 txt True lnNo col
+                                            in  walkText lnNo endU16 (col + 1) afterCh 0 Nothing (0, 0, 0) [] (spanItem : accSpans) moreSegs
+                                        else
+                                            walkText lnNo endU16 (col + 1) afterCh nextDepth (Just startPos) (lnNo, col, endU16) nextChunks accSpans moreSegs
+
+    collectLongSentences ::
+           Int
+        -> Int
+        -> [ExtensionDiagnostic]
+        -> [SentenceSpan]
+        -> (Int, [ExtensionDiagnostic])
+    collectLongSentences threshold = goLong
+      where
+        goLong :: Int -> [ExtensionDiagnostic] -> [SentenceSpan] -> (Int, [ExtensionDiagnostic])
+        goLong !cnt acc [] = (cnt, acc)
+        goLong !cnt acc (sp : rest)
+            | cnt >= maxProseDiagnostics = (cnt, acc)
+            | Txt.compareLength sp.ssText threshold /= GT =
+                goLong cnt acc rest
+            | otherwise =
+                let cleaned :: Text
+                    cleaned
+                        | Txt.any (\ c -> c == '《' || c == '{') sp.ssText =
+                            stripRubyText True sp.ssText
+                        | otherwise = sp.ssText
+
+                    charCnt :: Int
+                    charCnt = Txt.foldl' (\ !n ch -> if Char.isSpace ch then n else n + 1) 0 cleaned
+                in  if charCnt > threshold
+                        then
+                            let diag :: ExtensionDiagnostic
+                                diag = ExtensionDiagnostic
+                                    { ruleId   = "long-sentence"
+                                    , severity = DiagInfo
+                                    , range    = DiagnosticRange sp.ssStartUtf16 sp.ssEndUtf16 sp.ssStartLine sp.ssStartCol
+                                    , message  =
+                                        if isEn
+                                            then "Sentence is " <> formatCountEn charCnt "character" "characters" <> " long (threshold: " <> Txt.pack (show threshold) <> "). Consider splitting it."
+                                            else "1文が " <> Txt.pack (show charCnt) <> " 文字あります（しきい値: " <> Txt.pack (show threshold) <> " 文字）。文の分割を検討してください。"
+                                    , quickFix = Nothing
+                                    }
+                            in  goLong (cnt + 1) (diag : acc) rest
+                        else goLong cnt acc rest
+
+    collectRepeatedEndings ::
+           Int
+        -> Int
+        -> [ExtensionDiagnostic]
+        -> [SentenceSpan]
+        -> (Int, [ExtensionDiagnostic])
+    collectRepeatedEndings threshold = goRep Nothing 0
+      where
+        goRep ::
+               Maybe Text
+            -> Int
+            -> Int
+            -> [ExtensionDiagnostic]
+            -> [SentenceSpan]
+            -> (Int, [ExtensionDiagnostic])
+        goRep _ _ !cnt acc [] = (cnt, acc)
+        goRep prevEnd !runLen !cnt acc (sp : rest)
+            | cnt >= maxProseDiagnostics = (cnt, acc)
+            | otherwise = case classifyEnding sp of
+                Nothing -> goRep Nothing 0 cnt acc rest
+                Just endCls ->
+                    let !nextRun = if prevEnd == Just endCls then runLen + 1 else 1
+                    in  if nextRun >= threshold
+                            then
+                                let endLabel :: Text
+                                    endLabel = endCls <> "。"
+                                    endU16Len :: Int
+                                    endU16Len = utf16Length endLabel
+                                    endStartU16 :: Int
+                                    endStartU16 = max sp.ssStartUtf16 (sp.ssEndUtf16 - endU16Len)
+                                    endStartCol :: Int
+                                    endStartCol = max 1 (sp.ssEndCol - Txt.length endCls)
+                                    diag :: ExtensionDiagnostic
+                                    diag = ExtensionDiagnostic
+                                        { ruleId   = "repeated-sentence-ending"
+                                        , severity = DiagWarning
+                                        , range    = DiagnosticRange endStartU16 sp.ssEndUtf16 sp.ssEndLine endStartCol
+                                        , message  =
+                                            if isEn
+                                                then "Sentence ending \"" <> endLabel <> "\" repeats " <> formatCountEn nextRun "time" "times" <> " in a row. Consider varying sentence endings."
+                                                else "文末「" <> endLabel <> "」が " <> Txt.pack (show nextRun) <> " 回連続しています。語尾に変化をつけることを検討してください。"
+                                        , quickFix = Nothing
+                                        }
+                                in  goRep (Just endCls) nextRun (cnt + 1) (diag : acc) rest
+                            else
+                                goRep (Just endCls) nextRun cnt acc rest
+
+        classifyEnding :: SentenceSpan -> Maybe Text
+        classifyEnding sp
+            | not sp.ssHasKuten = Nothing
+            | otherwise =
+                let beforeKuten :: Text
+                    beforeKuten = fromMaybe sp.ssText (Txt.stripSuffix "。" (Txt.stripEnd sp.ssText))
+                in  matchEndingClass sentenceEndingClasses beforeKuten
+
+        matchEndingClass :: [Text] -> Text -> Maybe Text
+        matchEndingClass [] _ = Nothing
+        matchEndingClass (cls : more) t
+            | Txt.isSuffixOf cls t = Just cls
+            | otherwise            = matchEndingClass more t

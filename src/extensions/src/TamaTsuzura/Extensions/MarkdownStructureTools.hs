@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -15,18 +16,31 @@ module TamaTsuzura.Extensions.MarkdownStructureTools
     , syncMetadataToFrontmatterBody
     ) where
 
-import qualified Data.Char                       as Char
-import           Data.Map.Strict                 (Map)
-import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe, isJust)
-import           Data.Set                        (Set)
-import qualified Data.Set                        as Set
-import           Data.Text                       (Text)
-import qualified Data.Text                       as Txt
-import           Numeric                         (readHex, showHex)
-import           TamaTsuzura.Common.Document     (DocumentBody(..))
-import           TamaTsuzura.Common.Ruby         (stripRubyText)
-import           TamaTsuzura.Common.Text         (ToText(..))
+import qualified Data.Char                              as Char
+import           Data.IntMap.Strict                     (IntMap)
+import qualified Data.IntMap.Strict                     as IntMap
+import           Data.Map.Strict                        (Map)
+import qualified Data.Map.Strict                        as Map
+import           Data.Maybe                             (fromMaybe, isJust)
+import           Data.Set                               (Set)
+import qualified Data.Set                               as Set
+import           Data.Text                              (Text)
+import qualified Data.Text                              as Txt
+import qualified Data.Text.Foreign                      as TxtForeign
+import           TamaTsuzura.Common.Document            (DocumentBody(..))
+import           TamaTsuzura.Common.Markdown.Frontmatter
+    ( collectYamlBlockSequence
+    , isYamlBlankOrComment
+    , isYamlIndentedLine
+    , parseYamlInlineSequence
+    , parseYamlScalar
+    , renderYamlDoubleQuoted
+    , spanYamlBlockContinuation
+    , splitYamlKeyValueLine
+    )
+import           TamaTsuzura.Common.Markdown.Inline     (computeBalancedMatches)
+import           TamaTsuzura.Common.Ruby                (stripRubyText)
+import           TamaTsuzura.Common.ToText              (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -51,8 +65,12 @@ import           TamaTsuzura.ExtensionApi
     , parseBoolParam
     )
 import           TamaTsuzura.Extensions.Internal
-    ( FenceState
+    ( BacktickRuns
+    , FenceState
+    , consumeBacktickRun
+    , consumeEscapedBacktick
     , countBacktickRuns
+    , decrementBacktickRuns
     , formatCountEn
     , hasLeadingHorizontalSpace
     , isClosingFence
@@ -66,6 +84,7 @@ import           TamaTsuzura.Extensions.Internal
     , parseOpeningFence
     , splitLeadingFrontmatter
     , splitLinesPreservingEnd
+    , stripUpTo3Spaces
     , transformSelectionWithContext
     )
 
@@ -410,93 +429,114 @@ collectExistingNumericRefIds = go Nothing Set.empty
                         Nothing -> acc
                 in  go Nothing nextAcc rest
 
+decrementSpanRuns :: Text -> Text -> BacktickRuns -> BacktickRuns
+decrementSpanRuns before after runs
+    | IntMap.null runs = runs
+    | otherwise =
+        let consumedBytes :: Int
+            consumedBytes = max 0 (TxtForeign.lengthWord8 before - TxtForeign.lengthWord8 after)
+            consumed :: Text
+            consumed = TxtForeign.takeWord8 (fromIntegral consumedBytes) before
+        in  decrementBacktickRuns consumed runs
+
+lookupInlineLinkAt ::
+       IntMap (Text, Text)
+    -> IntMap (Text, Text)
+    -> Text
+    -> Maybe (Text, Text, Text)
+lookupInlineLinkAt bracketMatches parenMatches txt = do
+    (labelTxt, afterBracket) <- IntMap.lookup (TxtForeign.lengthWord8 txt) bracketMatches
+    (destTxt, restAfter) <- IntMap.lookup (TxtForeign.lengthWord8 afterBracket) parenMatches
+    let cleanDest :: Text
+        cleanDest = Txt.strip destTxt
+    if Txt.null cleanDest || Txt.any (== '\n') cleanDest
+        then Nothing
+        else Just (labelTxt, cleanDest, restAfter)
+
+lookupRefLinkAt :: IntMap (Text, Text) -> Text -> Maybe (Text, Text, Text)
+lookupRefLinkAt bracketMatches txt = do
+    (lbl, afterLbl) <- IntMap.lookup (TxtForeign.lengthWord8 txt) bracketMatches
+    (refId, afterRef) <- IntMap.lookup (TxtForeign.lengthWord8 afterLbl) bracketMatches
+    if not (Txt.null lbl) && not (Txt.null refId)
+        then Just (lbl, refId, afterRef)
+        else Nothing
+
 rewriteLineInlineLinks :: Bool -> RefLinkState -> Text -> (Text, RefLinkState)
 rewriteLineInlineLinks includeImages st0 fullLine =
-    let initRuns :: Map Int Int
+    let initRuns :: BacktickRuns
         initRuns = countBacktickRuns fullLine
-        initCloseBrackets :: Int
-        initCloseBrackets = Txt.count "]" fullLine
-    in  go initRuns initCloseBrackets [] st0 fullLine
+        bracketMatches :: IntMap (Text, Text)
+        bracketMatches = computeBalancedMatches '[' ']' fullLine
+        parenMatches :: IntMap (Text, Text)
+        parenMatches = computeBalancedMatches '(' ')' fullLine
+    in  go initRuns bracketMatches parenMatches [] st0 fullLine
   where
-    go :: Map Int Int -> Int -> [Text] -> RefLinkState -> Text -> (Text, RefLinkState)
-    go _ _ acc st remTxt | Txt.null remTxt = (Txt.concat (reverse acc), st)
-    go runs remClose acc st remTxt
+    go ::
+           BacktickRuns
+        -> IntMap (Text, Text)
+        -> IntMap (Text, Text)
+        -> [Text]
+        -> RefLinkState
+        -> Text
+        -> (Text, RefLinkState)
+    go !_ _ _ acc st remTxt | Txt.null remTxt = (Txt.concat (reverse acc), st)
+    go !runs bMatches pMatches acc st remTxt
         | "`" `Txt.isPrefixOf` remTxt =
             let (ticks, afterTicks) = Txt.span (== '`') remTxt
                 tLen :: Int
                 tLen = Txt.length ticks
-                runsAfterOpen :: Map Int Int
-                runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                runsAfterOpen :: BacktickRuns
+                runsAfterOpen = consumeBacktickRun tLen runs
             in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                     Just (codeBody, restAfter, nextRuns) ->
                         let spanTxt :: Text
                             spanTxt = ticks <> codeBody <> ticks
-                            nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" codeBody)
-                        in  go nextRuns nextClose (spanTxt : acc) st restAfter
+                        in  go nextRuns bMatches pMatches (spanTxt : acc) st restAfter
                     Nothing ->
-                        go runsAfterOpen remClose (ticks : acc) st afterTicks
+                        go runsAfterOpen bMatches pMatches (ticks : acc) st afterTicks
         | "\\" `Txt.isPrefixOf` remTxt =
-            let (escSeg, restAfter) = Txt.splitAt 2 remTxt
-                nextClose :: Int
-                nextClose = max 0 (remClose - Txt.count "]" escSeg)
-            in  go runs nextClose (escSeg : acc) st restAfter
+            let afterSlash :: Text
+                afterSlash = Txt.drop 1 remTxt
+                (escSeg, restAfter) = Txt.splitAt 2 remTxt
+                nextRuns :: BacktickRuns
+                nextRuns = case Txt.uncons afterSlash of
+                    Just ('`', _) -> consumeEscapedBacktick afterSlash runs
+                    _             -> runs
+            in  go nextRuns bMatches pMatches (escSeg : acc) st restAfter
         | "![" `Txt.isPrefixOf` remTxt =
-            if remClose > 0
-                then case parseInlineLinkAt (Txt.drop 1 remTxt) of
-                    Just (labelTxt, destTxt, restAfter) ->
-                        let consumed :: Text
-                            consumed = "![" <> labelTxt <> "](" <> destTxt <> ")"
-                            nextRuns :: Map Int Int
-                            nextRuns = decrementRuns consumed runs
-                            nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" consumed)
-                        in  if includeImages
-                                then
-                                    let (refNum, nextSt) = allocateRef destTxt st
-                                        replaced :: Text
-                                        replaced = "![" <> labelTxt <> "][" <> Txt.pack (show refNum) <> "]"
-                                    in  go nextRuns nextClose (replaced : acc) nextSt restAfter
-                                else go nextRuns nextClose (consumed : acc) st restAfter
-                    Nothing ->
-                        go runs remClose ("![" : acc) st (Txt.drop 2 remTxt)
-                else go runs remClose ("![" : acc) st (Txt.drop 2 remTxt)
+            case lookupInlineLinkAt bMatches pMatches (Txt.drop 1 remTxt) of
+                Just (labelTxt, destTxt, restAfter) ->
+                    let consumed :: Text
+                        consumed = "![" <> labelTxt <> "](" <> destTxt <> ")"
+                        nextRuns :: BacktickRuns
+                        nextRuns = decrementSpanRuns remTxt restAfter runs
+                    in  if includeImages
+                            then
+                                let (refNum, nextSt) = allocateRef destTxt st
+                                    replaced :: Text
+                                    replaced = "![" <> labelTxt <> "][" <> Txt.pack (show refNum) <> "]"
+                                in  go nextRuns bMatches pMatches (replaced : acc) nextSt restAfter
+                            else go nextRuns bMatches pMatches (consumed : acc) st restAfter
+                Nothing ->
+                    go runs bMatches pMatches ("![" : acc) st (Txt.drop 2 remTxt)
         | "[" `Txt.isPrefixOf` remTxt =
-            if remClose > 0
-                then case parseInlineLinkAt remTxt of
-                    Just (labelTxt, destTxt, restAfter) ->
-                        let consumed :: Text
-                            consumed = "[" <> labelTxt <> "](" <> destTxt <> ")"
-                            nextRuns :: Map Int Int
-                            nextRuns = decrementRuns consumed runs
-                            nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" consumed)
-                            (refNum, nextSt) = allocateRef destTxt st
-                            replaced :: Text
-                            replaced = "[" <> labelTxt <> "][" <> Txt.pack (show refNum) <> "]"
-                        in  go nextRuns nextClose (replaced : acc) nextSt restAfter
-                    Nothing ->
-                        go runs remClose ("[" : acc) st (Txt.drop 1 remTxt)
-                else go runs remClose ("[" : acc) st (Txt.drop 1 remTxt)
+            case lookupInlineLinkAt bMatches pMatches remTxt of
+                Just (labelTxt, destTxt, restAfter) ->
+                    let nextRuns :: BacktickRuns
+                        nextRuns = decrementSpanRuns remTxt restAfter runs
+                        (refNum, nextSt) = allocateRef destTxt st
+                        replaced :: Text
+                        replaced = "[" <> labelTxt <> "][" <> Txt.pack (show refNum) <> "]"
+                    in  go nextRuns bMatches pMatches (replaced : acc) nextSt restAfter
+                Nothing ->
+                    go runs bMatches pMatches ("[" : acc) st (Txt.drop 1 remTxt)
         | otherwise =
             let (plain, restAfter) = Txt.break (\ c -> c == '`' || c == '\\' || c == '!' || c == '[') remTxt
             in  if Txt.null plain
                     then case Txt.uncons remTxt of
                         Nothing      -> (Txt.concat (reverse acc), st)
-                        Just (c, rs) ->
-                            let nextClose :: Int
-                                nextClose = if c == ']' then max 0 (remClose - 1) else remClose
-                            in  go runs nextClose (Txt.singleton c : acc) st rs
-                    else
-                        let nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" plain)
-                        in  go runs nextClose (plain : acc) st restAfter
-
-    decrementRuns :: Text -> Map Int Int -> Map Int Int
-    decrementRuns skipped runsMap
-        | Txt.any (== '`') skipped =
-            Map.foldlWithKey' (\ m k n -> Map.adjust (\ cur -> max 0 (cur - n)) k m) runsMap (countBacktickRuns skipped)
-        | otherwise = runsMap
+                        Just (c, rs) -> go runs bMatches pMatches (Txt.singleton c : acc) st rs
+                    else go runs bMatches pMatches (plain : acc) st restAfter
 
     allocateRef :: Text -> RefLinkState -> (Int, RefLinkState)
     allocateRef dest st = case Map.lookup dest st.destToId of
@@ -516,47 +556,9 @@ rewriteLineInlineLinks includeImages st0 fullLine =
             in  (assigned, nextSt)
 
     findFreeId :: Int -> Set Int -> Int
-    findFreeId candidate used
+    findFreeId !candidate used
         | Set.member candidate used = findFreeId (candidate + 1) used
         | otherwise                 = candidate
-
-scanBracketLabel :: Int -> Bool -> [Char] -> Text -> Maybe (Text, Text)
-scanBracketLabel depth escaped acc remT = case Txt.uncons remT of
-    Nothing -> Nothing
-    Just (c, rs)
-        | escaped -> scanBracketLabel depth False (c : acc) rs
-        | c == '\\' -> scanBracketLabel depth True (c : acc) rs
-        | c == '[' -> scanBracketLabel (depth + 1) False (c : acc) rs
-        | c == ']' ->
-            if depth == 0
-                then Just (Txt.pack (reverse acc), rs)
-                else scanBracketLabel (depth - 1) False (c : acc) rs
-        | otherwise -> scanBracketLabel depth False (c : acc) rs
-
-parseInlineLinkAt :: Text -> Maybe (Text, Text, Text)
-parseInlineLinkAt txt = do
-    afterOpen <- Txt.stripPrefix "[" txt
-    (labelTxt, afterBracket) <- scanBracketLabel 0 False [] afterOpen
-    afterOpenParen <- Txt.stripPrefix "(" afterBracket
-    (destTxt, restAfter) <- scanParenDest 0 False [] afterOpenParen
-    let cleanDest :: Text
-        cleanDest = Txt.strip destTxt
-    if Txt.null cleanDest || Txt.any (== '\n') cleanDest
-        then Nothing
-        else Just (labelTxt, cleanDest, restAfter)
-  where
-    scanParenDest :: Int -> Bool -> [Char] -> Text -> Maybe (Text, Text)
-    scanParenDest depth escaped acc remT = case Txt.uncons remT of
-        Nothing -> Nothing
-        Just (c, rs)
-            | escaped -> scanParenDest depth False (c : acc) rs
-            | c == '\\' -> scanParenDest depth True (c : acc) rs
-            | c == '(' -> scanParenDest (depth + 1) False (c : acc) rs
-            | c == ')' ->
-                if depth == 0
-                    then Just (Txt.pack (reverse acc), rs)
-                    else scanParenDest (depth - 1) False (c : acc) rs
-            | otherwise -> scanParenDest depth False (c : acc) rs
 
 -- | Markdown 記法を除去してプレーンテキスト化する。
 -- 第 1 引数が 'True' の場合は先頭 YAML Frontmatter も除去する。
@@ -670,11 +672,6 @@ stripMarkdownWithCtx initFence startsAtBol stripFm keepRuby body =
             | "[X] " `Txt.isPrefixOf` s = Txt.drop 4 s
             | otherwise                 = s
 
-        stripUpTo3Spaces :: Text -> Text
-        stripUpTo3Spaces s =
-            let (sp, r) = Txt.span (== ' ') s
-            in  if Txt.length sp <= 3 then r else s
-
         stripClosingHashes :: Text -> Text
         stripClosingHashes t =
             let withoutEnd :: Text
@@ -686,137 +683,154 @@ stripMarkdownWithCtx initFence startsAtBol stripFm keepRuby body =
                         then Txt.stripEnd withoutEnd
                         else t
 
+data DelimStripResult
+    = DelimStripMatched !Text !Text
+    | DelimStripRejectedEarly
+    | DelimStripUnclosedEof
+
 stripInlineMarkdown :: Text -> Text
-stripInlineMarkdown fullLine =
-    go (countBacktickRuns fullLine) (Txt.count "]" fullLine) Nothing [] fullLine
+stripInlineMarkdown = stripInlineMarkdownWith True True
+
+stripInlineMarkdownWith :: Bool -> Bool -> Text -> Text
+stripInlineMarkdownWith allowLinks allowImages fullLine =
+    let initRuns :: BacktickRuns
+        initRuns = countBacktickRuns fullLine
+        needBracketMap :: Bool
+        needBracketMap = allowLinks || allowImages
+        bMatches :: IntMap (Text, Text)
+        bMatches = if needBracketMap then computeBalancedMatches '[' ']' fullLine else IntMap.empty
+        pMatches :: IntMap (Text, Text)
+        pMatches = if needBracketMap then computeBalancedMatches '(' ')' fullLine else IntMap.empty
+    in  go initRuns Set.empty bMatches pMatches Nothing [] fullLine
   where
-    go :: Map Int Int -> Int -> Maybe Char -> [Text] -> Text -> Text
-    go _ _ _ acc remTxt | Txt.null remTxt = Txt.concat (reverse acc)
-    go runs remClose prevCh acc remTxt
+    nextFailedOnRunChange :: BacktickRuns -> BacktickRuns -> Set Text -> Set Text
+    nextFailedOnRunChange prevRuns nextRuns curFailed
+        | nextRuns /= prevRuns = Set.empty
+        | otherwise            = curFailed
+
+    go ::
+           BacktickRuns
+        -> Set Text
+        -> IntMap (Text, Text)
+        -> IntMap (Text, Text)
+        -> Maybe Char
+        -> [Text]
+        -> Text
+        -> Text
+    go !_ _ _ _ _ acc remTxt | Txt.null remTxt = Txt.concat (reverse acc)
+    go !runs !failedDelims bMatches pMatches prevCh acc remTxt
         | "<!--" `Txt.isPrefixOf` remTxt =
             case Txt.breakOn "-->" (Txt.drop 4 remTxt) of
                 (commentBody, closeRest)
                     | not (Txt.null closeRest) ->
-                        let nextRuns :: Map Int Int
-                            nextRuns = decrementRuns commentBody runs
-                            nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" commentBody)
-                        in  go nextRuns nextClose prevCh acc (Txt.drop 3 closeRest)
-                _ -> go runs remClose (Just '-') ("<!--" : acc) (Txt.drop 4 remTxt)
+                        let nextRuns :: BacktickRuns
+                            nextRuns = decrementBacktickRuns commentBody runs
+                            nextFailed :: Set Text
+                            nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                        in  go nextRuns nextFailed bMatches pMatches prevCh acc (Txt.drop 3 closeRest)
+                _ -> go runs failedDelims bMatches pMatches (Just '-') ("<!--" : acc) (Txt.drop 4 remTxt)
         | "\\" `Txt.isPrefixOf` remTxt =
-            case Txt.uncons (Txt.drop 1 remTxt) of
-                Just (c, rs) | isAsciiPunct c ->
-                    let nextClose :: Int
-                        nextClose = if c == ']' then max 0 (remClose - 1) else remClose
-                        nextRuns :: Map Int Int
-                        nextRuns = if c == '`' then decrementRuns "`" runs else runs
-                    in  go nextRuns nextClose (Just c) (Txt.singleton c : acc) rs
-                _ -> go runs remClose (Just '\\') ("\\" : acc) (Txt.drop 1 remTxt)
+            let afterSlash :: Text
+                afterSlash = Txt.drop 1 remTxt
+            in  case Txt.uncons afterSlash of
+                    Just (c, rs) | isAsciiPunct c ->
+                        let nextRuns :: BacktickRuns
+                            nextRuns = if c == '`' then consumeEscapedBacktick afterSlash runs else runs
+                        in  go nextRuns failedDelims bMatches pMatches (Just c) (Txt.singleton c : acc) rs
+                    _ -> go runs failedDelims bMatches pMatches (Just '\\') ("\\" : acc) afterSlash
         | "`" `Txt.isPrefixOf` remTxt =
             let (ticks, afterTicks) = Txt.span (== '`') remTxt
                 tLen :: Int
                 tLen = Txt.length ticks
-                runsAfterOpen :: Map Int Int
-                runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                runsAfterOpen :: BacktickRuns
+                runsAfterOpen = consumeBacktickRun tLen runs
             in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                     Just (codeBody, closeRest, nextRuns) ->
-                        let nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" codeBody)
-                        in  go nextRuns nextClose (lastCharOf codeBody prevCh) (codeBody : acc) closeRest
+                        go nextRuns failedDelims bMatches pMatches (lastCharOf codeBody prevCh) (codeBody : acc) closeRest
                     Nothing ->
-                        go runsAfterOpen remClose (Just '`') (ticks : acc) afterTicks
-        | "![" `Txt.isPrefixOf` remTxt =
-            if remClose > 0
-                then case parseInlineLinkAt (Txt.drop 1 remTxt) of
-                    Just (altTxt, destTxt, restAfter) ->
-                        let consumed :: Text
-                            consumed = "![" <> altTxt <> "](" <> destTxt <> ")"
-                            stripped :: Text
-                            stripped = stripInlineMarkdown altTxt
-                        in  go (decrementRuns consumed runs) (max 0 (remClose - Txt.count "]" consumed)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-                    Nothing -> case parseRefLinkAt (Txt.drop 1 remTxt) of
-                        Just (altTxt, refIdTxt, restAfter) ->
-                            let consumed :: Text
-                                consumed = "![" <> altTxt <> "][" <> refIdTxt <> "]"
-                                stripped :: Text
-                                stripped = stripInlineMarkdown altTxt
-                            in  go (decrementRuns consumed runs) (max 0 (remClose - Txt.count "]" consumed)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-                        Nothing -> go runs remClose (Just '[') ("![" : acc) (Txt.drop 2 remTxt)
-                else go runs remClose (Just '[') ("![" : acc) (Txt.drop 2 remTxt)
-        | "[" `Txt.isPrefixOf` remTxt =
-            if remClose > 0
-                then case parseInlineLinkAt remTxt of
-                    Just (lblTxt, destTxt, restAfter) ->
-                        let consumed :: Text
-                            consumed = "[" <> lblTxt <> "](" <> destTxt <> ")"
-                            stripped :: Text
-                            stripped = stripInlineMarkdown lblTxt
-                        in  go (decrementRuns consumed runs) (max 0 (remClose - Txt.count "]" consumed)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-                    Nothing -> case parseRefLinkAt remTxt of
-                        Just (lblTxt, refIdTxt, restAfter) ->
-                            let consumed :: Text
-                                consumed = "[" <> lblTxt <> "][" <> refIdTxt <> "]"
-                                stripped :: Text
-                                stripped = stripInlineMarkdown lblTxt
-                            in  go (decrementRuns consumed runs) (max 0 (remClose - Txt.count "]" consumed)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-                        Nothing -> go runs remClose (Just '[') ("[" : acc) (Txt.drop 1 remTxt)
-                else go runs remClose (Just '[') ("[" : acc) (Txt.drop 1 remTxt)
+                        go runsAfterOpen failedDelims bMatches pMatches (Just '`') (ticks : acc) afterTicks
+        | allowImages && "![" `Txt.isPrefixOf` remTxt =
+            case lookupInlineLinkAt bMatches pMatches (Txt.drop 1 remTxt) of
+                Just (altTxt, _, restAfter) ->
+                    let stripped :: Text
+                        stripped = stripInlineMarkdownWith False False altTxt
+                        nextRuns :: BacktickRuns
+                        nextRuns = decrementSpanRuns remTxt restAfter runs
+                        nextFailed :: Set Text
+                        nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                    in  go nextRuns nextFailed bMatches pMatches (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                Nothing -> case lookupRefLinkAt bMatches (Txt.drop 1 remTxt) of
+                    Just (altTxt, _, restAfter) ->
+                        let stripped :: Text
+                            stripped = stripInlineMarkdownWith False False altTxt
+                            nextRuns :: BacktickRuns
+                            nextRuns = decrementSpanRuns remTxt restAfter runs
+                            nextFailed :: Set Text
+                            nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                        in  go nextRuns nextFailed bMatches pMatches (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                    Nothing -> go runs failedDelims bMatches pMatches (Just '[') ("![" : acc) (Txt.drop 2 remTxt)
+        | allowLinks && "[" `Txt.isPrefixOf` remTxt =
+            case lookupInlineLinkAt bMatches pMatches remTxt of
+                Just (lblTxt, _, restAfter) ->
+                    let stripped :: Text
+                        stripped = stripInlineMarkdownWith False allowImages lblTxt
+                        nextRuns :: BacktickRuns
+                        nextRuns = decrementSpanRuns remTxt restAfter runs
+                        nextFailed :: Set Text
+                        nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                    in  go nextRuns nextFailed bMatches pMatches (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                Nothing -> case lookupRefLinkAt bMatches remTxt of
+                    Just (lblTxt, _, restAfter) ->
+                        let stripped :: Text
+                            stripped = stripInlineMarkdownWith False allowImages lblTxt
+                            nextRuns :: BacktickRuns
+                            nextRuns = decrementSpanRuns remTxt restAfter runs
+                            nextFailed :: Set Text
+                            nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                        in  go nextRuns nextFailed bMatches pMatches (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                    Nothing -> go runs failedDelims bMatches pMatches (Just '[') ("[" : acc) (Txt.drop 1 remTxt)
         | "<https://" `Txt.isPrefixOf` remTxt || "<http://" `Txt.isPrefixOf` remTxt =
             case Txt.breakOn ">" (Txt.drop 1 remTxt) of
                 (urlTxt, closeRest)
                     | not (Txt.null closeRest) && not (Txt.any Char.isSpace urlTxt) ->
-                        go (decrementRuns urlTxt runs) (max 0 (remClose - Txt.count "]" urlTxt)) (lastCharOf urlTxt prevCh) (urlTxt : acc) (Txt.drop 1 closeRest)
-                _ -> go runs remClose (Just '<') ("<" : acc) (Txt.drop 1 remTxt)
-        | Just (inner, restAfter) <- stripFlankingDelimited "***" False runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | not (maybe False isAsciiAlnum prevCh)
-            , Just (inner, restAfter) <- stripFlankingDelimited "___" True runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | Just (inner, restAfter) <- stripFlankingDelimited "**" False runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | not (maybe False isAsciiAlnum prevCh)
-            , Just (inner, restAfter) <- stripFlankingDelimited "__" True runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | Just (inner, restAfter) <- stripFlankingDelimited "~~" False runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | Just (inner, restAfter) <- stripFlankingDelimited "*" False runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
-        | not (maybe False isAsciiAlnum prevCh)
-            , Just (inner, restAfter) <- stripFlankingDelimited "_" True runs remTxt =
-            let stripped :: Text
-                stripped = stripInlineMarkdown inner
-            in  go (decrementRuns inner runs) (max 0 (remClose - Txt.count "]" inner)) (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                        let nextRuns :: BacktickRuns
+                            nextRuns = decrementBacktickRuns urlTxt runs
+                            nextFailed :: Set Text
+                            nextFailed = nextFailedOnRunChange runs nextRuns failedDelims
+                        in  go nextRuns nextFailed bMatches pMatches (lastCharOf urlTxt prevCh) (urlTxt : acc) (Txt.drop 1 closeRest)
+                _ -> go runs failedDelims bMatches pMatches (Just '<') ("<" : acc) (Txt.drop 1 remTxt)
+        | Just (c, rs) <- Txt.uncons remTxt
+        , c == '*' || c == '_' || c == '~' =
+            tryDelimCandidates (delimCandidatesFor c (maybe False isAsciiAlnum prevCh)) failedDelims c rs
         | otherwise =
             let (plain, restAfter) = Txt.break isInlineSpecial remTxt
             in  if Txt.null plain
                     then case Txt.uncons remTxt of
                         Nothing      -> Txt.concat (reverse acc)
-                        Just (c, rs) ->
-                            let nextClose :: Int
-                                nextClose = if c == ']' then max 0 (remClose - 1) else remClose
-                            in  go runs nextClose (Just c) (Txt.singleton c : acc) rs
-                    else
-                        let nextClose :: Int
-                            nextClose = max 0 (remClose - Txt.count "]" plain)
-                        in  go runs nextClose (lastCharOf plain prevCh) (plain : acc) restAfter
+                        Just (c, rs) -> go runs failedDelims bMatches pMatches (Just c) (Txt.singleton c : acc) rs
+                    else go runs failedDelims bMatches pMatches (lastCharOf plain prevCh) (plain : acc) restAfter
+      where
+        delimCandidatesFor :: Char -> Bool -> [(Text, Bool)]
+        delimCandidatesFor '*' _             = [("***", False), ("**", False), ("*", False)]
+        delimCandidatesFor '_' prevWord      = if prevWord then [] else [("___", True), ("__", True), ("_", True)]
+        delimCandidatesFor '~' _             = [("~~", False)]
+        delimCandidatesFor _   _             = []
 
-    decrementRuns :: Text -> Map Int Int -> Map Int Int
-    decrementRuns skipped runsMap
-        | Txt.any (== '`') skipped =
-            Map.foldlWithKey' (\ m k n -> Map.adjust (\ cur -> max 0 (cur - n)) k m) runsMap (countBacktickRuns skipped)
-        | otherwise = runsMap
+        tryDelimCandidates :: [(Text, Bool)] -> Set Text -> Char -> Text -> Text
+        tryDelimCandidates [] nextFailed leadCh afterLead =
+            go runs nextFailed bMatches pMatches (Just leadCh) (Txt.singleton leadCh : acc) afterLead
+        tryDelimCandidates ((delim, reqWord) : more) curFailed leadCh afterLead
+            | not (delim `Txt.isPrefixOf` remTxt) || Set.member delim curFailed =
+                tryDelimCandidates more curFailed leadCh afterLead
+            | otherwise = case stripFlankingDelimited delim reqWord runs remTxt of
+                DelimStripMatched inner restAfter ->
+                    let stripped :: Text
+                        stripped = stripInlineMarkdownWith allowLinks allowImages inner
+                    in  go (decrementBacktickRuns inner runs) curFailed bMatches pMatches (lastCharOf stripped prevCh) (stripped : acc) restAfter
+                DelimStripRejectedEarly ->
+                    tryDelimCandidates more curFailed leadCh afterLead
+                DelimStripUnclosedEof ->
+                    tryDelimCandidates more (Set.insert delim curFailed) leadCh afterLead
 
     lastCharOf :: Text -> Maybe Char -> Maybe Char
     lastCharOf t fallback = maybe fallback (Just . snd) (Txt.unsnoc t)
@@ -834,33 +848,40 @@ stripInlineMarkdown fullLine =
         c `elem` ("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~" :: [Char])
 
     -- CommonMark の隣接空白ルールとインラインコードスパン保護を守って強調区切りを探索する。
-    -- @2 * 3 と 4 * 5@ のような空白区切り演算子や @**a `b**c` d**@ のコード内記号を誤閉じしない。
-    stripFlankingDelimited :: Text -> Bool -> Map Int Int -> Text -> Maybe (Text, Text)
-    stripFlankingDelimited delim requireWordBoundary runsMap txt = do
-        afterOpen <- Txt.stripPrefix delim txt
-        case Txt.uncons afterOpen of
-            Just (firstCh, _)
-                | not (Char.isSpace firstCh) ->
-                    scanClose runsMap Nothing [] afterOpen
-            _ -> Nothing
+    -- 末尾到達時は 'DelimStripUnclosedEof' を返して呼び出し側の未閉鎖メモ化を有効にし、O(N^2) を防ぐ。
+    stripFlankingDelimited :: Text -> Bool -> BacktickRuns -> Text -> DelimStripResult
+    stripFlankingDelimited delim requireWordBoundary runsMap txt =
+        case Txt.stripPrefix delim txt of
+            Nothing -> DelimStripRejectedEarly
+            Just afterOpen -> case Txt.uncons afterOpen of
+                Just (firstCh, _)
+                    | not (Char.isSpace firstCh) ->
+                        scanClose runsMap Nothing [] afterOpen
+                _ -> DelimStripRejectedEarly
       where
         delimChar :: Char
         delimChar = case Txt.uncons delim of
             Just (c, _) -> c
             Nothing     -> '*'
 
-        scanClose :: Map Int Int -> Maybe Char -> [Text] -> Text -> Maybe (Text, Text)
-        scanClose _ _ _ remT | Txt.null remT = Nothing
-        scanClose runs prevInner accInner remT
+        scanClose :: BacktickRuns -> Maybe Char -> [Text] -> Text -> DelimStripResult
+        scanClose !_ _ _ remT | Txt.null remT = DelimStripUnclosedEof
+        scanClose !runs prevInner accInner remT
             | "\\" `Txt.isPrefixOf` remT =
-                let (escSeg, restAfter) = Txt.splitAt 2 remT
-                in  scanClose (decrementRuns escSeg runs) (lastCharOf escSeg prevInner) (escSeg : accInner) restAfter
+                let afterSlash :: Text
+                    afterSlash = Txt.drop 1 remT
+                    (escSeg, restAfter) = Txt.splitAt 2 remT
+                    nextRuns :: BacktickRuns
+                    nextRuns = case Txt.uncons afterSlash of
+                        Just ('`', _) -> consumeEscapedBacktick afterSlash runs
+                        _             -> runs
+                in  scanClose nextRuns (lastCharOf escSeg prevInner) (escSeg : accInner) restAfter
             | "`" `Txt.isPrefixOf` remT =
                 let (ticks, afterTicks) = Txt.span (== '`') remT
                     tLen :: Int
                     tLen = Txt.length ticks
-                    runsAfterOpen :: Map Int Int
-                    runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                    runsAfterOpen :: BacktickRuns
+                    runsAfterOpen = consumeBacktickRun tLen runs
                 in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                         Just (codeBody, restAfter, nextRuns) ->
                             let spanTxt :: Text
@@ -872,25 +893,14 @@ stripInlineMarkdown fullLine =
                 , not (null accInner)
                 , not (maybe True Char.isSpace prevInner)
                 , not (requireWordBoundary && maybe False (isAsciiAlnum . fst) (Txt.uncons afterClose)) =
-                    Just (Txt.concat (reverse accInner), afterClose)
+                    DelimStripMatched (Txt.concat (reverse accInner)) afterClose
             | otherwise =
                 let (chunk, restAfter) = Txt.break (\ c -> c == '\\' || c == '`' || c == delimChar) remT
                 in  if Txt.null chunk
                         then case Txt.uncons remT of
-                            Nothing      -> Nothing
+                            Nothing      -> DelimStripUnclosedEof
                             Just (c, rs) -> scanClose runs (Just c) (Txt.singleton c : accInner) rs
                         else scanClose runs (lastCharOf chunk prevInner) (chunk : accInner) restAfter
-
-    -- | @[label][refId]@ の参照リンクを、バランスの取れたブラケット走査で安全にパースする。
-    parseRefLinkAt :: Text -> Maybe (Text, Text, Text)
-    parseRefLinkAt txt = do
-        afterOpen <- Txt.stripPrefix "[" txt
-        (lbl, afterLbl) <- scanBracketLabel 0 False [] afterOpen
-        afterOpen2 <- Txt.stripPrefix "[" afterLbl
-        (refId, afterRef) <- scanBracketLabel 0 False [] afterOpen2
-        if not (Txt.null lbl) && not (Txt.null refId)
-            then Just (lbl, refId, afterRef)
-            else Nothing
 
 -- =============================================================================
 -- YAML Frontmatter ⇔ 文書メタデータ双方向同期 (M69 Phase 2)
@@ -1064,10 +1074,10 @@ parseFrontmatterPatch :: [Text] -> Maybe ExtensionMetadataPatch
 parseFrontmatterPatch = go emptyExtensionMetadataPatch 0
   where
     go :: ExtensionMetadataPatch -> Int -> [Text] -> Maybe ExtensionMetadataPatch
-    go acc keyCount []
+    go acc !keyCount []
         | keyCount > 0 = Just acc
         | otherwise    = Nothing
-    go acc keyCount (ln : rest)
+    go acc !keyCount (ln : rest)
         | isYamlBlankOrComment ln = go acc keyCount rest
         | isYamlIndentedLine ln   = Nothing
         | otherwise = do
@@ -1107,177 +1117,6 @@ parseFrontmatterPatch = go emptyExtensionMetadataPatch 0
                     let (_, afterCont) = spanYamlBlockContinuation rest
                     in  go acc (keyCount + 1) afterCont
 
-isYamlBlankOrComment :: Text -> Bool
-isYamlBlankOrComment ln =
-    let s :: Text
-        s = Txt.strip ln
-    in  Txt.null s || Txt.isPrefixOf "#" s
-
-isYamlIndentedLine :: Text -> Bool
-isYamlIndentedLine ln = case Txt.uncons ln of
-    Just (' ', _)  -> True
-    Just ('\t', _) -> True
-    _              -> False
-
-splitYamlKeyValueLine :: Text -> Maybe (Text, Text)
-splitYamlKeyValueLine ln =
-    let (kPart, restPart) = Txt.breakOn ":" ln
-        trimmedKey :: Text
-        trimmedKey = Txt.strip kPart
-    in  case Txt.stripPrefix ":" restPart of
-            Nothing -> Nothing
-            Just afterColon
-                | Txt.null trimmedKey -> Nothing
-                | not (Txt.all isKeyChar trimmedKey) -> Nothing
-                | not (Txt.null afterColon) && not (isAfterColonSpace afterColon) -> Nothing
-                | otherwise -> Just (trimmedKey, afterColon)
-  where
-    isKeyChar :: Char -> Bool
-    isKeyChar ch = (Char.isAscii ch && Char.isAlphaNum ch) || ch == '_' || ch == '-' || ch == '.'
-
-    isAfterColonSpace :: Text -> Bool
-    isAfterColonSpace t = case Txt.uncons t of
-        Just (' ', _)  -> True
-        Just ('\t', _) -> True
-        _              -> False
-
-spanYamlBlockContinuation :: [Text] -> ([Text], [Text])
-spanYamlBlockContinuation = span (\ l -> isYamlIndentedLine l || isYamlBlankOrComment l)
-
-collectYamlBlockSequence :: [Text] -> ([Text], [Text])
-collectYamlBlockSequence = go []
-  where
-    go :: [Text] -> [Text] -> ([Text], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : lsRest)
-        | isYamlBlankOrComment l = go acc lsRest
-        | otherwise =
-            let stripped :: Text
-                stripped = Txt.dropWhile (\ c -> c == ' ' || c == '\t') l
-            in  case Txt.stripPrefix "- " stripped of
-                    Just itemRaw ->
-                        case parseYamlScalar (Txt.strip itemRaw) of
-                            Just (Just itemTxt) -> go (itemTxt : acc) lsRest
-                            _                   -> go acc lsRest
-                    Nothing
-                        | stripped == "-"       -> go acc lsRest
-                        | isYamlIndentedLine l  -> go acc lsRest
-                        | otherwise             -> (reverse acc, l : lsRest)
-
 parseYamlInlineTags :: Text -> Maybe [Text]
 parseYamlInlineTags raw =
-    let clean :: Text
-        clean = stripYamlTrailingComment raw
-    in  if Txt.null clean || clean == "[]" || Txt.toLower clean `elem` ["null", "~"]
-            then Just []
-            else if Txt.isPrefixOf "[" clean && Txt.isSuffixOf "]" clean
-                then
-                    let inner :: Text
-                        inner = Txt.strip (Txt.drop 1 (Txt.dropEnd 1 clean))
-                    in  if Txt.null inner
-                            then Just []
-                            else Just (parseYamlFlowItems inner)
-                else case parseYamlScalar clean of
-                    Just (Just singleTag)
-                        | Txt.null (Txt.strip singleTag) -> Just []
-                        | otherwise                      -> Just [Txt.strip singleTag]
-                    Just Nothing -> Just []
-                    Nothing      -> Nothing
-  where
-    parseYamlFlowItems :: Text -> [Text]
-    parseYamlFlowItems = mapMaybeItem . splitFlowComma
-      where
-        mapMaybeItem :: [Text] -> [Text]
-        mapMaybeItem [] = []
-        mapMaybeItem (rawItem : restItems) =
-            case parseYamlScalar (Txt.strip rawItem) of
-                Just (Just t) | not (Txt.null (Txt.strip t)) -> Txt.strip t : mapMaybeItem restItems
-                _                                            -> mapMaybeItem restItems
-
-        splitFlowComma :: Text -> [Text]
-        splitFlowComma input = goSplit False False False [] [] (Txt.unpack input)
-          where
-            goSplit :: Bool -> Bool -> Bool -> [Char] -> [Text] -> [Char] -> [Text]
-            goSplit _ _ _ cur acc [] = reverse (Txt.pack (reverse cur) : acc)
-            goSplit inDbl inSgl esc cur acc (c : cs)
-                | inDbl && esc          = goSplit True False False (c : cur) acc cs
-                | inDbl && c == '\\'    = goSplit True False True (c : cur) acc cs
-                | inDbl && c == '"'     = goSplit False False False (c : cur) acc cs
-                | inSgl && c == '\''    = case cs of
-                    ('\'' : cs2) -> goSplit False True False ('\'' : '\'' : cur) acc cs2
-                    _            -> goSplit False False False (c : cur) acc cs
-                | not inDbl && not inSgl && c == '"'  = goSplit True False False (c : cur) acc cs
-                | not inDbl && not inSgl && c == '\'' = goSplit False True False (c : cur) acc cs
-                | not inDbl && not inSgl && c == ','  = goSplit False False False [] (Txt.pack (reverse cur) : acc) cs
-                | otherwise                            = goSplit inDbl inSgl False (c : cur) acc cs
-
-stripYamlTrailingComment :: Text -> Text
-stripYamlTrailingComment input =
-    Txt.strip (go False False False True [] (Txt.unpack input))
-  where
-    go :: Bool -> Bool -> Bool -> Bool -> [Char] -> [Char] -> Text
-    go _ _ _ _ acc [] = Txt.pack (reverse acc)
-    go inDbl inSgl esc prevSpace acc (c : cs)
-        | inDbl && esc       = go True False False False (c : acc) cs
-        | inDbl && c == '\\' = go True False True False (c : acc) cs
-        | inDbl && c == '"'  = go False False False False (c : acc) cs
-        | inSgl && c == '\'' = case cs of
-            ('\'' : cs2) -> go False True False False ('\'' : '\'' : acc) cs2
-            _            -> go False False False False (c : acc) cs
-        | not inDbl && not inSgl && c == '"'  = go True False False False (c : acc) cs
-        | not inDbl && not inSgl && c == '\'' = go False True False False (c : acc) cs
-        | not inDbl && not inSgl && prevSpace && c == '#' = Txt.pack (reverse acc)
-        | otherwise = go inDbl inSgl False (c == ' ' || c == '\t') (c : acc) cs
-
-parseYamlScalar :: Text -> Maybe (Maybe Text)
-parseYamlScalar rawInput =
-    let clean :: Text
-        clean = stripYamlTrailingComment rawInput
-    in  if Txt.null clean || Txt.toLower clean `elem` ["null", "~"]
-            then Just Nothing
-            else case Txt.uncons clean of
-                Just ('"', rest) ->
-                    case Txt.unsnoc rest of
-                        Just (inner, '"') -> Just (Just (unescapeYamlDouble inner))
-                        _                 -> Nothing
-                Just ('\'', rest) ->
-                    case Txt.unsnoc rest of
-                        Just (inner, '\'') -> Just (Just (Txt.replace "''" "'" inner))
-                        _                  -> Nothing
-                _ -> Just (Just clean)
-  where
-    unescapeYamlDouble :: Text -> Text
-    unescapeYamlDouble t = Txt.pack (goUn (Txt.unpack t))
-      where
-        goUn :: [Char] -> [Char]
-        goUn [] = []
-        goUn ('\\' : 'n' : xs)  = '\n' : goUn xs
-        goUn ('\\' : 'r' : xs)  = '\r' : goUn xs
-        goUn ('\\' : 't' : xs)  = '\t' : goUn xs
-        goUn ('\\' : '"' : xs)  = '"'  : goUn xs
-        goUn ('\\' : '\\' : xs) = '\\' : goUn xs
-        goUn ('\\' : 'u' : a : b : c : d : xs) =
-            case readHex [a, b, c, d] of
-                [(code, "")] -> Char.chr code : goUn xs
-                _            -> '\\' : 'u' : a : b : c : d : goUn xs
-        goUn ('\\' : x : xs) = x : goUn xs
-        goUn (x : xs)        = x : goUn xs
-
-renderYamlDoubleQuoted :: Text -> Text
-renderYamlDoubleQuoted raw =
-    "\"" <> Txt.concatMap escapeChar raw <> "\""
-  where
-    escapeChar :: Char -> Text
-    escapeChar '\\' = "\\\\"
-    escapeChar '"'  = "\\\""
-    escapeChar '\n' = "\\n"
-    escapeChar '\r' = "\\r"
-    escapeChar '\t' = "\\t"
-    escapeChar ch
-        | Char.ord ch < 0x20 || ch == '\x7f' =
-            let hexStr :: Text
-                hexStr = Txt.toUpper (Txt.pack (showHex (Char.ord ch) ""))
-                padLen :: Int
-                padLen = max 0 (4 - Txt.length hexStr)
-            in  "\\u" <> Txt.replicate padLen "0" <> hexStr
-        | otherwise = Txt.singleton ch
+    fmap (filter (not . Txt.null) . map Txt.strip) (parseYamlInlineSequence raw)

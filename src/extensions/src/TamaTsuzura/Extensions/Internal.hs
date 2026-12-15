@@ -1,14 +1,19 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
-{-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 
--- | 同梱拡張モジュール間で共有する非公開の改行正規化・行分割・コードフェンス判定ヘルパ。
+-- | 同梱拡張モジュール間で共有する非公開の改行正規化・行分割・選択範囲適用・コードフェンス判定ヘルパ。
+-- 共通の Markdown 構文・Frontmatter・インラインコード走査は 'TamaTsuzura.Common.Markdown.*' へ委譲し、
+-- 拡張パッケージ固有の 'DocumentBody' / 'TextSelection' 適用およびロケール補助のみを定義する。
 module TamaTsuzura.Extensions.Internal
     ( normalizeLineEndings
     , splitLinesPreservingEnd
     , joinLinesPreservingEnd
     , mapLinesPreservingEnd
+    , charUtf16Units
+    , utf16Length
+    , splitAtUtf16
     , transformSelectedRange
     , transformSelectedRangeWith
     , transformSelectionWithContext
@@ -17,6 +22,7 @@ module TamaTsuzura.Extensions.Internal
     , isHorizontalSpace
     , hasLeadingHorizontalSpace
     , measureIndent
+    , stripUpTo3Spaces
     , parseOpeningFence
     , isClosingFence
     , fenceStateBeforePrefix
@@ -24,28 +30,49 @@ module TamaTsuzura.Extensions.Internal
     , splitLeadingFrontmatter
     , mapOutsideFences
     , mapOutsideFencesFrom
+    , BacktickRuns
     , countBacktickRuns
+    , consumeBacktickRun
+    , consumeEscapedBacktick
+    , decrementBacktickRuns
     , matchExactBacktickSpan
     , transformProtectingCodeAndUrls
     , isEnglishLocale
     , formatCountEn
     ) where
 
-import qualified Data.Char                   as Char
-import           Data.Map.Strict             (Map)
-import qualified Data.Map.Strict             as Map
-import           Data.Maybe                  (isNothing)
-import           Data.Text                   (Text)
-import qualified Data.Text                   as Txt
-import           TamaTsuzura.Common.Document (DocumentBody(..))
-import           TamaTsuzura.Common.Text     (ToText(..))
-import           TamaTsuzura.ExtensionApi    (TextSelection(..), selectionRange)
-
--- | CRLF (@\r\n@) および単独 CR (@\r@) を LF (@\n@) へ統一する。
--- インポート文書等で混入した CRLF による行末処理の不整合や改行混在を防ぐ。
-normalizeLineEndings :: Text -> Text
-normalizeLineEndings =
-    Txt.replace "\r" "\n" . Txt.replace "\r\n" "\n"
+import qualified Data.Char                              as Char
+import qualified Data.IntMap.Strict                     as IntMap
+import           Data.Text                              (Text)
+import qualified Data.Text                              as Txt
+import           TamaTsuzura.Common.Document            (DocumentBody(..))
+import           TamaTsuzura.Common.Markdown.Frontmatter (splitLeadingFrontmatter)
+import           TamaTsuzura.Common.Markdown.Inline
+    ( BacktickRuns
+    , consumeBacktickRun
+    , consumeEscapedBacktick
+    , countBacktickRuns
+    , decrementBacktickRuns
+    , matchExactBacktickSpan
+    )
+import           TamaTsuzura.Common.Markdown.Syntax
+    ( FenceState(..)
+    , charUtf16Units
+    , hasLeadingHorizontalSpace
+    , isClosingFence
+    , isHorizontalSpace
+    , isThematicBreak
+    , joinLinesPreservingEnd
+    , measureIndent
+    , normalizeLineEndings
+    , parseOpeningFence
+    , splitAtUtf16
+    , splitLinesPreservingEnd
+    , stripUpTo3Spaces
+    , utf16Length
+    )
+import           TamaTsuzura.Common.ToText              (ToText(..))
+import           TamaTsuzura.ExtensionApi               (TextSelection(..), selectionRange)
 
 -- | 'ExtensionContext.locale' が英語ロケール (@"en"@ / @"en-*"@) かを判定する (M70 Phase 3)。
 isEnglishLocale :: Text -> Bool
@@ -58,26 +85,6 @@ isEnglishLocale raw =
 formatCountEn :: Int -> Text -> Text -> Text
 formatCountEn n singular plural =
     Txt.pack (show n) <> " " <> if n == 1 then singular else plural
-
--- | 改行を LF へ正規化した上で、行リストと末尾改行の有無へ分解する。
--- 空文字列は @([], False)@ を返す。
-splitLinesPreservingEnd :: Text -> ([Text], Bool)
-splitLinesPreservingEnd raw =
-    let normalized :: Text
-        normalized = normalizeLineEndings raw
-    in  if Txt.null normalized
-            then ([], False)
-            else case Txt.stripSuffix "\n" normalized of
-                Just withoutTrailing -> (Txt.splitOn "\n" withoutTrailing, True)
-                Nothing              -> (Txt.splitOn "\n" normalized, False)
-
--- | 行リストと末尾改行フラグから元の末尾改行有無を保って 'Text' へ再結合する。
-joinLinesPreservingEnd :: [Text] -> Bool -> Text
-joinLinesPreservingEnd []    _                  = ""
-joinLinesPreservingEnd lines' hadTrailingNewline =
-    let joined :: Text
-        joined = Txt.intercalate "\n" lines'
-    in  if hadTrailingNewline then joined <> "\n" else joined
 
 -- | 'DocumentBody' の改行を LF 正規化し、行リスト変換関数を適用して末尾改行有無を保ちつつ復元する。
 mapLinesPreservingEnd :: ([Text] -> [Text]) -> DocumentBody -> DocumentBody
@@ -213,30 +220,6 @@ transformSelectionEitherWithContext mSel protectFences fn body = case mSel of
         nextB <- fn Nothing True True body
         Right (nextB, Nothing)
 
-charUtf16Units :: Char -> Int
-charUtf16Units ch = if Char.ord ch > 0xFFFF then 2 else 1
-
-utf16Length :: Text -> Int
-utf16Length = Txt.foldl' (\ acc ch -> acc + charUtf16Units ch) 0
-
-splitAtUtf16 :: Int -> Text -> (Text, Text)
-splitAtUtf16 targetUnits txt =
-    let cpCount :: Int
-        cpCount = go 0 0 txt
-    in  Txt.splitAt cpCount txt
-  where
-    go :: Int -> Int -> Text -> Int
-    go u16Acc cpAcc remTxt
-        | u16Acc >= targetUnits = cpAcc
-        | otherwise = case Txt.uncons remTxt of
-            Nothing -> cpAcc
-            Just (ch, restTxt) ->
-                let nextU16 :: Int
-                    nextU16 = u16Acc + charUtf16Units ch
-                in  if nextU16 > targetUnits
-                        then cpAcc
-                        else go nextU16 (cpAcc + 1) restTxt
-
 -- | 先行テキスト (@before@) の完了済み行を走査し、選択範囲開始直前のフェンスドコードブロック状態を返す。
 fenceStateBeforePrefix :: Text -> Maybe FenceState
 fenceStateBeforePrefix prefix =
@@ -253,108 +236,6 @@ fenceStateBeforePrefix prefix =
     stepFence :: Maybe FenceState -> Text -> Maybe FenceState
     stepFence Nothing      line = parseOpeningFence line
     stepFence (Just fence) line = if isClosingFence fence line then Nothing else Just fence
-
--- | フェンスドコードブロックの開始記号・長さ・開始インデント幅。
--- リスト項目内の 4 スペース／タブ字下げフェンスも保護しつつ、
--- 0 インデントの外部フェンス内で 4 スペース字下げの閉鎖記号を誤検出しないよう 'fenceIndent' を保持する。
-data FenceState = FenceState
-    { fenceChar   :: !Char
-    , fenceLen    :: !Int
-    , fenceIndent :: !Int
-    } deriving (Eq, Show)
-
--- | 半角スペースまたはタブか判定する。
-isHorizontalSpace :: Char -> Bool
-isHorizontalSpace ch = ch == ' ' || ch == '\t'
-
--- | 先頭が水平空白 (半角スペースまたはタブ) か判定する。
-hasLeadingHorizontalSpace :: Text -> Bool
-hasLeadingHorizontalSpace txt = case Txt.uncons txt of
-    Just (ch, _) -> isHorizontalSpace ch
-    Nothing      -> False
-
--- | 行頭のインデント幅 (スペース=1, タブ=4 列タブストップ) と、インデントを除いた残余文字列を返す。
-measureIndent :: Text -> (Int, Text)
-measureIndent = go 0
-  where
-    go :: Int -> Text -> (Int, Text)
-    go acc s = case Txt.uncons s of
-        Just (' ', rest)  -> go (acc + 1) rest
-        Just ('\t', rest) -> go (acc + (4 - (acc `mod` 4))) rest
-        _                 -> (acc, s)
-
--- | フェンスドコードブロック開始行を判定する (トップレベルおよびリスト内インデント済みフェンスの両対応)。
-parseOpeningFence :: Text -> Maybe FenceState
-parseOpeningFence line =
-    let (ind, stripped) = measureIndent line
-    in  case Txt.uncons stripped of
-            Just (ch, _) | ch == '`' || ch == '~' ->
-                let (ticks, info) = Txt.span (== ch) stripped
-                    len :: Int
-                    len = Txt.length ticks
-                in  if len >= 3 && not (ch == '`' && Txt.any (== '`') info)
-                        then Just FenceState { fenceChar = ch, fenceLen = len, fenceIndent = ind }
-                        else Nothing
-            _ -> Nothing
-
--- | フェンスドコードブロック終了行を判定する。
--- 開始フェンスのインデント + 3 以下で同種記号が開始長以上かつ後続が水平空白のみの場合に閉じる。
-isClosingFence :: FenceState -> Text -> Bool
-isClosingFence fence line =
-    let (ind, stripped) = measureIndent line
-        (ticks, rest) = Txt.span (== fence.fenceChar) stripped
-    in  ind <= fence.fenceIndent + 3
-            && Txt.length ticks >= fence.fenceLen
-            && Txt.all isHorizontalSpace rest
-
--- | CommonMark 水平区切り線 (先頭空白 0〜3 個に続き、同一の @*@ / @-@ / @_@ が 3 個以上と空白のみ) か判定する。
-isThematicBreak :: Text -> Bool
-isThematicBreak line =
-    let (leading, rest) = Txt.span (== ' ') line
-        stripped :: Text
-        stripped = Txt.filter (not . isHorizontalSpace) rest
-    in  Txt.length leading <= 3
-            && Txt.length stripped >= 3
-            && case Txt.uncons stripped of
-                Just (ch, _) ->
-                    (ch == '*' || ch == '-' || ch == '_')
-                        && Txt.all (== ch) stripped
-                Nothing -> False
-
--- | 先頭の YAML Frontmatter (@---@ で始まり、YAML 行のみを含み @---@ または @...@ で閉じるブロック) を分離する。
--- 水平区切り線や未閉鎖ブロックは誤認識せず 'Nothing' を返す。
-splitLeadingFrontmatter :: [Text] -> Maybe ([Text], [Text])
-splitLeadingFrontmatter (firstLine : rest)
-    | firstLine == "---" =
-        case break isFrontmatterClose rest of
-            (fmBody, closeLine : afterFm)
-                | not (null fmBody)
-                    && any hasYamlKeyValue fmBody
-                    && all isYamlFrontmatterLine fmBody ->
-                        Just (firstLine : fmBody <> [closeLine], afterFm)
-            _ -> Nothing
-  where
-    isFrontmatterClose :: Text -> Bool
-    isFrontmatterClose l = l == "---" || l == "..."
-
-    hasYamlKeyValue :: Text -> Bool
-    hasYamlKeyValue l =
-        let trimmed :: Text
-            trimmed = Txt.stripStart l
-        in  not (Txt.null trimmed)
-                && not (Txt.isPrefixOf "#" trimmed)
-                && not (Txt.isPrefixOf "-" trimmed)
-                && Txt.isInfixOf ":" trimmed
-
-    isYamlFrontmatterLine :: Text -> Bool
-    isYamlFrontmatterLine l =
-        isNothing (parseOpeningFence l)
-            && ( Txt.null (Txt.strip l)
-                    || hasLeadingHorizontalSpace l
-                    || Txt.isPrefixOf "- " l
-                    || hasYamlKeyValue l
-               )
-splitLeadingFrontmatter _ = Nothing
 
 -- | フェンスドコードブロック外の行のみへ変換関数を適用し、変更件数を集計する。
 -- 第 1 引数が 'True' の場合はフェンスドコードブロックを保護し、'False' の場合は全行へ適用する。
@@ -374,10 +255,10 @@ mapOutsideFencesFrom ::
 mapOutsideFencesFrom initFence initBol protectFences fn = go initFence initBol 0 []
   where
     go :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
-    go _      _     cnt acc []            = (reverse acc, cnt)
-    go mFence isBol cnt acc (line : rest)
+    go _      _     !cnt acc []            = (reverse acc, cnt)
+    go mFence isBol !cnt acc (line : rest)
         | not protectFences =
-            let (nextLine, delta) = fn isBol line
+            let (nextLine, !delta) = fn isBol line
             in  go Nothing True (cnt + delta) (nextLine : acc) rest
         | otherwise = case mFence of
             Just fence ->
@@ -388,82 +269,39 @@ mapOutsideFencesFrom initFence initBol protectFences fn = go initFence initBol 0
                 | isBol, Just fence <- parseOpeningFence line ->
                     go (Just fence) True cnt (line : acc) rest
                 | otherwise ->
-                    let (nextLine, delta) = fn isBol line
+                    let (nextLine, !delta) = fn isBol line
                     in  go Nothing True (cnt + delta) (nextLine : acc) rest
-
--- | 行内に出現する連続バッククォート長ごとの個数を事前集計する (O(N) 走査)。
--- 閉じバッククォートが存在しない未閉鎖入力での O(N^2) 走査を防ぐために用いる。
-countBacktickRuns :: Text -> Map Int Int
-countBacktickRuns = go Map.empty
-  where
-    go :: Map Int Int -> Text -> Map Int Int
-    go acc remTxt
-        | Txt.null remTxt = acc
-        | otherwise =
-            let (_, atTick) = Txt.break (== '`') remTxt
-            in  if Txt.null atTick
-                    then acc
-                    else
-                        let (ticks, afterTicks) = Txt.span (== '`') atTick
-                            len :: Int
-                            len = Txt.length ticks
-                        in  go (Map.insertWith (+) len 1 acc) afterTicks
-
--- | 開始バッククォート列 (@tickLen@ 個) に対し、厳密に同じ長さの閉じバッククォート列を探索する。
--- 事前集計マップ ('Map Int Int') の残余出現数を利用して O(N^2) を防ぎ、
--- 見つかった場合は @(内側テキスト, 閉じバッククォート以降の残余, 更新済み残余マップ)@ を返す。
-matchExactBacktickSpan :: Int -> Map Int Int -> Text -> Maybe (Text, Text, Map Int Int)
-matchExactBacktickSpan tickLen remRuns afterOpen
-    | Map.findWithDefault 0 tickLen remRuns <= 0 = Nothing
-    | otherwise = scan [] remRuns afterOpen
-  where
-    scan :: [Text] -> Map Int Int -> Text -> Maybe (Text, Text, Map Int Int)
-    scan acc runs remTxt
-        | Txt.null remTxt = Nothing
-        | otherwise =
-            let (beforeTick, atTick) = Txt.break (== '`') remTxt
-            in  if Txt.null atTick
-                    then Nothing
-                    else
-                        let (ticks, restAfter) = Txt.span (== '`') atTick
-                            len :: Int
-                            len = Txt.length ticks
-                            nextRuns :: Map Int Int
-                            nextRuns = Map.adjust (\ n -> max 0 (n - 1)) len runs
-                        in  if len == tickLen
-                                then Just (Txt.concat (reverse (beforeTick : acc)), restAfter, nextRuns)
-                                else scan (ticks : beforeTick : acc) nextRuns restAfter
 
 -- | 1 行のテキストに対し、インラインコードスパン (@`@..@`@、厳密バッククォート長一致、Markdown 有効時)
 -- および HTTP(S) URL (@http://...@ / @https://...@) を保護したまま通常テキスト区間のみへ変換関数を適用する。
 -- 変換関数へは直後に保護トークン (コードスパンまたは URL) が続くかを示すフラグも渡す。
 transformProtectingCodeAndUrls :: Bool -> (Bool -> Text -> (Text, Int)) -> Text -> (Text, Int)
 transformProtectingCodeAndUrls protectInlineCode transformChunk fullLine =
-    go (if protectInlineCode then countBacktickRuns fullLine else Map.empty) 0 [] fullLine
+    go (if protectInlineCode then countBacktickRuns fullLine else IntMap.empty) 0 [] fullLine
   where
-    go :: Map Int Int -> Int -> [Text] -> Text -> (Text, Int)
-    go _ cnt acc remTxt | Txt.null remTxt = (Txt.concat (reverse acc), cnt)
-    go runs cnt acc remTxt
+    go :: BacktickRuns -> Int -> [Text] -> Text -> (Text, Int)
+    go !_ !cnt acc remTxt | Txt.null remTxt = (Txt.concat (reverse acc), cnt)
+    go !runs !cnt acc remTxt
         | protectInlineCode && "`" `Txt.isPrefixOf` remTxt =
             let (ticks, afterTicks) = Txt.span (== '`') remTxt
                 tLen :: Int
                 tLen = Txt.length ticks
-                runsAfterOpen :: Map Int Int
-                runsAfterOpen = Map.adjust (\ n -> max 0 (n - 1)) tLen runs
+                runsAfterOpen :: BacktickRuns
+                runsAfterOpen = consumeBacktickRun tLen runs
             in  case matchExactBacktickSpan tLen runsAfterOpen afterTicks of
                     Just (codeBody, restAfter, nextRuns) ->
                         let spanTxt :: Text
                             spanTxt = ticks <> codeBody <> ticks
                         in  go nextRuns cnt (spanTxt : acc) restAfter
                     Nothing ->
-                        let (tOut, delta) = transformChunk False ticks
+                        let (tOut, !delta) = transformChunk False ticks
                         in  go runsAfterOpen (cnt + delta) (tOut : acc) afterTicks
         | isUrlPrefix remTxt =
             let (urlTxt, restAfter) = Txt.break isUrlStopChar remTxt
-                nextRuns :: Map Int Int
+                nextRuns :: BacktickRuns
                 nextRuns =
-                    if protectInlineCode && Txt.any (== '`') urlTxt
-                        then decrementRuns urlTxt runs
+                    if protectInlineCode
+                        then decrementBacktickRuns urlTxt runs
                         else runs
             in  go nextRuns cnt (urlTxt : acc) restAfter
         | otherwise =
@@ -472,12 +310,8 @@ transformProtectingCodeAndUrls protectInlineCode transformChunk fullLine =
                 followedByProtected =
                     not (Txt.null restAfter)
                         && (isUrlPrefix restAfter || (protectInlineCode && "`" `Txt.isPrefixOf` restAfter))
-                (outSeg, delta) = transformChunk followedByProtected plainSeg
+                (outSeg, !delta) = transformChunk followedByProtected plainSeg
             in  go runs (cnt + delta) (outSeg : acc) restAfter
-
-    decrementRuns :: Text -> Map Int Int -> Map Int Int
-    decrementRuns skipped runsMap =
-        Map.foldlWithKey' (\ m k n -> Map.adjust (\ cur -> max 0 (cur - n)) k m) runsMap (countBacktickRuns skipped)
 
     isUrlPrefix :: Text -> Bool
     isUrlPrefix s = "https://" `Txt.isPrefixOf` s || "http://" `Txt.isPrefixOf` s
@@ -487,21 +321,25 @@ transformProtectingCodeAndUrls protectInlineCode transformChunk fullLine =
         Char.isSpace ch
             || ch `elem` (")>]\"'「」『』（）【】、。，．" :: [Char])
 
+    isTriggerChar :: Char -> Bool
+    isTriggerChar ch
+        | protectInlineCode = ch == '`' || ch == 'h'
+        | otherwise         = ch == 'h'
+
     takePlainSegment :: Text -> (Text, Text)
-    takePlainSegment s =
-        let n :: Int
-            n = findStop 0 s
-        in  if n <= 0
-                then case Txt.uncons s of
-                    Nothing      -> ("", "")
-                    Just (c, rs) -> (Txt.singleton c, rs)
-                else Txt.splitAt n s
+    takePlainSegment s = case Txt.uncons s of
+        Nothing       -> ("", "")
+        Just (c, rs)  -> goBreak [Txt.singleton c] rs
       where
-        findStop :: Int -> Text -> Int
-        findStop idx cur
-            | Txt.null cur = idx
-            | idx > 0 && protectInlineCode && "`" `Txt.isPrefixOf` cur = idx
-            | idx > 0 && isUrlPrefix cur = idx
-            | otherwise = case Txt.uncons cur of
-                Nothing      -> idx
-                Just (_, rs) -> findStop (idx + 1) rs
+        goBreak :: [Text] -> Text -> (Text, Text)
+        goBreak acc cur =
+            let (chunk, rest) = Txt.break isTriggerChar cur
+                acc1 :: [Text]
+                acc1 = if Txt.null chunk then acc else chunk : acc
+            in  if Txt.null rest
+                    then (Txt.concat (reverse acc1), "")
+                    else if (protectInlineCode && "`" `Txt.isPrefixOf` rest) || isUrlPrefix rest
+                        then (Txt.concat (reverse acc1), rest)
+                        else case Txt.uncons rest of
+                            Nothing        -> (Txt.concat (reverse acc1), "")
+                            Just (c2, rs2) -> goBreak (Txt.singleton c2 : acc1) rs2

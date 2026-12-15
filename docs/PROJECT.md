@@ -31,7 +31,7 @@ M0〜M74（全 75 件）完了済み。次は **M75（全体リファクタリ�
 **M75: 全体リファクタリング Phase A（P0 緊急品質・O(N²)/OOM・実バグ・描画ホットパス修正）**
 
 - [x] **Phase 1**: サーバ・DB・ミドルウェア P0 解消（`RF-DB-01` 宣言的マイグレーション＆乖離修正、`RF-DB-02` `StoragePool` 障害接続破棄＆503、`RF-DB-03` 集合指向／ストリーミング SQL、`RF-SRV-03` WAI `AuthContext`＋`Wai.vault`・Warp 二重適用解消・レート制限共通化）
-- [ ] **Phase 2**: 共通層・拡張機構 P0 解消（`RF-CMN-01` `JapaneseProseLint` 単一パス化・O(N²) 5 箇所・正格化、`RF-CMN-02` `Common.ToText` 独立＆Markdown 構文共通基盤・Frontmatter 破壊バグ修正）
+- [x] **Phase 2**: 共通層・拡張機構 P0 解消（`RF-CMN-01` `JapaneseProseLint` 単一パス化・O(N²) 5 箇所・正格化、`RF-CMN-02` `Common.ToText` 独立＆Markdown 構文共通基盤・Frontmatter 破壊バグ修正）
 - [ ] **Phase 3**: クライアント描画ホットパス・実ドリフト／ガード修正＆完了アーカイブ（`RF-CLH-07` 8 ホットパスメモ化・Miso 1.15 Keyed VDOM・軽量比較、`RF-WEB-04` 実ドリフト 2 件、`RF-UI-04` `isSwrPending` 漏れ修正、E2E・ドキュメント同期・M75 アーカイブ）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

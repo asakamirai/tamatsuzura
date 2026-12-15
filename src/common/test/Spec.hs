@@ -331,6 +331,14 @@ import           TamaTsuzura.Common.Ruby
     , stripRubyText
     , stripRubyTextInUtf16Range
     )
+import           TamaTsuzura.Common.Markdown.Frontmatter
+    ( parseYamlScalar
+    , renderYamlDoubleQuoted
+    , splitLeadingFrontmatter
+    )
+import           TamaTsuzura.Common.Markdown.Inline
+    ( hasUnclosedBacktick
+    )
 import           TamaTsuzura.Common.Text
     ( ToText(..)
     , assignUniqueSlug
@@ -4385,3 +4393,62 @@ spec = do
             Aeson.decode (Aeson.encode unlockReq) `shouldBe` Just unlockReq
             Txt.pack (show unlockReq) `shouldSatisfy` (not . Txt.isInfixOf "secret-pass")
             Txt.pack (show unlockReq) `shouldSatisfy` Txt.isInfixOf "<redacted>"
+
+    describe "M75 Phase 2 Common.Markdown.* and O(N) scan invariants" $ do
+        it "handles escaped backtick run splitting accurately in Common.Ruby without O(N^2) regression" $ do
+            -- \`` splits a run of 2 backticks into an escaped ` followed by a live single ` that pairs with the closing `
+            stripRubyText True "\\``漢字《かんじ》`" `shouldBe` "\\``漢字《かんじ》`"
+            -- \` consumes the only opening backtick, so the trailing ` is unclosed and ruby is stripped
+            stripRubyText True "\\`漢字《かんじ》`" `shouldBe` "\\`漢字`"
+            -- Backticks inside ruby readings must not desynchronize subsequent inline code spans
+            stripRubyText True "｜親《`》`漢字《かんじ》`" `shouldBe` "親`漢字《かんじ》`"
+            -- Pathological unclosed backtick runs remain linear
+            let manyUnclosed :: Text
+                manyUnclosed = Txt.concat [Txt.replicate k "`" <> "x" | k <- [1 .. 60]] <> "漢字《かんじ》"
+            stripRubyText True manyUnclosed `shouldSatisfy` Txt.isSuffixOf "漢字"
+            hasUnclosedBacktick manyUnclosed `shouldBe` True
+            hasUnclosedBacktick (Txt.replicate 2000 "`a` ") `shouldBe` False
+
+        it "does not misclassify horizontal rules as YAML frontmatter in Common.DocLink and round-trips YAML scalars" $ do
+            let hrDoc :: Text
+                hrDoc = Txt.unlines
+                    [ "---"
+                    , "[[FirstLink]]"
+                    , "---"
+                    , "[[SecondLink]]"
+                    ]
+            map fst (extractDocumentLinksWithSnippets FormatMarkdown hrDoc)
+                `shouldBe` [LinkByTitle "FirstLink", LinkByTitle "SecondLink"]
+            splitLeadingFrontmatter ["---", "[[FirstLink]]", "---"] `shouldBe` Nothing
+            splitLeadingFrontmatter ["---", "title: Sample", "---", "body"]
+                `shouldBe` Just (["---", "title: Sample", "---"], ["body"])
+            -- YAML 1.2 double-quoted scalar round-trip including quotes, newlines, and line separators
+            let tricky :: Text
+                tricky = "a \"quoted\" \\line\n\t\x2028\x2029end"
+            parseYamlScalar (renderYamlDoubleQuoted tricky) `shouldBe` Just (Just tricky)
+            -- Pathological unclosed backticks in DocLink
+            let unclosedDoc :: Text
+                unclosedDoc = Txt.replicate 3000 "`a " <> "[[TargetDoc]]"
+            map fst (extractDocumentLinksWithSnippets FormatMarkdown unclosedDoc)
+                `shouldBe` [LinkByTitle "TargetDoc"]
+
+        it "computes bounded search match info with accurate earliest line and snippet when cap is reached" $ do
+            let prefix :: Text
+                prefix = "intro line\nneedleEarly here\n"
+                manyHits :: Text
+                manyHits = Txt.replicate 1200 "alpha "
+                trailing :: Text
+                trailing = Txt.replicate 20000 "z"
+                body :: Text
+                body = prefix <> manyHits <> trailing
+                pq :: ParsedSearchQuery
+                pq = parseSearchQueryText "alpha needleEarly"
+            case computeSearchMatchInfo pq "タイトル" body Nothing emptyTagSet of
+                Nothing -> fail "Expected SearchMatchInfo"
+                Just info -> do
+                    info.matchCount `shouldBe` maxSearchMatchCountCap
+                    info.firstHitLine `shouldBe` Just 2
+                    info.snippet `shouldSatisfy` Txt.isInfixOf "needleEarly"
+                    info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
+            matchesSearchFields (parseSearchQueryText "work") "無題" "本文" (either (const Nothing) Just (mkFolderPath "work/notes")) emptyTagSet
+                `shouldBe` True

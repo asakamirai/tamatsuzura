@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -14,18 +15,18 @@ module TamaTsuzura.Extensions.MarkdownFormatter
     , insertOrUpdateTocWithDepth
     ) where
 
-import qualified Data.Map.Strict                 as Map
-import           Data.Set                        (Set)
-import qualified Data.Set                        as Set
-import           Data.Text                       (Text)
-import qualified Data.Text                       as Txt
-import           TamaTsuzura.Common.Document     (DocumentBody(..))
-import           TamaTsuzura.Common.Text
-    ( ToText(..)
-    , assignUniqueSlug
+import qualified Data.Map.Strict                  as Map
+import           Data.Set                         (Set)
+import qualified Data.Set                         as Set
+import           Data.Text                        (Text)
+import qualified Data.Text                        as Txt
+import           TamaTsuzura.Common.Document      (DocumentBody(..))
+import           TamaTsuzura.Common.Markdown.Slug
+    ( assignUniqueSlug
     , stripInlineMarkdownForSlug
     , toHeadingAnchorId
     )
+import           TamaTsuzura.Common.ToText        (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -55,6 +56,7 @@ import           TamaTsuzura.Extensions.Internal
     , parseOpeningFence
     , splitLeadingFrontmatter
     , splitLinesPreservingEnd
+    , stripUpTo3Spaces
     )
 
 -- | Markdown の見出し・箇条書き整形および目次 (TOC) 生成を提供する同梱拡張。
@@ -123,32 +125,39 @@ formatMarkdownBody :: DocumentBody -> DocumentBody
 formatMarkdownBody = formatMarkdownBodyWithMarker "-"
 
 -- | 指定した箇条書き記号 (@"-"@ または @"*"@) で Markdown 本文の書式を純粋に整形する。
+-- 先頭の YAML Frontmatter (@--- ... ---@) およびフェンスドコードブロックは破壊せずそのまま保持する。
 formatMarkdownBodyWithMarker :: Text -> DocumentBody -> DocumentBody
-formatMarkdownBodyWithMarker listMarker = mapLinesPreservingEnd (collapseOutsideFence Nothing False)
+formatMarkdownBodyWithMarker listMarker = mapLinesPreservingEnd formatPreservingFrontmatter
   where
     targetMarker :: Text
     targetMarker = if listMarker == "*" then "*" else "-"
-    collapseOutsideFence :: Maybe FenceState -> Bool -> [Text] -> [Text]
-    collapseOutsideFence _      _         []            = []
-    collapseOutsideFence mFence prevBlank (line : rest) = case mFence of
+
+    formatPreservingFrontmatter :: [Text] -> [Text]
+    formatPreservingFrontmatter ls = case splitLeadingFrontmatter ls of
+        Just (fmLines, restLines) -> fmLines <> collapseOutsideFence Nothing False [] restLines
+        Nothing                   -> collapseOutsideFence Nothing False [] ls
+
+    collapseOutsideFence :: Maybe FenceState -> Bool -> [Text] -> [Text] -> [Text]
+    collapseOutsideFence _      _         acc []            = reverse acc
+    collapseOutsideFence mFence prevBlank acc (line : rest) = case mFence of
         Just fence
             | isClosingFence fence line ->
-                trimTrailing line : collapseOutsideFence Nothing False rest
+                collapseOutsideFence Nothing False (trimTrailing line : acc) rest
             | otherwise ->
-                line : collapseOutsideFence (Just fence) False rest
+                collapseOutsideFence (Just fence) False (line : acc) rest
         Nothing -> case parseOpeningFence line of
             Just fence ->
-                trimTrailing line : collapseOutsideFence (Just fence) False rest
+                collapseOutsideFence (Just fence) False (trimTrailing line : acc) rest
             Nothing ->
                 let normalized :: Text
                     normalized = formatMarkdownLine line
                 in  if Txt.null normalized
                         then
                             if prevBlank
-                                then collapseOutsideFence Nothing True rest
-                                else "" : collapseOutsideFence Nothing True rest
+                                then collapseOutsideFence Nothing True acc rest
+                                else collapseOutsideFence Nothing True ("" : acc) rest
                         else
-                            normalized : collapseOutsideFence Nothing False rest
+                            collapseOutsideFence Nothing False (normalized : acc) rest
 
     formatMarkdownLine :: Text -> Text
     formatMarkdownLine line =
@@ -203,11 +212,15 @@ insertOrUpdateTocWithDepth maxDepth body =
 
         (rawLines, _) = splitLinesPreservingEnd (toText body)
 
-        cleanedLines :: [Text]
-        cleanedLines = stripExistingToc Nothing rawLines
+        (fmPrefix, bodyRawLines) = case splitLeadingFrontmatter rawLines of
+            Just (fmLines, restLines) -> (fmLines, restLines)
+            Nothing                   -> ([], rawLines)
+
+        cleanedBodyLines :: [Text]
+        cleanedBodyLines = stripExistingToc Nothing [] bodyRawLines
 
         allHeadings :: [(Int, Text, Text)]
-        allHeadings = assignAllSlugs Set.empty (extractAllHeadings Nothing cleanedLines)
+        allHeadings = assignAllSlugs Set.empty (extractAllHeadings Nothing cleanedBodyLines)
 
         -- 空タイトル見出し (@#@ 等) もプレビューパーサ ('Markdown.parseAtxHeading') と同じく
         -- スラグ集合を消費させて後続見出しの連番ズレを防ぎ、TOC 出力行からは除外する。
@@ -223,9 +236,9 @@ insertOrUpdateTocWithDepth maxDepth body =
                             <> [tocEndMarker]
 
                     mergedLines :: [Text]
-                    mergedLines = case replaceFirstTocInPlace Nothing tocLines rawLines of
-                        Just updated -> updated
-                        Nothing      -> insertTocAtDefaultPos tocLines cleanedLines
+                    mergedLines = case replaceFirstTocInPlace Nothing tocLines [] bodyRawLines of
+                        Just updatedBody -> fmPrefix <> updatedBody
+                        Nothing          -> insertTocAtDefaultPos fmPrefix tocLines cleanedBodyLines
                 in  Right (DocumentBody (Txt.intercalate "\n" mergedLines <> "\n"))
   where
     -- コードフェンス外の閉鎖マーカー (<!-- /TOC -->) のみを探索し、
@@ -244,60 +257,59 @@ insertOrUpdateTocWithDepth maxDepth body =
                 | Txt.strip l == tocEndMarker -> Just ls
                 | otherwise                   -> findAfterTocEnd Nothing ls
 
-    replaceFirstTocInPlace :: Maybe FenceState -> [Text] -> [Text] -> Maybe [Text]
-    replaceFirstTocInPlace _      _        []            = Nothing
-    replaceFirstTocInPlace mFence tocLines (line : rest) = case mFence of
+    replaceFirstTocInPlace :: Maybe FenceState -> [Text] -> [Text] -> [Text] -> Maybe [Text]
+    replaceFirstTocInPlace _      _        _   []            = Nothing
+    replaceFirstTocInPlace mFence tocLines acc (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if isClosingFence fence line then Nothing else Just fence
-            in  fmap (line :) (replaceFirstTocInPlace nextFence tocLines rest)
+            in  replaceFirstTocInPlace nextFence tocLines (line : acc) rest
         Nothing -> case parseOpeningFence line of
             Just fence ->
-                fmap (line :) (replaceFirstTocInPlace (Just fence) tocLines rest)
+                replaceFirstTocInPlace (Just fence) tocLines (line : acc) rest
             Nothing
                 | Txt.strip line == tocStartMarker ->
                     case findAfterTocEnd Nothing rest of
                         Just afterEnd ->
                             let tailClean :: [Text]
-                                tailClean = stripExistingToc Nothing afterEnd
-                            in  Just (tocLines <> tailClean)
+                                tailClean = stripExistingToc Nothing [] afterEnd
+                            in  Just (reverse acc <> tocLines <> tailClean)
                         Nothing ->
-                            fmap (line :) (replaceFirstTocInPlace Nothing tocLines rest)
+                            replaceFirstTocInPlace Nothing tocLines (line : acc) rest
                 | otherwise ->
-                    fmap (line :) (replaceFirstTocInPlace Nothing tocLines rest)
+                    replaceFirstTocInPlace Nothing tocLines (line : acc) rest
 
-    insertTocAtDefaultPos :: [Text] -> [Text] -> [Text]
-    insertTocAtDefaultPos tocLines ls =
-        case splitLeadingFrontmatter ls of
-            Just (fmLines, restLines) ->
-                case dropWhile (Txt.null . Txt.strip) restLines of
-                    []    -> fmLines <> [""] <> tocLines
-                    body' -> fmLines <> [""] <> tocLines <> [""] <> body'
-            Nothing ->
-                case dropWhile (Txt.null . Txt.strip) ls of
-                    []    -> tocLines
-                    body' -> tocLines <> [""] <> body'
+    insertTocAtDefaultPos :: [Text] -> [Text] -> [Text] -> [Text]
+    insertTocAtDefaultPos fmLines tocLines bodyLs = case fmLines of
+        [] ->
+            case dropWhile (Txt.null . Txt.strip) bodyLs of
+                []    -> tocLines
+                body' -> tocLines <> [""] <> body'
+        _ ->
+            case dropWhile (Txt.null . Txt.strip) bodyLs of
+                []    -> fmLines <> [""] <> tocLines
+                body' -> fmLines <> [""] <> tocLines <> [""] <> body'
 
-    stripExistingToc :: Maybe FenceState -> [Text] -> [Text]
-    stripExistingToc _      []            = []
-    stripExistingToc mFence (line : rest) = case mFence of
+    stripExistingToc :: Maybe FenceState -> [Text] -> [Text] -> [Text]
+    stripExistingToc _      acc []            = reverse acc
+    stripExistingToc mFence acc (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if isClosingFence fence line then Nothing else Just fence
-            in  line : stripExistingToc nextFence rest
+            in  stripExistingToc nextFence (line : acc) rest
         Nothing -> case parseOpeningFence line of
             Just fence ->
-                line : stripExistingToc (Just fence) rest
+                stripExistingToc (Just fence) (line : acc) rest
             Nothing
                 | Txt.strip line == tocStartMarker ->
                     case findAfterTocEnd Nothing rest of
                         Just afterEnd ->
-                            stripExistingToc Nothing (dropWhile (Txt.null . Txt.strip) afterEnd)
+                            stripExistingToc Nothing acc (dropWhile (Txt.null . Txt.strip) afterEnd)
                         Nothing ->
                             -- 閉じマーカーが無い未閉鎖 TOC マーカーでは後続本文を消さずそのまま残す
-                            line : stripExistingToc Nothing rest
+                            stripExistingToc Nothing (line : acc) rest
                 | otherwise ->
-                    line : stripExistingToc Nothing rest
+                    stripExistingToc Nothing (line : acc) rest
 
     -- トップレベルおよび引用ブロック内 (@> # Title@, @> > ## Sub@ 等) の ATX 見出しを
     -- クライアント Markdown プレビューと同じ出現順で抽出し、アンカー ID の一致を保証する。
@@ -342,7 +354,7 @@ insertOrUpdateTocWithDepth maxDepth body =
     stripQuotePrefixes = goQuote (0 :: Int)
       where
         goQuote :: Int -> Text -> (Int, Text)
-        goQuote depth s =
+        goQuote !depth s =
             let trimmed :: Text
                 trimmed = stripUpTo3Spaces s
             in  case Txt.stripPrefix ">" trimmed of
@@ -353,11 +365,6 @@ insertOrUpdateTocWithDepth maxDepth body =
                                 _             -> afterAngle
                         in  goQuote (depth + 1) nextBody
                     Nothing -> (depth, s)
-
-    stripUpTo3Spaces :: Text -> Text
-    stripUpTo3Spaces s =
-        let (sp, rest) = Txt.span (== ' ') s
-        in  if Txt.length sp <= 3 then rest else s
 
     stripClosingHashes :: Text -> Text
     stripClosingHashes txt =

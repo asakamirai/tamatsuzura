@@ -68,7 +68,7 @@ import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import           Text.Read                   (readMaybe)
 import           TamaTsuzura.Common.Document (DocumentBody, DocumentFormat(..))
-import           TamaTsuzura.Common.Text     (ToText(..))
+import           TamaTsuzura.Common.ToText   (ToText(..))
 
 -- | 拡張機能を一意に識別する ID。
 newtype ExtensionId = ExtensionId

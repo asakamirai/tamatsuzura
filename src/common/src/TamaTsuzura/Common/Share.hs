@@ -37,7 +37,7 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat
     , DocumentTitle
     )
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , maxSharePasscodeBytes

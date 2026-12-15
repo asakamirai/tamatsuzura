@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -21,7 +22,7 @@ import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..), DocumentFormat(..))
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -306,7 +307,7 @@ normalizeEllipsesAndDashes :: Bool -> Text -> Text -> (Text, Int)
 normalizeEllipsesAndDashes convAscii dashUnit = go 0 []
   where
     go :: Int -> [Text] -> Text -> (Text, Int)
-    go cnt acc remTxt = case Txt.uncons remTxt of
+    go !cnt acc remTxt = case Txt.uncons remTxt of
         Nothing -> (Txt.concat (reverse acc), cnt)
         Just (ch, afterCh)
             | ch == '…' || ch == '‥' ->
@@ -389,7 +390,7 @@ insertSpaceAfterExclamQuestion :: Bool -> Text -> (Text, Int)
 insertSpaceAfterExclamQuestion followedByProtected = go 0 []
   where
     go :: Int -> [Text] -> Text -> (Text, Int)
-    go cnt acc remTxt
+    go !cnt acc remTxt
         | Txt.null remTxt = (Txt.concat (reverse acc), cnt)
         | otherwise =
             let (before, atBang) = Txt.break isFullwidthBangQ remTxt
@@ -436,7 +437,7 @@ unifyPunctLine isMd style = transformProtectingCodeAndUrls isMd (const replaceSe
     replaceSegment :: Text -> (Text, Int)
     replaceSegment seg =
         let changed :: Int
-            changed = Txt.foldl' (\ cnt ch -> if mapPunct ch /= ch then cnt + 1 else cnt) 0 seg
+            changed = Txt.foldl' (\ !cnt ch -> if mapPunct ch /= ch then cnt + 1 else cnt) 0 seg
         in  if changed == 0
                 then (seg, 0)
                 else (Txt.map mapPunct seg, changed)

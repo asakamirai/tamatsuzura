@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP                   #-}
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -58,27 +59,26 @@ module TamaTsuzura.Client.BackupZip
     , buildCreateRequestFromZipEntry
     ) where
 
-import           Control.Applicative           ((<|>))
-import           Data.Aeson                    (FromJSON(..))
-import qualified Data.Aeson                    as Aeson
-import qualified Data.Aeson.Key                as AesonKey
-import qualified Data.Aeson.KeyMap             as KeyMap
-import qualified Data.Aeson.Types              as AesonTypes
-import qualified Data.Char                     as Char
-import           Data.Either                   (fromRight)
-import qualified Data.Foldable                 as Foldable
-import qualified Data.List.NonEmpty            as NE
-import           Data.Maybe                    (fromMaybe, isJust)
-import           Data.Set                      (Set)
-import qualified Data.Set                      as Set
-import           Data.Text                     (Text)
-import qualified Data.Text                     as Txt
-import qualified Data.Text.Encoding            as TxtEnc
-import qualified Data.Text.Foreign             as TxtForeign
-import           Data.Time.Clock               (UTCTime)
-import           Data.Time.Format              (defaultTimeLocale, formatTime)
-import           Numeric                       (readHex, showHex)
-import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
+import           Control.Applicative                     ((<|>))
+import           Data.Aeson                              (FromJSON(..))
+import qualified Data.Aeson                              as Aeson
+import qualified Data.Aeson.Key                          as AesonKey
+import qualified Data.Aeson.KeyMap                       as KeyMap
+import qualified Data.Aeson.Types                        as AesonTypes
+import qualified Data.Char                               as Char
+import           Data.Either                             (fromRight)
+import qualified Data.Foldable                           as Foldable
+import qualified Data.List.NonEmpty                      as NE
+import           Data.Maybe                              (fromMaybe, isJust)
+import           Data.Set                                (Set)
+import qualified Data.Set                                as Set
+import           Data.Text                               (Text)
+import qualified Data.Text                               as Txt
+import qualified Data.Text.Encoding                      as TxtEnc
+import qualified Data.Text.Foreign                       as TxtForeign
+import           Data.Time.Clock                         (UTCTime)
+import           Data.Time.Format                        (defaultTimeLocale, formatTime)
+import           TamaTsuzura.Common.Api                  (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -98,7 +98,19 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , validateDocumentBody
     )
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.Markdown.Frontmatter
+    ( collectYamlBlockSequence
+    , isYamlBlankOrComment
+    , isYamlIndentedLine
+    , parseYamlInlineSequence
+    , parseYamlScalar
+    , renderYamlDoubleQuoted
+    , spanYamlBlockContinuation
+    , splitYamlFrontmatterText
+    , splitYamlKeyValueLine
+    , stripYamlTrailingComment
+    )
+import           TamaTsuzura.Common.ToText               (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , maxDocumentTitleLength
@@ -702,39 +714,6 @@ buildZipFileStemAndExt rawTitle fmt =
                 then Txt.take (Txt.length name - 4) name
                 else name
 
--- | 任意の Unicode テキストを YAML 1.2 準拠の安全な二重引用符スカラー (@"..."@) へエスケープする。
--- コロン・ハッシュ・YAML 予約語 (@true@ / @null@ 等)・改行・制御文字を含む値でも常に 1 行の有効な YAML となる。
-renderYamlDoubleQuoted :: Text -> Text
-renderYamlDoubleQuoted raw = "\"" <> Txt.concatMap escapeYamlChar raw <> "\""
-  where
-    escapeYamlChar :: Char -> Text
-    escapeYamlChar '\\'     = "\\\\"
-    escapeYamlChar '"'      = "\\\""
-    escapeYamlChar '\n'     = "\\n"
-    escapeYamlChar '\r'     = "\\r"
-    escapeYamlChar '\t'     = "\\t"
-    escapeYamlChar '\x2028' = "\\u2028"
-    escapeYamlChar '\x2029' = "\\u2029"
-    escapeYamlChar '\xFFFE' = "\\uFFFE"
-    escapeYamlChar '\xFFFF' = "\\uFFFF"
-    escapeYamlChar ch
-        | Char.isControl ch = escapeCodePoint (Char.ord ch)
-        | otherwise         = Txt.singleton ch
-
-    escapeCodePoint :: Int -> Text
-    escapeCodePoint cp
-        | cp <= 0xFF = "\\x" <> padHex 2 cp
-        | otherwise  = "\\u" <> padHex 4 cp
-
-    padHex :: Int -> Int -> Text
-    padHex width n =
-        let hexStr :: Text
-            hexStr = Txt.toUpper (Txt.pack (showHex n ""))
-
-            padLen :: Int
-            padLen = max 0 (width - Txt.length hexStr)
-        in  Txt.replicate padLen "0" <> hexStr
-
 -- | 文書のメタデータ (タイトル・形式・フォルダ・タグ・ピン留め・作成/更新日時) を
 -- YAML Frontmatter として先頭へ付与したテキストを生成する。
 renderDocumentWithFrontmatter :: Document -> Text
@@ -824,40 +803,7 @@ emptyParsedFrontmatter = ParsedFrontmatter
 -- 空行始まり本文や空本文を含めてバイト完全一致で往復できる。
 -- 閉じ区切り @---@ が見つからない場合は 'Nothing' を返す。
 splitYamlFrontmatter :: Text -> Maybe (Text, Text)
-splitYamlFrontmatter rawInput =
-    let withoutBom :: Text
-        withoutBom = fromMaybe rawInput (Txt.stripPrefix "\xFEFF" rawInput)
-    in  case stripOpeningDelimiter withoutBom of
-            Nothing        -> Nothing
-            Just afterOpen -> findClosingDelimiter [] afterOpen
-  where
-    stripOpeningDelimiter :: Text -> Maybe Text
-    stripOpeningDelimiter txt =
-        case Txt.stripPrefix "---\r\n" txt of
-            Just rest -> Just rest
-            Nothing   -> Txt.stripPrefix "---\n" txt
-
-    stripSingleLeadingBlankLine :: Text -> Text
-    stripSingleLeadingBlankLine txt =
-        case Txt.stripPrefix "\r\n" txt of
-            Just rest -> rest
-            Nothing   -> fromMaybe txt (Txt.stripPrefix "\n" txt)
-
-    findClosingDelimiter :: [Text] -> Text -> Maybe (Text, Text)
-    findClosingDelimiter accRev remaining
-        | Txt.null remaining = Nothing
-        | otherwise =
-            let (rawLine, afterLine) = Txt.breakOn "\n" remaining
-                cleanLine :: Text
-                cleanLine = fromMaybe rawLine (Txt.stripSuffix "\r" rawLine)
-
-                restAfterNl :: Text
-                restAfterNl = fromMaybe "" (Txt.stripPrefix "\n" afterLine)
-            in  if cleanLine == "---"
-                    then Just (Txt.intercalate "\n" (reverse accRev), stripSingleLeadingBlankLine restAfterNl)
-                    else if Txt.null afterLine
-                        then Nothing
-                        else findClosingDelimiter (cleanLine : accRev) restAfterNl
+splitYamlFrontmatter = splitYamlFrontmatterText
 
 -- | YAML Frontmatter を含むテキストを解析し、'(ParsedFrontmatter, 本文)' を返す。
 -- 水平線 (@---@) で囲まれた通常 Markdown 本文を誤って剥離しないよう、
@@ -872,14 +818,14 @@ parseYamlFrontmatter rawInput = do
     pure (parsed, bodyText)
   where
     parseYamlLines :: ParsedFrontmatter -> Int -> [Text] -> Maybe ParsedFrontmatter
-    parseYamlLines acc keyCount []
+    parseYamlLines acc !keyCount []
         | keyCount > 0 = Just acc
         | otherwise    = Nothing
-    parseYamlLines acc keyCount (ln : rest)
-        | isBlankOrComment ln = parseYamlLines acc keyCount rest
-        | isIndentedLine ln   = Nothing
+    parseYamlLines acc !keyCount (ln : rest)
+        | isYamlBlankOrComment ln = parseYamlLines acc keyCount rest
+        | isYamlIndentedLine ln   = Nothing
         | otherwise = do
-            (keyName, rawVal) <- splitKeyValueLine ln
+            (keyName, rawVal) <- splitYamlKeyValueLine ln
             let normKey :: Text
                 normKey = Txt.toLower keyName
 
@@ -888,31 +834,31 @@ parseYamlFrontmatter rawInput = do
             case normKey of
                 "tags"
                     | Txt.null trimmedVal ->
-                        let (blockItems, afterBlock) = collectBlockSequence rest
+                        let (blockItems, afterBlock) = collectYamlBlockSequence rest
                         in  parseYamlLines (acc { fmTags = Just blockItems }) (keyCount + 1) afterBlock
                     | otherwise ->
-                        let (afterCont, _) = spanBlockContinuation rest
+                        let (_, afterCont) = spanYamlBlockContinuation rest
                             parsedTags :: Maybe [Text]
-                            parsedTags = parseInlineTagsValue trimmedVal
+                            parsedTags = parseYamlInlineSequence trimmedVal
                         in  case parsedTags of
                                 Nothing -> parseYamlLines acc (keyCount + 1) afterCont
                                 Just ts -> parseYamlLines (acc { fmTags = Just ts }) (keyCount + 1) afterCont
                 "title" ->
-                    let (afterCont, _) = spanBlockContinuation rest
+                    let (_, afterCont) = spanYamlBlockContinuation rest
                         nextTitle :: Maybe Text
                         nextTitle = case parseYamlScalar trimmedVal of
                             Just (Just s) -> Just s
                             _             -> acc.fmTitle
                     in  parseYamlLines (acc { fmTitle = nextTitle }) (keyCount + 1) afterCont
                 "format" ->
-                    let (afterCont, _) = spanBlockContinuation rest
+                    let (_, afterCont) = spanYamlBlockContinuation rest
                         nextFmt :: Maybe DocumentFormat
                         nextFmt = case parseYamlScalar trimmedVal of
                             Just (Just s) -> parseFrontmatterFormat s
                             _             -> acc.fmFormat
                     in  parseYamlLines (acc { fmFormat = nextFmt }) (keyCount + 1) afterCont
                 "folder" ->
-                    let (afterCont, _) = spanBlockContinuation rest
+                    let (_, afterCont) = spanYamlBlockContinuation rest
                         nextFolder :: Maybe (Maybe Text)
                         nextFolder = case parseYamlScalar trimmedVal of
                             Just Nothing  -> Just Nothing
@@ -922,74 +868,13 @@ parseYamlFrontmatter rawInput = do
                             Nothing       -> acc.fmFolder
                     in  parseYamlLines (acc { fmFolder = nextFolder }) (keyCount + 1) afterCont
                 k | k == "is_pinned" || k == "pinned" ->
-                    let (afterCont, _) = spanBlockContinuation rest
+                    let (_, afterCont) = spanYamlBlockContinuation rest
                         nextPin :: Maybe Bool
                         nextPin = parseYamlBool trimmedVal <|> acc.fmIsPinned
                     in  parseYamlLines (acc { fmIsPinned = nextPin }) (keyCount + 1) afterCont
                 _ ->
-                    let (afterCont, _) = spanBlockContinuation rest
+                    let (_, afterCont) = spanYamlBlockContinuation rest
                     in  parseYamlLines acc (keyCount + 1) afterCont
-
-    isBlankOrComment :: Text -> Bool
-    isBlankOrComment ln =
-        let t :: Text
-            t = Txt.strip ln
-        in  Txt.null t || Txt.isPrefixOf "#" t
-
-    isIndentedLine :: Text -> Bool
-    isIndentedLine ln =
-        case Txt.uncons ln of
-            Just (' ', _)  -> True
-            Just ('\t', _) -> True
-            _              -> False
-
-    isValidYamlKeyChar :: Char -> Bool
-    isValidYamlKeyChar ch =
-        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '_' || ch == '-' || ch == '.'
-
-    splitKeyValueLine :: Text -> Maybe (Text, Text)
-    splitKeyValueLine ln =
-        let (kPart, restPart) = Txt.breakOn ":" ln
-            trimmedKey :: Text
-            trimmedKey = Txt.strip kPart
-        in  case Txt.stripPrefix ":" restPart of
-                Nothing -> Nothing
-                Just afterColon
-                    | Txt.null trimmedKey -> Nothing
-                    | not (Txt.all isValidYamlKeyChar trimmedKey) -> Nothing
-                    | not (Txt.null afterColon) && not (isYamlAfterColonSpace afterColon) -> Nothing
-                    | otherwise -> Just (trimmedKey, afterColon)
-
-    isYamlAfterColonSpace :: Text -> Bool
-    isYamlAfterColonSpace txt = case Txt.uncons txt of
-        Just (' ', _)  -> True
-        Just ('\t', _) -> True
-        _              -> False
-
-    spanBlockContinuation :: [Text] -> ([Text], [Text])
-    spanBlockContinuation ls =
-        let (cont, after) = span (\ l -> isIndentedLine l || isBlankOrComment l) ls
-        in  (after, cont)
-
-    collectBlockSequence :: [Text] -> ([Text], [Text])
-    collectBlockSequence = go []
-      where
-        go :: [Text] -> [Text] -> ([Text], [Text])
-        go acc [] = (reverse acc, [])
-        go acc (l : lsRest)
-            | isBlankOrComment l = go acc lsRest
-            | otherwise =
-                let stripped :: Text
-                    stripped = Txt.dropWhile (\ c -> c == ' ' || c == '\t') l
-                in  case Txt.stripPrefix "- " stripped of
-                        Just itemRaw ->
-                            case parseYamlScalar (Txt.strip itemRaw) of
-                                Just (Just itemTxt) -> go (itemTxt : acc) lsRest
-                                _                   -> go acc lsRest
-                        Nothing
-                            | stripped == "-" -> go acc lsRest
-                            | isIndentedLine l -> go acc lsRest
-                            | otherwise -> (reverse acc, l : lsRest)
 
     parseFrontmatterFormat :: Text -> Maybe DocumentFormat
     parseFrontmatterFormat raw =
@@ -1007,163 +892,17 @@ parseYamlFrontmatter rawInput = do
     parseYamlBool :: Text -> Maybe Bool
     parseYamlBool raw =
         let stripped :: Text
-            stripped = stripUnquotedComment raw
+            stripped = stripYamlTrailingComment raw
         in  case Txt.toLower stripped of
-                "true"    -> Just True
-                "yes"     -> Just True
-                "false"   -> Just False
-                "no"      -> Just False
+                "true"      -> Just True
+                "yes"       -> Just True
+                "false"     -> Just False
+                "no"        -> Just False
                 "\"true\""  -> Just True
                 "\"false\"" -> Just False
-                "'true'"  -> Just True
-                "'false'" -> Just False
-                _         -> Nothing
-
-    parseInlineTagsValue :: Text -> Maybe [Text]
-    parseInlineTagsValue raw =
-        let clean :: Text
-            clean = stripQuoteAwareTrailingComment raw
-        in  if Txt.null clean || clean == "[]" || Txt.toLower clean `elem` ["null", "~"]
-                then Just []
-                else if Txt.isPrefixOf "[" clean && Txt.isSuffixOf "]" clean
-                    then
-                        let inner :: Text
-                            inner = Txt.strip (Txt.drop 1 (Txt.dropEnd 1 clean))
-                        in  if Txt.null inner
-                                then Just []
-                                else Just (parseFlowSequenceItems inner)
-                    else case parseYamlScalar clean of
-                        Just (Just singleTag)
-                            | Txt.null (Txt.strip singleTag) -> Just []
-                            | otherwise                      -> Just [singleTag]
-                        Just Nothing -> Just []
-                        Nothing      -> Nothing
-
-    -- Strip trailing YAML comment (" #..." or "\t#...") outside single/double quotes.
-    stripQuoteAwareTrailingComment :: Text -> Text
-    stripQuoteAwareTrailingComment input =
-        Txt.strip (go False False False True [] (Txt.unpack input))
-      where
-        go :: Bool -> Bool -> Bool -> Bool -> [Char] -> [Char] -> Text
-        go _ _ _ _ acc [] = Txt.pack (reverse acc)
-        go inDbl inSgl escaped prevSpace acc (c : cs)
-            | inDbl && escaped = go True False False False (c : acc) cs
-            | inDbl && c == '\\' = go True False True False (c : acc) cs
-            | inDbl && c == '"' = go False False False False (c : acc) cs
-            | inSgl && c == '\'' = case cs of
-                ('\'' : cs') -> go False True False False ('\'' : '\'' : acc) cs'
-                _            -> go False False False False (c : acc) cs
-            | not inDbl && not inSgl && c == '#' && prevSpace =
-                Txt.pack (reverse acc)
-            | not inDbl && not inSgl && c == '"' = go True False False False (c : acc) cs
-            | not inDbl && not inSgl && c == '\'' = go False True False False (c : acc) cs
-            | otherwise = go inDbl inSgl False (c == ' ' || c == '\t') (c : acc) cs
-
-    parseFlowSequenceItems :: Text -> [Text]
-    parseFlowSequenceItems txt =
-        [ val
-        | piece <- splitFlowCommas txt
-        , Just (Just val) <- [parseYamlScalar (Txt.strip piece)]
-        ]
-
-    splitFlowCommas :: Text -> [Text]
-    splitFlowCommas input = go False False False [] [] (Txt.unpack input)
-      where
-        go :: Bool -> Bool -> Bool -> [Char] -> [Text] -> [Char] -> [Text]
-        go _ _ _ cur acc [] =
-            reverse (Txt.pack (reverse cur) : acc)
-        go inDbl inSgl escaped cur acc (c : cs)
-            | inDbl && escaped = go True False False (c : cur) acc cs
-            | inDbl && c == '\\' = go True False True (c : cur) acc cs
-            | inDbl && c == '"' = go False False False (c : cur) acc cs
-            | inSgl && c == '\'' = case cs of
-                ('\'' : cs') -> go False True False ('\'' : '\'' : cur) acc cs'
-                _            -> go False False False (c : cur) acc cs
-            | not inDbl && not inSgl && c == '"' = go True False False (c : cur) acc cs
-            | not inDbl && not inSgl && c == '\'' = go False True False (c : cur) acc cs
-            | not inDbl && not inSgl && c == ',' =
-                go False False False [] (Txt.pack (reverse cur) : acc) cs
-            | otherwise = go inDbl inSgl False (c : cur) acc cs
-
-    -- Returns Just Nothing for YAML null (~ / null / empty), Just (Just txt) for string scalar, Nothing on malformed quote.
-    parseYamlScalar :: Text -> Maybe (Maybe Text)
-    parseYamlScalar raw =
-        let trimmed :: Text
-            trimmed = Txt.strip raw
-        in  if Txt.null trimmed
-                then Just Nothing
-                else case Txt.uncons trimmed of
-                    Just ('"', rest) -> Just <$> parseYamlDoubleQuoted rest
-                    Just ('\'', rest) -> Just <$> parseYamlSingleQuoted rest
-                    _ ->
-                        let plain :: Text
-                            plain = stripUnquotedComment trimmed
-                        in  if Txt.null plain || Txt.toLower plain == "null" || plain == "~"
-                                then Just Nothing
-                                else Just (Just plain)
-
-    stripUnquotedComment :: Text -> Text
-    stripUnquotedComment txt =
-        let (beforeHash, _) = Txt.breakOn " #" txt
-            (beforeTabHash, _) = Txt.breakOn "\t#" beforeHash
-        in  Txt.strip beforeTabHash
-
-    parseYamlSingleQuoted :: Text -> Maybe Text
-    parseYamlSingleQuoted input = go [] (Txt.unpack input)
-      where
-        go :: [Char] -> [Char] -> Maybe Text
-        go _ [] = Nothing
-        go acc ('\'' : '\'' : cs) = go ('\'' : acc) cs
-        go acc ('\'' : cs) =
-            let tailTrim :: Text
-                tailTrim = Txt.strip (Txt.pack cs)
-            in  if Txt.null tailTrim || Txt.isPrefixOf "#" tailTrim
-                    then Just (Txt.pack (reverse acc))
-                    else Nothing
-        go acc (c : cs) = go (c : acc) cs
-
-    parseYamlDoubleQuoted :: Text -> Maybe Text
-    parseYamlDoubleQuoted input = go [] (Txt.unpack input)
-      where
-        go :: [Char] -> [Char] -> Maybe Text
-        go _ [] = Nothing
-        go acc ('"' : cs) =
-            let tailTrim :: Text
-                tailTrim = Txt.strip (Txt.pack cs)
-            in  if Txt.null tailTrim || Txt.isPrefixOf "#" tailTrim
-                    then Just (Txt.pack (reverse acc))
-                    else Nothing
-        go acc ('\\' : c : cs) = case c of
-            '\\' -> go ('\\' : acc) cs
-            '"'  -> go ('"' : acc) cs
-            '/'  -> go ('/' : acc) cs
-            'n'  -> go ('\n' : acc) cs
-            'r'  -> go ('\r' : acc) cs
-            't'  -> go ('\t' : acc) cs
-            '0'  -> go ('\0' : acc) cs
-            'a'  -> go ('\a' : acc) cs
-            'b'  -> go ('\b' : acc) cs
-            'f'  -> go ('\f' : acc) cs
-            'v'  -> go ('\v' : acc) cs
-            'e'  -> go ('\x1b' : acc) cs
-            ' '  -> go (' ' : acc) cs
-            'x'  -> decodeHexEscape 2 acc cs
-            'u'  -> decodeHexEscape 4 acc cs
-            'U'  -> decodeHexEscape 8 acc cs
-            _    -> go (c : acc) cs
-        go _ ['\\'] = Nothing
-        go acc (c : cs) = go (c : acc) cs
-
-        decodeHexEscape :: Int -> [Char] -> [Char] -> Maybe Text
-        decodeHexEscape n acc cs =
-            let (hexDigits, rest) = splitAt n cs
-            in  if length hexDigits == n && all Char.isHexDigit hexDigits
-                    then case readHex hexDigits of
-                        [(cp, "")]
-                            | cp >= 0 && cp <= 0x10FFFF && not (cp >= 0xD800 && cp <= 0xDFFF) ->
-                                go (Char.chr cp : acc) rest
-                        _ -> Nothing
-                    else Nothing
+                "'true'"    -> Just True
+                "'false'"   -> Just False
+                _           -> Nothing
 
 -- | 外部 ZIP / YAML Frontmatter 由来タイトルを安全クランプし、常に有効な 'DocumentTitle' を返す。
 -- 制御文字を空白へ置換し、前後空白除去後に 'maxDocumentTitleLength' 文字以内へ収める。
