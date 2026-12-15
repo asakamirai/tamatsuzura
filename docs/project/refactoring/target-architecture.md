@@ -144,24 +144,32 @@ flowchart TD
 
 | テーブル | あるべき制約・構造設計 |
 | --- | --- |
-| **時刻列全般** | 現行の ISO 8601 UTC 文字列を維持する場合は固定 27 文字（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）の `CHECK (length(col) = 27 AND substr(col, 27, 1) = 'Z')` と厳格パーサを強制する（既存 DB に秒未満桁なしの旧形式行が存在し得る場合は制約付与前に正規化ステップを実行）。抜本刷新（[README.md](./README.md) §3 のデータ保全条件を満たすエクスポート＆インポート許容時）なら Unix マイクロ秒 `INTEGER`（8 バイト固定・辞書順バグ不可・索引省サイズ）を検討 |
-| **`documents`** | `UNIQUE (id, owner_id)`（子テーブルからの複合 FK 先）、`CHECK (deleted_at IS NULL OR is_pinned = 0)`（ゴミ箱内ピン留め不可）、`CHECK (revision >= 1)`、`CHECK (storage_bytes >= 0)` |
-| **`document_tags`** | `(document_id, tag)` 主キーに加え、マルチユーザー検索高速化のため `owner_id` を含めた複合 FK `(document_id, owner_id) REFERENCES documents(id, owner_id) ON DELETE CASCADE` と `(owner_id, lower_tag, document_id)` 索引（または生成列 `tag_lower TEXT GENERATED ALWAYS AS (lower(tag)) STORED`）を検討 |
+| **時刻列全般** | **【M74 確定：Unix マイクロ秒 `INTEGER` 採用】** 抜本刷新（M77・現行 UI バックアップによるエクスポート＆インポート移行）に合わせ、全時刻列を Unix マイクロ秒 `INTEGER`（8 バイト固定・辞書順バグ不可・索引省サイズ・`CHECK` 不要で単調順序）へ統一する（運用時の軽微な留意点は `sqlite3` CLI 生参照時に `datetime(col / 1000000.0, 'unixepoch')` 変換が必要な点のみ）。なお ISO 8601 UTC 文字列を維持する構成の場合は固定 27 文字（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）の `CHECK` と事前正規化を強制する |
+| **`documents`** | 案 B 外部コンテンツ FTS5 向けに `seq_id INTEGER PRIMARY KEY`・`id TEXT NOT NULL UNIQUE`・`VIRTUAL` 生成列（`title_lower`, `body_lower`）を採用。`UNIQUE (id, owner_id)`（子テーブルからの複合 FK 先）、`CHECK (deleted_at IS NULL OR is_pinned = 0)`（ゴミ箱内ピン留め不可）、`CHECK (revision >= 1)`、`CHECK (storage_bytes >= 0)` |
+| **`document_tags`** | `(document_id, tag)` 主キーに加え、マルチユーザー検索高速化のため `owner_id` を含めた複合 FK `(document_id, owner_id) REFERENCES documents(id, owner_id) ON DELETE CASCADE` と生成列 `tag_lower TEXT GENERATED ALWAYS AS (lower(tag)) STORED` による `(owner_id, tag_lower, document_id)` 索引を配置 |
 | **`document_revisions`** | `CHECK (added_lines >= 0 AND removed_lines >= 0)`、`CHECK (revision >= 1)`。チェックポイント間隔・本文上限の整合を維持 |
 | **`document_links`** | 複合 FK `(source_doc_id, owner_id) REFERENCES documents(id, owner_id) ON DELETE CASCADE`、排他制約 `CHECK ((target_doc_id IS NOT NULL AND target_title_norm IS NULL) OR (target_doc_id IS NULL AND target_title_norm IS NOT NULL))`、および重複行を防ぐ部分ユニークインデックス（`WHERE target_doc_id IS NOT NULL` と `WHERE target_title_norm IS NOT NULL`）またはサロゲート PK＋UNIQUE |
 | **`document_shares`** | 複合 FK `(document_id, owner_id) REFERENCES documents(id, owner_id) ON DELETE CASCADE`。`token` のユニーク制約は 1 本のみ（重複 `CREATE UNIQUE INDEX` を撤廃） |
 | **`sessions`** | 新規・移行問わず `session_id TEXT NOT NULL UNIQUE`、`CHECK (expires_at > created_at)`、`CHECK (length(token_hash) = 64)`、`CHECK (session_id <> '')` |
-| **`user_preferences` / `document_templates`** | JSON 列へ `CHECK (json_valid(preferences_json))` / `CHECK (json_valid(tags_json))` を付与。テンプレートのタグ・フォルダも、フォルダ/タグ一括リネーム・削除時に連動更新するか仕様を明示 |
+| **`user_preferences` / `document_templates`** | JSON 列へ `CHECK (json_valid(preferences_json))` / `CHECK (json_valid(tags_json))` を付与。テンプレートのタグ・フォルダもフォルダ/タグ一括リネーム・削除時に連動更新する |
 | **`rate_limit_*`** | 意味の異なる「指数バックオフ（失敗累積＋ロック期限）」と「固定窓バースト制限（要求カウント＋窓開始時刻）」を列構造で明確分離（または 2 テーブル分離）し、`kind`, `username`, `ip_bucket`, `token_hash` を構造化列＋専用インデックスとして `substr/instr` フルスキャンを撤廃 |
 
 ### 2-3. FTS5 全文検索・索引・クエリ・使用量・接続プールの理想設計
 
 1. **スケーラブルな FTS5 設計**:
    - **本文・タイトルのみ FTS5 索引対象とし、`folder` を FTS5 から分離する**: フォルダ名変更・一括フォルダ移動で無関係な数百件の本文が再トークナイズされるロック爆発を構造的に根絶する。フォルダ語句の検索は `(owner_id, deleted_at, folder)` のカバリング索引スキャン（本文 BLOB 非読込）で高速処理する。
-   - **本文二重保持（`%_content` 約 1 倍分）の排除と SQLite FTS5 整合制約への適合**: 現行 `documents` は `TEXT PRIMARY KEY` であり明示 `INTEGER PRIMARY KEY` を持たないため（`VACUUM` で暗黙 `rowid` が変化し得る）、かつ `lower()`＋`tokenize='trigram case_sensitive 1'` を採用しているため、無条件に `content='documents', content_rowid='rowid'` へ切り替えると `VACUUM` 後の索引破損および `integrity-check` / `rebuild` 破綻を起こす。したがって以下の 2 案から選択する（いずれも削除・更新時は FTS5 専用の `'delete'` コマンドトリガを使用する）：
-     - **案 A（推奨：コンテンツレス FTS5 `content=''` ＋現行 `document_fts_map` 維持）**: `documents` テーブル無変更・`VACUUM` 安全・`lower()`＋`trigram case_sensitive 1` 仕様維持のまま `%_content` の本文コピーを撤廃する（`trigram` 転置索引本体 `%_data` は保持される）。SQLite 3.43+ が保証できる環境では `contentless_delete=1` の併用も検討する。
-     - **案 B（外部コンテンツ FTS5 `content='documents'`）**: `documents` へ明示 `seq_id INTEGER PRIMARY KEY`（`id TEXT NOT NULL UNIQUE`）と `VIRTUAL` 生成列（`title_lower` / `body_lower`）を追加し、`content_rowid='seq_id'` と `'delete'` トリガで `VACUUM`・`integrity-check`・`rebuild` すべてを整合させる。
-   - **マルチユーザー所有者スコープ**: `owner_id UNINDEXED` だけでは FTS5 `MATCH` の転置走査自体は絞れないため、実用上は `document_fts_map` へ `owner_id` を持たせて `(owner_id, fts_rowid)` 索引で結合絞り込みする（または `document_tags` へ `(owner_id, tag_lower, document_id)` 索引を持たせ、非相関 `UNION` の全ユーザー走査を排除する）。
+   - **本文二重保持（`%_content` 約 1 倍分）の排除と SQLite FTS5 整合制約への適合【M74 確定：案 B 採用】**: 現行 `documents` は `TEXT PRIMARY KEY` であり明示 `INTEGER PRIMARY KEY` を持たないため（`VACUUM` で暗黙 `rowid` が変化し得る）、かつ `lower()`＋`tokenize='trigram case_sensitive 1'` を採用しているため、無条件に `content='documents', content_rowid='rowid'` へ切り替えると `VACUUM` 後の索引破損および `integrity-check` / `rebuild` 破綻を起こす。以下 2 案を比較検証した結果（SQLite 3.46.1 実測および `direct-sqlite` バンドル SQLite3 内蔵を確認済み）、移行後構造に優れた **案 B を採用** する（いずれも削除・更新時は FTS5 専用の `'delete'` コマンドトリガを使用する）：
+
+     | 比較観点 | 案 A：コンテンツレス FTS5 (`content=''`) ＋ `document_fts_map` 維持 | **案 B（採用）：外部コンテンツ FTS5 (`content='documents', content_rowid='seq_id'`) ＋ `VIRTUAL` 生成列** |
+     | --- | --- | --- |
+     | **中間テーブル (`document_fts_map`)** | 必要（1 テーブル＋同期トリガが残存） | **不要（完全廃止）**。`documents_fts.rowid = documents.seq_id` で直接 1:1 対応 |
+     | **SQLite 標準 `rebuild` コマンド** | 不可（元コンテンツ非保持のためアプリ側全件再投入が必要） | **利用可能**（1 クエリで `documents` から完全再構築） |
+     | **SQLite 標準 `integrity-check`** | 内容照合をスキップ（転置構造のみ検査） | **完全照合可能**（`documents` 本文との不整合を直接検知） |
+     | **`VACUUM` 安全性・`lower()`＋`trigram` 整合** | 安全・整合 | **安全・整合**（明示 `seq_id INTEGER PRIMARY KEY`＋`VIRTUAL` 生成列 `title_lower`/`body_lower` で実測確認済み） |
+     | **通常読取／書込コスト・容量** | `%_content` 削減（`%_data` は残存）。検索時は `document_fts_map` 経由で結合 | `%_content` 削減（`%_data` は残存）。`VIRTUAL` 生成列は通常クエリ非評価・ディスク消費ゼロ、`seq_id` 直接 B-tree 結合で最速 |
+     | **移行コスト** | 既存 DB から `自動マイグレーション` で無損失移行可能 | `documents` 主キー構造刷新を伴うため移行コスト大（**M77 では現行 UI バックアップによるエクスポート＆インポート移行を採用**） |
+
+   - **マルチユーザー所有者スコープ**: `owner_id UNINDEXED` だけでは FTS5 `MATCH` の転置走査自体は絞れないが、案 B では `documents_fts.rowid` が `documents.seq_id`（`INTEGER PRIMARY KEY`）に直接一致するため中間テーブル無しで即座に `JOIN documents d ON d.seq_id = documents_fts.rowid WHERE d.owner_id = ?` で絞り込める（あわせて `document_tags` へ `(owner_id, tag_lower, document_id)` 索引を持たせ、非相関 `UNION` の全ユーザー走査を排除する）。
    - **省メモリスニペット生成**: ヒット頁の本文を全件メモリ展開せず、SQLite `SQLite.fold` で 1 件ずつ逐次スニペット・一致件数・先頭一致行を抽出して即座に本文を解放する（最大数 MB の 1 文書分ピークメモリに抑える）。
 2. **インデックスの最適化**:
    - 包含関係にある冗長インデックス（`idx_documents_owner_deleted_updated` 等）や完全重複インデックス（`idx_document_shares_token`）を排除する。

@@ -1622,3 +1622,149 @@
     - 採否結果と判断理由を `docs/project/refactoring/catalog.md` へ確定記録し、見送り・先送り項目のうち追跡が必要なものを [backlog.md](./backlog.md) へ反映する。
     - 採用項目について `add-milestone` スキルで後続の実装マイルストーン群（M75〜）を `docs/project/milestones.md`・[PROJECT.md](../PROJECT.md) へ追加し、M74 の完了記録（`docs/project/history/M74.md`・`docs/project/history/README.md`）を同期更新したうえで、`add-milestone` スキルに基づく最終整合性検証（確定版カタログおよび M75〜 定義の `deliverable-review` を含む）を経て完了アーカイブする。
 - **完了条件**: `docs/project/refactoring/` 配下に「本来あるべき姿設計書」と「全リファクタリング項目カタログ（対応有無にかかわらず変更概要・規模・リスク・メリット・採否判断理由を網羅）」が整備され、ユーザーとの合意のもとで採用項目の実装マイルストーン（M75〜）が起票され、関連ドキュメント（`docs/project/milestones.md`・[backlog.md](./backlog.md)・[PROJECT.md](../PROJECT.md)・完了履歴）の整合性検証および `deliverable-review` を通過して同期・完了アーカイブされていること。
+
+---
+
+## M75: 全体リファクタリング Phase A（P0 緊急品質・O(N²)/OOM・実バグ・描画ホットパス修正）
+- **目的**: M74 で策定した [target-architecture.md](./refactoring/target-architecture.md) および [catalog.md](./refactoring/catalog.md) のうち、外部契約やデータの破壊的変更を伴わない最優先（P0）の実バグ・仕様ドリフト・32-bit Wasm O(N²)/OOM 地雷・SQLite 書き込みボトルネック・Miso 描画ホットパスを最速で解消する。
+- **前提・制約**:
+  - 既存の外部 API 契約・UI 仕様・SQLite v17 既存データ互換を維持し、全既存テスト・Playwright E2E・Live API テストの無回帰を保証する。
+  - `RF-DB-01` は本マイルストーンでは `[(SchemaVersion, SQLite.Connection -> IO ())]` で宣言的マイグレーション基盤を導入し、M77 の `RF-SRV-01` で `StorageTx 'ReadWrite ()` へ昇格する。
+  - `RF-CLH-07` の Keyed VDOM 導入は採用中の `miso-1.15.0.0` 公開 API（`Miso.Property.key_` / `keyProp` 等）に準拠し、CodeMirror 6 の `.tt-shell` 子インデックス不変条件（Undo 履歴・IME 変換状態保護）を破壊しないこと。
+- **対象カタログ項目（9 件）**: `RF-DB-01`, `RF-DB-02`, `RF-DB-03`, `RF-CMN-01`, `RF-CMN-02`, `RF-SRV-03`, `RF-CLH-07`, `RF-WEB-04`（実ドリフト 2 件）, `RF-UI-04`（`isSwrPending` ガード漏れ）
+- **作業項目**:
+  - **Phase 1（サーバ・DB・ミドルウェア P0 解消：`RF-DB-01`, `RF-DB-02`, `RF-DB-03`, `RF-SRV-03`）**:
+    - `Schema.hs` のマイグレーションを宣言的配列へ刷新し、`sessions.session_id NOT NULL` 乖離修正および「旧版移行後 DB vs 新規作成 DB の `sqlite_master` 一致テスト」を追加する（`RF-DB-01`）。
+    - `Storage/Pool.hs` の `Left (SqliteOperationError ...)` 返却時接続破棄、`Data.Sequence` キュー化、取得タイムアウト（`503`）を実装する（`RF-DB-02`）。
+    - `batchMutateDocumentsAt`・`upsertUserCursorPositionsAt`・`rewindBodyToRevisionInTx` の集合指向／ストリーミング SQL 化と不要な `SELECT COUNT(*)`・`snapshot_body` フェッチの撤廃を行う（`RF-DB-03`）。
+    - Warp セキュリティミドルウェア二重実行解消、ルート属性表ゲート付き WAI `AuthContext`＋`Wai.vault`（`vault` 依存追加）および `handleRegister`/`handleLogin` の Servant `Headers` 直接返却による `IORef` 2 本・合成ヘッダ廃止、6 ハンドラ共通の `withAuthRateLimit` 抽出を行う（`RF-SRV-03`）。
+  - **Phase 2（共通層・拡張機構 P0 解消：`RF-CMN-01`, `RF-CMN-02`）**:
+    - `JapaneseProseLint` の単一パス・早期打ち切り・ゼロ 4 タプル展開刷新、`MarkdownStructureTools`/`Ruby`/`DocLink`/`TextTransform`/`MarkdownTableTools` の O(N²) 修正、`splitAtUtf16` 等の `!` 正格化・末尾再帰化、`Ruby`/`Search` の不要走査除去を行い、病的入力・大容量テストを追加する（`RF-CMN-01`）。
+    - `Common.ToText` 葉モジュール独立と `Common.Markdown.{Syntax,Frontmatter,Inline,Slug}` 抽出により 3〜5 重重複とマジックナンバー `255` を撤去し、`MarkdownFormatter` の YAML Frontmatter 破壊バグを修正する（`RF-CMN-02`）。
+  - **Phase 3（クライアント描画ホットパス・実ドリフト／ガード修正・検証・完了アーカイブ：`RF-CLH-07`, `RF-WEB-04` 一部, `RF-UI-04` 一部）**:
+    - `View/*` 内 8 ホットパス（Export / BackupPlan / MergePreview / CommandPalette / PublicShare / Diff / CodeHighlight / 日時整形）のメモ化キャッシュ化、Miso 1.15 Keyed VDOM 導入、`App.hs` の軽量メタ比較化を実装する（`RF-CLH-07`）。
+    - `boot-prefetch.js` の `SHARE_TOKEN_PATTERN`（16→32 文字）・`OfflineSync.hs` の FFI フォールバック JSON 欠落（`RF-WEB-04` 一部）および `View/List.hs` `viewListBottomDock` の `isSwrPending` ガード漏れ（`RF-UI-04` 一部）を修正する。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過し、`docs/project/architecture.md`・`docs/project/history/M75.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: 対象 9 項目の実バグ・O(N²)/OOM リスク・障害接続再利用・SQL 増幅・描画未メモ化・実ドリフトがすべて解消され、`scripts/check.sh`（実 Wasm ビルド含む）・Playwright E2E・`deliverable-review` を全件パスすること。
+
+---
+
+## M76: 全体リファクタリング Phase B（共通層・拡張機構の型安全化と基盤統一）
+- **目的**: サーバ・クライアント双方の土台である `src/common/`・`src/extension-api/`・`src/extensions/` について、型によるコンパイル時保証の最大化・差分エンジン共通化・`ExtensionApi` v3 刷新（多言語メタデータ＆JSON 境界）・JSON `toEncoding` 最適化・モジュール＆テスト分割を完了させる。
+- **前提・制約**:
+  - `src/common/` の完全純粋・IO 非依存原則、および `src/extension-api/`・`src/extensions/` の一方向依存境界（[coding_rules_project.md](../coding_rules_project.md)）を厳守する。
+  - `RF-CMN-06`（`ExtensionApi` v3 刷新）は外部 `.wasm` 拡張公開前の最終仕様刷新として位置付け、刷新完了後に公開契約を凍結する。
+  - `RF-CMN-04` / `RF-CMN-05` / `RF-API-07` は既存の保存済み `user_preferences.preferences_json` やバックアップ JSON を互換吸収で安全に読み込めること。`toEncoding` は `Aeson.pairs` 明示実装を基本とし、Wasm バイナリサイズ増分を監視する。
+- **対象カタログ項目（7 件）**: `RF-CMN-03`, `RF-CMN-04`, `RF-CMN-05`, `RF-CMN-06`, `RF-CMN-07`, `RF-CMN-08`, `RF-API-07`
+- **作業項目**:
+  - **Phase 1（差分共通化・設定型昇格・JSON 最適化：`RF-CMN-03`, `RF-CMN-04`, `RF-API-07`）**:
+    - 多相 Myers エンジン `Common.Myers` 抽出（約 380 行重複撤去）と `Diff`/`Merge` の `Data.Text.Lazy.Builder` 省メモリ化を実装する（`RF-CMN-03`）。
+    - `Common.Macro`（`MacroStore`）と `Common.Display`（表示設定 7 Enum）を `src/common/` へ昇格し、`UserPreferencesPayload.keyboardMacros` 型安全化（64 vs 128 文字実ドリフト解消）・`SavedSearch` での `TagFilter`/`FolderFilter` 再利用・`Client.OfflineSync` Enum 重複撤去を行う（`RF-CMN-04`）。
+    - 全共通 DTO への `toEncoding` 導入、`DocumentId` の `ToJSONKey`/`FromJSONKey`、`SearchQuery` `FromJSON` 追加、`.:?`/`.:!` および `null`/省略ポリシー統一を行う（`RF-API-07`）。
+  - **Phase 2（ドメイン／DTO 不正状態排除と `ExtensionApi` v3 刷新：`RF-CMN-05`, `RF-CMN-06`）**:
+    - `NonNegativeInt`/`PositiveInt`/`TrashRetentionDays`/`ConflictIndex` 導入、`Share`/`InlineDiff` 直和型化、`Document`/`RevisionDetail` メタデータ合成、冗長派生フィールド除去、`ValidationError` 構造化整理を行う（`RF-CMN-05`）。
+    - `ExtensionApi` へ `ExtensionParamType` ADT・`NonEmpty ExtensionCommand`・`ExtensionCommandKey`・`PatchField`・`ResolvedLocale`・`LocalizedText`・`ExtensionError`・全境界型の `ToJSON`/`FromJSON` を導入し、死蔵 `transformBuffer` と `Client/I18n.hs` の拡張 270 行ハードコード・拡張内日本語エラー逆翻訳を撤去する（`RF-CMN-06`）。
+  - **Phase 3（巨大モジュール／テスト分割・検証・完了アーカイブ：`RF-CMN-07`, `RF-CMN-08`）**:
+    - `Common/{Preferences,InlineDiff,Api,Diff,Ruby}.hs`・`Extensions/{MarkdownStructureTools,JapaneseProseLint,...}.hs` の責務別分割と小ユーティリティ重複整理を行う（`RF-CMN-07`）。
+    - `src/common/test/Spec.hs`（4,387 行）および `src/extensions/test/Spec.hs`（1,163 行）をドメイン／拡張別テストモジュールへ分割する（`RF-CMN-08`）。
+    - `scripts/check.sh`（Wasm バイナリサイズ確認含む）・Playwright E2E・`deliverable-review` を通過し、`docs/project/architecture.md`・`docs/project/history/M76.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: 共通層・拡張機構の対象 7 項目がすべて実装され、`Client/I18n.hs` からの拡張ハードコード撤去・`MacroStore` 上限一致・`ExtensionApi` JSON ラウンドトリップテスト・`scripts/check.sh`・Playwright E2E・`deliverable-review` を全件パスすること。
+
+---
+
+## M77: 全体リファクタリング Phase C（サーバ・DB 新世代刷新・API 契約＆CGI 最適化）
+- **目的**: サーバ実装をファントム型トランザクション境界とドメイン別モジュール構成へ刷新し、新世代 SQLite スキーマ（案 B 外部コンテンツ FTS5・構造化レート制限・完全制約・Unix マイクロ秒整数時刻）および API 契約修復・OpenAPI 自動検証・CGI ラウンドトリップ最適化を完成させる。
+- **前提・制約**:
+  - **新世代 DB スキーマへの移行方式（M74 確定）**: `RF-DB-04`（案 B：`seq_id INTEGER PRIMARY KEY`＋`VIRTUAL` 生成列 `title_lower`/`body_lower`＋外部コンテンツ FTS5 `content='documents', content_rowid='seq_id'`、`document_fts_map` 完全廃止）・`RF-DB-05`・`RF-DB-06`（全制約＋全時刻列の Unix マイクロ秒 `INTEGER` 化）・`RF-DB-07` は新世代スキーマとして一括刷新し、本番移行は **現行 UI バックアップ（JSON / ZIP）によるエクスポート＆インポート**（最新本文保全・過去履歴／テンプレート／共有リンクはリセット許容）とする。
+  - **旧世代 DB 誤オープン防止ガード（必須）**: 旧世代スキーマ（v18 以前の既存 DB）の DB ファイルを新世代サーバ／管理 CLI で誤って開いた場合、サイレント破壊や自動初期化を行わず、明示的なエラーメッセージとバックアップ移行手順を返して安全終了するガードを実装する。新世代スキーマ以降の将来変更は M75 で導入した宣言的マイグレーション基盤（`StorageTx 'ReadWrite ()` 昇格済み）で管理する。
+  - **プライバシーと ETag 両立**: `RF-API-04` の条件付き GET は `Cache-Control: no-store` を維持したままクライアント側（`Client.Api` / IndexedDB）で ETag 保持＋手動 `If-None-Match` 送信・`304` 処理を行う（Apache CGI での `HTTP_IF_NONE_MATCH` 透過も CI 実 CGI 検証で確認）。
+- **対象カタログ項目（13 件）**: `RF-API-01`, `RF-API-02`, `RF-API-03`, `RF-API-04`, `RF-DB-04`（案 B）, `RF-DB-05`, `RF-DB-06`（制約＋Unix μs 整数時刻）, `RF-DB-07`, `RF-SRV-01`, `RF-SRV-02`, `RF-SRV-04`, `RF-SRV-05`, `RF-SRV-06`
+- **作業項目**:
+  - **Phase 1（サーバ基盤・モジュール分割・設定／エラー／CLI 刷新：`RF-SRV-01`, `RF-SRV-02`, `RF-SRV-04`, `RF-SRV-05`, `RF-SRV-06`）**:
+    - `Storage/Tx.hs` へファントム型 `StorageTx (m :: TxMode) a`（`ReadOnly` / `ReadWrite`）を導入し、接続オープン初期化の一元化と `withOptimisticRetry` 抽出を行う（`RF-SRV-01`）。
+    - `Storage.hs`（2,604 行）・`App.hs`（2,074 行）・`Schema.hs`（1,695 行）を `Handler/*`・`Storage/*` へドメイン別分割し、アプリ構築を `ServerAppOptions` 1 本へ集約、未使用レガシーラッパ 20+ 個を撤去する（`RF-SRV-02`）。
+    - 設定型の責務分離（`HttpSecurityConfig`/`AuthSessionConfig`/`StorageConfig`/`WarpConfig`）・`ConfigError` ADT・単一 Origin パーサ化（`RF-SRV-04`）、`StorageError` 構造化・`FromRow` レコード化・重複ヘルパ整理（`RF-SRV-05`）、`Admin` 分割・構造化 CLI パーサ化・`CgiMain.hs` 構造化 JSONL ログ統一（`RF-SRV-06`）を行う。
+  - **Phase 2（新世代 DB スキーマ刷新：`RF-DB-04`, `RF-DB-05`, `RF-DB-06`, `RF-DB-07`）**:
+    - 案 B 外部コンテンツ FTS5（`seq_id INTEGER PRIMARY KEY`＋`VIRTUAL` 生成列 `title_lower`/`body_lower`＋`'delete'` コマンドトリガ・`folder` 分離カバリング索引スキャン・`SQLite.fold` ストリーミングスニペット・`document_fts_map` 完全廃止）と `VACUUM`/`integrity-check`/`rebuild` 検証テストを実装する（`RF-DB-04`）。
+    - `RateLimitKey` ADT＋構造化レート制限テーブル／索引へ刷新しフルスキャンと二重 `SELECT` を廃止する（`RF-DB-05`）。
+    - 全テーブルの `PK`/`UNIQUE`/`CHECK`/複合 FK/`json_valid` 制約、重複・冗長索引削除＋最適複合／部分索引、および全時刻列の Unix マイクロ秒 `INTEGER` 化を実装し、旧世代 DB 誤オープン時の安全エラーガードおよび移行手順（`docs/DEPLOY.md`）を整備する（`RF-DB-06`）。
+    - `user_storage_usage` の計上対象整合・`Storage/Usage.hs` 単一経路化およびテンプレートのタグ／フォルダ連動更新を実装する（`RF-DB-07`）。
+  - **Phase 3（API 契約修復・OpenAPI 自動検証・CGI ラウンドトリップ最適化・完了アーカイブ：`RF-API-01`, `RF-API-02`, `RF-API-03`, `RF-API-04`）**:
+    - 構文デコードとドメイン検証の 2 段階分離により全 JSON ボディ検証エラーで `ApiError.field` を保証し、`Common.Preferences` 検証を統合する（`RF-API-01`）。
+    - `ApiError` へ機械判別可能な詳細エラー理由（`reason`）を導入し、クライアント分岐を英語メッセージ非依存化する（`RF-API-02`）。
+    - Servant の全 `Capture`/`QueryParam` をドメイン型・クエリレコードへ置換し、Servant ルート・DTO・`docs/api/openapi.yaml` の自動契約テストを追加して既存乖離を一掃する（`RF-API-03`）。
+    - `GET /api/workspace/bootstrap?include=...`・`POST /api/documents/batch-fetch`・クライアント主導 `If-None-Match`/`304` を実装し、CGI 起動本数の前後計測を行う（`RF-API-04`）。
+    - `scripts/check.sh`・実 CGI 検証・Live API テスト・Playwright E2E・`deliverable-review` を通過し、`docs/api/openapi.yaml`・`docs/DEPLOY.md`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/architecture.md`・`docs/project/history/M77.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: 対象 13 項目すべてが実装され、新世代 SQLite スキーマの `VACUUM`/`integrity-check`/`rebuild`・旧 DB 安全ガード・OpenAPI 自動契約テスト・CGI ラウンドトリップ削減・`scripts/check.sh`・実 CGI／Playwright E2E・`deliverable-review` を全件パスすること。
+
+---
+
+## M78: 全体リファクタリング Phase D（UI 仕様合理化＋CSS 密度トークン／`@layer`＋JS／IndexedDB 境界刷新）
+- **目的**: 機能追加の積み重ねで肥大・分散した UI 導線（設定 6 分散・ツールバー 25+ 項目・入出力 5 導線・補助パネル 8 系統・モバイル下部バー二股分岐）を合理化し、CSS 約 4,000 行の重複削減・`@layer` 導入、および JS/IndexedDB 層の責務分離・書換増幅解消を一気に達成する。
+- **前提・制約**:
+  - 既存の全機能・全キーボードショートカット・オフライン同期・CodeMirror 6 の Undo 履歴／IME 保護・厳格 CSP / Trusted Types・WCAG AA/AAA（5 テーマ＋`forced-colors`）および Safari / iOS 16.4+ 互換性を維持する。
+  - CSS `@layer` 導入時は CodeMirror 6（`style-mod`）無層 `<style>` との共存（`EditorView.theme(...)` 側移行または無層維持）と `@layer print` 以前の `!important` 撤去を厳守する。
+  - `RF-UI-01`（統合設定モーダル）実装時は、M79 の `ActiveModal` ADT（`RF-CLH-03`）へ最小手戻りで収束できる構造で設計する。
+  - UI 導線の変更に伴い `docs/MANUAL_TESTS.md`・`docs/project/features.md`・`docs/BROWSER_COMPATIBILITY.md` §2-7・Playwright E2E を同一マイルストーンで完全に同期更新する。
+- **対象カタログ項目（10 件）**: `RF-UI-01`, `RF-UI-02`, `RF-UI-03`, `RF-UI-04`（単一 DOM 化・`<datalist>` 置換）, `RF-UI-05`, `RF-WEB-01`, `RF-WEB-02`, `RF-WEB-04`（残り分割・統合）, `RF-WEB-05`, `RF-WEB-06`
+- **作業項目**:
+  - **Phase 1（CSS アーキテクチャ刷新：`RF-WEB-01`, `RF-WEB-02`）**:
+    - `data-effective-density="standard|compact"`（`matchMedia('(max-width: 600px)')` 初期評価＋`change` 追従＋初回ペイント整合）と密度トークンを導入し、934 セレクタの二重コピペ（約 3,000〜4,000 行）を撤廃する（`RF-WEB-01`）。
+    - `@layer tokens, base, components, layout, density, utilities, print;` 導入、責務別 CSS ファイル再編、3 ブレークポイント（`900px`/`600px`/`359px`）統一、`z-index` トークン化、独立 `print.css` 化（テーマ変数リセット・`!important` 削減）、死んだ CSS・フォールバック hex 乖離整理、`build-assets.mjs` 同期を行う（`RF-WEB-02`）。
+  - **Phase 2（JS・IndexedDB・設定ストレージ境界刷新：`RF-WEB-04` 残り, `RF-WEB-05`, `RF-WEB-06`, `RF-UI-05`）**:
+    - `offline-store.js` を 5 モジュールへ分割、`editor-entry.js` から非エディタ DOM 操作を `ui-bridge.js` へ分離、ライフサイクル調停一元化、`globalThis.__tamatsuzura` 単一名前空間と `bridge/constants.js` 集約を行う（`RF-WEB-04` 残り）。
+    - IndexedDB `DB_VERSION = 9` へ移行し、`user_ext_prefs` から `cached_templates`・`user_local_state`（`recentDocIds`）を分離、`upgradeTamatsuzuraDb` を `event.oldVersion` 段階移行へ修正する（`RF-WEB-05`）。
+    - FFI 結果エンベロープ・ショートカットイベントプロトコルを統一し、`src/client/web/bridge/zip-reader.js` と `src/client/web/zip-writer.js` をオンデマンド動的 `import()` 化する（`RF-WEB-06`）。
+    - `DisplaySettings` を `SyncedDisplayPrefs`（同期 12 項目）と `DeviceLayoutPrefs`（端末固有）へ分離し、既存 `tamatsuzura_display_settings` / `tamatsuzura_guest_display_settings` からの互換吸収読込を実装する（`RF-UI-05`）。
+  - **Phase 3（UI 仕様全面合理化・E2E・ドキュメント同期・完了アーカイブ：`RF-UI-01`, `RF-UI-02`, `RF-UI-03`, `RF-UI-04` 残り）**:
+    - 分散 6 箇所の設定 UI を単一タブ付き「設定モーダル（表示・執筆 / 拡張機能 / ショートカット / アカウント・同期 / アプリ情報）」へ統合し、表示設定バー・モバイル詳細ボトムシート・拡張フルペイン・重複同期 UI を撤廃する（`RF-UI-01`）。
+    - クイック切替／コマンドのランチャー入口一本化、PC ツールバー主要 7〜8 操作＋構造化 `…` 整理、入出力 2 系統集約、マクロ繰返再生の統合を行う（`RF-UI-02`）。
+    - アウトライン・整理／バックリンク・校正診断を共通の「文書インスペクタ（タブ切替ドロワー）」へ統一する（`RF-UI-03`）。
+    - モバイル片手下部バーを単一 DOM 構造＋CSS 順序／利き手属性へ統一し、一括フォルダ移動の `<datalist>` を共通インライン候補チップ UI へ置換する（`RF-UI-04` 残り）。
+    - `scripts/check.sh`・クロスブラウザ Playwright E2E（デスクトップ・モバイル・印刷・5 テーマ）・`deliverable-review` を通過し、`docs/MANUAL_TESTS.md`・`docs/project/features.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/architecture.md`・`docs/project/history/M78.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: 対象 10 項目すべてが実装され、統合設定モーダル・共通インスペクタ・整理されたツールバー／入出力・単一 DOM 下部バー・CSS 密度トークン＆`@layer`・IDB v9 分離・ZIP 遅延ロードが `scripts/check.sh`・全 Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を通過すること。
+
+---
+
+## M79: 全体リファクタリング Phase E（クライアント Haskell 状態モデル・モジュール／I18n 刷新＆JS 逆流廃止）
+- **目的**: クライアント Haskell コア（約 8.5 万行）の最大負債である `ClientState` 150 フィールド平坦保持・モーダル散在・状態機械の `Bool`+`Maybe` 袋詰め・2,900 行アクション分類器・`View -> App` レイヤ逆転・巨大モジュール＆I18n モノリス・JS DOM スクレイピング＋疑似 `.click()` 逆流を根治する。
+- **前提・制約**:
+  - 既存の全機能・M78 刷新後 UI・M33 セキュリティ境界・M73 ダイレクト起動／SWR・テスト網羅率を維持しつつ、段階的コミットで `-Wall -Werror` コンパイル保証を活かして安全に移行する。
+  - `RF-CLH-08` の静的 `MisoString` 事前エンコード導入は、ネイティブ Haskell テスト互換および GHC Wasm バイナリサイズ／描画速度の実測トレードオフを確認して採否を判断する。
+- **対象カタログ項目（9 件）**: `RF-CLH-01`, `RF-CLH-02`, `RF-CLH-03`, `RF-CLH-04`, `RF-CLH-05`, `RF-CLH-06`, `RF-CLH-08`, `RF-CLH-09`, `RF-WEB-03`
+- **作業項目**:
+  - **Phase 1（レイヤリング健全化・アクション圧縮・DI 境界＆IDB エンベロープ：`RF-CLH-01`, `RF-CLH-05`, `RF-CLH-09`）**:
+    - `View/*` 8 モジュールの `Client.App` 依存を全廃し、`App.hs` を最上位 MVU 組立層へ限定する（`RF-CLH-01`）。
+    - 残り全アクションのドメイン別サブアクション化（`Action.*` 集約）、6 分類器（約 2,900 行）の単一 `classifyAction :: ClientAction -> ActionEffects` 統合、世代／ハンドル `newtype` 導入、`ActiveBatchJob` 状態化による 10〜11 引数アクションおよび `Update/BackupExport.hs` 復元重複の撤去を行う（`RF-CLH-05`）。
+    - 直接 `Ffi.*` 呼び出し 15 箇所を `ClientEnv` へ収容して `guardAuthResponse` を統一し、IndexedDB 大容量本文経路（`putCachedDocument`/`getCachedDocument`/`saveDraft`/`putPendingSave`）へメタ JSON＋生本文エンベロープ分離を導入する（`RF-CLH-09`）。
+  - **Phase 2（状態モデル全面刷新＆JS 疑似クリック廃止：`RF-CLH-02`, `RF-CLH-03`, `RF-CLH-04`, `RF-WEB-03`）**:
+    - `ClientState` を `DeviceState`＋`SessionState`（`SessionBooting | SessionUnauthenticated | SessionPublicShare | SessionWorkspace`）へ階層化し、440 行の手書きリセット重複を撤去する（`RF-CLH-02`）。
+    - 全排他モーダル・確認ダイアログ・オーバーフローメニューを `ActiveModal` / `ConfirmDialog` / `ActiveMenu` 単一 ADT へ統合する（`RF-CLH-03`）。
+    - `AsyncData e a`・`ActiveEditor`・`ActiveSaveOp`・`LruCache`・`SyncLockState`・`SecretText`（手書きマスク `Show` 5 箇所撤廃）でサブステート状態機械を直和型化する（`RF-CLH-04`）。
+    - JS 側 `mobile-viewport.js` / `toast-escape.js` / `editor/shortcuts.js` から 30+ セレクタの DOM スクレイピング＋疑似 `.click()`・二重 rAF ハックを撤廃し、正規化キーイベント通知（`EscapePressed` / `GlobalShortcut`）＋純粋フォーカストラップ補助へ純化する（`RF-WEB-03`）。
+  - **Phase 3（巨大モジュール・I18n 分割・検証・完了アーカイブ：`RF-CLH-06`, `RF-CLH-08`）**:
+    - `OfflineSync.hs`（4,059 行・56 フィールド `OfflineStore`）・`Markdown.hs`（5,541 行・検索レンダラ 1 系統統合含む）・`View/Modals.hs`（4,078 行・共通部品 `modalShell`/`emptySlot`/`segmentedControl` 抽出）・`Update/Core.hs`・`State/Helpers.hs`・`Logic.hs` を責務別モジュールへ分割する（`RF-CLH-06`）。
+    - `I18n.hs`（6,095 行・fan_in=31）をドメイン別モジュールへ分割し、`isEnglishMessages` 二値分岐をロケール別 `LocaleFormatter` へ置換、静的 `MisoString` 化を実測検証のうえ適用する（`RF-CLH-08`）。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過し、`docs/project/architecture.md`・`docs/project/history/M79.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: 対象 9 項目すべてが実装され、`View -> App` 依存ゼロ・セッション切替時の型レベル分離・`ActiveModal`＋JS 疑似クリック完全廃止・6 分類器単一化・巨大モジュール＆I18n 分割が `scripts/check.sh`・Playwright E2E・`deliverable-review` を全件パスすること。
+
+---
+
+## M80: 全体リファクタリング Phase F（API 名前空間刷新・カーソルページネーション・横断命名／粒度仕上げ）
+- **目的**: 外部 API のリソース構造・HTTP メソッド・タグ/フォルダ対称性・大規模一覧向けカーソルページネーションを理想設計へ仕上げるとともに、全パッケージ横断の命名統一・巨大関数分割・死蔵ラッパ撤去によって M74 全体リファクタリング計画（全 50 項目）を完結させる。
+- **前提・制約**:
+  - **過渡期ルートエイリアス 1 リリース併置（M74 確定）**: `RF-API-05` の新ルート（`/api/me/*`, `POST /api/me/delete`, `PUT /api/documents/{id}/share`, `POST /api/tags/delete`, `?tag=...` 反復クエリ等）へクライアント・`boot-prefetch.js`・SW・OpenAPI を全面移行しつつ、旧 PWA / Service Worker キャッシュが残存する過渡窓で未同期オフライン変更が `404` にならないよう、旧ルートへの透過エイリアスを 1 リリース分併置する（エイリアス撤去時期は完了時に [backlog.md](./backlog.md) へ明記）。
+  - `RF-XCT-01` で既存 `localStorage` / IndexedDB キー名を変更する場合は、既存キーからの互換吸収読込を実装してユーザー設定を失わないこと。
+- **対象カタログ項目（4 件）**: `RF-API-05`（過渡期エイリアス併置）, `RF-API-06`, `RF-XCT-01`, `RF-XCT-02`
+- **作業項目**:
+  - **Phase 1（API 名前空間・HTTP メソッド・タグ/フォルダ対称化＆過渡期エイリアス：`RF-API-05`）**:
+    - `/api/auth/*`（認証・セッション）と `/api/me/*`（プロファイル・設定・クォータ・退会）を分離し、`POST /api/me/delete`・`PUT /api/documents/{id}/share`・`POST /api/tags/delete`・`GET /api/templates/{id}`・`GET /api/documents?tag=a&tag=b` 反復クエリ（カンマ含有タグ検索バグ根本解消）・`PUT /api/me/trash-retention` 専用応答・冗長配列整理・`Idempotency-Key` 200/201 明確化を実装する。
+    - クライアント（`Client/Api.hs`・`bridge/boot-prefetch.js`・`sw.js`・`browser-bridge.test.mjs`）・Live API テスト・Playwright E2E・`docs/api/openapi.yaml` を新ルートへ全面切替しつつ、旧ルート過渡期エイリアスと両経路の回帰テストを整備する。
+  - **Phase 2（カーソルページネーション導入＆`total` 意味統一：`RF-API-06`）**:
+    - `GET /api/documents` および `GET /api/documents/{id}/revisions` へ不透明カーソル（`next_cursor`・全 6 ソート順＋ピン留めタイブレーク対応）を導入し、クライアント側一覧追加読込・重複排除ワークアラウンドを整理する。
+    - `BacklinksResponse` の件数・切り詰め表現（`returned_count` / `truncated`）を統一し、`docs/api/openapi.yaml` と契約テストを同期更新する。
+  - **Phase 3（横断命名統一・巨大関数分割・死蔵ラッパ撤去・最終同期＆完了アーカイブ：`RF-XCT-01`, `RF-XCT-02`）**:
+    - 全パッケージでレコードフィールド接頭辞・開閉フラグ・`newtype` `unWrap`・`Show`/`ToText`・`*Action` 命名・Storage 関数命名・JSON/ストレージキー命名を [target-architecture.md](./refactoring/target-architecture.md) §7-2 に統一する（`RF-XCT-01`）。
+    - 残存する巨大関数（`viewListFilters`, `viewShortcutsHelpModal`, `viewRevisionHistoryPanel`, `updateClientCore`/`updateClient`, `extractNetProseLines` 等）を適正粒度へ分割し、`normalizeViewMode` 等の死蔵／no-op 互換ラッパと不要な `<> [x]` 結合を撤去する（`RF-XCT-02`）。
+    - `scripts/check.sh`・実 CGI 検証・Live API テスト・全 Playwright E2E・`deliverable-review` を通過し、旧ルートエイリアス撤去トラッキングを [backlog.md](./backlog.md) へ記録、全関連ドキュメント（`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/architecture.md`・`docs/project/features.md`・`docs/project/history/M80.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を同期更新して完了アーカイブする。
+- **完了条件**: 対象 4 項目すべてが実装され、新 API 契約＋過渡期エイリアス回帰・カンマ含有タグ検索・カーソルページネーション・横断命名／関数粒度統一・死蔵コード撤去が `scripts/check.sh`・OpenAPI 自動契約テスト・Live API・Playwright E2E・`deliverable-review` を全件パスすること。
