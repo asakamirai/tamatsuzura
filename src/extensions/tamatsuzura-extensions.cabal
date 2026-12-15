@@ -32,6 +32,14 @@ library
     TamaTsuzura.Extensions.TrimTrailingSpaces
   other-modules:
     TamaTsuzura.Extensions.Internal
+    TamaTsuzura.Extensions.JapaneseProseLint.Indexer
+    TamaTsuzura.Extensions.JapaneseProseLint.SegmentRules
+    TamaTsuzura.Extensions.JapaneseProseLint.SentenceRules
+    TamaTsuzura.Extensions.JapaneseProseLint.Types
+    TamaTsuzura.Extensions.MarkdownStructureTools.FrontmatterSync
+    TamaTsuzura.Extensions.MarkdownStructureTools.HeadingsAndLinks
+    TamaTsuzura.Extensions.MarkdownStructureTools.StripMarkdown
+    TamaTsuzura.Extensions.MarkdownTableTools.GfmTable
   build-depends:
       base                      >= 4.18 && < 5
     , containers                >= 0.6  && < 0.8
@@ -44,6 +52,10 @@ test-suite tamatsuzura-extensions-test
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
+  other-modules:
+    FormattingExtensionsSpec
+    ManuscriptTableSpec
+    StructureLintSpec
   build-depends:
       base                      >= 4.18 && < 5
     , containers                >= 0.6  && < 0.8

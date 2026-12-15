@@ -63,6 +63,7 @@ import           TamaTsuzura.Common.Quantity
     , mkTrashRetentionDays
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar)
 import           TamaTsuzura.Common.Validation
     ( AuthValidationError(..)
     , ValidationError(..)
@@ -98,10 +99,10 @@ instance FromJSON UserId where
 -- | 文字列を検証して 'UserId' を構築するスマートコンストラクタ。
 mkUserId :: Text -> Either ValidationError UserId
 mkUserId raw
-    | Txt.null raw                   = Left (AuthValError EmptyUserId)
-    | len > maxUserIdLength          = Left (AuthValError (UserIdTooLong len maxUserIdLength))
-    | not (Txt.all isUrlSafeAsc raw) = Left (AuthValError (InvalidUserIdChar raw))
-    | otherwise                      = Right (UserId raw)
+    | Txt.null raw                         = Left (AuthValError EmptyUserId)
+    | len > maxUserIdLength                = Left (AuthValError (UserIdTooLong len maxUserIdLength))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (AuthValError (InvalidUserIdChar raw))
+    | otherwise                            = Right (UserId raw)
   where
     len :: Int
     len = Txt.length raw
@@ -127,10 +128,10 @@ instance FromJSON SessionId where
 -- | 文字列を検証して 'SessionId' を構築するスマートコンストラクタ。
 mkSessionId :: Text -> Either ValidationError SessionId
 mkSessionId raw
-    | Txt.null raw                   = Left (AuthValError EmptySessionId)
-    | len > maxSessionIdLength       = Left (AuthValError (SessionIdTooLong len maxSessionIdLength))
-    | not (Txt.all isUrlSafeAsc raw) = Left (AuthValError (InvalidSessionIdChar raw))
-    | otherwise                      = Right (SessionId raw)
+    | Txt.null raw                         = Left (AuthValError EmptySessionId)
+    | len > maxSessionIdLength             = Left (AuthValError (SessionIdTooLong len maxSessionIdLength))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (AuthValError (InvalidSessionIdChar raw))
+    | otherwise                            = Right (SessionId raw)
   where
     len :: Int
     len = Txt.length raw
@@ -319,7 +320,7 @@ instance FromJSON CsrfToken where
 mkCsrfToken :: Text -> Either ValidationError CsrfToken
 mkCsrfToken raw
     | len < minCsrfTokenLength || len > maxCsrfTokenLength = Left (AuthValError InvalidCsrfToken)
-    | not (Txt.all isUrlSafeAsc raw)                       = Left (AuthValError InvalidCsrfToken)
+    | not (Txt.all isUrlSafeAsciiChar raw)                 = Left (AuthValError InvalidCsrfToken)
     | otherwise                                            = Right (CsrfToken raw)
   where
     len :: Int
@@ -748,10 +749,6 @@ validateUpdateTrashRetentionRequest ::
     -> Either ValidationError (Maybe TrashRetentionDays)
 validateUpdateTrashRetentionRequest req =
     validateTrashRetentionDays req.trashRetentionDays
-
-isUrlSafeAsc :: Char -> Bool
-isUrlSafeAsc ch =
-    (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 constantTimeAsciiEq :: Text -> Text -> Bool
 constantTimeAsciiEq a b =

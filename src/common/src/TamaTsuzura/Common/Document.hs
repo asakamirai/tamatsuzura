@@ -40,6 +40,7 @@ module TamaTsuzura.Common.Document
     , folderSegments
     , folderParent
     , isFolderPrefixOf
+    , isDescendantFolderPath
       -- * 文書エンティティ・サマリ
     , DocumentLifecycle(..)
     , lifecycleFromFlags
@@ -70,6 +71,7 @@ import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
 import           GHC.Records                   (HasField(..))
 import           TamaTsuzura.Common.ToText     (ToText(..))
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar)
 import           TamaTsuzura.Common.Validation
     ( DocumentValidationError(..)
     , RevisionValidationError(..)
@@ -112,17 +114,13 @@ instance FromJSONKey DocumentId where
 -- | 文字列を検証して 'DocumentId' を構築するスマートコンストラクタ。
 mkDocumentId :: Text -> Either ValidationError DocumentId
 mkDocumentId raw
-    | Txt.null raw                        = Left (DocumentValError EmptyDocumentId)
-    | len > maxDocumentIdLength           = Left (DocumentValError (DocumentIdTooLong len maxDocumentIdLength))
-    | not (Txt.all isDocumentIdChar raw)  = Left (DocumentValError (InvalidDocumentIdChar raw))
-    | otherwise                           = Right (DocumentId raw)
+    | Txt.null raw                         = Left (DocumentValError EmptyDocumentId)
+    | len > maxDocumentIdLength            = Left (DocumentValError (DocumentIdTooLong len maxDocumentIdLength))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (DocumentValError (InvalidDocumentIdChar raw))
+    | otherwise                            = Right (DocumentId raw)
   where
     len :: Int
     len = Txt.length raw
-
-    isDocumentIdChar :: Char -> Bool
-    isDocumentIdChar ch =
-        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 -- | 文書のタイトル。
 -- モバイルでの即座のメモ作成を妨げないよう空文字を許容しつつ、
@@ -435,7 +433,12 @@ folderParent fp = case reverse (NE.toList (folderSegments fp)) of
 -- | 第 1 引数のフォルダが第 2 引数のフォルダと一致するか、その祖先フォルダであるかを判定する。
 isFolderPrefixOf :: FolderPath -> FolderPath -> Bool
 isFolderPrefixOf prefix target =
-    prefix == target || Txt.isPrefixOf (toText prefix <> "/") (toText target)
+    prefix == target || isDescendantFolderPath prefix target
+
+-- | @child@ が @parent@ の真の子孫フォルダパス (@parent/...@) であるか判定する。
+isDescendantFolderPath :: FolderPath -> FolderPath -> Bool
+isDescendantFolderPath parent child =
+    (toText parent <> "/") `Txt.isPrefixOf` toText child
 
 -- | 文書の稼働状態 (ピン留め有無) と論理削除状態 (ゴミ箱) を排他的に表す直和型。
 -- 「ゴミ箱内かつピン留め」という矛盾状態をコンパイル時に排除する。

@@ -37,7 +37,6 @@ module TamaTsuzura.Common.Share
 import           Control.Monad                 (join)
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
-import qualified Data.Char                     as Char
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
@@ -49,6 +48,7 @@ import           TamaTsuzura.Common.Document
     , DocumentTitle
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar)
 import           TamaTsuzura.Common.Validation
     ( ShareValidationError(..)
     , ValidationError(..)
@@ -79,18 +79,14 @@ instance FromJSON ShareToken where
 -- | 文字列を検証して 'ShareToken' を構築するスマートコンストラクタ。
 mkShareToken :: Text -> Either ValidationError ShareToken
 mkShareToken raw
-    | Txt.null raw                   = Left (ShareValError EmptyShareToken)
-    | len < minShareTokenLength      = Left (ShareValError (ShareTokenTooShort len minShareTokenLength))
-    | len > maxShareTokenLength      = Left (ShareValError (ShareTokenTooLong len maxShareTokenLength))
-    | not (Txt.all isUrlSafeAsc raw) = Left (ShareValError (InvalidShareTokenChar raw))
-    | otherwise                      = Right (ShareToken raw)
+    | Txt.null raw                         = Left (ShareValError EmptyShareToken)
+    | len < minShareTokenLength            = Left (ShareValError (ShareTokenTooShort len minShareTokenLength))
+    | len > maxShareTokenLength            = Left (ShareValError (ShareTokenTooLong len maxShareTokenLength))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (ShareValError (InvalidShareTokenChar raw))
+    | otherwise                            = Right (ShareToken raw)
   where
     len :: Int
     len = Txt.length raw
-
-    isUrlSafeAsc :: Char -> Bool
-    isUrlSafeAsc ch =
-        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 -- | 公開共有リンクに任意設定するパスコードの不透明ラッパ。
 -- ログやエラー出力への偶発的な平文漏洩を防ぐため 'ToText' インスタンスを持たず、

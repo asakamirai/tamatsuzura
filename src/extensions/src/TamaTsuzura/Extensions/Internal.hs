@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 
 -- | 同梱拡張モジュール間で共有する非公開の改行正規化・行分割・選択範囲適用・コードフェンス判定ヘルパ。
@@ -71,18 +72,67 @@ import           TamaTsuzura.Common.Markdown.Syntax
     , utf16Length
     )
 import           TamaTsuzura.Common.ToText              (ToText(..))
+import           TamaTsuzura.Common.Util                (showInt)
 import           TamaTsuzura.ExtensionApi               (TextSelection(..), selectionRange)
 
 -- | 英語向けの単数形／複数形カウント文字列を生成する (例: @1 line@, @3 lines@)。
 formatCountEn :: Int -> Text -> Text -> Text
 formatCountEn n singular plural =
-    Txt.pack (show n) <> " " <> if n == 1 then singular else plural
+    showInt n <> " " <> if n == 1 then singular else plural
 
 -- | 'DocumentBody' の改行を LF 正規化し、行リスト変換関数を適用して末尾改行有無を保ちつつ復元する。
 mapLinesPreservingEnd :: ([Text] -> [Text]) -> DocumentBody -> DocumentBody
 mapLinesPreservingEnd fn body =
     let (ls, hadTrailingNewline) = splitLinesPreservingEnd (toText body)
     in  DocumentBody (joinLinesPreservingEnd (fn ls) hadTrailingNewline)
+
+-- | 非空の UTF-16 選択範囲を 3 分割した中間表現。
+data SelectionSlice = SelectionSlice
+    { before      :: !Text
+    , selected    :: !Text
+    , after       :: !Text
+    , startsAtBol :: !Bool
+    , nextStart   :: !Int
+    }
+
+-- | 選択範囲が非空かつ本文範囲内に収まる場合のみ LF 正規化本文を 3 分割する共通ヘルパ。
+sliceSelectedRange :: Maybe TextSelection -> DocumentBody -> Maybe SelectionSlice
+sliceSelectedRange Nothing    _    = Nothing
+sliceSelectedRange (Just sel) body =
+    let raw :: Text
+        raw = normalizeLineEndings (toText body)
+
+        totalUtf16 :: Int
+        totalUtf16 = utf16Length raw
+
+        (rawStart, rawEnd) = selectionRange sel
+
+        startU16 :: Int
+        startU16 = min totalUtf16 rawStart
+
+        endU16 :: Int
+        endU16 = min totalUtf16 rawEnd
+    in  if startU16 < endU16
+            then
+                let (beforeTxt, rest) = splitAtUtf16 startU16 raw
+                    (selectedTxt, afterTxt) = splitAtUtf16 (endU16 - startU16) rest
+                in  Just SelectionSlice
+                        { before      = beforeTxt
+                        , selected    = selectedTxt
+                        , after       = afterTxt
+                        , startsAtBol = Txt.null beforeTxt || "\n" `Txt.isSuffixOf` beforeTxt
+                        , nextStart   = utf16Length beforeTxt
+                        }
+            else Nothing
+
+-- | 変換済み選択区間テキストを元の前後テキストへ再結合し、更新後 'TextSelection' を算出する。
+reassembleSelection :: SelectionSlice -> DocumentBody -> (DocumentBody, Maybe TextSelection)
+reassembleSelection slice (DocumentBody replaced) =
+    let nextEnd :: Int
+        nextEnd = slice.nextStart + utf16Length replaced
+    in  ( DocumentBody (slice.before <> replaced <> slice.after)
+        , Just (TextSelection slice.nextStart nextEnd)
+        )
 
 -- | 非空の選択範囲 (CodeMirror 6 と同じ UTF-16 コード単位オフセット) が指定されている場合は
 -- 選択区間のみを変換し、変換後の UTF-16 選択範囲 ('Just TextSelection') と結合済み本文を返す。
@@ -102,36 +152,9 @@ transformSelectedRangeWith ::
     -> (DocumentBody -> DocumentBody)
     -> DocumentBody
     -> (DocumentBody, Maybe TextSelection)
-transformSelectedRangeWith mSel wholeFn selectedFn body = case mSel of
-    Just sel ->
-        let raw :: Text
-            raw = normalizeLineEndings (toText body)
-
-            totalUtf16 :: Int
-            totalUtf16 = utf16Length raw
-
-            (rawStart, rawEnd) = selectionRange sel
-
-            startU16 :: Int
-            startU16 = min totalUtf16 rawStart
-
-            endU16 :: Int
-            endU16 = min totalUtf16 rawEnd
-        in  if startU16 < endU16
-                then
-                    let (before, rest) = splitAtUtf16 startU16 raw
-                        (selected, after) = splitAtUtf16 (endU16 - startU16) rest
-                        replaced :: Text
-                        replaced = toText (selectedFn (DocumentBody selected))
-                        nextStart :: Int
-                        nextStart = utf16Length before
-                        nextEnd :: Int
-                        nextEnd = nextStart + utf16Length replaced
-                    in  (DocumentBody (before <> replaced <> after), Just (TextSelection nextStart nextEnd))
-                else
-                    (wholeFn body, Nothing)
-    Nothing ->
-        (wholeFn body, Nothing)
+transformSelectedRangeWith mSel wholeFn selectedFn body = case sliceSelectedRange mSel body of
+    Nothing    -> (wholeFn body, Nothing)
+    Just slice -> reassembleSelection slice (selectedFn (DocumentBody slice.selected))
 
 -- | 選択範囲の有無に応じて本文または選択区間へ変換を適用し、先行テキストから計算した
 -- 開始コードフェンス状態 ('Maybe FenceState') および行頭フラグ ('Bool') とともに追加結果を返す。
@@ -141,37 +164,17 @@ transformSelectionWithContext ::
     -> (Maybe FenceState -> Bool -> Bool -> DocumentBody -> (DocumentBody, a))
     -> DocumentBody
     -> (DocumentBody, Maybe TextSelection, a)
-transformSelectionWithContext mSel protectFences fn body = case mSel of
-    Just sel ->
-        let raw :: Text
-            raw = normalizeLineEndings (toText body)
-            totalUtf16 :: Int
-            totalUtf16 = utf16Length raw
-            (rawStart, rawEnd) = selectionRange sel
-            startU16 :: Int
-            startU16 = min totalUtf16 rawStart
-            endU16 :: Int
-            endU16 = min totalUtf16 rawEnd
-        in  if startU16 < endU16
-                then
-                    let (before, rest) = splitAtUtf16 startU16 raw
-                        (selected, after) = splitAtUtf16 (endU16 - startU16) rest
-                        startsAtBol :: Bool
-                        startsAtBol = Txt.null before || "\n" `Txt.isSuffixOf` before
-                        initFence :: Maybe FenceState
-                        initFence = if protectFences then fenceStateBeforePrefix before else Nothing
-                        (DocumentBody replaced, extra) = fn initFence startsAtBol False (DocumentBody selected)
-                        nextStart :: Int
-                        nextStart = utf16Length before
-                        nextEnd :: Int
-                        nextEnd = nextStart + utf16Length replaced
-                    in  (DocumentBody (before <> replaced <> after), Just (TextSelection nextStart nextEnd), extra)
-                else
-                    let (nextB, extra) = fn Nothing True True body
-                    in  (nextB, Nothing, extra)
+transformSelectionWithContext mSel protectFences fn body = case sliceSelectedRange mSel body of
     Nothing ->
         let (nextB, extra) = fn Nothing True True body
         in  (nextB, Nothing, extra)
+    Just slice ->
+        let initFence :: Maybe FenceState
+            initFence = if protectFences then fenceStateBeforePrefix slice.before else Nothing
+
+            (replacedBody, extra) = fn initFence slice.startsAtBol False (DocumentBody slice.selected)
+            (nextB, nextSel) = reassembleSelection slice replacedBody
+        in  (nextB, nextSel, extra)
 
 -- | 'transformSelectionWithContext' の失敗可能 ('Either e') 版。
 transformSelectionEitherWithContext ::
@@ -180,37 +183,15 @@ transformSelectionEitherWithContext ::
     -> (Maybe FenceState -> Bool -> Bool -> DocumentBody -> Either e DocumentBody)
     -> DocumentBody
     -> Either e (DocumentBody, Maybe TextSelection)
-transformSelectionEitherWithContext mSel protectFences fn body = case mSel of
-    Just sel ->
-        let raw :: Text
-            raw = normalizeLineEndings (toText body)
-            totalUtf16 :: Int
-            totalUtf16 = utf16Length raw
-            (rawStart, rawEnd) = selectionRange sel
-            startU16 :: Int
-            startU16 = min totalUtf16 rawStart
-            endU16 :: Int
-            endU16 = min totalUtf16 rawEnd
-        in  if startU16 < endU16
-                then do
-                    let (before, rest) = splitAtUtf16 startU16 raw
-                        (selected, after) = splitAtUtf16 (endU16 - startU16) rest
-                        startsAtBol :: Bool
-                        startsAtBol = Txt.null before || "\n" `Txt.isSuffixOf` before
-                        initFence :: Maybe FenceState
-                        initFence = if protectFences then fenceStateBeforePrefix before else Nothing
-                    DocumentBody replaced <- fn initFence startsAtBol False (DocumentBody selected)
-                    let nextStart :: Int
-                        nextStart = utf16Length before
-                        nextEnd :: Int
-                        nextEnd = nextStart + utf16Length replaced
-                    Right (DocumentBody (before <> replaced <> after), Just (TextSelection nextStart nextEnd))
-                else do
-                    nextB <- fn Nothing True True body
-                    Right (nextB, Nothing)
+transformSelectionEitherWithContext mSel protectFences fn body = case sliceSelectedRange mSel body of
     Nothing -> do
         nextB <- fn Nothing True True body
         Right (nextB, Nothing)
+    Just slice -> do
+        let initFence :: Maybe FenceState
+            initFence = if protectFences then fenceStateBeforePrefix slice.before else Nothing
+        replacedBody <- fn initFence slice.startsAtBol False (DocumentBody slice.selected)
+        Right (reassembleSelection slice replacedBody)
 
 -- | 先行テキスト (@before@) の完了済み行を走査し、選択範囲開始直前のフェンスドコードブロック状態を返す。
 fenceStateBeforePrefix :: Text -> Maybe FenceState
@@ -320,8 +301,8 @@ transformProtectingCodeAndUrls protectInlineCode transformChunk fullLine =
 
     takePlainSegment :: Text -> (Text, Text)
     takePlainSegment s = case Txt.uncons s of
-        Nothing       -> ("", "")
-        Just (c, rs)  -> goBreak [Txt.singleton c] rs
+        Nothing      -> ("", "")
+        Just (c, rs) -> goBreak [Txt.singleton c] rs
       where
         goBreak :: [Text] -> Text -> (Text, Text)
         goBreak acc cur =

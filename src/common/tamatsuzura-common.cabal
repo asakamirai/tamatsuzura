@@ -22,14 +22,25 @@ library
   hs-source-dirs:  src
   exposed-modules:
     TamaTsuzura.Common.Api
+    TamaTsuzura.Common.Api.Documents
+    TamaTsuzura.Common.Api.Error
+    TamaTsuzura.Common.Api.Organize
+    TamaTsuzura.Common.Api.Query
     TamaTsuzura.Common.Auth
     TamaTsuzura.Common.Diff
+    TamaTsuzura.Common.Diff.Types
+    TamaTsuzura.Common.Diff.Unified
     TamaTsuzura.Common.Display
     TamaTsuzura.Common.DocLink
     TamaTsuzura.Common.Document
     TamaTsuzura.Common.ExtensionKey
     TamaTsuzura.Common.InlineDiff
+    TamaTsuzura.Common.InlineDiff.Compute
+    TamaTsuzura.Common.InlineDiff.Display
+    TamaTsuzura.Common.InlineDiff.Types
     TamaTsuzura.Common.Macro
+    TamaTsuzura.Common.Macro.Store
+    TamaTsuzura.Common.Macro.Types
     TamaTsuzura.Common.Markdown.Frontmatter
     TamaTsuzura.Common.Markdown.Inline
     TamaTsuzura.Common.Markdown.Slug
@@ -37,14 +48,20 @@ library
     TamaTsuzura.Common.Merge
     TamaTsuzura.Common.Myers
     TamaTsuzura.Common.Preferences
+    TamaTsuzura.Common.Preferences.Types
+    TamaTsuzura.Common.Preferences.Validation
     TamaTsuzura.Common.Quantity
     TamaTsuzura.Common.Revision
     TamaTsuzura.Common.Ruby
+    TamaTsuzura.Common.Ruby.Format
+    TamaTsuzura.Common.Ruby.Parser
+    TamaTsuzura.Common.Ruby.Transform
     TamaTsuzura.Common.Search
     TamaTsuzura.Common.Share
     TamaTsuzura.Common.Template
     TamaTsuzura.Common.Text
     TamaTsuzura.Common.ToText
+    TamaTsuzura.Common.Util
     TamaTsuzura.Common.Validation
   build-depends:
       aeson      >= 2.1  && < 2.3
@@ -59,6 +76,14 @@ test-suite tamatsuzura-common-test
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
+  other-modules:
+    ApiAuthSpec
+    DiffMergeSpec
+    DocumentSearchSpec
+    MarkdownRubySpec
+    PreferencesMacroSpec
+    RevisionShareSpec
+    TestHelpers
   build-depends:
       aeson              >= 2.1  && < 2.3
     , base               >= 4.18 && < 5

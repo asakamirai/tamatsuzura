@@ -21,12 +21,11 @@ import           Data.List.NonEmpty              (NonEmpty(..))
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe)
 import           Data.Ord                        (Down(..), comparing)
-import           Data.Set                        (Set)
-import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
 import           TamaTsuzura.Common.ToText       (ToText(..))
+import           TamaTsuzura.Common.Util         (dedupPreserveOrder, showInt)
 import           TamaTsuzura.ExtensionApi
     ( CommandExecutionProfile(..)
     , CommandFormatScope(..)
@@ -58,11 +57,10 @@ import           TamaTsuzura.Extensions.Internal
     , countBacktickRuns
     , decrementBacktickRuns
     , formatCountEn
-    , isClosingFence
     , joinLinesPreservingEnd
     , mapLinesPreservingEnd
+    , mapOutsideFencesFrom
     , matchExactBacktickSpan
-    , parseOpeningFence
     , splitLinesPreservingEnd
     , transformSelectedRange
     , transformSelectionWithContext
@@ -150,7 +148,7 @@ textTransformExtension = Extension
                         summaryText :: LocalizedText
                         summaryText
                             | convertedCount > 0 = jaEnText
-                                ("全角英数字を半角へ統一しました（" <> Txt.pack (show convertedCount) <> " 文字変換）。")
+                                ("全角英数字を半角へ統一しました（" <> showInt convertedCount <> " 文字変換）。")
                                 ("Converted fullwidth alphanumerics to halfwidth (" <> formatCountEn convertedCount "character" "characters" <> ").")
                             | otherwise = jaEnText
                                 "全角英数字を半角へ統一しました（変換対象なし）。"
@@ -205,13 +203,7 @@ sortDocumentLines = mapLinesPreservingEnd sort
 
 -- | 本文から重複行を初出順を保って除去する (CRLF は LF へ正規化し、末尾改行の有無を保持)。
 dedupeDocumentLines :: DocumentBody -> DocumentBody
-dedupeDocumentLines = mapLinesPreservingEnd (go Set.empty)
-  where
-    go :: Set Text -> [Text] -> [Text]
-    go _    []            = []
-    go seen (line : rest)
-        | Set.member line seen = go seen rest
-        | otherwise            = line : go (Set.insert line seen) rest
+dedupeDocumentLines = mapLinesPreservingEnd dedupPreserveOrder
 
 -- | 全角英数字 (@０-９@, @Ａ-Ｚ@, @ａ-ｚ@) および全角スペース (@　@) を半角へ変換する (保護なし・全文対象)。
 normalizeFullwidthAlnum :: DocumentBody -> DocumentBody
@@ -246,23 +238,9 @@ normalizeFullwidthAlnumCounted False _ _ body =
     in  (DocumentBody convertedTxt, cnt)
 normalizeFullwidthAlnumCounted True initFence firstLineAtBol body =
     let (ls, hadTrailingNewline) = splitLinesPreservingEnd (toText body)
-        (outLines, totalCount) = goLines initFence firstLineAtBol 0 [] ls
+        (outLines, totalCount) = mapOutsideFencesFrom initFence firstLineAtBol True convertProtectedLine ls
     in  (DocumentBody (joinLinesPreservingEnd outLines hadTrailingNewline), totalCount)
   where
-    goLines :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
-    goLines _      _     !cntAcc acc [] = (reverse acc, cntAcc)
-    goLines mFence atBol !cntAcc acc (line : rest) = case mFence of
-        Just fence ->
-            let nextFence :: Maybe FenceState
-                nextFence = if atBol && isClosingFence fence line then Nothing else Just fence
-            in  goLines nextFence True cntAcc (line : acc) rest
-        Nothing
-            | atBol, Just opened <- parseOpeningFence line ->
-                goLines (Just opened) True cntAcc (line : acc) rest
-            | otherwise ->
-                let (convertedLine, !lineCnt) = convertProtectedLine atBol line
-                in  goLines Nothing True (cntAcc + lineCnt) (convertedLine : acc) rest
-
     convertProtectedLine :: Bool -> Text -> (Text, Int)
     convertProtectedLine atBol line =
         let (leadingIndent, bodyPart) =

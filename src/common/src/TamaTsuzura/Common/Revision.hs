@@ -62,6 +62,7 @@ import           TamaTsuzura.Common.Quantity
     , zeroNonNegativeInt
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar)
 import           TamaTsuzura.Common.Validation
     ( RevisionValidationError(..)
     , ValidationError(..)
@@ -92,17 +93,13 @@ instance FromJSON RevisionId where
 -- | 文字列を検証して 'RevisionId' を構築するスマートコンストラクタ。
 mkRevisionId :: Text -> Either ValidationError RevisionId
 mkRevisionId raw
-    | Txt.null raw                       = Left (RevisionValError EmptyRevisionId)
-    | len > maxRevisionIdLength          = Left (RevisionValError (RevisionIdTooLong len maxRevisionIdLength))
-    | not (Txt.all isRevisionIdChar raw) = Left (RevisionValError (InvalidRevisionIdChar raw))
-    | otherwise                          = Right (RevisionId raw)
+    | Txt.null raw                         = Left (RevisionValError EmptyRevisionId)
+    | len > maxRevisionIdLength            = Left (RevisionValError (RevisionIdTooLong len maxRevisionIdLength))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (RevisionValError (InvalidRevisionIdChar raw))
+    | otherwise                            = Right (RevisionId raw)
   where
     len :: Int
     len = Txt.length raw
-
-    isRevisionIdChar :: Char -> Bool
-    isRevisionIdChar ch =
-        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 -- | リビジョンへ付与する任意の短いメモ文字列 (前後空白除去後 1〜'maxRevisionNoteLength' 文字、制御文字禁止)。
 -- 未設定は @Maybe RevisionNote@ の 'Nothing' で表現する。

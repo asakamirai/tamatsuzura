@@ -24,6 +24,7 @@ import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..), DocumentFormat(..))
 import           TamaTsuzura.Common.ToText       (ToText(..))
+import           TamaTsuzura.Common.Util         (showInt)
 import           TamaTsuzura.ExtensionApi
     ( CommandExecutionProfile(..)
     , CommandFormatScope(..)
@@ -539,7 +540,7 @@ isMarkdownBlockPrefix line =
 formatLineChangeSummary :: Text -> Text -> Int -> LocalizedText
 formatLineChangeSummary jaPrefix enPrefix changed
     | changed > 0 = jaEnText
-        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 行変更）。")
+        (jaPrefix <> "（" <> showInt changed <> " 行変更）。")
         (enPrefix <> " (" <> formatCountEn changed "line" "lines" <> " updated).")
     | otherwise = jaEnText
         (jaPrefix <> "（変更対象なし）。")
@@ -548,7 +549,7 @@ formatLineChangeSummary jaPrefix enPrefix changed
 formatPlaceChangeSummary :: Text -> Text -> Int -> LocalizedText
 formatPlaceChangeSummary jaPrefix enPrefix changed
     | changed > 0 = jaEnText
-        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 箇所変更）。")
+        (jaPrefix <> "（" <> showInt changed <> " 箇所変更）。")
         (enPrefix <> " (" <> formatCountEn changed "place" "places" <> " updated).")
     | otherwise = jaEnText
         (jaPrefix <> "（変更対象なし）。")
@@ -557,7 +558,7 @@ formatPlaceChangeSummary jaPrefix enPrefix changed
 formatCharChangeSummary :: Text -> Text -> Int -> LocalizedText
 formatCharChangeSummary jaPrefix enPrefix changed
     | changed > 0 = jaEnText
-        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 文字変換）。")
+        (jaPrefix <> "（" <> showInt changed <> " 文字変換）。")
         (enPrefix <> " (" <> formatCountEn changed "character" "characters" <> " converted).")
     | otherwise = jaEnText
         (jaPrefix <> "（変換対象なし）。")

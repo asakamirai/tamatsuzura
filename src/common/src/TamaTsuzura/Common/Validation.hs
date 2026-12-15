@@ -57,6 +57,7 @@ module TamaTsuzura.Common.Validation
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
 import           TamaTsuzura.Common.ToText (ToText(..))
+import           TamaTsuzura.Common.Util   (showInt)
 
 -- | 文書 ID の最大文字数 (UUID 36 文字や将来的なプレフィックス付き ID を収容する上限)。
 maxDocumentIdLength :: Int
@@ -723,6 +724,3 @@ shareErrorField ShareExpiryInPast             = "expires_at"
 preferencesErrorField :: PreferencesValidationError -> Text
 preferencesErrorField PreferencesPayloadTooLarge{}     = "preferences"
 preferencesErrorField (PreferencesFieldInvalid fld _)  = fld
-
-showInt :: Int -> Text
-showInt = Txt.pack . show

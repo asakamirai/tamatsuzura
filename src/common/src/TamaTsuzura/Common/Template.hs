@@ -52,6 +52,7 @@ import           TamaTsuzura.Common.Document
     , validateDocumentBody
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar)
 import           TamaTsuzura.Common.Validation
     ( TemplateValidationError(..)
     , ValidationError(..)
@@ -84,14 +85,10 @@ instance FromJSON TemplateId where
 -- | テンプレート ID を厳格検証して構築する (URL セーフ ASCII 英数字・ハイフン・アンダースコア、1..64 文字)。
 mkTemplateId :: Text -> Either ValidationError TemplateId
 mkTemplateId raw
-    | Txt.null raw                        = Left (TemplateValError EmptyTemplateId)
+    | Txt.null raw                         = Left (TemplateValError EmptyTemplateId)
     | Txt.length raw > maxTemplateIdLength = Left (TemplateValError (TemplateIdTooLong (Txt.length raw) maxTemplateIdLength))
-    | not (Txt.all isSafeIdChar raw)      = Left (TemplateValError (InvalidTemplateIdChar raw))
-    | otherwise                           = Right (TemplateId raw)
-  where
-    isSafeIdChar :: Char -> Bool
-    isSafeIdChar ch =
-        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (TemplateValError (InvalidTemplateIdChar raw))
+    | otherwise                            = Right (TemplateId raw)
 
 -- | テンプレート管理一覧・メニューに表示するテンプレート名 (非空・前後空白除去・1..100 文字・制御文字禁止)。
 newtype TemplateName = TemplateName

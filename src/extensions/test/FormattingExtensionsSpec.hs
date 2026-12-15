@@ -1,0 +1,613 @@
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings   #-}
+
+-- | 同梱拡張レジストリ不変条件および基本整形・変換系拡張
+-- ('TrimTrailingSpaces', 'MarkdownFormatter', 'TextTransform', 'RubyTools') の仕様テスト。
+module FormattingExtensionsSpec
+    ( spec
+    ) where
+
+import           Data.List                                 (sort)
+import qualified Data.Map.Strict                           as Map
+import qualified Data.Set                                  as Set
+import           Data.Text                                 (Text)
+import qualified Data.Text                                 as Txt
+import           TamaTsuzura.Common.Document               (DocumentBody(..), DocumentFormat(..))
+import           TamaTsuzura.Common.Ruby                   (defaultRubyConvertOptions)
+import           TamaTsuzura.Common.Text                   (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId(..)
+    , ExtensionContext(..)
+    , ExtensionError(..)
+    , ExtensionErrorCode(..)
+    , ExtensionResult(..)
+    , ResolvedLocale(..)
+    , TextSelection(..)
+    , defaultExtensionContext
+    , defaultExtensionResult
+    , jaEnText
+    , resolveLocalizedText
+    , runExtensionCommand
+    , validateExtensionRegistry
+    )
+import           TamaTsuzura.Extensions                    (allBundledExtensions)
+import           TamaTsuzura.Extensions.MarkdownFormatter
+    ( formatMarkdownBody
+    , insertOrUpdateToc
+    , markdownFormatterExtension
+    )
+import           TamaTsuzura.Extensions.RubyTools
+    ( normalizeRubyBody
+    , rubyToolsExtension
+    , stripRubyBody
+    )
+import           TamaTsuzura.Extensions.TextTransform
+    ( dedupeDocumentLines
+    , normalizeFullwidthAlnum
+    , normalizeFullwidthAlnumWithProtection
+    , sortDocumentLines
+    , textTransformExtension
+    )
+import           TamaTsuzura.Extensions.TrimTrailingSpaces
+    ( normalizeBlankLines
+    , trimTrailingSpaces
+    , trimTrailingSpacesExtension
+    )
+import           Test.Hspec                                (Spec, describe, it, shouldBe, shouldSatisfy)
+import           Test.QuickCheck                           (property)
+
+-- | レジストリ検証および基本整形・テキスト変換・ルビ拡張の仕様スイート。
+spec :: Spec
+spec = do
+    describe "allBundledExtensions registry invariants" $
+        it "passes validateExtensionRegistry with unique IDs and non-empty commands" $
+            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 8
+
+    describe "trimTrailingSpacesExtension" $ do
+        it "removes trailing spaces and tabs, normalizes CRLF, and handles empty/newline boundaries" $ do
+            let input :: DocumentBody
+                input = DocumentBody "hello   \r\nworld\t \r\n"
+                expected :: DocumentBody
+                expected = DocumentBody "hello\nworld\n"
+            trimTrailingSpaces input `shouldBe` expected
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (defaultExtensionContext input FormatPlainText))
+                `shouldBe` Right expected
+            trimTrailingSpaces (DocumentBody "") `shouldBe` DocumentBody ""
+            trimTrailingSpaces (DocumentBody "\n") `shouldBe` DocumentBody "\n"
+            trimTrailingSpaces (DocumentBody "no-nl  ") `shouldBe` DocumentBody "no-nl"
+
+        it "collapses excessive blank lines via normalize-blank-lines command including CRLF" $ do
+            let ctx :: ExtensionContext
+                ctx = defaultExtensionContext (DocumentBody "a\r\n\r\n\r\n\r\nb\r\n\r\n\r\n") FormatPlainText
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") ctx)
+                `shouldBe` Right (DocumentBody "a\n\nb\n")
+            let ctxMax2 :: ExtensionContext
+                ctxMax2 = ctx { params = Map.singleton "max_blank_lines" "2" }
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") ctxMax2)
+                `shouldBe` Right (DocumentBody "a\n\n\nb\n")
+            normalizeBlankLines (DocumentBody "") `shouldBe` DocumentBody ""
+            normalizeBlankLines (DocumentBody "\n\n") `shouldBe` DocumentBody ""
+
+            -- Blank lines inside fenced code blocks (including indented list code fences) are preserved
+            let codeBlankInput :: DocumentBody
+                codeBlankInput = DocumentBody "a\n\n\n```text\nline1\n\n\nline2\n```\n\n\n- item\n    ```text\n    c1\n\n\n    c2\n    ```\n\n\nb\n"
+            normalizeBlankLines codeBlankInput
+                `shouldBe` DocumentBody "a\n\n```text\nline1\n\n\nline2\n```\n\n- item\n    ```text\n    c1\n\n\n    c2\n    ```\n\nb\n"
+
+            -- Selection-scoped normalize-blank-lines preserves trailing blank line so it does not glue onto next paragraph
+            let selBlankCtx :: ExtensionContext
+                selBlankCtx = (defaultExtensionContext (DocumentBody "p1\n\n\n\np2\n") FormatPlainText)
+                    { selection = Just (TextSelection 0 6) }
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") selBlankCtx)
+                `shouldBe` Right (DocumentBody "p1\n\np2\n")
+
+        it "is idempotent for arbitrary text" $
+            property $ \ str ->
+                let body :: DocumentBody
+                    body = DocumentBody (Txt.pack str)
+                in  trimTrailingSpaces (trimTrailingSpaces body) == trimTrailingSpaces body
+                        && normalizeBlankLines (normalizeBlankLines body) == normalizeBlankLines body
+
+    describe "markdownFormatterExtension" $ do
+        it "normalizes headings and list markers while preserving #define/#tags, thematic breaks, inline backticks, and fenced code blocks" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.intercalate "\r\n"
+                    [ "#   見出し1   "
+                    , "#define MAX_SIZE 100"
+                    , "#タグ"
+                    , ""
+                    , ""
+                    , "* * *"
+                    , "  - - -"
+                    , "```inline```"
+                    , "*   項目A"
+                    , "    ```c"
+                    , "    #define INSIDE_LIST 1"
+                    , "    * not a list"
+                    , "    ```"
+                    , "  + 項目B"
+                    , "-   項目C"
+                    , "```markdown   "
+                    , "#コード内は変更しない"
+                    , "    ```"
+                    , "* これもそのまま"
+                    , "```   "
+                    , "##\t末尾見出し"
+                    , ""
+                    ]
+                expected :: DocumentBody
+                expected = DocumentBody $ Txt.unlines
+                    [ "# 見出し1"
+                    , "#define MAX_SIZE 100"
+                    , "#タグ"
+                    , ""
+                    , "* * *"
+                    , "  - - -"
+                    , "```inline```"
+                    , "- 項目A"
+                    , "    ```c"
+                    , "    #define INSIDE_LIST 1"
+                    , "    * not a list"
+                    , "    ```"
+                    , "  - 項目B"
+                    , "- 項目C"
+                    , "```markdown"
+                    , "#コード内は変更しない"
+                    , "    ```"
+                    , "* これもそのまま"
+                    , "```"
+                    , "## 末尾見出し"
+                    ]
+            formatMarkdownBody input `shouldBe` expected
+            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right expected
+
+        it "rejects markdownOnly commands on plain text documents" $ do
+            let plainCtx :: ExtensionContext
+                plainCtx = defaultExtensionContext (DocumentBody "# heading") FormatPlainText
+            runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") plainCtx
+                `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
+            runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") plainCtx
+                `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
+
+        it "inserts and idempotently updates a TOC block with anchor links while protecting fenced code and unclosed markers" $ do
+            let input :: DocumentBody
+                input = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- 古い見出し"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 第1章"
+                    , "```inline```"
+                    , "##\t節 1.1"
+                    , "```markdown"
+                    , "<!-- TOC -->"
+                    , "# コード内見出し"
+                    , "<!-- /TOC -->"
+                    , "```"
+                    , "### 項 1.1.1"
+                    ]
+                expected :: DocumentBody
+                expected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [第1章](#tt-md-h-第1章)"
+                    , "  - [節 1.1](#tt-md-h-節-11)"
+                    , "    - [項 1.1.1](#tt-md-h-項-111)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 第1章"
+                    , "```inline```"
+                    , "##\t節 1.1"
+                    , "```markdown"
+                    , "<!-- TOC -->"
+                    , "# コード内見出し"
+                    , "<!-- /TOC -->"
+                    , "```"
+                    , "### 項 1.1.1"
+                    ]
+            insertOrUpdateToc input `shouldBe` Right expected
+            (insertOrUpdateToc input >>= insertOrUpdateToc) `shouldBe` Right expected
+            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext input FormatMarkdown))
+                `shouldBe` Right expected
+
+            -- Unclosed TOC marker must NOT delete following body text
+            let unclosedInput :: DocumentBody
+                unclosedInput = DocumentBody "<!-- TOC -->\n# 残る見出し\n本文\n"
+            case insertOrUpdateToc unclosedInput of
+                Right (DocumentBody out) -> do
+                    out `shouldSatisfy` Txt.isInfixOf "# 残る見出し"
+                    out `shouldSatisfy` Txt.isInfixOf "本文"
+                Left err -> fail ("Expected Right for unclosed TOC, got: " <> show err)
+
+            -- Document without headings returns ExtensionExecutionError via runExtensionCommand
+            runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext (DocumentBody "見出しなしテキスト") FormatMarkdown)
+                `shouldSatisfy` isCommandFailed
+
+            -- In-place TOC update preserves placement under H1 and matches inline-formatted heading slugs
+            let inPlaceInput :: DocumentBody
+                inPlaceInput = DocumentBody $ Txt.unlines
+                    [ "# **タイトル** _強調_"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- old"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "## `code` セクション"
+                    ]
+                inPlaceExpected :: DocumentBody
+                inPlaceExpected = DocumentBody $ Txt.unlines
+                    [ "# **タイトル** _強調_"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- [タイトル 強調](#tt-md-h-タイトル-強調)"
+                    , "  - [code セクション](#tt-md-h-code-セクション)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "## `code` セクション"
+                    ]
+            insertOrUpdateToc inPlaceInput `shouldBe` Right inPlaceExpected
+
+            -- New TOC insertion preserves leading YAML frontmatter
+            let fmInput :: DocumentBody
+                fmInput = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: sample"
+                    , "---"
+                    , ""
+                    , "# 章1"
+                    ]
+                fmExpected :: DocumentBody
+                fmExpected = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: sample"
+                    , "---"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- [章1](#tt-md-h-章1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 章1"
+                    ]
+            insertOrUpdateToc fmInput `shouldBe` Right fmExpected
+
+            -- Leading thematic break + code fence must NOT be misparsed as frontmatter (idempotency counterexample)
+            let trickyInput :: DocumentBody
+                trickyInput = DocumentBody "---\n# a\n```\n---\n"
+            case insertOrUpdateToc trickyInput of
+                Right res -> insertOrUpdateToc res `shouldBe` Right res
+                Left err  -> fail ("Expected Right for trickyInput, got: " <> show err)
+
+            -- Unclosed <!-- TOC --> before a fenced block containing <!-- /TOC --> must NOT corrupt the fence
+            let fenceTocInput :: DocumentBody
+                fenceTocInput = DocumentBody "# H1\n\n<!-- TOC -->\n\n```markdown\n<!-- /TOC -->\n```\n"
+            case insertOrUpdateToc fenceTocInput of
+                Right (DocumentBody out) -> do
+                    out `shouldSatisfy` Txt.isInfixOf "```markdown\n<!-- /TOC -->\n```"
+                    insertOrUpdateToc (DocumentBody out) `shouldBe` Right (DocumentBody out)
+                Left err -> fail ("Expected Right for fenceTocInput, got: " <> show err)
+
+            -- M21 Phase 3: blockquote headings (> # Title) share slug numbering with top-level headings,
+            -- while fenced code blocks inside blockquotes are ignored
+            let quoteHeadingInput :: DocumentBody
+                quoteHeadingInput = DocumentBody $ Txt.unlines
+                    [ "> # Title"
+                    , "> ```"
+                    , "> # Ignored"
+                    , "> ```"
+                    , ""
+                    , "# Title"
+                    ]
+                quoteHeadingExpected :: DocumentBody
+                quoteHeadingExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Title](#tt-md-h-title)"
+                    , "- [Title](#tt-md-h-title-1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "> # Title"
+                    , "> ```"
+                    , "> # Ignored"
+                    , "> ```"
+                    , ""
+                    , "# Title"
+                    ]
+            insertOrUpdateToc quoteHeadingInput `shouldBe` Right quoteHeadingExpected
+
+            -- Deeper blockquote line (> ```) inside a top-level code fence must NOT prematurely close the fence
+            let quotedFenceInsideCode :: DocumentBody
+                quotedFenceInsideCode = DocumentBody $ Txt.unlines
+                    [ "# Real"
+                    , "```markdown"
+                    , "> ```"
+                    , "> # Example inside code fence"
+                    , "> ```"
+                    , "```"
+                    ]
+                quotedFenceExpected :: DocumentBody
+                quotedFenceExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Real](#tt-md-h-real)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# Real"
+                    , "```markdown"
+                    , "> ```"
+                    , "> # Example inside code fence"
+                    , "> ```"
+                    , "```"
+                    ]
+            insertOrUpdateToc quotedFenceInsideCode `shouldBe` Right quotedFenceExpected
+
+            -- Headings containing [, ], or \ are escaped inside TOC link labels (M33 Phase 2)
+            let bracketHeadingInput :: DocumentBody
+                bracketHeadingInput = DocumentBody $ Txt.unlines
+                    [ "# Foo](https://evil.example)[Bar"
+                    , "## Path C:\\\\dir\\[1]"
+                    ]
+                bracketHeadingExpected :: DocumentBody
+                bracketHeadingExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Foo\\](https://evil.example)\\[Bar](#tt-md-h-foohttpsevilexamplebar)"
+                    , "  - [Path C:\\\\dir\\[1\\]](#tt-md-h-path-cdir1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# Foo](https://evil.example)[Bar"
+                    , "## Path C:\\\\dir\\[1]"
+                    ]
+            insertOrUpdateToc bracketHeadingInput `shouldBe` Right bracketHeadingExpected
+            (insertOrUpdateToc bracketHeadingInput >>= insertOrUpdateToc) `shouldBe` Right bracketHeadingExpected
+
+        it "M63 Phase 1: aligns empty heading slug consumption with Markdown preview parser" $ do
+            let emptyThenSection :: DocumentBody
+                emptyThenSection = DocumentBody (Txt.unlines
+                    [ "#"
+                    , "##   "
+                    , "# ###"
+                    , "> #"
+                    , "# section"
+                    ])
+                expected :: DocumentBody
+                expected = DocumentBody (Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [section](#tt-md-h-section-4)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "#"
+                    , "##   "
+                    , "# ###"
+                    , "> #"
+                    , "# section"
+                    ])
+            insertOrUpdateToc emptyThenSection `shouldBe` Right expected
+            insertOrUpdateToc (DocumentBody "#\n##   \n") `shouldBe` Left
+                (ExtensionExecutionError
+                    ExtErrNoTargetFound
+                    (jaEnText
+                        "見出しが見つからないため目次を生成できません。"
+                        "No headings found to generate Table of Contents."))
+
+        it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
+            property $ \ str ->
+                let body :: DocumentBody
+                    body = DocumentBody (Txt.pack str)
+
+                    tocIdempotent :: Bool
+                    tocIdempotent = case insertOrUpdateToc body of
+                        Left _    -> True
+                        Right res -> insertOrUpdateToc res == Right res
+                in  formatMarkdownBody (formatMarkdownBody body) == formatMarkdownBody body
+                        && tocIdempotent
+
+    describe "textTransformExtension" $ do
+        it "sorts lines, deduplicates lines preserving order, and normalizes fullwidth alphanumerics including CRLF" $ do
+            sortDocumentLines (DocumentBody "c\r\na\r\nb\r\n") `shouldBe` DocumentBody "a\nb\nc\n"
+            sortDocumentLines (DocumentBody "") `shouldBe` DocumentBody ""
+            dedupeDocumentLines (DocumentBody "b\r\na\r\nb\r\nc\r\na") `shouldBe` DocumentBody "b\na\nc"
+            normalizeFullwidthAlnum (DocumentBody "Ｔａｍａ　１２３ＡＢＣテスト")
+                `shouldBe` DocumentBody "Tama 123ABCテスト"
+
+            let sortCtx :: ExtensionContext
+                sortCtx = defaultExtensionContext (DocumentBody "b\na\n") FormatPlainText
+
+                sortDescCtx :: ExtensionContext
+                sortDescCtx = sortCtx { params = Map.singleton "order" "desc" }
+
+                selSortCtx :: ExtensionContext
+                selSortCtx = (defaultExtensionContext (DocumentBody "header\nc\na\nb\nfooter") FormatPlainText)
+                    { selection = Just (TextSelection 7 12) }
+
+                emojiSelCtx :: ExtensionContext
+                emojiSelCtx = (defaultExtensionContext (DocumentBody "📝\nc\na\n") FormatPlainText)
+                    { selection = Just (TextSelection 3 6) }
+
+                dedupeCtx :: ExtensionContext
+                dedupeCtx = defaultExtensionContext (DocumentBody "x\ny\nx\n") FormatPlainText
+
+                normCtx :: ExtensionContext
+                normCtx = defaultExtensionContext (DocumentBody "Ａ１　ｂ２") FormatPlainText
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "sort-lines") sortCtx)
+                `shouldBe` Right (DocumentBody "a\nb\n")
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "sort-lines") sortDescCtx)
+                `shouldBe` Right (DocumentBody "b\na\n")
+            runExtensionCommand textTransformExtension (CommandId "sort-lines") selSortCtx
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "header\na\nb\nc\nfooter"))
+                    { summary       = Just (jaEnText "行を昇順ソートしました。" "Sorted lines in ascending order.")
+                    , nextSelection = Just (TextSelection 7 12)
+                    }
+            runExtensionCommand textTransformExtension (CommandId "sort-lines") emojiSelCtx
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "📝\na\nc\n"))
+                    { summary       = Just (jaEnText "行を昇順ソートしました。" "Sorted lines in ascending order.")
+                    , nextSelection = Just (TextSelection 3 6)
+                    }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "dedupe-lines") dedupeCtx)
+                `shouldBe` Right (DocumentBody "x\ny\n")
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") normCtx)
+                `shouldBe` Right (DocumentBody "A1 b2")
+
+        it "protects fenced code, inline code, URLs, and leading fullwidth indents by default and supports protect_context=none with dynamic summary counts" $ do
+            let sample :: DocumentBody
+                sample = DocumentBody $ Txt.unlines
+                    [ "　小説の１行目、ＡＢＣ　ＤＥＦ。"
+                    , "参照: [サイト](https://example.com/パスＡ１) と https://ja.wikipedia.org/wiki/Ａ_(Ｂ) と `let Ｘ＝１` を確認。"
+                    , "```hs"
+                    , "let Ｙ = ２"
+                    , "```"
+                    , "　最後の３行目。"
+                    ]
+                expectedProtected :: DocumentBody
+                expectedProtected = DocumentBody $ Txt.unlines
+                    [ "　小説の1行目、ABC DEF。"
+                    , "参照: [サイト](https://example.com/パスＡ１) と https://ja.wikipedia.org/wiki/Ａ_(Ｂ) と `let Ｘ＝１` を確認。"
+                    , "```hs"
+                    , "let Ｙ = ２"
+                    , "```"
+                    , "　最後の3行目。"
+                    ]
+            normalizeFullwidthAlnumWithProtection True sample `shouldBe` expectedProtected
+
+            let ctxDefault :: ExtensionContext
+                ctxDefault = defaultExtensionContext sample FormatMarkdown
+            resDefault <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxDefault
+            resDefault.nextBody `shouldBe` expectedProtected
+            resDefault.summary `shouldBe` Just (jaEnText "全角英数字を半角へ統一しました（9 文字変換）。" "Converted fullwidth alphanumerics to halfwidth (9 characters).")
+
+            let ctxNone :: ExtensionContext
+                ctxNone = ctxDefault { params = Map.singleton "protect_context" "none" }
+            resNone <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxNone
+            resNone.nextBody `shouldBe` normalizeFullwidthAlnum sample
+            fmap (resolveLocalizedText ResolvedLocaleJa) resNone.summary `shouldSatisfy` maybe False (Txt.isInfixOf "文字変換")
+
+            -- Mid-line selection converts leading fullwidth space inside selection; inside-fence selection stays protected
+            let midLineDoc :: DocumentBody
+                midLineDoc = DocumentBody "前文　Ａ１"
+                ctxMidSel :: ExtensionContext
+                ctxMidSel = (defaultExtensionContext midLineDoc FormatPlainText)
+                    { selection = Just (TextSelection 2 5) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidSel)
+                `shouldBe` Right (DocumentBody "前文 A1")
+
+            let fencedDoc :: DocumentBody
+                fencedDoc = DocumentBody "```hs\nlet Ｘ = １\n```\n"
+                ctxInFence :: ExtensionContext
+                ctxInFence = (defaultExtensionContext fencedDoc FormatMarkdown)
+                    { selection = Just (TextSelection 6 15) }
+            resInFence <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxInFence
+            resInFence.nextBody `shouldBe` fencedDoc
+            resInFence.summary `shouldBe` Just (jaEnText "全角英数字を半角へ統一しました（変換対象なし）。" "No fullwidth alphanumerics to convert.")
+
+            -- Mid-line selection starting with "~~~" outside a fence must not falsely open a fence
+            let midTildeDoc :: DocumentBody
+                midTildeDoc = DocumentBody "prose ~~~Ａ１\n次の行Ｂ２"
+                ctxMidTilde :: ExtensionContext
+                ctxMidTilde = (defaultExtensionContext midTildeDoc FormatMarkdown)
+                    { selection = Just (TextSelection 6 17) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidTilde)
+                `shouldBe` Right (DocumentBody "prose ~~~A1\n次の行B2")
+
+            -- Mid-line selection starting with "```" inside an open fence must not falsely close the fence
+            let midFenceCloseDoc :: DocumentBody
+                midFenceCloseDoc = DocumentBody "```\necho ```\nsecret Ｘ\n```"
+                ctxMidFenceClose :: ExtensionContext
+                ctxMidFenceClose = (defaultExtensionContext midFenceCloseDoc FormatMarkdown)
+                    { selection = Just (TextSelection 9 25) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidFenceClose)
+                `shouldBe` Right midFenceCloseDoc
+
+        it "satisfies structural QuickCheck invariants (sortedness, uniqueness, fullwidth elimination, idempotency)" $
+            property $ \ str ->
+                let body :: DocumentBody
+                    body = DocumentBody (Txt.pack str)
+
+                    sortedLines :: [Text]
+                    sortedLines = Txt.lines (toText (sortDocumentLines body))
+
+                    dedupedLines :: [Text]
+                    dedupedLines = Txt.lines (toText (dedupeDocumentLines body))
+
+                    normalizedTxt :: Text
+                    normalizedTxt = toText (normalizeFullwidthAlnum body)
+                in  sortedLines == sort sortedLines
+                        && length dedupedLines == Set.size (Set.fromList dedupedLines)
+                        && not (Txt.any isFullwidthTarget normalizedTxt)
+                        && sortDocumentLines (sortDocumentLines body) == sortDocumentLines body
+                        && dedupeDocumentLines (dedupeDocumentLines body) == dedupeDocumentLines body
+                        && normalizeFullwidthAlnum (normalizeFullwidthAlnum body) == normalizeFullwidthAlnum body
+
+    describe "rubyToolsExtension" $ do
+        it "normalizes mixed ruby/bouten styles across both Markdown and PlainText while preserving selection context and code fences" $ do
+            let sample :: DocumentBody
+                sample = DocumentBody "昨日{今日|きょう}と|魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n"
+
+                ctxAuto :: ExtensionContext
+                ctxAuto = defaultExtensionContext sample FormatPlainText
+
+                ctxBrace :: ExtensionContext
+                ctxBrace = ctxAuto { params = Map.fromList [("ruby_style", "markdown_brace"), ("bouten_mode", "strip")] }
+
+                ctxNarou :: ExtensionContext
+                ctxNarou = ctxAuto { params = Map.fromList [("ruby_style", "aozora_auto"), ("bouten_mode", "ruby_dots")] }
+
+                ctxAozoraNote :: ExtensionContext
+                ctxAozoraNote = ctxAuto { params = Map.fromList [("ruby_style", "aozora_explicit"), ("bouten_mode", "aozora_note")] }
+
+                ctxHalfPipe :: ExtensionContext
+                ctxHalfPipe = ctxAuto { params = Map.fromList [("ruby_style", "half_pipe_aozora"), ("bouten_mode", "keep_kakuyomu")] }
+
+                ctxIncompat :: ExtensionContext
+                ctxIncompat = (defaultExtensionContext (DocumentBody "｜a{b}《r》") FormatMarkdown)
+                    { params = Map.singleton "ruby_style" "markdown_brace" }
+
+                -- Select only "{今日|きょう}" immediately after kanji "昨日" -> must keep explicit '｜'
+                ctxSel :: ExtensionContext
+                ctxSel = (defaultExtensionContext (DocumentBody "昨日{今日|きょう}と{明日|あした}") FormatMarkdown)
+                    { selection = Just (TextSelection 2 10) }
+
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxAuto)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxBrace)
+                `shouldBe` Right (DocumentBody "昨日{今日|きょう}と{魔法|マジック}と強調と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxNarou)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と魔法《マジック》と強《・》調《・》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxAozoraNote)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と｜魔法《マジック》と強調［＃「強調」に傍点］と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxHalfPipe)
+                `shouldBe` Right (DocumentBody "昨日|今日《きょう》と|魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxIncompat)
+                `shouldBe` Right (DocumentBody "｜a{b}《r》")
+            runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxSel
+                `shouldBe` Right (defaultExtensionResult (DocumentBody "昨日｜今日《きょう》と{明日|あした}"))
+                    { summary       = Just (jaEnText "ルビ・傍点記法を統一しました。" "Normalized ruby and emphasis dot notation.")
+                    , nextSelection = Just (TextSelection 2 10)
+                    }
+
+        it "strips ruby with optional bouten stripping while keeping code spans protected" $ do
+            let input :: DocumentBody
+                input = DocumentBody "｜漢字《かんじ》と{東京|とうきょう}と《《強調》》と`{保護|ほご}`"
+
+                ctxKeepBouten :: ExtensionContext
+                ctxKeepBouten = defaultExtensionContext input FormatMarkdown
+
+                ctxStripAll :: ExtensionContext
+                ctxStripAll = ctxKeepBouten { params = Map.singleton "strip_bouten" "true" }
+
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "strip-ruby") ctxKeepBouten)
+                `shouldBe` Right (DocumentBody "漢字と東京と《《強調》》と`{保護|ほご}`")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "strip-ruby") ctxStripAll)
+                `shouldBe` Right (DocumentBody "漢字と東京と強調と`{保護|ほご}`")
+            fst (stripRubyBody True Nothing input) `shouldBe` DocumentBody "漢字と東京と強調と`{保護|ほご}`"
+            fst (normalizeRubyBody defaultRubyConvertOptions Nothing (DocumentBody "{東京|とうきょう}"))
+                `shouldBe` DocumentBody "東京《とうきょう》"
+
+isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
+isCommandFailed (Left ExtensionExecutionError{}) = True
+isCommandFailed _                                = False
+
+isFullwidthTarget :: Char -> Bool
+isFullwidthTarget ch =
+    ch == '\x3000'
+        || (ch >= '\xFF10' && ch <= '\xFF19')
+        || (ch >= '\xFF21' && ch <= '\xFF3A')
+        || (ch >= '\xFF41' && ch <= '\xFF5A')
