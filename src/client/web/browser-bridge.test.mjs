@@ -4968,6 +4968,10 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     assert.equal(parseSameOriginAppBase("/editor/"), "/editor");
     assert.equal(parseSameOriginAppBase("https://evil.example/editor"), null);
     assert.equal(deriveAppBaseFromLocationPathname("/editor/documents/doc-1"), "/editor");
+    // RF-WEB-04: /shared/<token> base derivation requires 32..128 token chars (matching sw.js & Validation.hs)
+    assert.equal(deriveAppBaseFromLocationPathname("/editor/shared/tok_0123456789abcdef0123456789ab"), "/editor");
+    assert.equal(deriveAppBaseFromLocationPathname("/editor/shared/tok_0123456789abcdef0123456"), "/editor/shared");
+    assert.equal(deriveAppBaseFromLocationPathname("/editor/shared/short16charstoken"), "/editor/shared");
 
     // Direct /documents/<id> on subdirectory deployment
     const tDirect = resolveBootPrefetchTarget({
@@ -5001,7 +5005,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     );
     assert.equal(
       resolveBootPrefetchTarget({
-        locationPathname: "/shared/tok_0123456789abcdef01234567",
+        locationPathname: "/shared/tok_0123456789abcdef0123456789ab",
         locationOrigin: "https://notes.example.com",
         isOnline: true,
       }).skipReason,

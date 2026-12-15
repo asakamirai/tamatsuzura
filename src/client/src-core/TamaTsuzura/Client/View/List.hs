@@ -24,6 +24,7 @@ import           Miso
 import qualified Miso.Html.Element              as H
 import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
+import qualified Miso.Property                  as MP
 import           Miso.String                    (ms)
 import           TamaTsuzura.Client.App
     ( BulkOrganizeAction(..)
@@ -40,6 +41,7 @@ import           TamaTsuzura.Client.App
     , isListFiltersExpanded
     , isMobileBottomToolbarActive
     , isSwrPending
+    , resolveDocRowTimestamp
     , selectedFirstTag
     , selectedFolderPath
     , BulkExportState(..)
@@ -84,7 +86,6 @@ import           TamaTsuzura.Client.View.Chrome (viewHeaderMenuItems)
 import           TamaTsuzura.Client.View.Common
     ( disabledAttr
     , displayTitle
-    , formatLocalTimestamp
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewDuplicateIcon
@@ -436,6 +437,7 @@ viewListBottomDock msgs state =
             || state.isImportingDocument
             || isJust state.duplicatingDocId
             || state.isLoggingOut
+            || isSwrPending state
 
     createBottomButton :: View () () ClientState ClientAction
     createBottomButton =
@@ -1499,7 +1501,10 @@ viewBulkActionBar msgs state =
 
 viewDocumentRow :: UiMessages -> ClientState -> Int -> Int -> DocumentSummary -> View () () ClientState ClientAction
 viewDocumentRow msgs state rowIdx totalRows summary =
-    H.li_ [ HP.class_ (ms rowClass) ]
+    H.li_
+        [ HP.class_ (ms rowClass)
+        , MP.key_ ("doc:" <> Txt.unpack (toText summary.id))
+        ]
         ( [ H.label_ [ HP.class_ "tt-doc-bulk-checkbox-wrap" ]
                 [ H.input_
                     ( [ HP.type_ "checkbox"
@@ -1643,9 +1648,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                             )
 
     docRowTimestampText :: Text
-    docRowTimestampText = case summary.deletedAt of
-        Just delAt -> msgs.organizeUi.docDeletedAtPrefix <> formatLocalTimestamp state.tzOffsetMinutes delAt
-        Nothing    -> formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt
+    docRowTimestampText = resolveDocRowTimestamp msgs state summary
 
     trashExpiryBadge :: [View () () ClientState ClientAction]
     trashExpiryBadge = case (summary.deletedAt, state.trashRetentionDays, state.trashNowUtc) of

@@ -22,6 +22,7 @@ import           Miso
 import qualified Miso.Html.Element               as H
 import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
+import qualified Miso.Property                   as MP
 import           Miso.String                     (fromMisoString, ms)
 import           TamaTsuzura.Client.App
     ( BacklinksState(..)
@@ -59,7 +60,8 @@ import           TamaTsuzura.Client.App
     , MacroAction(..)
     , RevisionDiffAction(..)
     )
-import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
+import           TamaTsuzura.Client.CodeHighlight (CodeTokenKind)
+import           TamaTsuzura.Client.DraftStorage  (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge
     ( EditorStats(..)
     , HeadingLevel(..)
@@ -1752,7 +1754,14 @@ viewLintDiagnosticsPanel msgs state readOnly =
         let (badgeCls, badgeLbl) = severityInfo diag.severity
             locTxt :: Text
             locTxt = "L" <> Txt.pack (show diag.range.line) <> ":" <> Txt.pack (show diag.range.column)
-        in  H.li_ [ HP.class_ "tt-lint-item" ]
+
+            diagKey :: String
+            diagKey =
+                "diag:" <> show idx
+                    <> ":" <> show diag.range.line
+                    <> ":" <> show diag.range.column
+                    <> ":" <> Txt.unpack diag.ruleId
+        in  H.li_ [ HP.class_ "tt-lint-item", MP.key_ diagKey ]
                 [ H.div_ [ HP.class_ "tt-lint-item-main" ]
                     [ H.span_ [ HP.class_ (ms badgeCls) ] [ text (ms badgeLbl) ]
                     , H.button_
@@ -1914,19 +1923,35 @@ viewEditorWorkspace msgs state =
             curFmt = state.draft.format
 
             blocks :: [LocatedMarkdownBlock]
-            blocks = case state.editorViewMode of
-                -- 分割モード中はデバウンス更新を尊重し、キャッシュ済み AST をそのまま描画する。
+            cachedHeadings :: Maybe [OutlineHeading]
+            cachedCodeTokens :: Map.Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+            (blocks, cachedHeadings, cachedCodeTokens) = case state.editorViewMode of
+                -- 分割モード中はデバウンス更新を尊重し、キャッシュ済み AST・見出し・コードハイライトをそのまま描画する。
                 -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) や
                 -- フォーマット切替直後のみフォールバックする。
                 ModeSplit
                     | (not state.previewCache.hasCachedPreview || state.previewCache.cachedPreviewFormat /= curFmt)
-                        && not (Txt.null rawBody) -> parsePreviewForFormat curFmt rawBody
-                    | otherwise                   -> state.previewCache.cachedPreviewBlocks
+                        && not (Txt.null rawBody) ->
+                        let fresh :: [LocatedMarkdownBlock]
+                            fresh = parsePreviewForFormat curFmt rawBody
+                        in  (fresh, if curFmt == FormatMarkdown then Just (extractOutlineHeadings fresh) else Nothing, Map.empty)
+                    | otherwise ->
+                        ( state.previewCache.cachedPreviewBlocks
+                        , if curFmt == FormatMarkdown then Just state.previewCache.cachedPreviewHeadings else Nothing
+                        , state.previewCache.cachedPreviewCodeTokens
+                        )
                 _
                     | state.previewCache.hasCachedPreview
                         && state.previewCache.cachedPreviewFormat == curFmt
-                        && state.previewCache.cachedPreviewSource == rawBody -> state.previewCache.cachedPreviewBlocks
-                    | otherwise -> parsePreviewForFormat curFmt rawBody
+                        && state.previewCache.cachedPreviewSource == rawBody ->
+                        ( state.previewCache.cachedPreviewBlocks
+                        , if curFmt == FormatMarkdown then Just state.previewCache.cachedPreviewHeadings else Nothing
+                        , state.previewCache.cachedPreviewCodeTokens
+                        )
+                    | otherwise ->
+                        let fresh :: [LocatedMarkdownBlock]
+                            fresh = parsePreviewForFormat curFmt rawBody
+                        in  (fresh, if curFmt == FormatMarkdown then Just (extractOutlineHeadings fresh) else Nothing, Map.empty)
         in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
                 else
@@ -1986,12 +2011,13 @@ viewEditorWorkspace msgs state =
                             , mpoGfmBreaks        = state.displaySettings.markdownGfmBreaks
                             , mpoSearchSpec       = mPreviewSearch
                             , mpoTaskToggle       = if canToggleTask then Just taskToggleCfg else Nothing
-                            , mpoAllHeadings      = if curFmt == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+                            , mpoAllHeadings      = cachedHeadings
                             , mpoInternalLink     = Just internalLinkCfg
                             , mpoTocHeading       = msgs.editorToolsUi.mdTocHeading
                             , mpoFrontmatterAria  = msgs.editorToolsUi.mdFrontmatterAria
                             , mpoFootnotesAria    = msgs.editorToolsUi.mdFootnotesAria
                             , mpoFootnoteBackAria = msgs.editorToolsUi.mdFootnoteBackAria
+                            , mpoCodeTokens       = cachedCodeTokens
                             }
                     in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
                             ( renderLocatedMarkdownBlocksWithFullOptions previewOpts visibleBlocks
@@ -2100,7 +2126,10 @@ viewOutlinePanel msgs state =
                 "tt-outline-item tt-outline-level-"
                     <> Txt.pack (show clampedLevel)
                     <> if isActive then " tt-outline-item-active" else ""
-        in  H.li_ [ HP.class_ "tt-outline-li" ]
+
+            outlineKey :: String
+            outlineKey = "outline:" <> show idx <> ":" <> Txt.unpack heading.anchorId
+        in  H.li_ [ HP.class_ "tt-outline-li", MP.key_ outlineKey ]
                 [ H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ (ms btnClass)

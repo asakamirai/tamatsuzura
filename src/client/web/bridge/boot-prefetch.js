@@ -13,7 +13,7 @@ import {
 export const DEFAULT_BOOT_PREFETCH_TIMEOUT_MS = 30000;
 export const DEFAULT_BOOT_PREFETCH_TTL_MS = 15000;
 
-const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
 function isDisallowedPathChar(ch) {
   const code = ch.charCodeAt(0);

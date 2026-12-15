@@ -135,6 +135,27 @@ module TamaTsuzura.Client.State.Helpers
     , buildDocLinkCandidatesForState
     , resolveWikiLinkTitleInState
     , computeOfflineBacklinksForState
+    , sameSelectedDocumentLightweight
+    , diffContextCode
+    , mkRevDetailDiffKey
+    , mkRevCompareDiffKey
+    , mkRevDraftDiffKey
+    , mkSaveDiffKey
+    , mkMergePreviewDiffKey
+    , computeUnifiedDiffRendered
+    , computeParsedDiffRendered
+    , syncExportModalCache
+    , resolveExportModalResult
+    , syncBackupPlanCache
+    , resolveBackupPlanStats
+    , syncMergePreviewCache
+    , resolveMergePreviewDiff
+    , syncPublicShareCache
+    , resolvePublicShareRender
+    , syncDiffRenderCache
+    , resolveDiffRenderedContent
+    , syncDocTimestampsCache
+    , resolveDocRowTimestamp
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -150,6 +171,19 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
+import           TamaTsuzura.Client.BackupZip
+    ( BackupDocumentEntry(..)
+    , BackupEntryIssue(..)
+    , BackupRestorePlan(..)
+    , ParsedBackupBundle(..)
+    , ParsedZipArchive(..)
+    , ZipImportPlan(..)
+    , planBackupRestore
+    , planZipImport
+    )
+import           TamaTsuzura.Client.CodeHighlight
+    ( CodeTokenKind
+    )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftSyncState(..)
     , StoredDraft(..)
@@ -167,11 +201,19 @@ import           TamaTsuzura.Client.EditorBridge
     , emptyWritingStats
     , sanitizeReadingSpeedCpm
     )
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportConversionOptions(..)
+    , ExportSiteWarningKind(..)
+    , ExportSpec(..)
+    , buildConvertedExportSpecWithGfmBreaks
+    , collectExportSiteWarnings
+    )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , OrganizeUiMessages(..)
     , ResolvedLocale(..)
     , UiMessages(..)
     , formatValidationError
@@ -195,6 +237,7 @@ import           TamaTsuzura.Client.Markdown
     , firstPreviewMatchForLine
     , parseMarkdownLocated
     , parsePlainTextLocated
+    , pretokenizeCodeBlocks
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
@@ -260,9 +303,11 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
+    , UnifiedDiff
     , countParsedDiffLines
     , defaultContextLines
     , generateDiffWithContext
+    , parseUnifiedDiff
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -276,8 +321,10 @@ import           TamaTsuzura.Common.DocLink
     , normalizeDocLinkTitle
     )
 import           TamaTsuzura.Common.Revision
-    ( RevisionDetail(..)
+    ( RevisionCompareResponse(..)
+    , RevisionDetail(..)
     , RevisionNote
+    , RevisionSummary(..)
     , SnapshotLabel
     , mkOptionalRevisionNote
     , mkOptionalSnapshotLabel
@@ -305,7 +352,11 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , validateDocumentBody
     )
-import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
+import           TamaTsuzura.Common.InlineDiff
+    ( DiffDisplayMode(..)
+    , buildSideBySideDiffView
+    , buildUnifiedDiffView
+    )
 import           TamaTsuzura.Common.Share        (PublicSharedDocument(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Search       (SearchMatchInfo)
@@ -346,8 +397,11 @@ import           TamaTsuzura.Client.State
     , DraftReconcileResult(..)
     , SearchPanelState(..)
     , emptySearchPanelState
+    , RevisionDetailTab(..)
     , RevisionHistoryState(..)
+    , defaultRevBodyDisplayLimit
     , MergePreviewBaseline(..)
+    , MergeViewTab(..)
     , MergeSession(..)
     , resolveMergeMetadata
     , resetRevisionHistory
@@ -355,7 +409,6 @@ import           TamaTsuzura.Client.State
     , DiffBeforeSaveState(..)
     , initialDiffBeforeSaveState
     , closeDiffBeforeSaveState
-    , MergeSession(..)
     , defaultDiffLineLimit
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
@@ -398,6 +451,19 @@ import           TamaTsuzura.Client.State
     , resetQuickPaletteState
     , ExtensionRuntimeState(..)
     , resetExtensionRuntimeState
+    , formatLocalTimestamp
+    , ExportModalCache(..)
+    , BackupPlanSourceKey(..)
+    , BackupPlanCache(..)
+    , MergePreviewCache(..)
+    , PublicShareRenderCache(..)
+    , DiffRenderSlot(..)
+    , DiffRenderKey(..)
+    , DiffRenderedContent(..)
+    , DiffRenderCache(..)
+    , DocTimestampsCache(..)
+    , ViewCacheState(..)
+    , resetViewCacheState
     )
 
 -- | サーバから取得した 'Document' から編集ドラフトを初期化する。
@@ -759,6 +825,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
     , backlinksState               = resetBacklinksState state.backlinksState
+    , viewCache                    = resetViewCacheState state.viewCache
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -1810,6 +1877,8 @@ syncPreviewCache state
         if not state.previewCache.hasCachedPreview
             && Txt.null state.previewCache.cachedPreviewSource
             && null state.previewCache.cachedPreviewBlocks
+            && null state.previewCache.cachedPreviewHeadings
+            && Map.null state.previewCache.cachedPreviewCodeTokens
             && not state.outline.hasCachedOutline
             && Txt.null state.outline.cachedOutlineSource
             && null state.outline.cachedOutlineHeadings
@@ -1821,6 +1890,8 @@ syncPreviewCache state
                     , cachedPreviewFormat     = FormatMarkdown
                     , cachedPreviewSource     = ""
                     , cachedPreviewBlocks     = []
+                    , cachedPreviewHeadings   = []
+                    , cachedPreviewCodeTokens = Map.empty
                     }
                 , outline = state.outline
                     { hasCachedOutline        = False
@@ -1848,10 +1919,12 @@ syncPreviewCache state
         in  if previewStale
                 then clearedOutline
                     { previewCache = clearedOutline.previewCache
-                        { hasCachedPreview    = True
-                        , cachedPreviewFormat = state.draft.format
-                        , cachedPreviewSource = rawBody
-                        , cachedPreviewBlocks = parsePlainTextLocated rawBody
+                        { hasCachedPreview        = True
+                        , cachedPreviewFormat     = state.draft.format
+                        , cachedPreviewSource     = rawBody
+                        , cachedPreviewBlocks     = parsePlainTextLocated rawBody
+                        , cachedPreviewHeadings   = []
+                        , cachedPreviewCodeTokens = Map.empty
                         }
                     }
                 else clearedOutline
@@ -1863,7 +1936,7 @@ syncPreviewCache state
                 | state.previewCache.hasCachedPreview
                     && state.previewCache.cachedPreviewFormat == FormatMarkdown
                     && state.previewCache.cachedPreviewSource == rawBody =
-                    extractOutlineHeadings state.previewCache.cachedPreviewBlocks
+                    state.previewCache.cachedPreviewHeadings
                 | otherwise =
                     extractOutlineHeadingsFast rawBody
 
@@ -1881,21 +1954,26 @@ syncPreviewCache state
         let located :: [LocatedMarkdownBlock]
             located = parseMarkdownLocated rawBody
 
+            headings :: [OutlineHeading]
+            headings = extractOutlineHeadings located
+
+            codeTokens :: Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+            codeTokens = pretokenizeCodeBlocks located
+
             withPreview :: ClientState
             withPreview = state
                 { previewCache = state.previewCache
-                    { hasCachedPreview    = True
-                    , cachedPreviewFormat = FormatMarkdown
-                    , cachedPreviewSource = rawBody
-                    , cachedPreviewBlocks = located
+                    { hasCachedPreview        = True
+                    , cachedPreviewFormat     = FormatMarkdown
+                    , cachedPreviewSource     = rawBody
+                    , cachedPreviewBlocks     = located
+                    , cachedPreviewHeadings   = headings
+                    , cachedPreviewCodeTokens = codeTokens
                     }
                 }
         in  if outlineStale
                 then
-                    let headings :: [OutlineHeading]
-                        headings = extractOutlineHeadings located
-
-                        charCounts :: [Int]
+                    let charCounts :: [Int]
                         charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
                     in  withPreview
                             { outline = withPreview.outline
@@ -2275,6 +2353,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
     , backlinksState               = resetBacklinksState state.backlinksState
+    , viewCache                    = resetViewCacheState state.viewCache
     }
 
 -- | 新たな認証セッション確立時にワークスペース上の旧ユーザー状態を初期化し、新セッションの実行準備を整える。
@@ -2423,6 +2502,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , templates                    = []
     , templateModal                = resetTemplateModalState state.templateModal
     , backlinksState               = resetBacklinksState state.backlinksState
+    , viewCache                    = resetViewCacheState state.viewCache
     }
 
 -- | IndexedDB から読み込んだドラフト一覧を、指定された所有ユーザー ID に一致するものだけに絞り込む。
@@ -2692,7 +2772,16 @@ clearSelectedDocumentState s = clearDirtyFlags s
         }
     , backlinksState           = resetBacklinksState s.backlinksState
     , shareModal               = resetDocumentShareModalState s.shareModal
-    , previewCache = s.previewCache { previewDebounceSeq       = s.previewCache.previewDebounceSeq + 1 }
+    , previewCache             = s.previewCache { previewDebounceSeq = s.previewCache.previewDebounceSeq + 1 }
+    , viewCache                = s.viewCache
+        { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1
+        , vcExportModal  = Nothing
+        , vcPalette      = Nothing
+        , vcDiffRender   = Map.delete DiffSlotRevDetail
+            (Map.delete DiffSlotRevCompare
+                (Map.delete DiffSlotRevDraft
+                    (Map.delete DiffSlotSaveDiff s.viewCache.vcDiffRender)))
+        }
     }
 
 -- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク・一括取込中断由来エラーかを判定する。
@@ -2981,4 +3070,589 @@ buildMergeSaveAsNewRequest untitledLabel titleSuffix noteSuffix ms =
                                     , revisionNote  = either (const Nothing) Just (mkRevisionNote rawNote)
                                     , snapshotLabel = ms.localSave.snapshotLabel
                                     }
+
+-- | 選択中文書 ('selectedDocument') の同一性を O(1) のメタデータ・リビジョン比較のみで判定する (RF-CLH-07)。
+-- 最大 5 MiB になり得る本文 ('DocumentBody') の全走査を避けつつ、文書切替・保存・復元・ゴミ箱移動・
+-- メタデータ更新に伴うリフレッシュ世代 ('selectedRefreshSeq') インクリメントを漏れなく検知する。
+sameSelectedDocumentLightweight :: Maybe Document -> Maybe Document -> Bool
+sameSelectedDocumentLightweight Nothing Nothing = True
+sameSelectedDocumentLightweight (Just a) (Just b) =
+    a.id == b.id
+        && a.revision == b.revision
+        && a.updatedAt == b.updatedAt
+        && a.createdAt == b.createdAt
+        && a.title == b.title
+        && a.format == b.format
+        && a.folder == b.folder
+        && a.tags == b.tags
+        && a.isPinned == b.isPinned
+        && a.deletedAt == b.deletedAt
+sameSelectedDocumentLightweight _ _ = False
+
+-- | 'DiffBeforeSaveContext' を差分キャッシュキー用の整数コードへ正規化する。
+diffContextCode :: DiffBeforeSaveContext -> Int
+diffContextCode (SaveDiffContextLines n) = n
+diffContextCode SaveDiffContextFull      = -1
+
+-- | リビジョン詳細「差分」タブ用の軽量キャッシュキーを構築する。
+mkRevDetailDiffKey :: ClientState -> RevisionDetail -> DiffRenderKey
+mkRevDetailDiffKey state detail =
+    let raw :: Text
+        raw = toText detail.diff
+    in  DiffKeyRevDetail
+            state.revisionHistory.documentId
+            detail.revision
+            state.revisionHistory.detailContextLines
+            state.revisionHistory.detailRequestSeq
+            (Txt.take 32 raw)
+            (Txt.takeEnd 32 raw)
+            (effectiveDiffDisplayMode state)
+            state.revisionHistory.diffLineLimit
+
+-- | リビジョン履歴「2 版比較」タブ用の軽量キャッシュキーを構築する。
+mkRevCompareDiffKey :: ClientState -> RevisionCompareResponse -> DiffRenderKey
+mkRevCompareDiffKey state cmp =
+    let raw :: Text
+        raw = toText cmp.bodyDiff
+    in  DiffKeyRevCompare
+            state.revisionHistory.documentId
+            cmp.fromRevision.revision
+            cmp.toRevision.revision
+            state.revisionHistory.compareContextLines
+            state.revisionHistory.compareRequestSeq
+            (Txt.take 32 raw)
+            (Txt.takeEnd 32 raw)
+            (effectiveDiffDisplayMode state)
+            state.revisionHistory.diffLineLimit
+
+-- | リビジョン履歴「編集中と比較」タブ用の軽量キャッシュキーを構築する。
+mkRevDraftDiffKey :: ClientState -> DiffRenderKey
+mkRevDraftDiffKey state =
+    DiffKeyRevDraft
+        state.revisionHistory.documentId
+        state.revisionHistory.selectedRevision
+        (diffContextCode state.revisionHistory.draftDiffContext)
+        state.revisionHistory.draftDiffAdded
+        state.revisionHistory.draftDiffRemoved
+        state.viewCache.vcDraftBodySeq
+        (effectiveDiffDisplayMode state)
+        state.revisionHistory.diffLineLimit
+
+-- | 保存前差分確認モーダル用の軽量キャッシュキーを構築する。
+mkSaveDiffKey :: ClientState -> DiffRenderKey
+mkSaveDiffKey state =
+    DiffKeySaveDiff
+        (fmap (.id) state.selectedDocument)
+        (fmap (.revision) state.selectedDocument)
+        (diffContextCode state.diffBeforeSave.saveDiffContext)
+        state.diffBeforeSave.saveDiffAddedCount
+        state.diffBeforeSave.saveDiffRemovedCount
+        state.viewCache.vcDraftBodySeq
+        (effectiveDiffDisplayMode state)
+        state.diffBeforeSave.saveDiffLineLimit
+
+-- | 3-way マージ「結果プレビュー」タブ用の軽量キャッシュキーを構築する。
+mkMergePreviewDiffKey :: UiMessages -> ClientState -> MergeSession -> DiffRenderKey
+mkMergePreviewDiffKey msgs state mSess =
+    DiffKeyMergePreview
+        mSess.docId
+        mSess.baseRevision
+        mSess.serverDocument.revision
+        (mSess.previewBaseline == MergePreviewVsBase)
+        mSess.choices
+        msgs.mergeLabelOurs
+        msgs.mergeLabelTheirs
+        (effectiveDiffDisplayMode state)
+        mSess.previewDiffLineLimit
+
+-- | 生の Unified Diff テキストからパースおよび文字単位インライン差分済みの描画データを算出する。
+computeUnifiedDiffRendered :: DiffDisplayMode -> Int -> UnifiedDiff -> DiffRenderedContent
+computeUnifiedDiffRendered effMode lineLimit diff
+    | Txt.null (toText diff) = DiffRenderedEmpty
+    | otherwise = case parseUnifiedDiff diff of
+        Left _       -> DiffRenderedRaw (Txt.take defaultRevBodyDisplayLimit (toText diff))
+        Right parsed -> computeParsedDiffRendered effMode lineLimit parsed
+
+-- | パース済み 'ParsedDiff' から Unified / Side-by-Side 描画用ハンクと省略フラグを算出する。
+computeParsedDiffRendered :: DiffDisplayMode -> Int -> ParsedDiff -> DiffRenderedContent
+computeParsedDiffRendered effMode lineLimit parsed
+    | null parsed.hunks = DiffRenderedEmpty
+    | otherwise = case effMode of
+        DiffModeUnified ->
+            let (uHunks, trunc) = buildUnifiedDiffView lineLimit parsed
+            in  DiffRenderedUnified uHunks trunc
+        DiffModeSideBySide ->
+            let (sHunks, trunc) = buildSideBySideDiffView lineLimit parsed
+            in  DiffRenderedSideBySide sHunks trunc
+
+-- | 形式変換エクスポートモーダル表示中のみ、変換結果とサイト別警告を状態キャッシュへ同期する (RF-CLH-07)。
+syncExportModalCache :: ClientState -> ClientState
+syncExportModalCache state = case (state.exportModalOpen, state.selectedDocument) of
+    (True, Just doc) ->
+        let gfmBreaks :: Bool
+            gfmBreaks = state.displaySettings.markdownGfmBreaks
+
+            docTitle :: Text
+            docTitle = state.draft.titleInput
+
+            docFmt :: DocumentFormat
+            docFmt = state.draft.format
+
+            opts :: ExportConversionOptions
+            opts = state.exportOptions
+
+            bodySeq :: Int
+            bodySeq = state.viewCache.vcDraftBodySeq
+
+            isFresh :: Bool
+            isFresh = case state.viewCache.vcExportModal of
+                Just cached ->
+                    cached.emcDocId == doc.id
+                        && cached.emcDraftBodySeq == bodySeq
+                        && cached.emcGfmBreaks == gfmBreaks
+                        && cached.emcTitle == docTitle
+                        && cached.emcFormat == docFmt
+                        && cached.emcOptions == opts
+                Nothing -> False
+        in  if isFresh
+                then state
+                else
+                    let spec :: ExportSpec
+                        spec = buildConvertedExportSpecWithGfmBreaks gfmBreaks docTitle state.draft.body docFmt opts
+
+                        warnings :: [ExportSiteWarningKind]
+                        warnings = collectExportSiteWarnings opts.target spec.content
+
+                        nextCache :: ExportModalCache
+                        nextCache = ExportModalCache
+                            { emcDocId        = doc.id
+                            , emcDraftBodySeq = bodySeq
+                            , emcGfmBreaks    = gfmBreaks
+                            , emcTitle        = docTitle
+                            , emcFormat       = docFmt
+                            , emcOptions      = opts
+                            , emcSpec         = spec
+                            , emcSiteWarnings = warnings
+                            }
+                    in  state { viewCache = state.viewCache { vcExportModal = Just nextCache } }
+    _ ->
+        if isNothing state.viewCache.vcExportModal
+            then state
+            else state { viewCache = state.viewCache { vcExportModal = Nothing } }
+
+-- | 形式変換エクスポートモーダル描画用の変換結果と警告一覧をキャッシュ優先で解決する。
+-- キャッシュ未構築の純粋 View テスト等では安全にオンデマンド算出へフォールバックする。
+resolveExportModalResult ::
+       ClientState
+    -> Text
+    -> DocumentBody
+    -> DocumentFormat
+    -> Bool
+    -> ExportConversionOptions
+    -> (ExportSpec, [ExportSiteWarningKind])
+resolveExportModalResult state docTitle docBody docFmt gfmBreaks opts =
+    case (state.selectedDocument, state.viewCache.vcExportModal) of
+        (Just doc, Just cached)
+            | cached.emcDocId == doc.id
+                && cached.emcDraftBodySeq == state.viewCache.vcDraftBodySeq
+                && cached.emcGfmBreaks == gfmBreaks
+                && cached.emcTitle == docTitle
+                && cached.emcFormat == docFmt
+                && cached.emcOptions == opts ->
+                (cached.emcSpec, cached.emcSiteWarnings)
+        _ ->
+            let spec :: ExportSpec
+                spec = buildConvertedExportSpecWithGfmBreaks gfmBreaks docTitle docBody docFmt opts
+            in  (spec, collectExportSiteWarnings opts.target spec.content)
+
+backupPlanSourceKey :: BackupZipModalState -> Maybe BackupPlanSourceKey
+backupPlanSourceKey bz = case (bz.parsedBundle, bz.parsedZipArchive) of
+    (Just bundle, _) ->
+        let entryKeys :: [(DocumentTitle, Maybe FolderPath, DocumentFormat)]
+            entryKeys = map (\ e -> (e.title, e.folder, e.format)) bundle.validEntries
+        in  Just (BackupSourceBundle bundle.exportedAt bundle.totalCount (length bundle.validEntries) (length bundle.entryIssues) bundle.trashedCount bundle.totalRevisionCount entryKeys)
+    (_, Just archive) ->
+        Just (BackupSourceZip archive.zipHandle archive.zipTotalCount (length archive.zipValidCandidates) (length archive.zipEntryIssues))
+    (Nothing, Nothing) ->
+        Nothing
+
+computeBackupPlanStats :: ClientState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
+computeBackupPlanStats state =
+    let bz :: BackupZipModalState
+        bz = state.backupZip
+
+        existing :: [DocumentSummary]
+        existing = fromMaybe state.documentSummaries bz.existingSummaries
+    in  case (bz.parsedBundle, bz.parsedZipArchive) of
+            (Just bundle, _) ->
+                let plan :: BackupRestorePlan
+                    plan = planBackupRestore bz.conflictPolicy existing bundle
+                in  Just
+                        ( bundle.totalCount
+                        , length bundle.validEntries
+                        , length plan.entriesToImport
+                        , plan.skippedCount
+                        , bundle.entryIssues
+                        )
+            (_, Just archive) ->
+                let zipPlan :: ZipImportPlan
+                    zipPlan = planZipImport bz.conflictPolicy existing archive
+                in  Just
+                        ( archive.zipTotalCount
+                        , length archive.zipValidCandidates
+                        , length zipPlan.zipEntriesToImport
+                        , zipPlan.zipSkippedCount
+                        , archive.zipEntryIssues
+                        )
+            (Nothing, Nothing) -> Nothing
+
+-- | バックアップ／ZIP モーダル表示中のみ、復元プレビュー計画を状態キャッシュへ同期する (RF-CLH-07)。
+-- 復元ループ実行中 (@isRestoring == True@) は復元開始前の計画スナップショットを凍結保持し、
+-- 1 件ごとの進捗更新に伴う再計算を抑止する。
+syncBackupPlanCache :: ClientState -> ClientState
+syncBackupPlanCache state
+    | not state.backupZip.backupModalOpen =
+        if isNothing state.viewCache.vcBackupPlan
+            then state
+            else state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
+    | otherwise = case backupPlanSourceKey state.backupZip of
+        Nothing ->
+            if isNothing state.viewCache.vcBackupPlan
+                then state
+                else state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
+        Just srcKey ->
+            let bz :: BackupZipModalState
+                bz = state.backupZip
+
+                fromModal :: Bool
+                fromModal = isJust bz.existingSummaries
+
+                existing :: [DocumentSummary]
+                existing = fromMaybe state.documentSummaries bz.existingSummaries
+            in  case state.viewCache.vcBackupPlan of
+                    Just cached
+                        | bz.isRestoring
+                            && cached.bpcPolicy == bz.conflictPolicy
+                            && cached.bpcSourceKey == srcKey
+                            && cached.bpcFileName == bz.selectedFileName ->
+                            if cached.bpcFrozenForRestore
+                                then state
+                                else state { viewCache = state.viewCache { vcBackupPlan = Just cached { bpcFrozenForRestore = True } } }
+                    _ ->
+                        let existingSig :: [(DocumentId, DocumentTitle, Maybe FolderPath, DocumentFormat, Bool)]
+                            existingSig = map (\ s -> (s.id, s.title, s.folder, s.format, isSummaryTrashed s)) existing
+
+                            isFresh :: Bool
+                            isFresh = case state.viewCache.vcBackupPlan of
+                                Just cached ->
+                                    not cached.bpcFrozenForRestore
+                                        && cached.bpcPolicy == bz.conflictPolicy
+                                        && cached.bpcSourceKey == srcKey
+                                        && cached.bpcFileName == bz.selectedFileName
+                                        && cached.bpcExistingFromModal == fromModal
+                                        && cached.bpcExistingSig == existingSig
+                                Nothing -> False
+                        in  if isFresh
+                                then state
+                                else case computeBackupPlanStats state of
+                                    Nothing -> state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
+                                    Just stats ->
+                                        let nextCache :: BackupPlanCache
+                                            nextCache = BackupPlanCache
+                                                { bpcPolicy            = bz.conflictPolicy
+                                                , bpcSourceKey         = srcKey
+                                                , bpcFileName          = bz.selectedFileName
+                                                , bpcExistingFromModal = fromModal
+                                                , bpcExistingSig       = existingSig
+                                                , bpcFrozenForRestore  = bz.isRestoring
+                                                , bpcStats             = stats
+                                                }
+                                        in  state { viewCache = state.viewCache { vcBackupPlan = Just nextCache } }
+
+-- | バックアップ／ZIP モーダルの復元プレビュー集計をキャッシュ優先で解決する。
+resolveBackupPlanStats :: ClientState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
+resolveBackupPlanStats state =
+    let bz :: BackupZipModalState
+        bz = state.backupZip
+    in  case (backupPlanSourceKey bz, state.viewCache.vcBackupPlan) of
+            (Just srcKey, Just cached)
+                | cached.bpcPolicy == bz.conflictPolicy
+                    && cached.bpcSourceKey == srcKey
+                    && cached.bpcFileName == bz.selectedFileName
+                    && (bz.isRestoring && cached.bpcFrozenForRestore
+                        || (not bz.isRestoring
+                            && not cached.bpcFrozenForRestore
+                            && cached.bpcExistingFromModal == isJust bz.existingSummaries)) ->
+                    Just cached.bpcStats
+            _ -> computeBackupPlanStats state
+
+-- | 3-way マージモーダルの「結果プレビュー」タブ表示中のみ、Myers 差分を状態キャッシュへ同期する (RF-CLH-07)。
+syncMergePreviewCache :: UiMessages -> ClientState -> ClientState
+syncMergePreviewCache msgs state = case state.conflictMerge of
+    Just (MergeReady mSess) | mSess.mergeViewTab == MergeTabPreview ->
+        let vsBase :: Bool
+            vsBase = mSess.previewBaseline == MergePreviewVsBase
+
+            isFresh :: Bool
+            isFresh = case state.viewCache.vcMergePreview of
+                Just cached ->
+                    cached.mpcDocId == mSess.docId
+                        && cached.mpcBaseRevision == mSess.baseRevision
+                        && cached.mpcServerRevision == mSess.serverDocument.revision
+                        && cached.mpcVsBase == vsBase
+                        && cached.mpcChoices == mSess.choices
+                        && cached.mpcOursLabel == msgs.mergeLabelOurs
+                        && cached.mpcTheirsLabel == msgs.mergeLabelTheirs
+                Nothing -> False
+        in  if isFresh
+                then state
+                else
+                    let (parsed, addedCnt, removedCnt, unresolvedCnt) =
+                            buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
+
+                        nextCache :: MergePreviewCache
+                        nextCache = MergePreviewCache
+                            { mpcDocId          = mSess.docId
+                            , mpcBaseRevision   = mSess.baseRevision
+                            , mpcServerRevision = mSess.serverDocument.revision
+                            , mpcVsBase         = vsBase
+                            , mpcChoices        = mSess.choices
+                            , mpcOursLabel      = msgs.mergeLabelOurs
+                            , mpcTheirsLabel    = msgs.mergeLabelTheirs
+                            , mpcParsedDiff     = parsed
+                            , mpcAddedCount     = addedCnt
+                            , mpcRemovedCount   = removedCnt
+                            , mpcUnresolved     = unresolvedCnt
+                            }
+                    in  state { viewCache = state.viewCache { vcMergePreview = Just nextCache } }
+    _ ->
+        if isNothing state.viewCache.vcMergePreview
+            then state
+            else state { viewCache = state.viewCache { vcMergePreview = Nothing } }
+
+-- | 3-way マージ結果プレビューの Myers 差分をキャッシュ優先で解決する。
+resolveMergePreviewDiff :: UiMessages -> ClientState -> MergeSession -> (ParsedDiff, Int, Int, Int)
+resolveMergePreviewDiff msgs state mSess =
+    let vsBase :: Bool
+        vsBase = mSess.previewBaseline == MergePreviewVsBase
+    in  case state.viewCache.vcMergePreview of
+            Just cached
+                | cached.mpcDocId == mSess.docId
+                    && cached.mpcBaseRevision == mSess.baseRevision
+                    && cached.mpcServerRevision == mSess.serverDocument.revision
+                    && cached.mpcVsBase == vsBase
+                    && cached.mpcChoices == mSess.choices
+                    && cached.mpcOursLabel == msgs.mergeLabelOurs
+                    && cached.mpcTheirsLabel == msgs.mergeLabelTheirs ->
+                    (cached.mpcParsedDiff, cached.mpcAddedCount, cached.mpcRemovedCount, cached.mpcUnresolved)
+            _ ->
+                buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
+
+parsePublicShareDocument ::
+       PublicSharedDocument
+    -> ([LocatedMarkdownBlock], [OutlineHeading], Map (Maybe Text, Text) [(CodeTokenKind, Text)])
+parsePublicShareDocument doc =
+    let bodyRaw :: Text
+        bodyRaw = toText doc.body
+    in  case doc.format of
+            FormatMarkdown ->
+                let blocks :: [LocatedMarkdownBlock]
+                    blocks = parseMarkdownLocated bodyRaw
+                in  (blocks, extractOutlineHeadings blocks, pretokenizeCodeBlocks blocks)
+            FormatPlainText ->
+                (parsePlainTextLocated bodyRaw, [], Map.empty)
+
+-- | 公開共有閲覧ルート (@/shared/\<token\>@) の Markdown AST・見出し・コードハイライトをキャッシュ同期する (RF-CLH-07)。
+syncPublicShareCache :: ClientState -> ClientState
+syncPublicShareCache state = case state.publicShareView of
+    Just pv | Just doc <- pv.pubShareDocument ->
+        let isFresh :: Bool
+            isFresh = case state.viewCache.vcPublicShare of
+                Just cached ->
+                    cached.psrcToken == pv.pubShareToken
+                        && cached.psrcFetchSeq == pv.pubShareFetchSeq
+                        && cached.psrcUpdatedAt == doc.updatedAt
+                        && cached.psrcFormat == doc.format
+                Nothing -> False
+        in  if isFresh
+                then state
+                else
+                    let (blocks, headings, codeTokens) = parsePublicShareDocument doc
+                        nextCache :: PublicShareRenderCache
+                        nextCache = PublicShareRenderCache
+                            { psrcToken      = pv.pubShareToken
+                            , psrcFetchSeq   = pv.pubShareFetchSeq
+                            , psrcUpdatedAt  = doc.updatedAt
+                            , psrcFormat     = doc.format
+                            , psrcBlocks     = blocks
+                            , psrcHeadings   = headings
+                            , psrcCodeTokens = codeTokens
+                            }
+                    in  state { viewCache = state.viewCache { vcPublicShare = Just nextCache } }
+    _ ->
+        if isNothing state.viewCache.vcPublicShare
+            then state
+            else state { viewCache = state.viewCache { vcPublicShare = Nothing } }
+
+-- | 公開共有文書のパース済み AST・見出し一覧・コードハイライトトークンをキャッシュ優先で解決する。
+resolvePublicShareRender ::
+       ClientState
+    -> PublicShareViewState
+    -> PublicSharedDocument
+    -> ([LocatedMarkdownBlock], [OutlineHeading], Map (Maybe Text, Text) [(CodeTokenKind, Text)])
+resolvePublicShareRender state pv doc = case state.viewCache.vcPublicShare of
+    Just cached
+        | cached.psrcToken == pv.pubShareToken
+            && cached.psrcFetchSeq == pv.pubShareFetchSeq
+            && cached.psrcUpdatedAt == doc.updatedAt
+            && cached.psrcFormat == doc.format ->
+            (cached.psrcBlocks, cached.psrcHeadings, cached.psrcCodeTokens)
+    _ -> parsePublicShareDocument doc
+
+-- | 表示中の差分ビュー（履歴詳細・2 版比較・ドラフト比較・保存前差分・3-way マージプレビュー）の
+-- パース結果および文字単位インライン差分ハンクをスロット別キャッシュへ同期する (RF-CLH-07)。
+-- 非表示になったスロットは即座に削除してメモリ残留を防ぐ。
+syncDiffRenderCache :: UiMessages -> ClientState -> ClientState
+syncDiffRenderCache msgs state =
+    let prevMap :: Map DiffRenderSlot DiffRenderCache
+        prevMap = state.viewCache.vcDiffRender
+
+        effMode :: DiffDisplayMode
+        effMode = effectiveDiffDisplayMode state
+
+        rh :: RevisionHistoryState
+        rh = state.revisionHistory
+
+        reuseOrCompute ::
+               DiffRenderSlot
+            -> DiffRenderKey
+            -> DiffRenderedContent
+            -> (Map DiffRenderSlot DiffRenderCache, Bool)
+            -> (Map DiffRenderSlot DiffRenderCache, Bool)
+        reuseOrCompute slot key computed (!acc, !changed) = case Map.lookup slot prevMap of
+            Just existing | existing.drcKey == key ->
+                (Map.insert slot existing acc, changed)
+            _ ->
+                (Map.insert slot (DiffRenderCache key computed) acc, True)
+
+        s1 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+        s1 = case (rh.isHistoryOpen && rh.activeTab == RevTabDiff, rh.revisionDetail) of
+            (True, Just detail) ->
+                let key :: DiffRenderKey
+                    key = mkRevDetailDiffKey state detail
+                in  reuseOrCompute DiffSlotRevDetail key (computeUnifiedDiffRendered effMode rh.diffLineLimit detail.diff) (Map.empty, False)
+            _ -> (Map.empty, False)
+
+        s2 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+        s2 = case (rh.isHistoryOpen && rh.activeTab == RevTabCompare, rh.compareResult) of
+            (True, Just cmp) ->
+                let key :: DiffRenderKey
+                    key = mkRevCompareDiffKey state cmp
+                in  reuseOrCompute DiffSlotRevCompare key (computeUnifiedDiffRendered effMode rh.diffLineLimit cmp.bodyDiff) s1
+            _ -> s1
+
+        s3 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+        s3
+            | rh.isHistoryOpen && rh.activeTab == RevTabDraftDiff && isJust rh.revisionDetail =
+                let key :: DiffRenderKey
+                    key = mkRevDraftDiffKey state
+                in  reuseOrCompute DiffSlotRevDraft key (computeParsedDiffRendered effMode rh.diffLineLimit rh.draftDiffParsed) s2
+            | otherwise = s2
+
+        s4 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+        s4
+            | state.diffBeforeSave.diffModalOpen && isJust state.selectedDocument =
+                let key :: DiffRenderKey
+                    key = mkSaveDiffKey state
+                in  reuseOrCompute DiffSlotSaveDiff key (computeParsedDiffRendered effMode state.diffBeforeSave.saveDiffLineLimit state.diffBeforeSave.saveDiffParsed) s3
+            | otherwise = s3
+
+        (m5, anyChanged) = case state.conflictMerge of
+            Just (MergeReady mSess) | mSess.mergeViewTab == MergeTabPreview ->
+                let key :: DiffRenderKey
+                    key = mkMergePreviewDiffKey msgs state mSess
+
+                    (parsed, _, _, _) = resolveMergePreviewDiff msgs state mSess
+                in  reuseOrCompute DiffSlotMergePreview key (computeParsedDiffRendered effMode mSess.previewDiffLineLimit parsed) s4
+            _ -> s4
+    in  if not anyChanged && Map.size m5 == Map.size prevMap
+            then state
+            else state { viewCache = state.viewCache { vcDiffRender = m5 } }
+
+-- | 指定スロット・キーの差分描画データをキャッシュから O(1) で取得し、未キャッシュ時はフォールバックを評価する。
+resolveDiffRenderedContent ::
+       DiffRenderSlot
+    -> DiffRenderKey
+    -> ClientState
+    -> DiffRenderedContent
+    -> DiffRenderedContent
+resolveDiffRenderedContent slot key state fallback =
+    case Map.lookup slot state.viewCache.vcDiffRender of
+        Just cached | cached.drcKey == key -> cached.drcContent
+        _                                  -> fallback
+
+formatSummaryRowTimestamp :: Int -> Text -> DocumentSummary -> Text
+formatSummaryRowTimestamp tzOffset delPrefix summary = case summary.deletedAt of
+    Just delAt -> delPrefix <> formatLocalTimestamp tzOffset delAt
+    Nothing    -> formatLocalTimestamp tzOffset summary.updatedAt
+
+-- | 文書一覧サマリ行のローカルタイムスタンプ整形結果を差分再利用付きでキャッシュ同期する (RF-CLH-07)。
+-- タイムゾーンと削除日時接頭辞が変化していない場合、@(updatedAt, deletedAt)@ が一致する行は
+-- 'formatLocalTimestamp' を再実行せず既存文字列をそのまま引き継ぐ。
+syncDocTimestampsCache :: UiMessages -> ClientState -> ClientState
+syncDocTimestampsCache msgs state =
+    let tzOffset :: Int
+        tzOffset = state.tzOffsetMinutes
+
+        delPrefix :: Text
+        delPrefix = msgs.organizeUi.docDeletedAtPrefix
+
+        prev :: DocTimestampsCache
+        prev = state.viewCache.vcDocTimestamps
+
+        canReusePrev :: Bool
+        canReusePrev = prev.dtcTzOffset == tzOffset && prev.dtcDeletedPrefix == delPrefix
+
+        stepEntry ::
+               (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
+            -> DocumentSummary
+            -> (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
+        stepEntry (!acc, !changed) sm =
+            case if canReusePrev then Map.lookup sm.id prev.dtcEntries else Nothing of
+                Just entry@(prevUpd, prevDel, _)
+                    | prevUpd == sm.updatedAt && prevDel == sm.deletedAt ->
+                        (Map.insert sm.id entry acc, changed)
+                _ ->
+                    let formatted :: Text
+                        formatted = formatSummaryRowTimestamp tzOffset delPrefix sm
+                    in  (Map.insert sm.id (sm.updatedAt, sm.deletedAt, formatted) acc, True)
+
+        (nextEntries, anyRecomputed) = foldl' stepEntry (Map.empty, False) state.documentSummaries
+    in  if canReusePrev && not anyRecomputed && Map.size nextEntries == Map.size prev.dtcEntries
+            then state
+            else state
+                { viewCache = state.viewCache
+                    { vcDocTimestamps = DocTimestampsCache
+                        { dtcTzOffset      = tzOffset
+                        , dtcDeletedPrefix = delPrefix
+                        , dtcEntries       = nextEntries
+                        }
+                    }
+                }
+
+-- | 文書一覧行の表示用ローカル日時文字列をキャッシュ優先で解決する。
+resolveDocRowTimestamp :: UiMessages -> ClientState -> DocumentSummary -> Text
+resolveDocRowTimestamp msgs state summary =
+    let cache :: DocTimestampsCache
+        cache = state.viewCache.vcDocTimestamps
+
+        delPrefix :: Text
+        delPrefix = msgs.organizeUi.docDeletedAtPrefix
+    in  if cache.dtcTzOffset == state.tzOffsetMinutes && cache.dtcDeletedPrefix == delPrefix
+            then case Map.lookup summary.id cache.dtcEntries of
+                Just (updAt, delAt, cachedTxt)
+                    | updAt == summary.updatedAt && delAt == summary.deletedAt -> cachedTxt
+                _ -> formatSummaryRowTimestamp state.tzOffsetMinutes delPrefix summary
+            else formatSummaryRowTimestamp state.tzOffsetMinutes delPrefix summary
+
 

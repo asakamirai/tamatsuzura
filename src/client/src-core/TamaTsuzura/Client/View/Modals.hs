@@ -39,6 +39,7 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , ConflictMergeState(..)
     , DiffBeforeSaveState(..)
+    , DiffRenderSlot(..)
     , DocumentShareModalState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
@@ -61,10 +62,6 @@ import           TamaTsuzura.Client.App
     , TemplateModalState(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
-    , buildMergePreviewDiff
-    , buildPaletteCommands
-    , buildQuickDocCandidates
-    , buildQuickHeadingCandidates
     , collectDraftCenterStoredDrafts
     , compareClientAndServerVersion
     , computeQuotaPercent
@@ -75,6 +72,13 @@ import           TamaTsuzura.Client.App
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
     , isSwrPending
+    , mkMergePreviewDiffKey
+    , resolveBackupPlanStats
+    , resolveExportModalResult
+    , resolveMergePreviewDiff
+    , resolvePaletteCommandCandidates
+    , resolvePaletteDocCandidates
+    , resolvePaletteHeadingCandidates
     , shouldGuardUnload
     , BulkExportState(..)
     , BulkTrashState(..)
@@ -95,13 +99,8 @@ import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.BackupZip
     ( BackupEntryIssue
     , BackupRestoreConflictPolicy(..)
-    , BackupRestorePlan(..)
     , ParsedBackupBundle(..)
-    , ParsedZipArchive(..)
     , ZipExportScope(..)
-    , ZipImportPlan(..)
-    , planBackupRestore
-    , planZipImport
     )
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.Ffi
@@ -116,8 +115,6 @@ import           TamaTsuzura.Client.FileTransfer
     , ExportSiteWarningKind
     , ExportSpec(..)
     , ExportTarget(..)
-    , buildConvertedExportSpecWithGfmBreaks
-    , collectExportSiteWarnings
     , decodeExportBoutenOptionText
     , decodeExportTargetText
     , decodeHtmlBoutenStyleText
@@ -211,8 +208,8 @@ import           TamaTsuzura.Client.View.Common
     , viewSyncDisplaySegmented
     )
 import           TamaTsuzura.Client.View.Diff
-    ( viewDiffBeforeSaveModal
-    , viewRichParsedDiff
+    ( viewCachedParsedDiff
+    , viewDiffBeforeSaveModal
     )
 import           TamaTsuzura.Client.View.Modals.Tools
     ( viewMacroManagerModal
@@ -380,6 +377,7 @@ viewModals msgs state =
             , if state.exportModalOpen && isJust state.selectedDocument
                 then viewExportModal
                     msgs
+                    state
                     state.draft.titleInput
                     state.draft.body
                     state.draft.format
@@ -723,13 +721,14 @@ viewVersionInfoModal msgs state =
 
 viewExportModal ::
        UiMessages
+    -> ClientState
     -> Text
     -> DocumentBody
     -> DocumentFormat
     -> Bool
     -> ExportConversionOptions
     -> View () () ClientState ClientAction
-viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
+viewExportModal msgs state docTitle docBody docFmt gfmBreaks opts =
     H.div_
         [ HP.class_ "tt-modal-backdrop"
         , HP.role_ "dialog"
@@ -886,10 +885,8 @@ viewExportModal msgs docTitle docBody docFmt gfmBreaks opts =
         in  Txt.reverse (Txt.intercalate "," (Txt.chunksOf 3 (Txt.reverse raw)))
 
     exportSpec :: ExportSpec
-    exportSpec = buildConvertedExportSpecWithGfmBreaks gfmBreaks docTitle docBody docFmt opts
-
     siteWarnings :: [ExportSiteWarningKind]
-    siteWarnings = collectExportSiteWarnings opts.target exportSpec.content
+    (exportSpec, siteWarnings) = resolveExportModalResult state docTitle docBody docFmt gfmBreaks opts
 
     isPreviewTruncated :: Bool
     isPreviewTruncated = Txt.length exportSpec.content > maxPreviewChars
@@ -987,31 +984,7 @@ viewBackupZipModal msgs state =
             _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
         previewStats :: Maybe (Int, Int, Int, Int, [BackupEntryIssue])
-        previewStats =
-            let existing :: [DocumentSummary]
-                existing = fromMaybe state.documentSummaries bz.existingSummaries
-            in  case (bz.parsedBundle, bz.parsedZipArchive) of
-                    (Just bundle, _) ->
-                        let plan :: BackupRestorePlan
-                            plan = planBackupRestore bz.conflictPolicy existing bundle
-                        in  Just
-                                ( bundle.totalCount
-                                , length bundle.validEntries
-                                , length plan.entriesToImport
-                                , plan.skippedCount
-                                , bundle.entryIssues
-                                )
-                    (_, Just archive) ->
-                        let zipPlan :: ZipImportPlan
-                            zipPlan = planZipImport bz.conflictPolicy existing archive
-                        in  Just
-                                ( archive.zipTotalCount
-                                , length archive.zipValidCandidates
-                                , length zipPlan.zipEntriesToImport
-                                , zipPlan.zipSkippedCount
-                                , archive.zipEntryIssues
-                                )
-                    (Nothing, Nothing) -> Nothing
+        previewStats = resolveBackupPlanStats state
 
         previewSection :: View () () ClientState ClientAction
         previewSection = case previewStats of
@@ -1406,17 +1379,17 @@ viewCommandPaletteModal msgs state =
 
         docCandidates :: [QuickDocCandidate]
         docCandidates = case effectiveInput of
-            PaletteInputDocs{} -> buildQuickDocCandidates msgs state
+            PaletteInputDocs{} -> resolvePaletteDocCandidates msgs state
             _                  -> []
 
         cmdCandidates :: [QuickCommandCandidate ClientAction]
         cmdCandidates = case effectiveInput of
-            PaletteInputCommands{} -> buildPaletteCommands msgs state
+            PaletteInputCommands{} -> resolvePaletteCommandCandidates msgs state
             _                      -> []
 
         headingCandidates :: [QuickHeadingCandidate]
         headingCandidates = case effectiveInput of
-            PaletteInputHeadings hq -> buildQuickHeadingCandidates state hq
+            PaletteInputHeadings hq -> resolvePaletteHeadingCandidates state hq
             _                       -> []
 
         mGoToLineTarget :: Maybe (Int, Int)
@@ -2607,7 +2580,7 @@ viewConflictMergeModal msgs state mergeState =
                     previewTabSlot = case mSess.mergeViewTab of
                         MergeTabPreview ->
                             let (parsedDiff, addedCnt, removedCnt, previewUnresolved) =
-                                    buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
+                                    resolveMergePreviewDiff msgs state mSess
                             in  H.div_ [ HP.class_ "tt-merge-preview-pane" ]
                                     [ H.div_ [ HP.class_ "tt-merge-preview-toolbar" ]
                                         [ H.div_ [ HP.class_ "tt-segmented tt-merge-preview-baseline" ]
@@ -2628,7 +2601,7 @@ viewConflictMergeModal msgs state mergeState =
                                     , H.div_ [ HP.class_ "tt-merge-preview-diff-body" ]
                                         [ if null parsedDiff.hunks
                                             then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.mergePreviewNoDiff) ]
-                                            else viewRichParsedDiff msgs state mSess.previewDiffLineLimit (DraftCenterMergeAct . ExpandMergePreviewDiff) Nothing parsedDiff
+                                            else viewCachedParsedDiff msgs state DiffSlotMergePreview (mkMergePreviewDiffKey msgs state mSess) mSess.previewDiffLineLimit (DraftCenterMergeAct . ExpandMergePreviewDiff) Nothing parsedDiff
                                         ]
                                     ]
                         MergeTabResolve ->

@@ -43,6 +43,7 @@ module TamaTsuzura.Client.Markdown
     , parseInlines
     , inlinesPlainText
     , normalizeAnchorHref
+    , pretokenizeCodeBlocks
     , renderMarkdownBlocks
     , renderMarkdownBlocksWithCodeCopy
     , renderLocatedMarkdownBlocks
@@ -2987,28 +2988,30 @@ data InternalLinkConfig action = InternalLinkConfig
 
 -- | Markdown プレビュー描画の詳細オプション集約型 (M67 Phase 1 / Phase 3 / M70 Phase 3)。
 data MarkdownPreviewOptions action = MarkdownPreviewOptions
-    { mpoCodeCopy        :: !(Maybe (CodeBlockCopyConfig action))
+    { mpoCodeCopy         :: !(Maybe (CodeBlockCopyConfig action))
       -- ^ フェンスコードブロックの言語表示・コピーボタン設定
-    , mpoUseTcy          :: !Bool
+    , mpoUseTcy           :: !Bool
       -- ^ 縦書き向け縦中横 (@tt-md-tcy@) を有効化するか
-    , mpoGfmBreaks       :: !Bool
+    , mpoGfmBreaks        :: !Bool
       -- ^ 段落内の単一改行 ('InlineSoftBreak') を @\<br\>@ として描画するか
-    , mpoSearchSpec      :: !(Maybe PreviewSearchSpec)
+    , mpoSearchSpec       :: !(Maybe PreviewSearchSpec)
       -- ^ プレビュー内検索ハイライト条件
-    , mpoTaskToggle      :: !(Maybe (TaskToggleConfig action))
+    , mpoTaskToggle       :: !(Maybe (TaskToggleConfig action))
       -- ^ タスクリストチェックボックス直接トグル設定 ('Nothing' で読み取り専用)
-    , mpoAllHeadings     :: !(Maybe [OutlineHeading])
+    , mpoAllHeadings      :: !(Maybe [OutlineHeading])
       -- ^ 文書全体の見出し一覧 (@[TOC]@ 描画用。250 ブロック制限時でも全文見出しを一覧化するため)
-    , mpoInternalLink    :: !(Maybe (InternalLinkConfig action))
+    , mpoInternalLink     :: !(Maybe (InternalLinkConfig action))
       -- ^ アプリ内文書リンク・@[[文書タイトル]]@ の SPA 遷移ハンドラ設定
-    , mpoTocHeading      :: !Text
+    , mpoTocHeading       :: !Text
       -- ^ 動的目次 (@[TOC]@) の @aria-label@ (既定 @"目次"@) (M70 Phase 3)
-    , mpoFrontmatterAria :: !Text
+    , mpoFrontmatterAria  :: !Text
       -- ^ YAML Frontmatter メタデータカードの @aria-label@ (既定 @"文書メタデータ"@) (M70 Phase 3)
-    , mpoFootnotesAria   :: !Text
+    , mpoFootnotesAria    :: !Text
       -- ^ 脚注セクションの @aria-label@ (既定 @"脚注"@) (M70 Phase 3)
     , mpoFootnoteBackAria :: !Text
       -- ^ 脚注戻りリンクの @aria-label@ (既定 @"本文の脚注参照へ戻る"@) (M70 Phase 3)
+    , mpoCodeTokens       :: !(Map (Maybe Text, Text) [(CodeTokenKind, Text)])
+      -- ^ 事前トークン化済みコードブロック構文ハイライトキャッシュ (@(言語ヒント, コード本文)@ -> トークン列; RF-CLH-07)
     }
 
 -- | 既定の Markdown プレビュー描画オプション（横書き・コピー無効・タスク読み取り専用・GFM 改行無効・日本語既定ラベル）。
@@ -3025,6 +3028,7 @@ defaultMarkdownPreviewOptions = MarkdownPreviewOptions
     , mpoFrontmatterAria  = "文書メタデータ"
     , mpoFootnotesAria    = "脚注"
     , mpoFootnoteBackAria = "本文の脚注参照へ戻る"
+    , mpoCodeTokens       = Map.empty
     }
 
 -- | コールアウト種別に対応する CSS クラス識別子 (@note@ / @tip@ / @important@ / @warning@ / @caution@) を返す。
@@ -3251,8 +3255,8 @@ renderLocatedMarkdownBlocksWithFullOptions opts locatedBlocks =
     in  H.div_
             [ HP.class_ (if opts.mpoUseTcy then "tt-md-preview tt-md-preview-vertical" else "tt-md-preview") ]
             ( case activeSearch of
-                Nothing   -> fst (renderLocatedBlocksWithSlugs opts tocHeadings Set.empty locatedBlocks)
-                Just spec -> fst3 (renderLocatedBlocksWithSearch opts tocHeadings spec Set.empty 0 locatedBlocks)
+                Nothing   -> fst (renderLocatedBlocksWithSlugs opts tocHeadings Set.empty 0 locatedBlocks)
+                Just spec -> fst3 (renderLocatedBlocksWithSearch opts tocHeadings spec Set.empty 0 0 locatedBlocks)
             )
   where
     fst3 :: (a, b, c) -> a
@@ -3488,12 +3492,49 @@ countInlinesMatches spec !cnt !capped (inl : rest)
                 InlineHardBreak        -> (cnt, capped)
         in  countInlinesMatches spec c1 cap1 rest
 
+-- | ソース行範囲付きブロック AST 内の全フェンスコードブロック（引用・コールアウト・リスト・脚注内の
+-- ネスト含む）を事前に構文ハイライト用トークン列へ分解し、@(言語ヒント, 本文)@ キーのマップとして返す。
+-- プレビュー再描画ごとの 'tokenizeCodeBlock' 再実行を回避するためにキャッシュ層から呼び出す (RF-CLH-07)。
+pretokenizeCodeBlocks :: [LocatedMarkdownBlock] -> Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+pretokenizeCodeBlocks = foldl' (\ !acc lb -> collectBlock acc lb.block) Map.empty
+  where
+    collectBlock ::
+           Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+        -> MarkdownBlock
+        -> Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+    collectBlock !acc blk = case blk of
+        MdCodeBlock mLang codeBody ->
+            let key :: (Maybe Text, Text)
+                key = (mLang, codeBody)
+            in  if Map.member key acc
+                    then acc
+                    else Map.insert key (tokenizeCodeBlock mLang codeBody) acc
+        MdBlockQuote inner    -> foldl' collectBlock acc inner
+        MdCallout _ _ inner   -> foldl' collectBlock acc inner
+        MdUnorderedList items -> foldl' (\ !a it -> foldl' collectBlock a it.children) acc items
+        MdOrderedList _ items -> foldl' (\ !a it -> foldl' collectBlock a it.children) acc items
+        MdFootnotes items     -> foldl' (\ !a fn -> foldl' collectBlock a fn.fnContent) acc items
+        _                     -> acc
+
+lookupOrTokenizeCode ::
+       Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+    -> Maybe Text
+    -> Text
+    -> [(CodeTokenKind, Text)]
+lookupOrTokenizeCode tokenCache mLang codeBody =
+    fromMaybe (tokenizeCodeBlock mLang codeBody) (Map.lookup (mLang, codeBody) tokenCache)
+
 -- | コードブロック本文を構文ハイライト付き Miso ノード列へ変換する。
-renderHighlightedCodeNodes :: Maybe Text -> Text -> [View context props model action]
-renderHighlightedCodeNodes mLang codeBody = case tokenizeCodeBlock mLang codeBody of
-    []                 -> []
-    [(TokPlain, raw)]  -> [ text (ms raw) ]
-    tokens             -> map renderTok tokens
+-- キャッシュ済みトークンマップ ('mpoCodeTokens') に一致するエントリがあれば再字句解析を省く。
+renderHighlightedCodeNodes ::
+       Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+    -> Maybe Text
+    -> Text
+    -> [View context props model action]
+renderHighlightedCodeNodes tokenCache mLang codeBody = case lookupOrTokenizeCode tokenCache mLang codeBody of
+    []                -> []
+    [(TokPlain, raw)] -> [ text (ms raw) ]
+    tokens            -> map renderTok tokens
   where
     renderTok :: (CodeTokenKind, Text) -> View context props model action
     renderTok (kind, chunk) = case codeTokenClassName kind of
@@ -3503,15 +3544,16 @@ renderHighlightedCodeNodes mLang codeBody = case tokenizeCodeBlock mLang codeBod
 -- | 構文ハイライトトークン列とプレビュー検索セグメント列を O(N) で合成し、
 -- トークン境界を跨ぐ検索一致でも厳密に 1 つの @\<mark\>@ を生成する。
 renderHighlightedCodeWithSearch ::
-       Maybe Text
+       Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+    -> Maybe Text
     -> PreviewSearchSpec
     -> Int
     -> Text
     -> ([View context props model action], Int)
-renderHighlightedCodeWithSearch mLang spec !cnt codeBody =
+renderHighlightedCodeWithSearch tokenCache mLang spec !cnt codeBody =
     let (searchSegs, nextCnt, _) = splitPreviewTextMatches spec cnt codeBody
         tokens :: [(CodeTokenKind, Text)]
-        tokens = tokenizeCodeBlock mLang codeBody
+        tokens = lookupOrTokenizeCode tokenCache mLang codeBody
     in  (overlaySegs tokens searchSegs, nextCnt)
   where
     renderTok :: (CodeTokenKind, Text) -> View context props model action
@@ -3612,12 +3654,13 @@ renderLocatedBlocksWithSearch ::
     -> PreviewSearchSpec
     -> Set Text
     -> Int
+    -> Int
     -> [LocatedMarkdownBlock]
     -> ([View context props model action], Set Text, Int)
-renderLocatedBlocksWithSearch _ _ _ used !cnt [] = ([], used, cnt)
-renderLocatedBlocksWithSearch opts tocHeadings spec used !cnt (lb : lbs) =
-    let (v, used1, cnt1) = renderBlockWithSearch opts tocHeadings spec (sourceLineAttrs lb.startLine lb.endLine) used cnt lb.block
-        (vs, used2, cnt2) = renderLocatedBlocksWithSearch opts tocHeadings spec used1 cnt1 lbs
+renderLocatedBlocksWithSearch _ _ _ used !cnt !_ [] = ([], used, cnt)
+renderLocatedBlocksWithSearch opts tocHeadings spec used !cnt !blkIdx (lb : lbs) =
+    let (v, used1, cnt1) = renderBlockWithSearch opts tocHeadings spec (locatedBlockAttrs blkIdx lb) used cnt lb.block
+        (vs, used2, cnt2) = renderLocatedBlocksWithSearch opts tocHeadings spec used1 cnt1 (blkIdx + 1) lbs
     in  (v : vs, used2, cnt2)
 
 renderBlocksWithSearch ::
@@ -3691,7 +3734,7 @@ renderBlockWithSearch opts _ spec extraAttrs used !cnt (MdCodeBlock mLang codeBo
         codeAttrs = case mLang of
             Nothing   -> []
             Just lang -> [ HP.class_ (ms ("language-" <> lang)) ]
-        (codeNodes, nextCnt) = renderHighlightedCodeWithSearch mLang spec cnt codeBody
+        (codeNodes, nextCnt) = renderHighlightedCodeWithSearch opts.mpoCodeTokens mLang spec cnt codeBody
         preNode :: [Attribute model action] -> View context props model action
         preNode preAttrs =
             H.pre_ (HP.class_ "tt-md-pre" : preAttrs)
@@ -4017,16 +4060,37 @@ sourceLineAttrs startLn endLn =
         , MP.textProp "data-source-line-end" (ms (Txt.pack (show safeEnd)))
         ]
 
+markdownBlockKeyTag :: MarkdownBlock -> String
+markdownBlockKeyTag blk = case blk of
+    MdFrontmatter{}   -> "fm"
+    MdHeading lvl _   -> "h" <> show lvl
+    MdParagraph{}     -> "p"
+    MdCodeBlock{}     -> "code"
+    MdBlockQuote{}    -> "quote"
+    MdCallout{}       -> "callout"
+    MdUnorderedList{} -> "ul"
+    MdOrderedList{}   -> "ol"
+    MdTable{}         -> "table"
+    MdToc             -> "toc"
+    MdFootnotes{}     -> "fn"
+    MdThematicBreak   -> "hr"
+
+locatedBlockAttrs :: Int -> LocatedMarkdownBlock -> [Attribute model action]
+locatedBlockAttrs !blkIdx lb =
+    sourceLineAttrs lb.startLine lb.endLine
+        <> [ MP.key_ ("md:" <> show blkIdx <> ":" <> show (max 1 lb.startLine) <> ":" <> markdownBlockKeyTag lb.block) ]
+
 renderLocatedBlocksWithSlugs ::
        MarkdownPreviewOptions action
     -> [OutlineHeading]
     -> Set Text
+    -> Int
     -> [LocatedMarkdownBlock]
     -> ([View context props model action], Set Text)
-renderLocatedBlocksWithSlugs _ _ used [] = ([], used)
-renderLocatedBlocksWithSlugs opts tocHeadings used (lb : lbs) =
-    let (v, used1) = renderBlockWithSlugs opts tocHeadings (sourceLineAttrs lb.startLine lb.endLine) used lb.block
-        (vs, used2) = renderLocatedBlocksWithSlugs opts tocHeadings used1 lbs
+renderLocatedBlocksWithSlugs _ _ used !_ [] = ([], used)
+renderLocatedBlocksWithSlugs opts tocHeadings used !blkIdx (lb : lbs) =
+    let (v, used1) = renderBlockWithSlugs opts tocHeadings (locatedBlockAttrs blkIdx lb) used lb.block
+        (vs, used2) = renderLocatedBlocksWithSlugs opts tocHeadings used1 (blkIdx + 1) lbs
     in  (v : vs, used2)
 
 renderBlocksWithSlugs ::
@@ -4141,7 +4205,7 @@ renderBlock opts _ extraAttrs (MdCodeBlock mLang codeBody) =
         preNode :: [Attribute model action] -> View context props model action
         preNode preAttrs =
             H.pre_ (HP.class_ "tt-md-pre" : preAttrs)
-                [ H.code_ codeAttrs (renderHighlightedCodeNodes mLang codeBody) ]
+                [ H.code_ codeAttrs (renderHighlightedCodeNodes opts.mpoCodeTokens mLang codeBody) ]
     in  case opts.mpoCodeCopy of
             Nothing -> preNode extraAttrs
             Just cfg ->

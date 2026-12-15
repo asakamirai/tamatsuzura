@@ -60,6 +60,7 @@ import           TamaTsuzura.Client.App
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
     , currentAuthSession
+    , formatLocalTimestamp
     , PrefsSyncState(..)
     )
 import           TamaTsuzura.Client.I18n
@@ -361,16 +362,6 @@ displayUserLabel profile = case profile.displayName of
 -- | UTC タイムスタンプを一覧表示用の簡潔な日時文字列 (@YYYY-MM-DD HH:MM UTC@) へ整形する。
 formatUtcTimestamp :: UTCTime -> Text
 formatUtcTimestamp = Txt.pack . formatTime defaultTimeLocale "%Y-%m-%d %H:%M UTC"
-
--- | UTC タイムスタンプを指定タイムゾーンオフセット (分、JST は +540、有効範囲 -840〜+840) のローカル日時 (@YYYY-MM-DD HH:MM@) へ整形する。
-formatLocalTimestamp :: Int -> UTCTime -> Text
-formatLocalTimestamp offsetMins utc =
-    let clamped :: Int
-        clamped = max (-840) (min 840 offsetMins)
-
-        tz      = minutesToTimeZone clamped
-        zoned   = utcToZonedTime tz utc
-    in  Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d %H:%M" zoned)
 
 -- | ISO 8601 日時文字列 (例: @2026-12-04T03:25:00Z@ または @2026-12-04T12:15:56+09:00@) を
 -- 指定タイムゾーンオフセット (分) のローカル日時 (@YYYY-MM-DD HH:MM:SS@) へ整形する。

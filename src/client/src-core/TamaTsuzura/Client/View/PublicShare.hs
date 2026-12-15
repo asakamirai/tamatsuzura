@@ -27,9 +27,6 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.Markdown
     ( MarkdownPreviewOptions(..)
     , defaultMarkdownPreviewOptions
-    , extractOutlineHeadings
-    , parseMarkdownLocated
-    , parsePlainTextLocated
     , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -40,6 +37,9 @@ import           TamaTsuzura.Client.State
     ( ClientState(..)
     , PublicShareViewState(..)
     , ShareAction(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( resolvePublicShareRender
     )
 import           TamaTsuzura.Client.View.Chrome
     ( viewDisplaySettingsBar
@@ -239,12 +239,7 @@ viewPublicDocumentArticle msgs state pv doc =
         isVertical :: Bool
         isVertical = pv.pubShareWritingDirection == WritingVertical
 
-        bodyRaw :: Text
-        bodyRaw = toText doc.body
-
-        blocks = case doc.format of
-            FormatMarkdown  -> parseMarkdownLocated bodyRaw
-            FormatPlainText -> parsePlainTextLocated bodyRaw
+        (blocks, headings, codeTokens) = resolvePublicShareRender state pv doc
 
         previewOpts :: MarkdownPreviewOptions ClientAction
         previewOpts = defaultMarkdownPreviewOptions
@@ -253,12 +248,13 @@ viewPublicDocumentArticle msgs state pv doc =
             , mpoGfmBreaks        = state.displaySettings.markdownGfmBreaks
             , mpoSearchSpec       = Nothing
             , mpoTaskToggle       = Nothing
-            , mpoAllHeadings      = if doc.format == FormatMarkdown then Just (extractOutlineHeadings blocks) else Nothing
+            , mpoAllHeadings      = if doc.format == FormatMarkdown then Just headings else Nothing
             , mpoInternalLink     = Nothing
             , mpoTocHeading       = msgs.editorToolsUi.mdTocHeading
             , mpoFrontmatterAria  = msgs.editorToolsUi.mdFrontmatterAria
             , mpoFootnotesAria    = msgs.editorToolsUi.mdFootnotesAria
             , mpoFootnoteBackAria = msgs.editorToolsUi.mdFootnoteBackAria
+            , mpoCodeTokens       = codeTokens
             }
 
         previewClass :: Text

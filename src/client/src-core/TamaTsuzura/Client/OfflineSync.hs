@@ -88,6 +88,7 @@ module TamaTsuzura.Client.OfflineSync
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
+    , defaultDisplaySettingsFallbackJson
     , encodeUserExtensionPrefsJson
     , decodeUserExtensionPrefsJson
     , encodeDocumentCursorPositionJson
@@ -1322,6 +1323,10 @@ instance FromJSON DisplaySettings where
 encodeDisplaySettingsJson :: DisplaySettings -> Text
 encodeDisplaySettingsJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSFFI ブリッジ未接続時の 'DisplaySettings' フォールバック JSON 文字列 (全 25 項目網羅・テスト検証用)。
+defaultDisplaySettingsFallbackJson :: Text
+defaultDisplaySettingsFallbackJson = encodeDisplaySettingsJson defaultDisplaySettings
 
 -- | JSON 文字列を 'DisplaySettings' へデコードする (不正時は既定値へフォールバック)。
 decodeDisplaySettingsJson :: Text -> DisplaySettings
@@ -3369,7 +3374,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, idleAutoSaveInterval: 'off' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, lastExportOptions: { target: 'html', boutenOption: 'preset', htmlBoutenStyle: 'css', htmlWritingDirection: 'horizontal', stripMarkdown: false }, idleAutoSaveInterval: 'off', locale: 'auto' })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -3377,7 +3382,7 @@ foreign import javascript unsafe
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, idleAutoSaveInterval: 'off' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, lastExportOptions: { target: 'html', boutenOption: 'preset', htmlBoutenStyle: 'css', htmlWritingDirection: 'horizontal', stripMarkdown: false }, idleAutoSaveInterval: 'off', locale: 'auto' })"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

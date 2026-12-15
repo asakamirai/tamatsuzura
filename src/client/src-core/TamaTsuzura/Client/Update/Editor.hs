@@ -293,7 +293,9 @@ import           TamaTsuzura.Client.Action
     , isExtensionCommandDisabled
     , isMacroBasicCommandDisabled
     , isMacroSlotCommandDisabled
-    , buildPaletteCommands
+    , resolvePaletteCommandCandidates
+    , resolvePaletteDocCandidates
+    , resolvePaletteHeadingCandidates
     , shouldCloseOverflowMenus
     , VersionInfoAction(..)
     , ExportModalAction(..)
@@ -352,8 +354,6 @@ import           TamaTsuzura.Client.State.Helpers
     ( safeIndexList
     , effectiveQuickBarCommands
     , knownSaveHookCommandKeys
-    , buildQuickDocCandidates
-    , buildQuickHeadingCandidates
     , resetQuickSwitcherSearchState
     , quickSwitcherSearchDebounceMs
     , setStatusNotice
@@ -1260,9 +1260,9 @@ handlePaletteMoveSelection env delta = do
     when st.quickPalette.commandPaletteOpen $ do
         let itemCount :: Int
             itemCount = case resolveEffectivePaletteInput st.quickPalette.paletteMode st.quickPalette.commandPaletteQuery of
-                PaletteInputDocs{}          -> length (buildQuickDocCandidates env.messages st)
-                PaletteInputCommands{}      -> length (buildPaletteCommands env.messages st)
-                PaletteInputHeadings hq     -> length (buildQuickHeadingCandidates st hq)
+                PaletteInputDocs{}          -> length (resolvePaletteDocCandidates env.messages st)
+                PaletteInputCommands{}      -> length (resolvePaletteCommandCandidates env.messages st)
+                PaletteInputHeadings hq     -> length (resolvePaletteHeadingCandidates st hq)
                 PaletteInputGoToLine _ mLn  -> if isJust st.selectedDocument && isJust mLn then 1 else 0
             nextIdx :: Int
             nextIdx = moveActiveIndex itemCount st.quickPalette.paletteActiveIndex delta
@@ -1276,7 +1276,7 @@ handlePaletteConfirmSelection dispatch env = do
     when st.quickPalette.commandPaletteOpen $ case resolveEffectivePaletteInput st.quickPalette.paletteMode st.quickPalette.commandPaletteQuery of
         PaletteInputDocs{} ->
             let docs :: [QuickDocCandidate]
-                docs = buildQuickDocCandidates env.messages st
+                docs = resolvePaletteDocCandidates env.messages st
                 idx :: Int
                 idx = clampActiveIndex (length docs) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx docs of
@@ -1284,7 +1284,7 @@ handlePaletteConfirmSelection dispatch env = do
                     Just cand -> dispatch.runAction (SelectQuickSwitcherDocument cand.summary.id)
         PaletteInputCommands{} ->
             let cmds :: [QuickCommandCandidate ClientAction]
-                cmds = buildPaletteCommands env.messages st
+                cmds = resolvePaletteCommandCandidates env.messages st
                 idx :: Int
                 idx = clampActiveIndex (length cmds) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx cmds of
@@ -1294,7 +1294,7 @@ handlePaletteConfirmSelection dispatch env = do
                         | otherwise       -> dispatch.runAction cand.action
         PaletteInputHeadings hq ->
             let headings :: [QuickHeadingCandidate]
-                headings = buildQuickHeadingCandidates st hq
+                headings = resolvePaletteHeadingCandidates st hq
                 idx :: Int
                 idx = clampActiveIndex (length headings) st.quickPalette.paletteActiveIndex
             in  case safeIndexList idx headings of

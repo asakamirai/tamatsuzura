@@ -161,6 +161,22 @@ module TamaTsuzura.Client.State
     , setExtensionParams
     , setPinnedQuickCommands
     , setSaveHookCommands
+    , formatLocalTimestamp
+    , ExportModalCache(..)
+    , BackupPlanSourceKey(..)
+    , BackupPlanCache(..)
+    , MergePreviewCache(..)
+    , PaletteCandidatesCache(..)
+    , PublicShareRenderCache(..)
+    , DiffRenderSlot(..)
+    , DiffRenderKey(..)
+    , DiffRenderedContent(..)
+    , DiffRenderCache(..)
+    , DocTimestampsCache(..)
+    , emptyDocTimestampsCache
+    , ViewCacheState(..)
+    , emptyViewCacheState
+    , resetViewCacheState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -276,6 +292,24 @@ import           TamaTsuzura.Client.State.SubStates
     , setSaveHookCommands
     , setSavedSearches
     , setWritingGoals
+    )
+import           TamaTsuzura.Client.State.ViewCache
+    ( BackupPlanCache(..)
+    , BackupPlanSourceKey(..)
+    , DiffRenderCache(..)
+    , DiffRenderKey(..)
+    , DiffRenderSlot(..)
+    , DiffRenderedContent(..)
+    , DocTimestampsCache(..)
+    , ExportModalCache(..)
+    , MergePreviewCache(..)
+    , PaletteCandidatesCache(..)
+    , PublicShareRenderCache(..)
+    , ViewCacheState(..)
+    , emptyDocTimestampsCache
+    , emptyViewCacheState
+    , formatLocalTimestamp
+    , resetViewCacheState
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -2236,6 +2270,8 @@ data ClientState = ClientState
       -- ^ 読み取り専用公開リンク共有管理モーダルの UI 状態 (M71 Phase 3)
     , publicShareView              :: !(Maybe PublicShareViewState)
       -- ^ @/shared/<token>@ 公開閲覧ルート表示時の読み取り専用ビュー状態 (M71 Phase 3)
+    , viewCache                    :: !ViewCacheState
+      -- ^ View 層ホットパスの統合メモ化キャッシュ状態 (M75 Phase 3 / RF-CLH-07)
     } deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -2399,6 +2435,7 @@ initialClientStateWithBase initBasePath exts =
             , shareModal                   = emptyDocumentShareModalState
             , publicShareView              = Nothing
             , draftCenter                  = emptyDraftCenterState
+            , viewCache                    = emptyViewCacheState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry

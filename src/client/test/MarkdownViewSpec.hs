@@ -10,16 +10,20 @@ module MarkdownViewSpec
 
 import           Control.Monad                        (forM_)
 import qualified Data.Aeson                           as Aeson
+import qualified Data.Aeson.Key                       as AesonKey
+import qualified Data.Aeson.KeyMap                    as AesonKeyMap
 import qualified Data.ByteString.Lazy                 as LazyBS
 import qualified Data.Char                            as Char
 import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
-import           Data.Maybe                           (isJust)
+import           Data.Maybe                           (isJust, isNothing)
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
 import           Miso.Html.Render                     (toHtmlWith)
+import           Miso.String                          (fromMisoString)
+import qualified Miso.Types                           as MisoTypes
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , HttpMethod(..)
@@ -84,8 +88,36 @@ import           TamaTsuzura.Client.App
     , ExtensionRuntimeState(..)
     , ExportModalAction(..)
     , BackupZipAction(..)
+    , BackupZipModalState(..)
+    , BackupPlanCache(..)
+    , DiffRenderCache(..)
+    , DiffRenderSlot(..)
+    , DocTimestampsCache(..)
+    , ExportModalCache(..)
+    , OutlineState(..)
+    , PaletteCandidatesCache(..)
+    , PublicShareRenderCache(..)
+    , PublicShareViewState(..)
+    , QuickPaletteState(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
+    , ShareAction(..)
+    , SwrStatus(..)
+    , ViewCacheState(..)
+    , WorkspaceLoadState(..)
+    , initialPublicShareViewState
+    , mayAffectDocTimestamps
+    , sameSelectedDocumentLightweight
+    , syncBackupPlanCache
+    , syncDiffRenderCache
+    , syncDocTimestampsCache
+    , syncMergePreviewCache
+    , syncPublicShareCache
+    )
+import           TamaTsuzura.Client.BackupZip
+    ( BackupDocumentEntry(..)
+    , BackupRestoreConflictPolicy(..)
+    , ParsedBackupBundle(..)
     )
 import           TamaTsuzura.Client.CodeHighlight
     ( CodeTokenKind(..)
@@ -161,6 +193,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeDisplaySettingsJson
     , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
+    , defaultDisplaySettingsFallbackJson
     , defaultUserExtensionPrefs
     , encodeDisplaySettingsJson
     , encodeUserExtensionPrefsJson
@@ -194,6 +227,7 @@ import           TamaTsuzura.Client.Markdown
     , parseMarkdown
     , parseMarkdownLocated
     , parsePlainTextLocated
+    , pretokenizeCodeBlocks
     , renderLocatedMarkdownBlocksWithFullOptions
     , renderLocatedMarkdownBlocksWithOptions
     , renderBlocksAsNovelPlainText
@@ -255,11 +289,19 @@ import           TamaTsuzura.Common.Document
     , mkTagSet
     , toDocumentSummary
     )
-import           TamaTsuzura.Common.Merge             (ConflictBlock(..), MergeOutcome(..), MergeRegion(..))
+import           TamaTsuzura.Common.Merge             (ConflictBlock(..), ConflictChoice(..), MergeOutcome(..), MergeRegion(..))
+import           TamaTsuzura.Common.Revision          (RevisionSummary(..), mkContentHash, mkRevisionId, mkRevisionNumber)
+import           TamaTsuzura.Common.Share             (PublicSharedDocument(..), mkShareToken)
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..))
-import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionId(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId(..)
+    , DiagnosticRange(..)
+    , DiagnosticSeverity(..)
+    , ExtensionDiagnostic(..)
+    , ExtensionId(..)
+    )
 import           Test.Hspec
     ( Spec
     , describe
@@ -280,6 +322,8 @@ import           TestHelpers
     , expectRight
     , withDocBody
     , withDocDeletedAt
+    , withDocRevision
+    , withDocUpdatedAt
     , withDraftBody
     , withDraftFormat
     , withFilterStatus
@@ -1695,7 +1739,8 @@ spec = do
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.statusOnline
             onlineHtml `shouldSatisfy` Txt.isInfixOf "設計メモ"
             onlineHtml `shouldSatisfy` Txt.isInfixOf "<tt-codemirror-editor"
-            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し\" data-source-line=\"1\" data-source-line-end=\"1\">見出し</h1>"
+            -- Miso 1.15 の Keyed VDOM (MP.key_) 付与時は SSR (toHtmlWith) が属性末尾に 1 スペースを出力する
+            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し\" data-source-line=\"1\" data-source-line-end=\"1\" >見出し</h1>"
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.searchReplaceAllLabel
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedTitle
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmPermanentDelTitle
@@ -3457,10 +3502,10 @@ spec = do
                 htmlOut :: Text
                 htmlOut = TxtEnc.decodeUtf8Lenient
                     (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing True (parseMarkdownLocated md))))
-            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"1\" data-source-line-end=\"1\">通常の地の文段落です。</p>"
-            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"3\" data-source-line-end=\"3\">「会話文は字下げしない」</p>"
-            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"5\" data-source-line-end=\"5\">　すでに全角空白で字下げ済みの段落。</p>"
-            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"7\" data-source-line-end=\"7\"><ruby"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"1\" data-source-line-end=\"1\" >通常の地の文段落です。</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"3\" data-source-line-end=\"3\" >「会話文は字下げしない」</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"5\" data-source-line-end=\"5\" >　すでに全角空白で字下げ済みの段落。</p>"
+            htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"7\" data-source-line-end=\"7\" ><ruby"
 
         it "integrates ScToggleTaskDone (Mod+Alt+9) conflict-free alongside ScChecklist and encodes table/task/list commands & macros" $ do
             shortcutIdToKey ScToggleTaskDone `shouldBe` "toggle_task_done"
@@ -3892,4 +3937,508 @@ spec = do
             -- 6. buildGetDocumentBacklinksRequest builds expected URL path
             (buildGetDocumentBacklinksRequest defaultApiBaseUrl docTarget.id).url
                 `shouldBe` ("/api/documents/" <> toText docTarget.id <> "/backlinks")
+
+    describe "M75 Phase 3: View hot-path memoization, Keyed VDOM, SWR guard, and fallback JSON parity" $ do
+        it "RF-WEB-04: defaultDisplaySettingsFallbackJson includes locale and lastExportOptions and roundtrips defaultDisplaySettings" $ do
+            decodeDisplaySettingsJson defaultDisplaySettingsFallbackJson `shouldBe` defaultDisplaySettings
+            case Aeson.decodeStrict' (TxtEnc.encodeUtf8 defaultDisplaySettingsFallbackJson) of
+                Just (Aeson.Object obj) -> do
+                    AesonKeyMap.member (AesonKey.fromText "locale") obj `shouldBe` True
+                    AesonKeyMap.member (AesonKey.fromText "lastExportOptions") obj `shouldBe` True
+                    AesonKeyMap.size obj `shouldBe` 25
+                other -> expectationFailure ("Expected JSON Object, got: " <> show other)
+
+        it "RF-UI-04: viewListBottomDock disables new-document button while isSwrPending is True" $ do
+            authBase <- mkAuthenticatedState
+            docSwr <- mkSampleDocument "doc-swr-1" "SWR テスト"
+            prof <- case currentUserProfile authBase of
+                Just p  -> pure p
+                Nothing -> expectationFailure "expected profile" >> fail "no profile"
+            let mkBottomState :: SwrStatus -> ClientState
+                mkBottomState swr = authBase
+                    { isNarrowViewport = True
+                    , mobilePane       = PaneList
+                    , displaySettings  = authBase.displaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                    , workspaceLoad    = authBase.workspaceLoad { swrStatus = swr }
+                    }
+                extractCreateBtn :: Text -> Text
+                extractCreateBtn html =
+                    case Txt.breakOn "tt-list-bottom-create-btn" html of
+                        (_, rest) -> Txt.takeWhile (/= '>') rest
+                stPending :: ClientState
+                stPending = mkBottomState (SwrActive prof docSwr.id)
+                stInactive :: ClientState
+                stInactive = mkBottomState SwrInactive
+                pendingHtml :: Text
+                pendingHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPending (viewClient jaMessages stPending)))
+                settledHtml :: Text
+                settledHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stInactive (viewClient jaMessages stInactive)))
+            extractCreateBtn pendingHtml `shouldSatisfy` Txt.isInfixOf "disabled"
+            extractCreateBtn settledHtml `shouldNotSatisfy` Txt.isInfixOf "disabled"
+
+        it "RF-CLH-07: sameSelectedDocumentLightweight ignores body bytes while detecting metadata and revision changes" $ do
+            docA <- mkSampleDocument "doc-light-1" "軽量比較テスト"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            newTitle <- expectRight (mkDocumentTitle "タイトル変更")
+            let docDifferentBody :: Document
+                docDifferentBody = withDocBody (DocumentBody (Txt.replicate 50000 "本文変更")) docA
+                docDifferentRev :: Document
+                docDifferentRev = withDocRevision rev2 docA
+                docDifferentUpd :: Document
+                docDifferentUpd = withDocUpdatedAt sampleLaterUtcTime docA
+                docDifferentTitle :: Document
+                docDifferentTitle = Document
+                    { id        = docA.id
+                    , title     = newTitle
+                    , body      = docA.body
+                    , format    = docA.format
+                    , folder    = docA.folder
+                    , tags      = docA.tags
+                    , isPinned  = docA.isPinned
+                    , revision  = docA.revision
+                    , createdAt = docA.createdAt
+                    , updatedAt = docA.updatedAt
+                    , deletedAt = docA.deletedAt
+                    }
+                docPinned :: Document
+                docPinned = Document
+                    { id        = docA.id
+                    , title     = docA.title
+                    , body      = docA.body
+                    , format    = docA.format
+                    , folder    = docA.folder
+                    , tags      = docA.tags
+                    , isPinned  = True
+                    , revision  = docA.revision
+                    , createdAt = docA.createdAt
+                    , updatedAt = docA.updatedAt
+                    , deletedAt = docA.deletedAt
+                    }
+            sameSelectedDocumentLightweight Nothing Nothing `shouldBe` True
+            sameSelectedDocumentLightweight (Just docA) Nothing `shouldBe` False
+            sameSelectedDocumentLightweight (Just docA) (Just docDifferentBody) `shouldBe` True
+            sameSelectedDocumentLightweight (Just docA) (Just docDifferentRev) `shouldBe` False
+            sameSelectedDocumentLightweight (Just docA) (Just docDifferentUpd) `shouldBe` False
+            sameSelectedDocumentLightweight (Just docA) (Just docDifferentTitle) `shouldBe` False
+            sameSelectedDocumentLightweight (Just docA) (Just docPinned) `shouldBe` False
+
+        it "RF-CLH-07: memoizes all 8 View hot paths in state and releases caches when panels or modals close" $ do
+            authBase <- mkAuthenticatedState
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unused"))
+            doc1 <- mkSampleDocument "doc-cache-1" "キャッシュ検証"
+            doc2 <- mkSampleDocument "doc-cache-2" "別文書"
+            rev2 <- expectRight (mkRevisionNumber 2)
+            tok32 <- expectRight (mkShareToken "tok_0123456789abcdef0123456789ab")
+            let mdWithCode :: Text
+                mdWithCode = Txt.unlines
+                    [ "# 第一章"
+                    , ""
+                    , "```haskell"
+                    , "main = putStrLn \"hi\""
+                    , "```"
+                    , ""
+                    , "> ```python"
+                    , "> print(1)"
+                    , "> ```"
+                    ]
+                docCode :: Document
+                docCode = withDocBody (DocumentBody mdWithCode) doc1
+                stBase :: ClientState
+                stBase = authBase
+                    { selectedDocument  = Just docCode
+                    , draft             = draftFromDocument docCode
+                    , documentSummaries = [toDocumentSummary docCode, toDocumentSummary doc2]
+                    , tzOffsetMinutes   = 540
+                    }
+
+            -- 1. Preview headings + nested code block pre-tokenization
+            (stPreview, _) <- runActionQueue env [SetEditorViewMode ModePreview] stBase
+            map (.title) stPreview.previewCache.cachedPreviewHeadings `shouldBe` ["第一章"]
+            Map.size stPreview.previewCache.cachedPreviewCodeTokens `shouldBe` 2
+            Map.size (pretokenizeCodeBlocks (parseMarkdownLocated mdWithCode)) `shouldBe` 2
+            (stPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stPreview
+            stPlain.previewCache.cachedPreviewHeadings `shouldBe` []
+            Map.null stPlain.previewCache.cachedPreviewCodeTokens `shouldBe` True
+
+            -- 2. Export modal cache: populated on open, invalidated on target change, cleared on close
+            (stExpOpen, _) <- runActionQueue env [ExportModalAct OpenExportModal] stBase
+            fmap (.emcOptions.target) stExpOpen.viewCache.vcExportModal `shouldBe` Just ExportHtml
+            (stExpTarget, _) <- runActionQueue env [ExportModalAct (SetExportTarget ExportNarou)] stExpOpen
+            fmap (.emcOptions.target) stExpTarget.viewCache.vcExportModal `shouldBe` Just ExportNarou
+            (stExpClosed, _) <- runActionQueue env [ExportModalAct CloseExportModal] stExpTarget
+            stExpClosed.viewCache.vcExportModal `shouldBe` Nothing
+
+            -- 3. Backup plan cache: populated, frozen during isRestoring, cleared on close
+            let sampleBundle :: ParsedBackupBundle
+                sampleBundle = ParsedBackupBundle
+                    { version            = 1
+                    , exportedAt         = Just sampleUtcTime
+                    , totalCount         = 1
+                    , trashedCount       = 0
+                    , totalRevisionCount = 0
+                    , validEntries       =
+                        [ BackupDocumentEntry
+                            { sourceId      = Nothing
+                            , title         = doc1.title
+                            , body          = doc1.body
+                            , format        = FormatMarkdown
+                            , folder        = Nothing
+                            , tags          = emptyTagSet
+                            , isPinned      = False
+                            , createdAt     = Just sampleUtcTime
+                            , updatedAt     = Just sampleUtcTime
+                            , deletedAt     = Nothing
+                            , revisionCount = 0
+                            }
+                        ]
+                    , entryIssues        = []
+                    }
+                stBackupOpen :: ClientState
+                stBackupOpen = syncBackupPlanCache stBase
+                    { backupZip = stBase.backupZip
+                        { backupModalOpen   = True
+                        , parsedBundle      = Just sampleBundle
+                        , conflictPolicy    = BackupConflictSkipDuplicate
+                        , existingSummaries = Just [toDocumentSummary doc2]
+                        }
+                    }
+            fmap (\ c -> (c.bpcFrozenForRestore, c.bpcStats)) stBackupOpen.viewCache.vcBackupPlan
+                `shouldBe` Just (False, (1, 1, 1, 0, []))
+            let stBackupRestoring :: ClientState
+                stBackupRestoring = syncBackupPlanCache stBackupOpen
+                    { backupZip = stBackupOpen.backupZip
+                        { isRestoring       = True
+                        , existingSummaries = Just [toDocumentSummary doc1, toDocumentSummary doc2]
+                        }
+                    }
+            -- Frozen snapshot preserves pre-restore importCount=1 during restore progress ticks
+            fmap (\ c -> (c.bpcFrozenForRestore, c.bpcStats)) stBackupRestoring.viewCache.vcBackupPlan
+                `shouldBe` Just (True, (1, 1, 1, 0, []))
+            let stBackupDone :: ClientState
+                stBackupDone = syncBackupPlanCache stBackupRestoring
+                    { backupZip = stBackupRestoring.backupZip { isRestoring = False } }
+            -- Once restore ends, cache recomputes with updated existingSummaries (now skipped=1, import=0)
+            fmap (\ c -> (c.bpcFrozenForRestore, c.bpcStats)) stBackupDone.viewCache.vcBackupPlan
+                `shouldBe` Just (False, (1, 1, 0, 1, []))
+            -- Existing summary format change (Markdown -> PlainText) invalidates cache (no longer duplicate)
+            let doc1Sum :: DocumentSummary
+                doc1Sum = toDocumentSummary doc1
+                doc1PlainSummary :: DocumentSummary
+                doc1PlainSummary = DocumentSummary
+                    { id        = doc1Sum.id
+                    , title     = doc1Sum.title
+                    , format    = FormatPlainText
+                    , folder    = doc1Sum.folder
+                    , tags      = doc1Sum.tags
+                    , isPinned  = doc1Sum.isPinned
+                    , revision  = doc1Sum.revision
+                    , createdAt = doc1Sum.createdAt
+                    , updatedAt = doc1Sum.updatedAt
+                    , deletedAt = doc1Sum.deletedAt
+                    }
+                stBackupFormatChanged :: ClientState
+                stBackupFormatChanged = syncBackupPlanCache stBackupDone
+                    { backupZip = stBackupDone.backupZip { existingSummaries = Just [doc1PlainSummary, toDocumentSummary doc2] } }
+            fmap (\ c -> (c.bpcFrozenForRestore, c.bpcStats)) stBackupFormatChanged.viewCache.vcBackupPlan
+                `shouldBe` Just (False, (1, 1, 1, 0, []))
+            -- Existing summary trashed status change (deletedAt Nothing -> Just) invalidates cache
+            let doc1TrashedSummary :: DocumentSummary
+                doc1TrashedSummary = toDocumentSummary (withDocDeletedAt (Just sampleLaterUtcTime) doc1)
+                stBackupTrashed :: ClientState
+                stBackupTrashed = syncBackupPlanCache stBackupDone
+                    { backupZip = stBackupDone.backupZip { existingSummaries = Just [doc1TrashedSummary, toDocumentSummary doc2] } }
+            fmap (\ c -> (c.bpcFrozenForRestore, c.bpcStats)) stBackupTrashed.viewCache.vcBackupPlan
+                `shouldBe` Just (False, (1, 1, 1, 0, []))
+            -- Second bundle with exportedAt = Nothing, identical counts/filename, but different entry title invalidates cache
+            let sampleBundleNoDate1 :: ParsedBackupBundle
+                sampleBundleNoDate1 = sampleBundle { exportedAt = Nothing }
+                sampleBundleNoDate2 :: ParsedBackupBundle
+                sampleBundleNoDate2 = sampleBundleNoDate1
+                    { validEntries =
+                        [ BackupDocumentEntry
+                            { sourceId      = Nothing
+                            , title         = doc2.title
+                            , body          = doc2.body
+                            , format        = FormatMarkdown
+                            , folder        = Nothing
+                            , tags          = emptyTagSet
+                            , isPinned      = False
+                            , createdAt     = Just sampleUtcTime
+                            , updatedAt     = Just sampleUtcTime
+                            , deletedAt     = Nothing
+                            , revisionCount = 0
+                            }
+                        ]
+                    }
+                stBundleNoDate1 :: ClientState
+                stBundleNoDate1 = syncBackupPlanCache stBase
+                    { backupZip = stBase.backupZip
+                        { backupModalOpen   = True
+                        , selectedFileName  = Just "backup.json"
+                        , parsedBundle      = Just sampleBundleNoDate1
+                        , conflictPolicy    = BackupConflictSkipDuplicate
+                        , existingSummaries = Just [toDocumentSummary doc2]
+                        }
+                    }
+                stBundleNoDate2 :: ClientState
+                stBundleNoDate2 = syncBackupPlanCache stBundleNoDate1
+                    { backupZip = stBundleNoDate1.backupZip { parsedBundle = Just sampleBundleNoDate2 } }
+            fmap (.bpcStats) stBundleNoDate1.viewCache.vcBackupPlan `shouldBe` Just (1, 1, 1, 0, [])
+            fmap (.bpcStats) stBundleNoDate2.viewCache.vcBackupPlan `shouldBe` Just (1, 1, 0, 1, [])
+
+            -- 4. Command palette cache: populated on open, preserved on PaletteMoveSelection, cleared on close
+            (stPalOpen, _) <- runActionQueue env [ToggleCommandPalette] stBase
+            isJust stPalOpen.viewCache.vcPalette `shouldBe` True
+            let cachedPalBefore :: Maybe PaletteCandidatesCache
+                cachedPalBefore = stPalOpen.viewCache.vcPalette
+            (stPalMoved, _) <- runActionQueue env [PaletteMoveSelection 1] stPalOpen
+            stPalMoved.quickPalette.paletteActiveIndex `shouldBe` 1
+            stPalMoved.viewCache.vcPalette `shouldBe` cachedPalBefore
+            (stPalClosed, _) <- runActionQueue env [CloseCommandPalette] stPalMoved
+            stPalClosed.viewCache.vcPalette `shouldBe` Nothing
+
+            -- 5. Public share render cache: populated with blocks/headings/codeTokens, preserved on writing toggle
+            let pubDoc :: PublicSharedDocument
+                pubDoc = PublicSharedDocument
+                    { title     = docCode.title
+                    , body      = docCode.body
+                    , format    = FormatMarkdown
+                    , updatedAt = sampleUtcTime
+                    , expiresAt = Nothing
+                    }
+                pubView0 :: PublicShareViewState
+                pubView0 = (initialPublicShareViewState 1 WritingHorizontal tok32)
+                    { pubShareLoading  = False
+                    , pubShareDocument = Just pubDoc
+                    }
+                stPub :: ClientState
+                stPub = syncPublicShareCache stBase { publicShareView = Just pubView0 }
+            case stPub.viewCache.vcPublicShare of
+                Nothing -> expectationFailure "Expected vcPublicShare to be populated"
+                Just psCache -> do
+                    map (.title) psCache.psrcHeadings `shouldBe` ["第一章"]
+                    Map.size psCache.psrcCodeTokens `shouldBe` 2
+            (stPubVert, _) <- runActionQueue env [ShareAct ShareActPublicToggleWritingDirection] stPub
+            stPubVert.viewCache.vcPublicShare `shouldBe` stPub.viewCache.vcPublicShare
+
+            -- 6. Merge preview + Diff render cache (SaveDiff & MergePreview slots)
+            let stDirty :: ClientState
+                stDirty = stBase { draft = withDraftBody (DocumentBody "# 第一章\n変更行\n") stBase.draft }
+            (stSaveDiff, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stDirty
+            Map.member DiffSlotSaveDiff stSaveDiff.viewCache.vcDiffRender `shouldBe` True
+            let saveDiffEntryBefore :: Maybe DiffRenderCache
+                saveDiffEntryBefore = Map.lookup DiffSlotSaveDiff stSaveDiff.viewCache.vcDiffRender
+            (stTypedNote, _) <- runActionQueue env [RevisionDiffAct (SetDiffBeforeSaveNote "メモ入力")] stSaveDiff
+            Map.lookup DiffSlotSaveDiff stTypedNote.viewCache.vcDiffRender `shouldBe` saveDiffEntryBefore
+            (stSaveDiffClosed, _) <- runActionQueue env [RevisionDiffAct CloseDiffBeforeSaveModal] stTypedNote
+            Map.member DiffSlotSaveDiff stSaveDiffClosed.viewCache.vcDiffRender `shouldBe` False
+
+            uid <- case currentUserProfile authBase of
+                Just prof -> pure prof.id
+                Nothing   -> expectationFailure "expected profile" >> fail "no profile"
+            let mergeSess :: MergeSession
+                mergeSess = MergeSession
+                    { docId                 = doc1.id
+                    , baseRevision          = initialRevisionNumber
+                    , baseTitle             = doc1.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = withDocRevision rev2 (withDocBody (DocumentBody "line1\nserver\n") doc1)
+                    , localSave             = PendingSyncSave
+                        { docId         = doc1.id
+                        , ownerId       = uid
+                        , title         = doc1.title
+                        , body          = DocumentBody "line1\nlocal\n"
+                        , format        = FormatMarkdown
+                        , folder        = Nothing
+                        , tags          = emptyTagSet
+                        , isPinned      = Just False
+                        , baseRevision  = initialRevisionNumber
+                        , baseUpdatedAt = Just sampleUtcTime
+                        , baseMetadata  = Nothing
+                        , isLocalCreate = False
+                        , queuedAt      = sampleLaterUtcTime
+                        , revisionNote  = Nothing
+                        , snapshotLabel = Nothing
+                        }
+                    , baseBody              = DocumentBody "line1\nbase\n"
+                    , mergeOutcome          = MergeOutcome
+                        { regions =
+                            [ MergeClean ["line1\n"]
+                            , MergeConflict ConflictBlock
+                                { conflictIndex = 0
+                                , baseLines     = ["base\n"]
+                                , oursLines     = ["local\n"]
+                                , theirsLines   = ["server\n"]
+                                }
+                            ]
+                        , conflictCount = 1
+                        , hasConflicts  = True
+                        }
+                    , choices               = Map.singleton 0 ChooseOurs
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just 0
+                    , mergeViewTab          = MergeTabPreview
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = defaultDiffLineLimit
+                    }
+                stMerge :: ClientState
+                stMerge = syncDiffRenderCache jaMessages (syncMergePreviewCache jaMessages (stBase { conflictMerge = Just (MergeReady mergeSess) }))
+            isJust stMerge.viewCache.vcMergePreview `shouldBe` True
+            Map.member DiffSlotMergePreview stMerge.viewCache.vcDiffRender `shouldBe` True
+            let stMergeResolve :: ClientState
+                stMergeResolve = syncDiffRenderCache jaMessages (syncMergePreviewCache jaMessages (stMerge { conflictMerge = Just (MergeReady mergeSess { mergeViewTab = MergeTabResolve }) }))
+            isNothing stMergeResolve.viewCache.vcMergePreview `shouldBe` True
+            Map.member DiffSlotMergePreview stMergeResolve.viewCache.vcDiffRender `shouldBe` False
+
+            -- 7. Document list timestamps cache: populated, reused, invalidated on tz change
+            let stTs1 :: ClientState
+                stTs1 = syncDocTimestampsCache jaMessages stBase
+            Map.size stTs1.viewCache.vcDocTimestamps.dtcEntries `shouldBe` 2
+            stTs1.viewCache.vcDocTimestamps.dtcTzOffset `shouldBe` 540
+            let stTsUtc :: ClientState
+                stTsUtc = syncDocTimestampsCache jaMessages (stTs1 { tzOffsetMinutes = 0 })
+            stTsUtc.viewCache.vcDocTimestamps.dtcTzOffset `shouldBe` 0
+            fmap (\ (_, _, t) -> t) (Map.lookup doc1.id stTsUtc.viewCache.vcDocTimestamps.dtcEntries)
+                `shouldBe` Just (formatLocalTimestamp 0 doc1.updatedAt)
+            -- Offline sidebar search clear / debounce must trigger timestamp sync while non-empty typing stays O(1)
+            mayAffectDocTimestamps (UpdateListSearchInput "abc") `shouldBe` False
+            mayAffectDocTimestamps (UpdateListSearchInput "") `shouldBe` True
+            mayAffectDocTimestamps (UpdateListSearchInput "   ") `shouldBe` True
+            mayAffectDocTimestamps (ListSearchDebounceFired 1 1) `shouldBe` True
+
+        it "RF-CLH-07: attaches Miso 1.15 key_ to all 5 repeated lists while keeping .tt-shell and #tt-cm-editor unkeyed" $ do
+            authBase <- mkAuthenticatedState
+            doc1 <- mkSampleDocument "doc-key-1" "キー検証1"
+            doc2 <- mkSampleDocument "doc-key-2" "キー検証2"
+            revId1 <- expectRight (mkRevisionId "rev-k1")
+            revId2 <- expectRight (mkRevisionId "rev-k2")
+            rev2 <- expectRight (mkRevisionNumber 2)
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let mdBody :: Text
+                mdBody = "# 見出し1\n\n本文段落\n\n## 見出し2\n"
+                docMd :: Document
+                docMd = withDocBody (DocumentBody mdBody) doc1
+                revSum1 :: RevisionSummary
+                revSum1 = RevisionSummary
+                    { id               = revId1
+                    , documentId       = docMd.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = docMd.title
+                    , format           = FormatMarkdown
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = 2
+                    , removedLines     = 0
+                    }
+                revSum2 :: RevisionSummary
+                revSum2 = RevisionSummary
+                    { id               = revId2
+                    , documentId       = revSum1.documentId
+                    , revision         = rev2
+                    , parentRevisionId = revSum1.parentRevisionId
+                    , title            = revSum1.title
+                    , format           = revSum1.format
+                    , contentHash      = revSum1.contentHash
+                    , createdAt        = revSum1.createdAt
+                    , note             = revSum1.note
+                    , snapshotLabel    = revSum1.snapshotLabel
+                    , addedLines       = revSum1.addedLines
+                    , removedLines     = revSum1.removedLines
+                    }
+                diag1 :: ExtensionDiagnostic
+                diag1 = ExtensionDiagnostic
+                    { ruleId   = "test-rule"
+                    , severity = DiagWarning
+                    , range    = DiagnosticRange 0 2 1 1
+                    , message  = "警告テスト"
+                    , quickFix = Nothing
+                    }
+                extractNodeKey :: [MisoTypes.Attribute m a] -> Maybe Text
+                extractNodeKey [] = Nothing
+                extractNodeKey (attr@(MisoTypes.Property propName _) : rest)
+                    | fromMisoString propName == ("key" :: Text) = Just (Txt.pack (show attr))
+                    | otherwise = extractNodeKey rest
+                extractNodeKey (_ : rest) = extractNodeKey rest
+
+                hasClass :: Text -> [MisoTypes.Attribute m a] -> Bool
+                hasClass targetCls = any matchAttr
+                  where
+                    matchAttr :: MisoTypes.Attribute m a -> Bool
+                    matchAttr (MisoTypes.ClassList clsList) =
+                        any (\ c -> targetCls `elem` Txt.words (fromMisoString c)) clsList
+                    matchAttr attr =
+                        case Txt.stripPrefix "class=\"" (Txt.pack (show attr)) of
+                            Just rest -> targetCls `elem` Txt.words (Txt.takeWhile (/= '"') rest)
+                            Nothing   -> False
+
+                collectKeysByClass :: Text -> MisoTypes.View () () ClientState ClientAction -> [Maybe Text]
+                collectKeysByClass targetCls (MisoTypes.VNode _ _ attrs children _) =
+                    let here :: [Maybe Text]
+                        here = [extractNodeKey attrs | hasClass targetCls attrs]
+                    in  here <> concatMap (collectKeysByClass targetCls) children
+                collectKeysByClass _ _ = []
+
+                collectDirectChildKeysByClass :: Text -> MisoTypes.View () () ClientState ClientAction -> [Maybe Text]
+                collectDirectChildKeysByClass targetCls (MisoTypes.VNode _ _ attrs children _) =
+                    let here :: [Maybe Text]
+                        here =
+                            if hasClass targetCls attrs
+                                then [extractNodeKey cAttrs | MisoTypes.VNode _ _ cAttrs _ _ <- children]
+                                else []
+                    in  here <> concatMap (collectDirectChildKeysByClass targetCls) children
+                collectDirectChildKeysByClass _ _ = []
+
+                stEditor :: ClientState
+                stEditor = authBase
+                    { selectedDocument  = Just docMd
+                    , draft             = draftFromDocument docMd
+                    , documentSummaries = [toDocumentSummary docMd, toDocumentSummary doc2]
+                    , editorViewMode    = ModeSplit
+                    , outline           = authBase.outline { outlinePanelOpen = True }
+                    , extRuntime        = authBase.extRuntime { lintPanelOpen = True, lintDiagnostics = [diag1] }
+                    }
+                viewEd = viewClient jaMessages stEditor
+
+                stHistory :: ClientState
+                stHistory = stEditor
+                    { revisionHistory = stEditor.revisionHistory
+                        { isHistoryOpen  = True
+                        , documentId     = Just docMd.id
+                        , revisions      = [revSum2, revSum1]
+                        , totalRevisions = 2
+                        }
+                    }
+                viewHist = viewClient jaMessages stHistory
+
+            -- 1. Document list rows keyed by doc ID
+            collectKeysByClass "tt-doc-item" viewEd
+                `shouldBe` [Just "key=\"doc:doc-key-1\"", Just "key=\"doc:doc-key-2\""]
+            -- 2. Outline items keyed
+            let outlineKeys :: [Maybe Text]
+                outlineKeys = collectKeysByClass "tt-outline-li" viewEd
+            length outlineKeys `shouldBe` 2
+            all isJust outlineKeys `shouldBe` True
+            -- 3. Lint diagnostics keyed
+            collectKeysByClass "tt-lint-item" viewEd
+                `shouldBe` [Just "key=\"diag:0:1:1:test-rule\""]
+            -- 4. Markdown preview top-level blocks keyed
+            let mdKeys :: [Maybe Text]
+                mdKeys = collectDirectChildKeysByClass "tt-md-preview" viewEd
+            length mdKeys `shouldBe` 3
+            all isJust mdKeys `shouldBe` True
+            -- 5. Revision list rows keyed by revision number
+            collectKeysByClass "tt-rev-item" viewHist
+                `shouldBe` [Just "key=\"rev:2\"", Just "key=\"rev:1\""]
+            -- 6. CodeMirror 6 DOM stability invariant: .tt-shell and .tt-workspace children remain unkeyed
+            all isNothing (collectDirectChildKeysByClass "tt-shell" viewEd) `shouldBe` True
+            all isNothing (collectDirectChildKeysByClass "tt-workspace" viewEd) `shouldBe` True
+            all isNothing (collectKeysByClass "tt-cm-host" viewEd) `shouldBe` True
 

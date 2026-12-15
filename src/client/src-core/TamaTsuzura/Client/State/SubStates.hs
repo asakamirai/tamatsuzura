@@ -77,6 +77,9 @@ import           TamaTsuzura.Client.Api
     ( ApiClientError
     , AppBasePath
     )
+import           TamaTsuzura.Client.CodeHighlight
+    ( CodeTokenKind
+    )
 import           TamaTsuzura.Client.EditorBridge
     ( DocLinkCandidate(..)
     , WritingStats(..)
@@ -127,29 +130,35 @@ defaultPreviewRenderLimit = 250
 
 -- | Markdown／プレーンテキストプレビューのデバウンス・メモ化キャッシュ状態。
 data PreviewCacheState = PreviewCacheState
-    { previewDebounceSeq  :: !Int
+    { previewDebounceSeq      :: !Int
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
-    , hasCachedPreview    :: !Bool
+    , hasCachedPreview        :: !Bool
       -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
-    , cachedPreviewFormat :: !DocumentFormat
+    , cachedPreviewFormat     :: !DocumentFormat
       -- ^ メモ化済みプレビュー AST の文書形式 (Markdown / PlainText 切替時のキャッシュ再構築判定用)
-    , cachedPreviewSource :: !Text
+    , cachedPreviewSource     :: !Text
       -- ^ メモ化済みプレビューの元本文テキスト
-    , cachedPreviewBlocks :: ![LocatedMarkdownBlock]
+    , cachedPreviewBlocks     :: ![LocatedMarkdownBlock]
       -- ^ メモ化済みソース行範囲付きプレビュー AST (プレビュー表示中かつ本文・形式変更時のみ再パース)
-    , previewRenderLimit  :: !Int
+    , cachedPreviewHeadings   :: ![OutlineHeading]
+      -- ^ メモ化済みプレビュー全体見出し一覧 (@[TOC]@ 描画用。再描画ごとの 'extractOutlineHeadings' を回避; RF-CLH-07)
+    , cachedPreviewCodeTokens :: !(Map (Maybe Text, Text) [(CodeTokenKind, Text)])
+      -- ^ メモ化済みコードブロック構文ハイライトトークン列 (再描画ごとの 'tokenizeCodeBlock' を回避; RF-CLH-07)
+    , previewRenderLimit      :: !Int
       -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
     } deriving (Eq)
 
 -- | 初期状態の 'PreviewCacheState'。
 emptyPreviewCacheState :: PreviewCacheState
 emptyPreviewCacheState = PreviewCacheState
-    { previewDebounceSeq  = 0
-    , hasCachedPreview    = False
-    , cachedPreviewFormat = FormatMarkdown
-    , cachedPreviewSource = ""
-    , cachedPreviewBlocks = []
-    , previewRenderLimit  = defaultPreviewRenderLimit
+    { previewDebounceSeq      = 0
+    , hasCachedPreview        = False
+    , cachedPreviewFormat     = FormatMarkdown
+    , cachedPreviewSource     = ""
+    , cachedPreviewBlocks     = []
+    , cachedPreviewHeadings   = []
+    , cachedPreviewCodeTokens = Map.empty
+    , previewRenderLimit      = defaultPreviewRenderLimit
     }
 
 -- | 世代番号を進めて古い遅延プレビュータイマーを無効化しつつキャッシュを初期化する。

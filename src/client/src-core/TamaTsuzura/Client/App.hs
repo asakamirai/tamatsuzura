@@ -171,6 +171,22 @@ module TamaTsuzura.Client.App
     , setExtensionParams
     , setPinnedQuickCommands
     , setSaveHookCommands
+    , formatLocalTimestamp
+    , ExportModalCache(..)
+    , BackupPlanSourceKey(..)
+    , BackupPlanCache(..)
+    , MergePreviewCache(..)
+    , PaletteCandidatesCache(..)
+    , PublicShareRenderCache(..)
+    , DiffRenderSlot(..)
+    , DiffRenderKey(..)
+    , DiffRenderedContent(..)
+    , DiffRenderCache(..)
+    , DocTimestampsCache(..)
+    , emptyDocTimestampsCache
+    , ViewCacheState(..)
+    , emptyViewCacheState
+    , resetViewCacheState
     , ClientState(..)
     , ClientAction(..)
     , SwrBootPayload(..)
@@ -232,6 +248,34 @@ module TamaTsuzura.Client.App
     , buildMergePreviewDiff
     , buildMergeSaveAsNewRequest
     , buildPaletteCommands
+    , paletteCommandKeyToAction
+    , isPaletteCandidateInvariantAction
+    , mayAffectDocTimestamps
+    , syncPaletteCandidatesCache
+    , resolvePaletteDocCandidates
+    , resolvePaletteCommandCandidates
+    , resolvePaletteHeadingCandidates
+    , sameSelectedDocumentLightweight
+    , diffContextCode
+    , mkRevDetailDiffKey
+    , mkRevCompareDiffKey
+    , mkRevDraftDiffKey
+    , mkSaveDiffKey
+    , mkMergePreviewDiffKey
+    , computeUnifiedDiffRendered
+    , computeParsedDiffRendered
+    , syncExportModalCache
+    , resolveExportModalResult
+    , syncBackupPlanCache
+    , resolveBackupPlanStats
+    , syncMergePreviewCache
+    , resolveMergePreviewDiff
+    , syncPublicShareCache
+    , resolvePublicShareRender
+    , syncDiffRenderCache
+    , resolveDiffRenderedContent
+    , syncDocTimestampsCache
+    , resolveDocRowTimestamp
     , requiresPendingBodyFlush
     , mayAffectPreview
     , mayAffectWritingStats
@@ -295,6 +339,7 @@ module TamaTsuzura.Client.App
 import           Control.Monad                          (unless, when)
 import           Control.Monad.State.Class              (get)
 import           Data.Foldable                          (for_)
+import qualified Data.Map.Strict                        as Map
 import           Data.Maybe                             (isJust, isNothing)
 import           Data.Text                              (Text)
 import qualified Data.Text                              as Txt
@@ -363,6 +408,13 @@ import           TamaTsuzura.Client.Action
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
     , buildPaletteCommands
+    , paletteCommandKeyToAction
+    , isPaletteCandidateInvariantAction
+    , mayAffectDocTimestamps
+    , syncPaletteCandidatesCache
+    , resolvePaletteDocCandidates
+    , resolvePaletteCommandCandidates
+    , resolvePaletteHeadingCandidates
     , requiresPendingBodyFlush
     , mayAffectPreview
     , mayAffectWritingStats
@@ -559,6 +611,22 @@ import           TamaTsuzura.Client.State
     , setExtensionParams
     , setPinnedQuickCommands
     , setSaveHookCommands
+    , formatLocalTimestamp
+    , ExportModalCache(..)
+    , BackupPlanSourceKey(..)
+    , BackupPlanCache(..)
+    , MergePreviewCache(..)
+    , PaletteCandidatesCache(..)
+    , PublicShareRenderCache(..)
+    , DiffRenderSlot(..)
+    , DiffRenderKey(..)
+    , DiffRenderedContent(..)
+    , DiffRenderCache(..)
+    , DocTimestampsCache(..)
+    , emptyDocTimestampsCache
+    , ViewCacheState(..)
+    , emptyViewCacheState
+    , resetViewCacheState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -647,6 +715,27 @@ import           TamaTsuzura.Client.State.Helpers
     , isEditorPaneVisible
     , isEditorEditableForMacro
     , hasBlockingModalOpen
+    , sameSelectedDocumentLightweight
+    , diffContextCode
+    , mkRevDetailDiffKey
+    , mkRevCompareDiffKey
+    , mkRevDraftDiffKey
+    , mkSaveDiffKey
+    , mkMergePreviewDiffKey
+    , computeUnifiedDiffRendered
+    , computeParsedDiffRendered
+    , syncExportModalCache
+    , resolveExportModalResult
+    , syncBackupPlanCache
+    , resolveBackupPlanStats
+    , syncMergePreviewCache
+    , resolveMergePreviewDiff
+    , syncPublicShareCache
+    , resolvePublicShareRender
+    , syncDiffRenderCache
+    , resolveDiffRenderedContent
+    , syncDocTimestampsCache
+    , resolveDocRowTimestamp
     )
 import qualified TamaTsuzura.Client.Update.Auth         as UpdateAuth
 import qualified TamaTsuzura.Client.Update.BackupExport as UpdateBackup
@@ -750,8 +839,27 @@ updateClient rawEnv action = do
                             , macroRepeatError     = Nothing
                             }
                         }
-            when (mayChangeSelectedDocument action && stAfterDocCheck.selectedDocument /= st0.selectedDocument) $
+            let docMetaChanged :: Bool
+                docMetaChanged =
+                    not (sameSelectedDocumentLightweight stAfterDocCheck.selectedDocument st0.selectedDocument)
+
+                hasActiveDoc :: Bool
+                hasActiveDoc =
+                    isJust st0.selectedDocument || isJust stAfterDocCheck.selectedDocument
+
+                isDraftDiffRefreshAction :: ClientAction -> Bool
+                isDraftDiffRefreshAction (RevisionDiffAct RefreshRevisionDraftDiff) = True
+                isDraftDiffRefreshAction _                                          = False
+
+                isNoOpAuthOrRefreshAction :: ClientAction -> Bool
+                isNoOpAuthOrRefreshAction SubmitAuthForm = True
+                isNoOpAuthOrRefreshAction RefreshAll     = True
+                isNoOpAuthOrRefreshAction _              = False
+            when (mayChangeSelectedDocument action && docMetaChanged) $
                 modify (\ s -> s { selectedRefreshSeq = s.selectedRefreshSeq + 1 })
+            when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
+                    && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
+                modify (\ s -> s { viewCache = s.viewCache { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1 } })
             let isUserPrefsLoadAction :: Bool
                 isUserPrefsLoadAction = case action of
                     UserExtensionPrefsLoaded{} -> True
@@ -937,6 +1045,44 @@ updateClient rawEnv action = do
         when (stFinal.bridgeSync.lastSyncedDocLinkCandidates /= nextDocLinkCandidates) $ do
             modify (\ s -> s { bridgeSync = s.bridgeSync { lastSyncedDocLinkCandidates = nextDocLinkCandidates } })
             io_ (env.sendEditorCmd (CmdSyncDocLinkCandidates nextDocLinkCandidates))
+    stBeforeViewCache <- get
+    let preservePaletteCache :: Bool
+        preservePaletteCache =
+            st0.quickPalette.commandPaletteOpen
+                && stBeforeViewCache.quickPalette.commandPaletteOpen
+                && st0.quickPalette.paletteMode == stBeforeViewCache.quickPalette.paletteMode
+                && st0.quickPalette.commandPaletteQuery == stBeforeViewCache.quickPalette.commandPaletteQuery
+                && prevLocale == nextLocale
+                && isPaletteCandidateInvariantAction action
+
+        shouldSyncTimestamps :: Bool
+        shouldSyncTimestamps =
+            mayAffectDocTimestamps action
+                || st0.tzOffsetMinutes /= stBeforeViewCache.tzOffsetMinutes
+                || prevLocale /= nextLocale
+                || (Map.null stBeforeViewCache.viewCache.vcDocTimestamps.dtcEntries
+                        && not (null stBeforeViewCache.documentSummaries))
+    modify $ \ s ->
+        let s1 :: ClientState
+            s1 = syncExportModalCache s
+
+            s2 :: ClientState
+            s2 = syncBackupPlanCache s1
+
+            s3 :: ClientState
+            s3 = syncMergePreviewCache nextMsgs s2
+
+            s4 :: ClientState
+            s4 = syncPublicShareCache s3
+
+            s5 :: ClientState
+            s5 = syncDiffRenderCache nextMsgs s4
+
+            s6 :: ClientState
+            s6 = if shouldSyncTimestamps then syncDocTimestampsCache nextMsgs s5 else s5
+        in  if preservePaletteCache
+                then s6
+                else syncPaletteCandidatesCache nextMsgs s6
 
 -- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ。
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction

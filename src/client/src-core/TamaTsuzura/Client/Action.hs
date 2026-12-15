@@ -20,6 +20,13 @@ module TamaTsuzura.Client.Action
     , isMacroBasicCommandDisabled
     , isMacroSlotCommandDisabled
     , buildPaletteCommands
+    , paletteCommandKeyToAction
+    , isPaletteCandidateInvariantAction
+    , mayAffectDocTimestamps
+    , syncPaletteCandidatesCache
+    , resolvePaletteDocCandidates
+    , resolvePaletteCommandCandidates
+    , resolvePaletteHeadingCandidates
     , requiresPendingBodyFlush
     , mayAffectPreview
     , mayAffectWritingStats
@@ -148,6 +155,8 @@ import           TamaTsuzura.Client.QuickPalette
     , PaletteCommandKey(..)
     , PaletteMode(..)
     , QuickCommandCandidate(..)
+    , QuickDocCandidate(..)
+    , QuickHeadingCandidate(..)
     , macroBasicCommandKey
     , rankQuickCommandCandidates
     , resolveEffectivePaletteInput
@@ -227,10 +236,15 @@ import           TamaTsuzura.Client.State
     , DraftCenterState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
+    , PaletteCandidatesCache(..)
+    , ViewCacheState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
-    ( hasBlockingModalOpen
+    ( buildQuickDocCandidates
+    , buildQuickHeadingCandidates
+    , hasBlockingModalOpen
     , isSwrPending
+    , resolveStateLocale
     )
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1318,6 +1332,185 @@ buildPaletteCommands msgs state =
                 effectiveCmdQuery
                 state.quickPalette.recentCmdKeys
                 (appEntries <> templateEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
+
+-- | 'PaletteCommandKey' から対応する 'ClientAction' を O(1) で復元する。
+-- パレット候補キャッシュ ('PaletteCandidatesCache') が 'ClientAction' に循環依存せず
+-- 'PaletteCommandKey' のみを保持できるようにするための純粋全単射写像 (RF-CLH-07)。
+paletteCommandKeyToAction :: PaletteCommandKey -> ClientAction
+paletteCommandKeyToAction key = case key of
+    PalKeyApp cmdId           -> ExecutePaletteAppCommand cmdId
+    PalKeyExt extId cmdId     -> ExecutePaletteExtensionCommand extId cmdId
+    PalKeyMacroToggleRecord   -> ExecutePaletteMacroBasic MacroBasicToggleRecord
+    PalKeyMacroPlayActive     -> ExecutePaletteMacroBasic MacroBasicPlayActive
+    PalKeyMacroPlayRepeat     -> ExecutePaletteMacroBasic MacroBasicPlayRepeat
+    PalKeyMacroOpenManager    -> ExecutePaletteMacroBasic MacroBasicOpenManager
+    PalKeyMacroRunSlot slotId -> ExecutePaletteMacroSlot slotId
+    PalKeyTemplateCreate tid  -> TemplateAct (TplActRequestCreateDoc tid)
+
+-- | パレットを開いたまま実行しても候補一覧（文書・コマンド・見出し）に影響しない高頻度アクションかを判定する。
+-- 上下キー移動 ('PaletteMoveSelection') や通知タイマー等で候補再生成・再ソートを抑止する (RF-CLH-07)。
+isPaletteCandidateInvariantAction :: ClientAction -> Bool
+isPaletteCandidateInvariantAction action = case action of
+    PaletteMoveSelection{}                         -> True
+    EditorEventReceived (EvtPaletteKeyNav "next")  -> True
+    EditorEventReceived (EvtPaletteKeyNav "prev")  -> True
+    EditorEventReceived EvtCursorMoved{}           -> False
+    DismissError                                   -> True
+    DismissNotice                                  -> True
+    NoticeAutoDismissExpired{}                     -> True
+    PauseNoticeAutoDismiss                         -> True
+    ResumeNoticeAutoDismiss                        -> True
+    QuickSwitcherSearchDebounceFired{}             -> True
+    _                                              -> False
+
+-- | 文書一覧サマリ行のタイムスタンプ整形結果に影響し得るアクションかを判定する (安全側デフォルト @True@)。
+-- 毎打鍵・カーソル移動・パレット選択移動等の高頻度操作で O(N) のサマリ走査を完全に回避する (RF-CLH-07)。
+mayAffectDocTimestamps :: ClientAction -> Bool
+mayAffectDocTimestamps action = case action of
+    EditorEventReceived EvtBodyChanged{}           -> False
+    EditorEventReceived EvtBodyDirty{}             -> False
+    EditorEventReceived EvtCursorMoved{}           -> False
+    EditorEventReceived EvtCursorPositionChanged{} -> False
+    EditorEventReceived EvtHistoryState{}          -> False
+    EditorEventReceived EvtSearchStatus{}          -> False
+    EditorEventReceived EvtPaletteKeyNav{}         -> False
+    EditorEventReceived EvtSplitRatioChanged{}     -> False
+    FlushSplitPreview{}                            -> False
+    FlushWritingStats{}                            -> False
+    UpdateDraftTitle{}                             -> False
+    UpdateDraftFormat{}                            -> False
+    UpdateDraftFolder{}                            -> False
+    UpdateDraftTags{}                              -> False
+    SelectDraftFolderSuggestion{}                  -> False
+    ToggleDraftTagSuggestion{}                     -> False
+    UpdateListSearchInput q                        -> Txt.null (Txt.strip q)
+    ListSearchDebounceFired{}                      -> True
+    UpdateCommandPaletteQuery{}                    -> False
+    PaletteMoveSelection{}                         -> False
+    SetPaletteMode{}                               -> False
+    ToggleCommandPalette                           -> False
+    OpenQuickSwitcher                              -> False
+    OpenGoToLinePalette                            -> False
+    CloseCommandPalette                            -> False
+    ToggleHeaderMenu                               -> False
+    ToggleListBottomMenu                           -> False
+    ToggleToolbarMenu                              -> False
+    CloseOverflowMenus                             -> False
+    ToggleDocRowMenu{}                             -> False
+    CloseDocRowMenu                                -> False
+    ToggleDisplaySettings                          -> False
+    ToggleDisplayAdvancedSettings                  -> False
+    ToggleMetadataPanel                            -> False
+    ToggleOutlinePanel                             -> False
+    CloseOutlinePanel                              -> False
+    JumpToOutlineHeading{}                         -> False
+    ToggleSearchPanel{}                            -> False
+    ToggleReplaceRow                               -> False
+    CloseSearchPanel                               -> False
+    UpdateSearchQuery{}                            -> False
+    UpdateReplaceText{}                            -> False
+    ToggleSearchCaseSensitive                      -> False
+    ToggleSearchWholeWord                          -> False
+    ToggleSearchRegex                              -> False
+    FindNextMatch                                  -> False
+    FindPrevMatch                                  -> False
+    DismissError                                   -> False
+    DismissNotice                                  -> False
+    NoticeAutoDismissExpired{}                     -> False
+    PauseNoticeAutoDismiss                         -> False
+    ResumeNoticeAutoDismiss                        -> False
+    ToggleStatsPopover                             -> False
+    CloseStatsPopover                              -> False
+    ExportModalAct{}                               -> False
+    MacroAct{}                                     -> False
+    _                                              -> True
+
+buildPaletteCommandKeys :: UiMessages -> ClientState -> [QuickCommandCandidate PaletteCommandKey]
+buildPaletteCommandKeys msgs state =
+    map (\ c -> c { action = c.key }) (buildPaletteCommands msgs state)
+
+-- | コマンドパレット／クイックスイッチャー表示中のみ、現在実効モードの候補一覧を状態キャッシュへ同期する (RF-CLH-07)。
+syncPaletteCandidatesCache :: UiMessages -> ClientState -> ClientState
+syncPaletteCandidatesCache msgs state
+    | not state.quickPalette.commandPaletteOpen =
+        if isNothing state.viewCache.vcPalette
+            then state
+            else state { viewCache = state.viewCache { vcPalette = Nothing } }
+    | otherwise =
+        let effInput :: EffectivePaletteInput
+            effInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
+
+            loc :: ResolvedLocale
+            loc = resolveStateLocale state
+
+            nextCache :: PaletteCandidatesCache
+            nextCache = case effInput of
+                PaletteInputDocs{} ->
+                    PaletteCandidatesCache
+                        { pccInput    = effInput
+                        , pccLocale   = loc
+                        , pccDocs     = buildQuickDocCandidates msgs state
+                        , pccCommands = []
+                        , pccHeadings = []
+                        }
+                PaletteInputCommands{} ->
+                    PaletteCandidatesCache
+                        { pccInput    = effInput
+                        , pccLocale   = loc
+                        , pccDocs     = []
+                        , pccCommands = buildPaletteCommandKeys msgs state
+                        , pccHeadings = []
+                        }
+                PaletteInputHeadings hq ->
+                    PaletteCandidatesCache
+                        { pccInput    = effInput
+                        , pccLocale   = loc
+                        , pccDocs     = []
+                        , pccCommands = []
+                        , pccHeadings = buildQuickHeadingCandidates state hq
+                        }
+                PaletteInputGoToLine{} ->
+                    PaletteCandidatesCache
+                        { pccInput    = effInput
+                        , pccLocale   = loc
+                        , pccDocs     = []
+                        , pccCommands = []
+                        , pccHeadings = []
+                        }
+        in  state { viewCache = state.viewCache { vcPalette = Just nextCache } }
+
+-- | 文書クイックスイッチャー候補一覧をキャッシュ優先で解決する。
+resolvePaletteDocCandidates :: UiMessages -> ClientState -> [QuickDocCandidate]
+resolvePaletteDocCandidates msgs state =
+    let effInput :: EffectivePaletteInput
+        effInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
+    in  case state.viewCache.vcPalette of
+            Just cached
+                | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
+                    cached.pccDocs
+            _ -> buildQuickDocCandidates msgs state
+
+-- | コマンドパレット候補一覧をキャッシュ優先で解決する。
+resolvePaletteCommandCandidates :: UiMessages -> ClientState -> [QuickCommandCandidate ClientAction]
+resolvePaletteCommandCandidates msgs state =
+    let effInput :: EffectivePaletteInput
+        effInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
+    in  case state.viewCache.vcPalette of
+            Just cached
+                | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
+                    map (\ c -> c { action = paletteCommandKeyToAction c.action }) cached.pccCommands
+            _ -> buildPaletteCommands msgs state
+
+-- | パレット @\@@ 見出しジャンプ候補一覧をキャッシュ優先で解決する。
+resolvePaletteHeadingCandidates :: ClientState -> Text -> [QuickHeadingCandidate]
+resolvePaletteHeadingCandidates state rawHeadingQuery =
+    let effInput :: EffectivePaletteInput
+        effInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
+    in  case state.viewCache.vcPalette of
+            Just cached
+                | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
+                    cached.pccHeadings
+            _ -> buildQuickHeadingCandidates state rawHeadingQuery
 
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool

@@ -7,6 +7,7 @@ module TamaTsuzura.Client.View.Diff
     ( viewRevisionHistoryPanel
     , viewDiffBeforeSaveModal
     , viewRichParsedDiff
+    , viewCachedParsedDiff
     ) where
 
 import           Data.Maybe
@@ -25,6 +26,7 @@ import           Miso
 import qualified Miso.Html.Element              as H
 import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
+import qualified Miso.Property                  as MP
 import           Miso.String                    (MisoString, ms)
 import           TamaTsuzura.Client.App
     ( BulkOrganizeState(..)
@@ -32,14 +34,23 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
+    , DiffRenderKey(..)
+    , DiffRenderSlot(..)
+    , DiffRenderedContent(..)
     , EditorDraft(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , canUseSideBySideDiff
+    , computeParsedDiffRendered
+    , computeUnifiedDiffRendered
     , currentAuthSession
-    , defaultRevBodyDisplayLimit
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
+    , mkRevCompareDiffKey
+    , mkRevDetailDiffKey
+    , mkRevDraftDiffKey
+    , mkSaveDiffKey
+    , resolveDiffRenderedContent
     , BulkTrashState(..)
     , RevisionDiffAction(..)
     )
@@ -62,7 +73,6 @@ import           TamaTsuzura.Common.Diff
     , DiffLineKind(..)
     , ParsedDiff(..)
     , UnifiedDiff
-    , parseUnifiedDiff
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -82,8 +92,6 @@ import           TamaTsuzura.Common.InlineDiff
     , SideBySideHunkView(..)
     , UnifiedDisplayRow(..)
     , UnifiedHunkView(..)
-    , buildSideBySideDiffView
-    , buildUnifiedDiffView
     )
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
@@ -263,7 +271,10 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 if isSelected
                     then "tt-rev-item tt-rev-item-active"
                     else "tt-rev-item"
-        in  H.li_ [ HP.class_ (ms itemClass) ]
+        in  H.li_
+                [ HP.class_ (ms itemClass)
+                , MP.key_ ("rev:" <> Txt.unpack (toText summary.revision))
+                ]
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-rev-select-btn"
@@ -354,7 +365,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
                             , if rh.activeTab == RevTabDiff
                                 then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewRichDiffWithExtra msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just viewDetailContextSelector) detail.diff ]
+                                    [ viewCachedUnifiedDiff msgs state DiffSlotRevDetail (mkRevDetailDiffKey state detail) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just viewDetailContextSelector) detail.diff ]
                                 else H.span_ [ HP.class_ "tt-slot-empty" ] []
                             , if rh.activeTab == RevTabCompare
                                 then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
@@ -549,7 +560,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffUnchanged) ]
                     else if bodyUnchanged
                         then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffBodyUnchanged) ]
-                        else viewRichParsedDiff msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just draftContextSelector) rh.draftDiffParsed
+                        else viewCachedParsedDiff msgs state DiffSlotRevDraft (mkRevDraftDiffKey state) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just draftContextSelector) rh.draftDiffParsed
                 ]
 
     viewRevisionCompareTab :: View () () ClientState ClientAction
@@ -656,7 +667,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                    | cmp.formatChanged
                                    ]
                             )
-                        , viewRichDiff msgs state rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) cmp.bodyDiff
+                        , viewCachedUnifiedDiff msgs state DiffSlotRevCompare (mkRevCompareDiffKey state cmp) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) Nothing cmp.bodyDiff
                         ]
 
     viewDetailActionBar ::
@@ -770,32 +781,38 @@ viewRevisionBodyPre msgs charLimit rawBody =
               ]
             )
 
-viewRichDiff ::
+viewCachedUnifiedDiff ::
        UiMessages
     -> ClientState
-    -> Int
-    -> (Bool -> ClientAction)
-    -> UnifiedDiff
-    -> View () () ClientState ClientAction
-viewRichDiff msgs state lineLimit onExpand =
-    viewRichDiffWithExtra msgs state lineLimit onExpand Nothing
-
-viewRichDiffWithExtra ::
-       UiMessages
-    -> ClientState
+    -> DiffRenderSlot
+    -> DiffRenderKey
     -> Int
     -> (Bool -> ClientAction)
     -> Maybe (View () () ClientState ClientAction)
     -> UnifiedDiff
     -> View () () ClientState ClientAction
-viewRichDiffWithExtra msgs state lineLimit onExpand mExtraControl diff
-    | Txt.null (toText diff) =
-        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
-    | otherwise = case parseUnifiedDiff diff of
-        Left _ ->
-            H.pre_ [ HP.class_ "tt-diff-raw" ] [ text (ms (Txt.take defaultRevBodyDisplayLimit (toText diff))) ]
-        Right parsed ->
-            viewRichParsedDiff msgs state lineLimit onExpand mExtraControl parsed
+viewCachedUnifiedDiff msgs state slot key lineLimit onExpand mExtraControl diff =
+    let rendered :: DiffRenderedContent
+        rendered = resolveDiffRenderedContent slot key state
+            (computeUnifiedDiffRendered (effectiveDiffDisplayMode state) lineLimit diff)
+    in  viewDiffRenderedContent msgs state onExpand mExtraControl rendered
+
+-- | スロットキャッシュ ('vcDiffRender') 優先でパース済み差分を Unified / Side-by-Side 描画する (RF-CLH-07)。
+viewCachedParsedDiff ::
+       UiMessages
+    -> ClientState
+    -> DiffRenderSlot
+    -> DiffRenderKey
+    -> Int
+    -> (Bool -> ClientAction)
+    -> Maybe (View () () ClientState ClientAction)
+    -> ParsedDiff
+    -> View () () ClientState ClientAction
+viewCachedParsedDiff msgs state slot key lineLimit onExpand mExtraControl parsed =
+    let rendered :: DiffRenderedContent
+        rendered = resolveDiffRenderedContent slot key state
+            (computeParsedDiffRendered (effectiveDiffDisplayMode state) lineLimit parsed)
+    in  viewDiffRenderedContent msgs state onExpand mExtraControl rendered
 
 -- | パース済み差分を Unified / Side-by-Side モードでリッチ描画する。
 -- 保存前差分確認・履歴比較・3-way マージ結果事前プレビューで共通利用する。
@@ -807,55 +824,63 @@ viewRichParsedDiff ::
     -> Maybe (View () () ClientState ClientAction)
     -> ParsedDiff
     -> View () () ClientState ClientAction
-viewRichParsedDiff msgs state lineLimit onExpand mExtraControl parsed
-    | null parsed.hunks =
-        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
-    | otherwise =
-        let effMode :: DiffDisplayMode
-            effMode = effectiveDiffDisplayMode state
+viewRichParsedDiff msgs state lineLimit onExpand mExtraControl parsed =
+    viewDiffRenderedContent msgs state onExpand mExtraControl
+        (computeParsedDiffRendered (effectiveDiffDisplayMode state) lineLimit parsed)
 
-            (diffBodyView, isTruncated) = case effMode of
-                DiffModeUnified ->
-                    let (uHunks, trunc) = buildUnifiedDiffView lineLimit parsed
-                    in  ( H.div_ [ HP.class_ "tt-diff-view tt-diff-view-unified" ]
-                              (map viewUnifiedHunk uHunks)
-                        , trunc
-                        )
-                DiffModeSideBySide ->
-                    let (sHunks, trunc) = buildSideBySideDiffView lineLimit parsed
-                    in  ( H.div_ [ HP.class_ "tt-diff-view tt-diff-view-sbs" ]
-                              ( H.div_ [ HP.class_ "tt-diff-sbs-header" ]
-                                  [ H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsOldHeader) ]
-                                  , H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsNewHeader) ]
-                                  ]
-                              : map viewSideBySideHunk sHunks
-                              )
-                        , trunc
-                        )
-        in  H.div_ [ HP.class_ "tt-diff-container" ]
-                ( viewDiffControlsBar msgs state mExtraControl
-                : diffBodyView
-                : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
-                        [ H.span_ [] [ text (ms msgs.diffTruncatedNotice) ]
-                        , H.div_ [ HP.class_ "tt-truncate-actions" ]
-                            [ H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                , HE.onClick (onExpand False)
-                                ]
-                                [ text (ms msgs.actionShowMoreContent) ]
-                            , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                , HE.onClick (onExpand True)
-                                ]
-                                [ text (ms msgs.actionShowAllContent) ]
-                            ]
-                        ]
-                  | isTruncated
-                  ]
+viewDiffRenderedContent ::
+       UiMessages
+    -> ClientState
+    -> (Bool -> ClientAction)
+    -> Maybe (View () () ClientState ClientAction)
+    -> DiffRenderedContent
+    -> View () () ClientState ClientAction
+viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case rendered of
+    DiffRenderedEmpty ->
+        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
+    DiffRenderedRaw rawSnippet ->
+        H.pre_ [ HP.class_ "tt-diff-raw" ] [ text (ms rawSnippet) ]
+    DiffRenderedUnified uHunks isTruncated ->
+        renderDiffContainer
+            (H.div_ [ HP.class_ "tt-diff-view tt-diff-view-unified" ] (map viewUnifiedHunk uHunks))
+            isTruncated
+    DiffRenderedSideBySide sHunks isTruncated ->
+        renderDiffContainer
+            ( H.div_ [ HP.class_ "tt-diff-view tt-diff-view-sbs" ]
+                ( H.div_ [ HP.class_ "tt-diff-sbs-header" ]
+                    [ H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsOldHeader) ]
+                    , H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsNewHeader) ]
+                    ]
+                : map viewSideBySideHunk sHunks
                 )
+            )
+            isTruncated
   where
+    renderDiffContainer :: View () () ClientState ClientAction -> Bool -> View () () ClientState ClientAction
+    renderDiffContainer diffBodyView isTruncated =
+        H.div_ [ HP.class_ "tt-diff-container" ]
+            ( viewDiffControlsBar msgs state mExtraControl
+            : diffBodyView
+            : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
+                    [ H.span_ [] [ text (ms msgs.diffTruncatedNotice) ]
+                    , H.div_ [ HP.class_ "tt-truncate-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                            , HE.onClick (onExpand False)
+                            ]
+                            [ text (ms msgs.actionShowMoreContent) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                            , HE.onClick (onExpand True)
+                            ]
+                            [ text (ms msgs.actionShowAllContent) ]
+                        ]
+                    ]
+              | isTruncated
+              ]
+            )
     formatRange :: Int -> Int -> Text
     formatRange start count
         | count == 1 = Txt.pack (show start)
@@ -1181,7 +1206,7 @@ viewDiffBeforeSaveModal msgs state doc =
             | null ds.saveDiffParsed.hunks =
                 H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.saveDiffBodyUnchanged) ]
             | otherwise =
-                viewRichParsedDiff msgs state ds.saveDiffLineLimit (RevisionDiffAct . ExpandDiffBeforeSave) (Just contextSelector) ds.saveDiffParsed
+                viewCachedParsedDiff msgs state DiffSlotSaveDiff (mkSaveDiffKey state) ds.saveDiffLineLimit (RevisionDiffAct . ExpandDiffBeforeSave) (Just contextSelector) ds.saveDiffParsed
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
