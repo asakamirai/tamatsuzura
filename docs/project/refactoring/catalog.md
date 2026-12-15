@@ -1,6 +1,6 @@
 # リファクタリング項目カタログ（現状ギャップ分析・採否記録）
 
-本ドキュメントは、[target-architecture.md](./target-architecture.md) で定義した「本来あるべき姿」と現行コードベース（M0〜M73 完了時点：193 ファイル・約 22.5 万行 + `docs/api/openapi.yaml` 3,752 行）のギャップから抽出した **全 50 件のリファクタリング項目** を記録する永続カタログです。
+本ドキュメントは、[target-architecture.md](./target-architecture.md) で定義した「本来あるべき姿」と現行コードベース（M0〜M73 完了時点：約 190+ ファイル［`src/` 配下 194 ファイル］・約 22.5 万行 + `docs/api/openapi.yaml` 3,752 行）のギャップから抽出した **全 50 件のリファクタリング項目** を記録する永続カタログです。
 
 **実際に対応するか否かにかかわらず** すべての項目をここに残し、Phase 3 の意思決定後に「採否」「判断理由」「割当マイルストーン」を確定記録します。尺度の定義は [README.md](./README.md) を参照してください。
 
@@ -20,13 +20,13 @@
 | `RF-API-02` | API | `ApiError` の機械判別可能な詳細エラー理由導入（409/413/403 細分化） | P1 | M | 互換吸収 | — | 未決定 |
 | `RF-API-03` | API | Servant 型強化（ドメイン型 `Capture`/`QueryParam`）と OpenAPI 自動契約テスト | P1 | L | 移行不要 | `RF-SRV-03` | 未決定 |
 | `RF-API-04` | API | CGI ラウンドトリップ最適化（ブートストラップ・一括取得・`ETag`/`304`） | P1 | L | 互換吸収 | — | 未決定 |
-| `RF-API-05` | API | API 名前空間・HTTP メソッド・タグ/フォルダ対称化・`tags` 反復クエリ刷新 | P2 | XL | 互換吸収 | `RF-API-01` | 未決定 |
+| `RF-API-05` | API | API 名前空間・HTTP メソッド・タグ/フォルダ対称化・`tags` 反復クエリ刷新 | P2 | XL | 互換吸収 / API 一括切替 | `RF-API-01` | 未決定 |
 | `RF-API-06` | API | カーソル（キーセット）ページネーション導入と `total` 仕様統一 | P2 | M | 互換吸収 | `RF-DB-06` | 未決定 |
 | `RF-API-07` | API | JSON `toEncoding`・`ToJSONKey`/`FromJSONKey` 導入と `null`/省略ポリシー統一 | P1 | M | 互換吸収 | — | 未決定 |
 | `RF-DB-01` | DB | 宣言的マイグレーション基盤刷新＋スキーマ一致検証＋`sessions.session_id` 乖離修正 | P0 | M | 自動マイグレーション | — | 未決定 |
 | `RF-DB-02` | DB | `StoragePool` 障害接続破棄バグ修正・`Seq` キュー化・取得タイムアウト (`503`) | P0 | S | 移行不要 | — | 未決定 |
 | `RF-DB-03` | DB | バッチ更新・カーソル同期・リビジョン巻戻しの集合指向／ストリーミング SQL 化 | P0 | M | 移行不要 | — | 未決定 |
-| `RF-DB-04` | DB | FTS5 構造刷新（`folder` 分離・外部コンテンツ/所有者スコープ・省メモリスニペット） | P1 | L | 自動マイグレーション / エクスポート＆インポート | `RF-DB-01` | 未決定 |
+| `RF-DB-04` | DB | FTS5 構造刷新（`folder` 分離・コンテンツレス/外部コンテンツ＆所有者スコープ・省メモリスニペット） | P1 | L | 自動マイグレーション / エクスポート＆インポート | `RF-DB-01` | 未決定 |
 | `RF-DB-05` | DB | `auth_rate_limits` の列意味分離・構造化索引化（フルスキャン・二重 SELECT 廃止） | P1 | M | 自動マイグレーション | `RF-DB-01` | 未決定 |
 | `RF-DB-06` | DB | スキーマ制約（`PK`/`CHECK`/複合 FK/時刻形式）強化と重複・不足インデックス整理 | P1 | L | 自動マイグレーション / エクスポート＆インポート | `RF-DB-01` | 未決定 |
 | `RF-DB-07` | DB | `user_storage_usage` 計上対象整合・単一経路化とテンプレート参照の連動更新 | P2 | M | 自動マイグレーション | `RF-DB-01` | 未決定 |
@@ -44,9 +44,9 @@
 | `RF-SRV-04` | SRV | 設定型分離（`Config` / `Auth/Cookie`）・`ConfigError` ADT・Origin パーサ一本化 | P2 | M | 移行不要 | — | 未決定 |
 | `RF-SRV-05` | SRV | `StorageError` 構造化・`FromRow` レコード化（14 列タプル排除）・重複ヘルパ整理 | P2 | M | 移行不要 | `RF-SRV-01` | 未決定 |
 | `RF-SRV-06` | SRV | `Admin.hs` 分割・構造化 CLI パーサ化と `CgiMain.hs` 構造化 JSONL ログ統一 | P3 | S | 移行不要 | — | 未決定 |
-| `RF-CLH-01` | CLH | `View/*` 全 8 モジュールの `App.hs` 依存解除（レイヤリング逆転・再コンパイル連鎖解消） | P1 | M | 移行不要 | — | 未決定 |
+| `RF-CLH-01` | CLH | `View/*` 8 モジュールの `App.hs` 依存解除（レイヤリング逆転・再コンパイル連鎖解消） | P1 | M | 移行不要 | — | 未決定 |
 | `RF-CLH-02` | CLH | `ClientState` セッション階層化（`WorkspaceState` 封じ込め・440 行リセット重複撤去） | P1 | XL | 移行不要 | `RF-CLH-01` | 未決定 |
-| `RF-CLH-03` | CLH | 排他モーダル・確認ダイアログ・メニューの単一 ADT 化（`ActiveModal`/`ConfirmDialog`/`ActiveMenu`） | P1 | L | 移行不要 | `RF-UI-01` (連携推奨) | 未決定 |
+| `RF-CLH-03` | CLH | 排他モーダル・確認ダイアログ・メニューの単一 ADT 化（`ActiveModal`/`ConfirmDialog`/`ActiveMenu`） | P1 | L | 移行不要 | `RF-UI-01` (相互連携推奨) | 未決定 |
 | `RF-CLH-04` | CLH | サブステート状態機械の直和型化（`AsyncData`・`ActiveEditor`・`LruCache`・`SecretText`） | P1 | L | 移行不要 | `RF-CLH-02` | 未決定 |
 | `RF-CLH-05` | CLH | 全サブアクション化・単一 `classifyAction` 統合（2,900 行圧縮）・世代/ハンドル `newtype`・バッチ状態化 | P1 | L | 移行不要 | — | 未決定 |
 | `RF-CLH-06` | CLH | クライアント巨大モジュール分割（`OfflineSync`/`Markdown`/`View.Modals`/`Update.Core`/`Helpers`/`Logic`） | P1 | XL | 移行不要 | `RF-CLH-01`, `RF-CMN-02` | 未決定 |
@@ -59,12 +59,12 @@
 | `RF-WEB-04` | WEB | `offline-store.js` / `editor-entry.js` 分割・単一名前空間＆定数集約（実ドリフト 2 件修正含む） | P0 | L | 移行不要 | — | 未決定 |
 | `RF-WEB-05` | WEB | IndexedDB `user_ext_prefs` からの `cachedTemplates`/`recentDocIds` 分離と `oldVersion` 移行化 | P1 | M | 自動マイグレーション | `RF-WEB-04` | 未決定 |
 | `RF-WEB-06` | WEB | FFI 結果エンベロープ・ショートカットプロトコル統一と `zip-reader`/`zip-writer` 遅延 `import()` | P2 | M | 移行不要 | `RF-WEB-04` | 未決定 |
-| `RF-UI-01` | UI | 分散 6 箇所の設定 UI を単一タブ付き「設定モーダル」へ統合 | P1 | XL | 移行不要 | — | 未決定 |
+| `RF-UI-01` | UI | 分散 6 箇所の設定 UI を単一タブ付き「設定モーダル」へ統合 | P1 | XL | 移行不要 | `RF-CLH-03` (相互連携推奨) | 未決定 |
 | `RF-UI-02` | UI | ヘッダ・PC ツールバー・ランチャー・入出力 5 導線・マクロ繰返モーダルの整理統合 | P2 | L | 移行不要 | `RF-UI-01` | 未決定 |
 | `RF-UI-03` | UI | 文書コンテキスト補助 UI（アウトライン／整理・バックリンク／校正診断）の共通インスペクタ化 | P2 | L | 移行不要 | `RF-UI-01` | 未決定 |
 | `RF-UI-04` | UI | モバイル片手下部バーの単一 DOM 化（`isSwrPending` 漏れバグ修正含む）＆一括フォルダ `<datalist>` 置換 | P0 | M | 移行不要 | — | 未決定 |
 | `RF-UI-05` | UI | `DisplaySettings` の同期設定 vs 端末レイアウト状態の型・ストレージ分離 | P1 | M | 互換吸収 | `RF-CMN-04` | 未決定 |
-| `RF-XCT-01` | XCT | レコードフィールド接頭辞・開閉フラグ・`unWrap`・`Show`/`ToText`・関数/キー命名統一 | P3 | L | 移行不要 | 各領域再編後 | 未決定 |
+| `RF-XCT-01` | XCT | レコードフィールド接頭辞・開閉フラグ・`unWrap`・`Show`/`ToText`・関数/キー命名統一 | P3 | L | 移行不要 / 互換吸収 | 各領域再編後 | 未決定 |
 | `RF-XCT-02` | XCT | 巨大関数（100 行超 107 関数等）の分割整理と死蔵／no-op 互換ラッパ撤去 | P3 | M | 移行不要 | `RF-CLH-06`, `RF-SRV-02` | 未決定 |
 
 ---
@@ -105,18 +105,18 @@
 - **優先度 / 規模 / 移行方式**: `P1` / `L` / `互換吸収`
 - **対象箇所**: `src/server/src/TamaTsuzura/Server/Api.hs`, `src/server/src/TamaTsuzura/Server/App.hs`, `src/client/src-core/TamaTsuzura/Client/Update/{Nav,BackupExport,Auth}.hs`
 - **現状と理想のギャップ**: CGI 1 リクエスト 1 プロセス環境において、通常起動で 8 本、サイドバー初回展開で 4 本、200 文書 ZIP/JSON バックアップで 200+ 本の個別 GET（＝200+ 回の CGI プロセス起動と SQLite オープン）が発生している。また `ETag` / `If-None-Match` (`304`) が全 API で未対応。
-- **変更の概要**: (1) `GET /api/workspace/bootstrap?include=...` で初回一覧・タグ・フォルダ・テンプレート・設定・使用量を 1 リクエスト化、(2) `POST /api/documents/batch-fetch`（件数・総バイト上限付き）で一括バックアップ／ZIP 出力の HTTP 数を 1/10〜1/20 に削減、(3) 設定・文書・一覧系へ軽量 `ETag` / `304 Not Modified` を導入する。
-- **リスク**: エンドポイント追加に伴う OpenAPI・クライアントキャッシュ整合・CGI レスポンス上限（バッチ上限設計）の検証が必要。
+- **変更の概要**: (1) `GET /api/workspace/bootstrap?include=...` で初回一覧・タグ・フォルダ・テンプレート・設定・使用量を 1 リクエスト化、(2) `POST /api/documents/batch-fetch`（件数・総バイト上限付き）で一括バックアップ／ZIP 出力の HTTP 数を 1/10〜1/20 に削減、(3) 現行の `Cache-Control: no-store`（ディスク HTTP キャッシュへの本文残留防止）を維持したまま、クライアント側（`Client.Api` / IndexedDB）で ETag を保持して手動で `If-None-Match` を送信・`304 Not Modified` を処理する条件付き GET を導入する。
+- **リスク**: エンドポイント追加に伴う OpenAPI・クライアントキャッシュ整合・CGI レスポンス上限（バッチ上限設計）および共有ホスティング Apache CGI での `HTTP_IF_NONE_MATCH` ヘッダ透過検証が必要。
 - **メリット**: **[パフォーマンス・スケーラビリティ]** 共有ホスティング CGI での体感起動速度・バックアップ速度・サーバ CPU 負荷を劇的に改善。
 - **依存関係**: なし
 - **採否**: `未決定`
 
 ### `RF-API-05`: API 名前空間・HTTP メソッド・タグ/フォルダ対称化・`tags` 反復クエリ刷新
-- **優先度 / 規模 / 移行方式**: `P2` / `XL` / `互換吸収`
-- **対象箇所**: `src/server/src/TamaTsuzura/Server/Api.hs:287-525`, `src/client/src-core/TamaTsuzura/Client/Api.hs`, `docs/api/openapi.yaml`, `scripts/test-live-api.py`, `e2e/`
+- **優先度 / 規模 / 移行方式**: `P2` / `XL` / `互換吸収 / API 一括切替`（過渡期ルートエイリアスを置く場合は `互換吸収`、一体デプロイで直接切替する場合は `API 一括切替`）
+- **対象箇所**: `src/server/src/TamaTsuzura/Server/Api.hs:287-525`, `src/client/src-core/TamaTsuzura/Client/Api.hs`, `src/client/web/bridge/boot-prefetch.js:148`, `src/client/web/browser-bridge.test.mjs`, `docs/api/openapi.yaml`, `scripts/test-live-api.py`, `e2e/`
 - **現状と理想のギャップ**: `/api/auth/*` にユーザー設定・クォータ・退会が混在、`DELETE /api/auth/account` が RFC 9110 非推奨の `DELETE` ボディを使用、`POST /api/documents/{id}/share` が他 upsert（`PUT`）と不統一、タグ削除が 2 系統重複・フォルダ削除と非対称、`GET /api/templates/{id}` 欠落、`GET /api/documents?tags=...` がカンマ分割のためカンマ含有タグを検索不能（実バグ）、`TagListResponse`/`FolderListResponse` に冗長配列残存、`Idempotency-Key` リプレイ時も 201 固定。
 - **変更の概要**: [target-architecture.md](./target-architecture.md) §1-1 に沿い `/api/auth/*` と `/api/me/*` を分離し、`POST /api/me/delete`・`PUT /api/documents/{id}/share`・`POST /api/tags/delete`・`GET /api/templates/{id}`・`?tag=a&tag=b` 反復クエリ・`PUT /api/me/trash-retention` 専用応答へ整理する（または小分けにしてカンマバグ・`GET /api/templates/{id}` 等のみ先行対応も可）。
-- **リスク**: **外部 API の破壊的変更**。サーバ・クライアント・SW・OpenAPI・Live API テスト・E2E の同時切替が必要（1 ユーザー運用＋一体デプロイのため一括切替は現実的だが、変更面積が大きい）。
+- **リスク**: **外部 API の破壊的変更**。サーバ・クライアント・`boot-prefetch.js`・SW・OpenAPI・Live API テスト・E2E の同時切替が必要。特にデプロイ直後はブラウザに**旧 Service Worker / 旧 Wasm がキャッシュされた過渡窓**が生じるため、未同期オフライン変更がある端末で旧ルート `/api/auth/me` 等が即 `404` にならないよう、過渡期ルートエイリアスを 1 リリース併置するか、デプロイ前に全端末の同期完了＋SW 更新手順を明示する必要がある。
 - **メリット**: **[可読性・拡張性・標準準拠]** REST 契約の一貫性回復、プロキシ/WAF での `DELETE` ボディ破棄回避、カンマ含有タグ検索バグの根本解消。
 - **依存関係**: `RF-API-01`
 - **採否**: `未決定`
@@ -135,7 +135,7 @@
 - **優先度 / 規模 / 移行方式**: `P1` / `M` / `互換吸収`
 - **対象箇所**: `src/common/src/TamaTsuzura/Common/*.hs`（99 `ToJSON` / 98 `FromJSON`）, `Api.hs:562-567,717-746,812,889`, `Preferences.hs:328-339,450-501`, `Document.hs:465,524`
 - **現状と理想のギャップ**: 全 99 件の `ToJSON` で `toEncoding` 未実装のため、5 MiB 文書や 256 KiB 設定のたびに巨大な中間 `Aeson.Value` を構築している。`DocumentId` の `ToJSONKey`/`FromJSONKey` 不在で手書き `KeyMap` 変換が重複し、`SearchQuery` は `FromJSON` 欠落、`.:?` と `.:!` の `null` 扱いおよび `ToJSON` の `null` 出力 vs キー省略も不統一。
-- **変更の概要**: `Aeson.pairs`（または `Generic` + `DerivingVia`）による `toEncoding` 導入、`DocumentId` キーインスタンス実装、`SearchQuery` `FromJSON` 追加、`.:?`/`.:!`・`null`/省略ルールの統一を行う。
+- **変更の概要**: `Aeson.pairs` による明示 `toEncoding` 導入を基本とし（`Generic` + `DerivingVia` を使う場合は Wasm バイナリサイズ増分を計測）、`DocumentId` キーインスタンス実装、`SearchQuery` `FromJSON` 追加、`.:?`/`.:!`・`null`/省略ルールの統一を行う。
 - **リスク**: `null` 許容仕様の変更箇所は既存 JSON バックアップやテストケースとの互換確認が必要。
 - **メリット**: **[パフォーマンス・メモリ効率・可読性]** 5 MiB DTO シリアライズのメモリ・CPU 削減、手書きボイラープレート削減、JSON 契約の一貫化。
 - **依存関係**: なし
@@ -149,7 +149,7 @@
 - **優先度 / 規模 / 移行方式**: `P0` / `M` / `自動マイグレーション`
 - **対象箇所**: `src/server/src/TamaTsuzura/Server/Storage/Schema.hs:243-382,1238-1321,1600-1613`
 - **現状と理想のギャップ**: `initializeSchema` が v4〜v17 の三角行列状 120 行手書き分岐になっており、実際に **新規 v17 DB (`sessions.session_id TEXT NOT NULL`) と v15→v16 移行 DB (`ALTER TABLE ... ADD COLUMN session_id TEXT`、NOT NULL 欠落) でスキーマ乖離**が発生。`migrateV13ToV14` では `SQLite.fold_` 走査中に同一接続で同テーブルへ `UPDATE` している。
-- **変更の概要**: `[(Int, TxConn 'ReadWrite -> IO ())]` の宣言的マイグレーション配列へ置換し、`sessions` テーブル制約の整合修正ステップと「旧版移行後 DB vs 新規作成 DB の `sqlite_master` 完全一致テスト」を追加する。
+- **変更の概要**: `[(SchemaVersion, SQLite.Connection -> IO ())]` の宣言的マイグレーション配列へ置換（`RF-SRV-01` 適用時に `StorageTx 'ReadWrite ()` へ昇格）し、`sessions` テーブル制約の整合修正ステップと「旧版移行後 DB vs 新規作成 DB の `sqlite_master` 完全一致テスト」を追加する。
 - **リスク**: 既存本番 DB の現行バージョン（v17）から安全にアップグレードできるよう冪等性検証が必須。
 - **メリット**: **[拡張性・信頼性・可読性]** 今後のスキーマ変更が O(1) 追加で済み、新規 DB と移行 DB の乖離を CI で永久防止できる。
 - **依存関係**: なし
@@ -175,13 +175,13 @@
 - **依存関係**: なし
 - **採否**: `未決定`
 
-### `RF-DB-04`: FTS5 構造刷新（`folder` 分離・外部コンテンツ/所有者スコープ・省メモリスニペット）
-- **優先度 / 規模 / 移行方式**: `P1` / `L` / `自動マイグレーション` または `エクスポート＆インポート`
-- **対象箇所**: `src/server/src/TamaTsuzura/Server/Storage/Schema.hs:1416-1467`, `src/server/src/TamaTsuzura/Server/Storage.hs:888-890,1868-1874,2169-2204,2316-2351`
-- **現状と理想のギャップ**: `documents_fts` が本文コピーを二重保持し DB サイズが 3〜5 倍に増幅（クォータ未計上）、`folder` 更新だけで数百文書の全本文がロック内で再トークナイズされる、`owner_id` スコープ不在でマルチユーザー全件走査、さらに `fetchSearchMatchesBySummaries` が最大 200 文書の全本文を同時ヒープ展開し CGI 1 プロセスで 100 MiB+ 消費し得る。
-- **変更の概要**: `folder` を FTS5 から外して通常の複合索引検索へ分離し、`documents_fts` の外部コンテンツ化（`content='documents', content_rowid='rowid'`）または所有者分離索引化、および `SQLite.fold` による 1 件ずつストリーミングスニペット抽出へ刷新する。
-- **リスク**: FTS5 仮想テーブル再構築マイグレーション（大規模 DB では所要時間に注意。1 ユーザー運用なら自動マイグレーション・再構築またはエクスポート＆インポートいずれも容易）。trigram トークナイザ＋外部コンテンツの SQLite バージョン互換を事前実測検証すること。
-- **メリット**: **[パフォーマンス・メモリ効率・スケーラビリティ]** DB 容量大幅削減、フォルダリネーム高速化、CGI 検索メモリピークを数 MB へ圧縮、マルチユーザー性能改善。
+### `RF-DB-04`: FTS5 構造刷新（`folder` 分離・コンテンツレス/外部コンテンツ＆所有者スコープ・省メモリスニペット）
+- **優先度 / 規模 / 移行方式**: `P1` / `L` / `自動マイグレーション / エクスポート＆インポート`
+- **対象箇所**: `src/server/src/TamaTsuzura/Server/Storage/Schema.hs:1408-1467`, `src/server/src/TamaTsuzura/Server/Storage.hs:888-890,1868-1874,2169-2204,2316-2351`
+- **現状と理想のギャップ**: `documents_fts` が本文コピー（`%_content` 約 1 倍分）と `trigram` 転置索引（`%_data` 2〜4 倍分）を保持し DB サイズが増幅（クォータ未計上）、`folder` 更新だけで数百文書の全本文がロック内で再トークナイズされる、`owner_id` スコープ不在でマルチユーザー全件走査、さらに `fetchSearchMatchesBySummaries` が最大 200 文書の全本文を同時ヒープ展開し CGI 1 プロセスで 100 MiB+ 消費し得る。
+- **変更の概要**: `folder` を FTS5 から外して `(owner_id, deleted_at, folder)` カバリング索引スキャンへ分離し、`SQLite.fold` による 1 件ずつストリーミングスニペット抽出へ刷新する。本文二重保持（`%_content`）排除については SQLite の `VACUUM` `rowid` 変動および `lower()`＋`trigram case_sensitive 1` と `integrity-check`/`rebuild` の制約を満たす **案 A（推奨：コンテンツレス FTS5 `content=''` ＋現行 `document_fts_map` 維持＋`'delete'` コマンドトリガ）** または **案 B（明示 `seq_id INTEGER PRIMARY KEY`＋`VIRTUAL` 生成列 `title_lower`/`body_lower`＋外部コンテンツ FTS5 `content='documents', content_rowid='seq_id'`＋`'delete'` トリガ）** のいずれかを採用する。あわせて `document_fts_map` へ `owner_id` を付加しマルチユーザー走査を局所化する。
+- **リスク**: FTS5 仮想テーブル再構築マイグレーションと `'delete'` コマンドトリガの `integrity-check`・`VACUUM` 実測検証が必須。なお案 A は `自動マイグレーション` で履歴含む全データを無損失移行可能。案 B 等で `エクスポート＆インポート` を選ぶ場合は、[README.md](./README.md) §3 の通り現行 UI バックアップでは履歴・テンプレート・共有リンクが復元されないため、全データ保全には管理 CLI の論理ダンプ／リストアが必要になる。
+- **メリット**: **[パフォーマンス・メモリ効率・スケーラビリティ]** `%_content` 本文重複分（約 1 倍分）の DB 容量削減、フォルダリネーム時の本文再索引撤廃、CGI 検索メモリピークを数 MB へ圧縮、マルチユーザー性能改善。
 - **依存関係**: `RF-DB-01`
 - **採否**: `未決定`
 
@@ -196,11 +196,11 @@
 - **採否**: `未決定`
 
 ### `RF-DB-06`: スキーマ制約（`PK`/`CHECK`/複合 FK/時刻形式）強化と重複・不足インデックス整理
-- **優先度 / 規模 / 移行方式**: `P1` / `L` / `自動マイグレーション` または `エクスポート＆インポート`
+- **優先度 / 規模 / 移行方式**: `P1` / `L` / `自動マイグレーション / エクスポート＆インポート`
 - **対象箇所**: `src/server/src/TamaTsuzura/Server/Storage/Schema.hs:1335-1660`, `Storage/Auth.hs:480,496`, `Storage.hs:1568,1588`
 - **現状と理想のギャップ**: `document_shares.token` に完全重複ユニーク索引が 2 本、`idx_documents_owner_deleted_updated` が `idx_documents_owner_deleted_pinned_updated` に包含され実質死蔵、`sessions (user_id, expires_at)` やゴミ箱用部分索引・フォルダカバリング索引が不足。また `document_links` に PK/UNIQUE/排他 `CHECK` がなく、`documents` のゴミ箱ピン禁止・複合 FK・`json_valid`・固定長時刻 `CHECK` も未設定。
-- **変更の概要**: 重複・冗長インデックスを削除し最適複合／部分インデックスを追加する。さらに `document_links` / `documents` / `sessions` / `document_shares` / JSON 列へ制約を付与する（SQLite の制約追加はテーブル再作成を伴うため、一括マイグレーションまたはエクスポート＆インポート時にまとめて適用するのが効率的。時刻列の Unix μs 整数化はエクスポート＆インポート選択時のみオプション検討）。
-- **リスク**: テーブル再作成マイグレーション時は外部キー整合・データ検証テストが必須。既存データの不整合チェックが必要。
+- **変更の概要**: 重複・冗長インデックスを削除し最適複合／部分インデックスを追加する。さらに `document_links` / `documents` / `sessions` / `document_shares` / JSON 列へ制約を付与する（固定 27 文字時刻 `CHECK` 付与時は既存 DB の旧形式行を事前正規化する。SQLite の制約追加はテーブル再作成を伴うため一括マイグレーションで適用するのが基本。時刻列の Unix μs 整数化まで行う場合は `エクスポート＆インポート` も選択肢）。
+- **リスク**: テーブル再作成マイグレーション時は外部キー整合・データ検証テストが必須。`エクスポート＆インポート` を選択する場合は、[README.md](./README.md) §3 の通り現行 UI バックアップでは履歴・テンプレート・共有リンクが非復元である点に留意する。
 - **メリット**: **[型/DB 保証・パフォーマンス・スケーラビリティ]** DB レベルでの不変条件強制、書き込み時の無駄な索引保守コスト削減、一覧・セッション・フォルダ・ゴミ箱クエリの高速化。
 - **依存関係**: `RF-DB-01`
 - **採否**: `未決定`
@@ -229,7 +229,7 @@
 - **変更の概要**: `JapaneseProseLint` を事前コンパイル済みルール表＋オフセット参照の単一パス・早期打ち切り設計へ刷新し、全 5 箇所の O(N²) 走査に失敗メモ化／事前対応表を導入、全ループアキュムレータを正格化・末尾再帰化し、`Ruby`/`Search` の不要走査を除去する。
 - **リスク**: アルゴリズム刷新に伴う境界ケース回帰を防ぐため、既存単体テスト＋病的入力（未閉鎖記号 10 万文字・数 MB 段落）ベンチマークテストを追加する。
 - **メリット**: **[パフォーマンス・メモリ効率・スケーラビリティ]** 32-bit Wasm（特に iOS WebKit）での数 MB 文書 OOM・フリーズ・ReDoS 相当の停止を根絶。
-- **依存関係**: なし（`RF-CMN-02` と同時推進すると重複コード修正が 1 回で済む）
+- **依存関係**: なし（任意で `RF-CMN-02` と同時推進すると重複コード修正が 1 回で済む）
 - **採否**: `未決定`
 
 ### `RF-CMN-02`: `Common.ToText` 独立と Markdown 構文共通基盤抽出（Frontmatter 破壊バグ修正含む）
@@ -277,7 +277,7 @@
 - **対象箇所**: `src/extension-api/src/TamaTsuzura/ExtensionApi.hs` (620 行), `src/extensions/src/TamaTsuzura/Extensions/*.hs`, `src/client/src-core/TamaTsuzura/Client/I18n.hs:5161-5440`
 - **現状と理想のギャップ**: `ExtensionParamSpec` が矛盾可能な積型、`Extension.commands` が `[a]`（空許容）、`ExtensionId`/`CommandId` にスマートコンストラクタなし、`patchFolder` が二重 `Maybe`、`locale` が生 `Text`、4 つの `Bool` フラグが矛盾可能、死蔵 `transformBuffer` 残存、JSON インスタンス未実装。さらに多言語メタデータ不在のため **`Client/I18n.hs` に全 8 同梱拡張の ID・文言が 270 行ハードコード**され、拡張内部では日本語エラー文字列へのパターンマッチで英語逆翻訳している。
 - **変更の概要**: `ExtensionParamType` ADT・`NonEmpty ExtensionCommand`・`ExtensionCommandKey`・`PatchField`・`ResolvedLocale`・`LocalizedText`・`ExtensionError`・全公開型の `ToJSON`/`FromJSON` を導入し、`transformBuffer` と `Client/I18n.hs` の拡張ハードコード 270 行を撤去する。
-- **リスク**: 同梱 8 拡張とクライアント結線層の同時改修が必要（`extension-api` は現在外部公開前のため今なら一括刷新しやすい）。
+- **リスク**: 同梱 8 拡張とクライアント結線層の同時改修が必要。`docs/coding_rules_project.md` §1-1 の `src/extension-api/` 後方互換維持方針に対しては「外部 `.wasm` 拡張公開前の最終仕様刷新」として位置付け、刷新後に v3 契約を凍結する。
 - **メリット**: **[拡張性・型保証・アーキテクチャ境界]** `client-core` と `extensions` の疎結合を回復し、将来の外部 `.wasm` 拡張の多言語対応・Worker シリアライズ基盤が完成する。
 - **依存関係**: `RF-CMN-05`（任意）
 - **採否**: `未決定`
@@ -330,7 +330,7 @@
 - **優先度 / 規模 / 移行方式**: `P0` / `M` / `移行不要`
 - **対象箇所**: `src/server/src/TamaTsuzura/Server/App.hs:440,451-479,550-556,701-711,826,946-1384,1626-1805`, `Auth/Middleware.hs:264-274,571-585`, `Static.hs:418`
 - **現状と理想のギャップ**: **Warp モードで `normalizeRequestSecurityMiddlewareWith` が API リクエスト毎に二重実行**されている。`Set-Cookie`・`X-TamaTsuzura-User-Id` 伝播に `IORef` 2 本ハック、クライアント IP 伝播に合成ヘッダを使用。ルートパス文字列マッチが 4 箇所に分散。Argon2id レート制限ガードが 6 ハンドラで各 40〜80 行重複。
-- **変更の概要**: ミドルウェア組立を単一化して Warp 二重実行を解消、`Wai.vault` ベースへ移行して `IORef` と合成ヘッダを廃止、パス属性を宣言テーブルへ集約、6 ハンドラの認証レート制限を共通コンビネータ `withAuthRateLimit` へ抽出する。
+- **変更の概要**: ミドルウェア組立を単一化して Warp 二重実行を解消し、認証済みルートのセッション照合・スライディング延長・`Set-Cookie`/`X-TamaTsuzura-User-Id` 付与をルート属性表でゲートした WAI `AuthContext` ミドルウェア（未認証 `/api/health`・`/api/public/*` での不要な DB 照合を回避）＋`Wai.vault`（`vault` パッケージ追加）へ移行する。一方、ハンドラ内でユーザー ID を新規確定する `handleRegister`/`handleLogin` は Servant `Headers` 戻り値型で直接 `X-TamaTsuzura-User-Id` を返すことで `IORef` 2 本と合成ヘッダを完全廃止する。あわせて 6 ハンドラの認証レート制限を共通コンビネータ `withAuthRateLimit` へ抽出する。
 - **リスク**: 認証・CSRF・セキュリティヘッダ・プロキシ IP 解決に関わるため、既存 `AuthApiSpec` / `ApiSpec` / Live API テストでの厳格検証が必須。
 - **メリット**: **[信頼性・セキュリティ・保守性]** 二重ミドルウェア実行解消、新規ルート追加時の保護漏れ防止、認証ハンドラ数百行の重複削減。
 - **依存関係**: なし
@@ -348,7 +348,7 @@
 
 ### `RF-SRV-05`: `StorageError` 構造化・`FromRow` レコード化（14 列タプル排除）・重複ヘルパ整理
 - **優先度 / 規模 / 移行方式**: `P2` / `M` / `移行不要`
-- **対象箇所**: `Storage/Types.hs:368-415`, `Storage.hs:361-367`, `Storage/{Auth,Revision,Templates,Schema,Preferences}.hs`, `App.hs:1426-1429,2062-2067`, `Middleware.hs:907-912`
+- **対象箇所**: `Storage/Types.hs:368-415`, `Storage.hs:361-367`, `Storage/{Auth,Revision,Templates,Schema,Preferences}.hs`, `App.hs:1426-1429,2062-2067`, `Auth/Middleware.hs:907-912`
 - **現状と理想のギャップ**: `StorageError` が 23 枝フラット ADT で `UserQuotaExceeded !Text` が非構造化。SQL デコードが最大 14 列の生タプル（同一型 `Text` 連続で列順ミスを型検出不能）。`isInternalStorageError`・`mapValidationToCorrupted`・ASCII 小文字化（6 重複）が重複し、`handleUpsertUserPreferences` で検証済み JSON を捨てて再エンコードしている。
 - **変更の概要**: `QuotaKind` 構造化・`isInternalStorageError` 一元化、専用 `FromRow` レコード型＋`queryOptionalRow` 導入、重複ヘルパと二重 JSON エンコードの整理を行う。
 - **リスク**: 低。
@@ -370,10 +370,10 @@
 
 ## 5. クライアント Haskell コア (`CLH`)
 
-### `RF-CLH-01`: `View/*` 全 8 モジュールの `App.hs` 依存解除（レイヤリング逆転・再コンパイル連鎖解消）
+### `RF-CLH-01`: `View/*` 8 モジュールの `App.hs` 依存解除（レイヤリング逆転・再コンパイル連鎖解消）
 - **優先度 / 規模 / 移行方式**: `P1` / `M` / `移行不要`
 - **対象箇所**: `src/client/src-core/TamaTsuzura/Client/View.hs`, `View/{Common,Chrome,List,Diff,Editor,Modals,Modals/Tools}.hs`, `App.hs`
-- **現状と理想のギャップ**: `View/*` 全 8 モジュールが最上位であるはずの `Client.App` を import しており、任意の `Update/*` を 1 行修正するだけで `App.hs` → 全 `View/*`（約 1.3 万行）まで連鎖再コンパイルが発生する。
+- **現状と理想のギャップ**: `View/*` 全 9 モジュールのうち `View/PublicShare.hs` を除く 8 モジュールが最上位であるはずの `Client.App` を import しており、任意の `Update/*` を 1 行修正するだけで `App.hs` → 全 `View/*`（約 1.3 万行）まで連鎖再コンパイルが発生する。
 - **変更の概要**: `View/*` が `App` 経由で参照している型・純粋ヘルパを `State` / `Action` / 純粋クエリモジュールから直接 import するように変更し、`App.hs` を最上位の MVU 組立層に限定する。
 - **リスク**: 極小（import 整理と必要に応じた数個の純粋ヘルパ移動のみ）。
 - **メリット**: **[拡張性・開発速度・アーキテクチャ境界]** 一方向レイヤリングの回復、インクリメンタルビルド時間の大幅短縮、後続 `CLH-*` リファクタリングの安全な土台になる。
@@ -397,7 +397,7 @@
 - **変更の概要**: `activeModal :: Maybe ActiveModal`・`activeConfirm :: Maybe ConfirmDialog`・`activeMenu :: Maybe ActiveMenu` へ統合し、閉鎖時は状態を自動解放する。
 - **リスク**: モーダル開閉を扱う `Update/*`・`View/*`・テストの広範な更新が必要。なお `RF-UI-01`（設定モーダル統合）と同時または直後に実施すると二重改修を避けられる。
 - **メリット**: **[型保証・メモリ効率・可読性]** モーダル重複表示の根絶、32-bit Wasm メモリ削減、`RF-WEB-03`（JS 疑似クリック廃止）の前提整備。
-- **依存関係**: `RF-UI-01` と連携推奨
+- **依存関係**: `RF-UI-01`（相互連携推奨）
 - **採否**: `未決定`
 
 ### `RF-CLH-04`: サブステート状態機械の直和型化（`AsyncData`・`ActiveEditor`・`LruCache`・`SecretText`）
@@ -433,8 +433,8 @@
 ### `RF-CLH-07`: `View/*` 未メモ化ホットパスのキャッシュ化・Keyed VDOM 導入・軽量状態比較
 - **優先度 / 規模 / 移行方式**: `P0` / `L` / `移行不要`
 - **対象箇所**: `View/Modals.hs:889,996,1006,1414,2610`, `View/PublicShare.hs:246-256`, `View/Diff.hs:794`, `View/Editor.hs:1989`, `Markdown.hs:3555,3576`, `View/List.hs:1647`, `App.hs:753`
-- **現状と理想のギャップ**: 以下の重い処理が毎 VDOM 描画で再実行されている：(1) 形式変換＋サイト警告走査、(2) 復元ループ 1 件完了ごとの `planBackupRestore`/`planZipImport`、(3) 3-way マージプレビューの Myers 全文差分、(4) パレット上下キー毎の全候補再生成・再ソート、(5) 公開共有の全文 Markdown 再パース、(6) 差分パネルの `parseUnifiedDiff`＋文字差分、(7) プレビュー全コードブロックの再字句解析、(8) 全一覧行の `formatTime` `[Char]` 変換。さらに **Keyed VDOM (`nodeHtmlKeyed`) が 0 箇所**、`App.hs:753` の `selectedDocument /= st0.selectedDocument` が最大 5 MiB 本文を比較。
-- **変更の概要**: 上記 8 ホットパスの派生結果を状態側へメモ化し、文書一覧・リビジョン・診断・アウトライン・Markdown ブロックへ `nodeHtmlKeyed` を導入、`App.hs:753` を軽量メタ比較へ置換する。
+- **現状と理想のギャップ**: 以下の重い処理が毎 VDOM 描画で再実行されている：(1) 形式変換＋サイト警告走査、(2) 復元ループ 1 件完了ごとの `planBackupRestore`/`planZipImport`、(3) 3-way マージプレビューの Myers 全文差分、(4) パレット上下キー毎の全候補再生成・再ソート、(5) 公開共有の全文 Markdown 再パース、(6) 差分パネルの `parseUnifiedDiff`＋文字差分、(7) プレビュー全コードブロックの再字句解析、(8) 全一覧行の `formatTime` `[Char]` 変換。さらに **Keyed VDOM（`key_` / `keyProp`）が 0 箇所**、`App.hs:753` の `selectedDocument /= st0.selectedDocument` が最大 5 MiB 本文を比較。
+- **変更の概要**: 上記 8 ホットパスの派生結果を状態側へメモ化し、文書一覧・リビジョン・診断・アウトライン・Markdown ブロックへ Miso 1.15 の Keyed VDOM（`Miso.Property.key_` / `keyProp` 等、`miso-1.15.0.0` 公開 API 準拠）を導入、`App.hs:753` を軽量メタ比較へ置換する。
 - **リスク**: キャッシュ無効化条件の漏れがあると stale 表示になるため、入力変更時の再計算テストを必ず併設する。
 - **メリット**: **[パフォーマンス・メモリ効率]** 32-bit Wasm・モバイル端末でのモーダル／パレット／差分／一覧描画のレスポンスとバッテリー消費を劇的に改善。
 - **依存関係**: なし
@@ -468,8 +468,8 @@
 - **優先度 / 規模 / 移行方式**: `P1` / `L` / `移行不要`
 - **対象箇所**: `src/client/web/styles/compact-{editor,sidebar-chrome,panels-modals}.css` (4,090 行), `styles/{navigation-organize,macros-print-stats,backup-diff-sync,writing-modes,tokens}.css`, `bridge/layout-scroll.js`
 - **現状と理想のギャップ**: 全 CSS 15,652 行の約 26〜30%（934 セレクタ）が `:root[data-layout-density="compact"]` と `@media (max-width: 600px) :root:is([data-layout-density="auto"], ...)` の二重コピペで構成されている。
-- **変更の概要**: `applyDisplaySettingsToDom` + `matchMedia('(max-width: 600px)')` で単一属性 `data-effective-density="standard|compact"` を `<html ...>` に設定し、`tokens.css` へ密度トークン（制御高さ・パディング・フォントサイズ等）を導入して **約 3,000〜4,000 行の重複 CSS を削減**する。
-- **リスク**: モバイル狭幅（標準 44px vs コンパクト 24px+）・`forced-colors`・Playwright E2E の視覚回帰確認が必須。
+- **変更の概要**: `applyDisplaySettingsToDom` + `matchMedia('(max-width: 600px)')` の初期評価および `change` リスナー追従で単一属性 `data-effective-density="standard|compact"` を `<html ...>` に設定し、`tokens.css` へ密度トークン（制御高さ・パディング・フォントサイズ等）を導入して **約 3,000〜4,000 行の重複 CSS を削減**する（初回ペイント時の跳ね防止に属性未設定時の既定値と整合させる）。
+- **リスク**: モバイル狭幅（標準 44px vs コンパクト 24px+）・画面回転／リサイズ追従・`forced-colors`・旧 CSS セレクタ文字列を検査する JS 単体テスト（`browser-bridge.test.mjs:4202` 等）の更新・Playwright E2E 視覚回帰確認が必須。
 - **メリット**: **[可読性・保守性・転送量削減]** CSS 量を約 25% 圧縮し、新 UI 追加時の 2 重ルール記述を永久廃止。
 - **依存関係**: なし
 - **採否**: `未決定`
@@ -478,8 +478,8 @@
 - **優先度 / 規模 / 移行方式**: `P1` / `L` / `移行不要`
 - **対象箇所**: `src/client/web/styles.css` および `styles/*.css` 全 15 ファイル（15,652 行）
 - **現状と理想のギャップ**: `@layer` 未使用で 15 ファイルの読み込み順に依存。ファイル名と中身が乖離（`revisions.css` の 83% が拡張/校正/ステータスバー、`modals.css` に公開共有ページ、`responsive.css` に雑居）、50 クラスが 4〜8 ファイルに分散。ブレークポイント 10 種乱立、`z-index` が 1 刻み過密＋`60` で競合リスク、`@media print` が 2 ファイル分散＋105 `!important`＋死んだ `.tt-macro-step-more` とフォールバック hex 乖離。
-- **変更の概要**: `@layer tokens, base, components, layout, density, utilities, print;` を導入し、責務別ファイル構成・3 ブレークポイント（`900px`/`600px`/`359px`）・`z-index` トークン・テーマ変数リセット型 `print.css` へ再編し、`build-assets.mjs` を同期更新する。
-- **リスク**: CSS 詳細度・カスケード順序変化による細かな崩れを Playwright E2E（デスクトップ・モバイル・印刷・ダーク/セピア/ハイコントラスト）で網羅確認する必要がある。
+- **変更の概要**: `@layer tokens, base, components, layout, density, utilities, print;` を導入し、責務別ファイル構成・3 ブレークポイント（`900px`/`600px`/`359px`）・`z-index` トークン・テーマ変数リセット型 `print.css` へ再編し、`build-assets.mjs` を同期更新する。なお CodeMirror 6（`style-mod`）が無層 `<style>` を注入する仕様を踏まえ `.cm-*` 上書きは `EditorView.theme(...)` 側へ寄せるか無層維持とし、`@layer` での `!important` 優先順位逆転を防ぐため `@layer print` 以前の層から `!important`（`prefers-reduced-motion` 等）を除去する。
+- **リスク**: CSS 詳細度・カスケード順序変化・CodeMirror 6 スタイル上書きの負けによる崩れを Playwright E2E（デスクトップ・モバイル・印刷・ダーク/セピア/ハイコントラスト）で網羅確認する必要がある。
 - **メリット**: **[保守性・拡張性・可読性]** 読み込み順依存の脆さを解消し、スタイルの発見性と変更安全性を飛躍的に向上。
 - **依存関係**: `RF-WEB-01`（同時実施が最も効率的）
 - **採否**: `未決定`
@@ -518,7 +518,7 @@
 
 ### `RF-WEB-06`: FFI 結果エンベロープ・ショートカットプロトコル統一と `zip-reader`/`zip-writer` 遅延 `import()`
 - **優先度 / 規模 / 移行方式**: `P2` / `M` / `移行不要`
-- **対象箇所**: `src/client/web/{build-assets.mjs,browser-bridge.js,editor/shortcuts.js}`, `bridge/zip-{reader,writer}.js`, `Client/{FileTransfer,OfflineSync,EditorBridge}.hs`
+- **対象箇所**: `src/client/web/{build-assets.mjs,browser-bridge.js,zip-writer.js,editor/shortcuts.js}`, `src/client/web/bridge/zip-reader.js`, `Client/{FileTransfer,OfflineSync,EditorBridge}.hs`
 - **現状と理想のギャップ**: FFI エラー応答が 4 形式混在、ショートカットイベントが個別イベント 12 種＋`builtinShortcut` に分裂、`fold_all`/`unfold_all` が無駄な JS→Wasm→JS 往復。さらに低頻度の `zip-reader.js`（756 行）が初期バンドルに静的同梱、`zip-writer.js`（291 行）が毎起動 `modulepreload` されている。
 - **変更の概要**: FFI 結果形式とショートカットプロトコルを統一し、`zip-reader.js`/`zip-writer.js` をモーダル利用時の動的 `import()` へ切り替える（SW `APP_SHELL_ASSETS` でのオフラインキャッシュは維持）。
 - **リスク**: SW プリキャッシュと `build-assets.mjs` ハッシュ置換・`build-assets.test.mjs` の同期更新が必要。
@@ -535,9 +535,9 @@
 - **対象箇所**: `View/Chrome.hs:262-823`, `View/Modals.hs:1788-1968`, `View/Editor.hs:1341-1661`, `View/Modals/Tools.hs:89-850`, `View/Editor.hs:2335+`, `bridge/toast-escape.js`, `docs/MANUAL_TESTS.md`, `e2e/`
 - **現状と理想のギャップ**: 設定 UI が 6 箇所に分散（ヘッダ直下の表示設定バー 562 行、モバイル詳細ボトムシート＋独自 Escape、アカウント設定モーダル、拡張フルペイン 321 行、ショートカットモーダル 760 行、統計ポップオーバー内 CPM）し、表示設定同期 UI が 2 箇所で完全重複。ヘッダ直下を圧迫し、モバイル用独自シートの複雑さを生んでいる。
 - **変更の概要**: 単一のタブ付き **「設定モーダル（表示・執筆 / 拡張機能 / ショートカット / アカウント・同期 / アプリ情報）」** へ統合し、ヘッダには高頻度トグル（テーマ切替等）＋「設定」ボタンのみを残す。表示設定バー・詳細ボトムシート・拡張フルペイン・重複同期 UI を撤廃する（バージョン情報も未ログイン時は認証画面リンク／ログイン時は設定タブから到達維持）。
-- **リスク**: **UI 導線の大幅刷新**。既存の全 E2E テスト（設定・拡張・ショートカット・アカウント操作）と `docs/MANUAL_TESTS.md` の更新が必要。
+- **リスク**: **UI 導線の大幅刷新**。既存の全 E2E テスト（設定・拡張・ショートカット・アカウント操作）と `docs/MANUAL_TESTS.md`・`docs/project/features.md`・`docs/BROWSER_COMPATIBILITY.md` §2-7 の同期更新が必要。
 - **メリット**: **[可読性・UX・保守性・波及削減]** ユーザーが「設定はここ」と迷わなくなり、Haskell View・State・JS Escape 制御・CSS を合計数千行単位で簡素化できる最大レバレッジ項目。
-- **依存関係**: `RF-CLH-03` と同時設計・推進が最適
+- **依存関係**: `RF-CLH-03`（相互連携推奨）
 - **採否**: `未決定`
 
 ### `RF-UI-02`: ヘッダ・PC ツールバー・ランチャー・入出力 5 導線・マクロ繰返モーダルの整理統合
@@ -545,7 +545,7 @@
 - **対象箇所**: `View/Chrome.hs:824-1087`, `View/Editor.hs:429-1040`, `View/List.hs`, `View/Modals.hs:751,941-1350`, `View/Modals/Tools.hs`
 - **現状と理想のギャップ**: PC 幅でヘッダ 14 項目・ツールバー 25+ 項目がフラット展開、同一モーダルの「クイック切替」「コマンド」が 2 ボタン並置、入出力導線が 5 箇所に分裂（原本出力は形式変換モーダルの最初の選択肢と重複、サイドバー一括保存は復元・ZIP モーダルと重複）、マクロはツールバー 4 ボタン直置き＋2 モーダル分裂。
 - **変更の概要**: ランチャー入口を 1 本化（`⌘K`/`⌘⇧P` 両ショートカット維持）、PC ツールバーを主要 7〜8 操作＋構造化 `…` メニューへ整理、入出力を「文書単位（エクスポート／形式変換）」と「ワークスペース単位（バックアップ・取込＋D&D）」の 2 系統に統合、マクロ繰返再生をマクロ管理またはパレット内へ統合する。
-- **リスク**: UI 変更に伴い E2E テストと `docs/MANUAL_TESTS.md` の更新が必要。パワーユーザー向けショートカットは一切削らず維持すること。
+- **リスク**: UI 変更に伴い E2E テスト・`docs/MANUAL_TESTS.md`・`docs/project/features.md`・`docs/BROWSER_COMPATIBILITY.md` §2-7（代替ボタン導線の記載）の同期更新が必要。パワーユーザー向けショートカットは一切削らず維持すること。
 - **メリット**: **[UX・可読性・保守性]** 画面の視覚ノイズ大幅低減、ツールバー 612 行および重複モーダル／アクションの削減。
 - **依存関係**: `RF-UI-01`
 - **採否**: `未決定`
@@ -573,9 +573,9 @@
 ### `RF-UI-05`: `DisplaySettings` の同期設定 vs 端末レイアウト状態の型・ストレージ分離
 - **優先度 / 規模 / 移行方式**: `P1` / `M` / `互換吸収`
 - **対象箇所**: `Client/OfflineSync.hs:1041-1092,1166-1240`, `bridge/layout-scroll.js:498-591,1164-1194`, `State/SubStates.hs:374`
-- **現状と理想のギャップ**: `DisplaySettings` 25 項目に同期対象 12 項目・端末固有設定・一時 UI 開閉状態（`sidebarCollapsed`, `mdHelperCollapsed`, `splitRatioPercent`）・直近エクスポート選択肢（`lastExportOptions`）が混在。結果、JS 側 `scrubSyncedDisplaySettingsToGuest` に端末ローカル 13 項目の手書きホワイトリストが必要になり、コメント旧記載（11 項目）やフォールバック欠落ドリフトを生んでいる。
+- **現状と理想のギャップ**: `DisplaySettings` 25 項目に同期対象 12 項目・端末固有設定・一時 UI 開閉状態（`sidebarCollapsed`, `mdHelperCollapsed`, `splitRatioPercent`）・直近エクスポート選択肢（`lastExportOptions`）が混在。結果、JS 側 `scrubSyncedDisplaySettingsToGuest` に端末ローカル 13 項目の手書きホワイトリストが必要になり、Haskell 側コメント旧記載（`OfflineSync.hs:1077` / `State/SubStates.hs:374` の「11 項目」）やフォールバック欠落ドリフトを生んでいる。
 - **変更の概要**: `SyncedDisplayPrefs`（サーバ同期対象・ログアウト時ゲスト基準スクラブ対象）と `DeviceLayoutPrefs`（端末固有・非同期）の 2 型（＋明確な `localStorage` キーまたはトップレベル 2 セクション）へ分離し、手書きホワイトリストを不要にする。
-- **リスク**: 既存 `localStorage("tamatsuzura_display_settings")` からの透過読込フォールバック（互換吸収）を実装して既存設定を維持する。
+- **リスク**: 既存 `localStorage("tamatsuzura_display_settings")` および未ログイン用 `localStorage("tamatsuzura_guest_display_settings")` からの透過読込フォールバック（互換吸収）を実装して既存設定を維持する。
 - **メリット**: **[型保証・セキュリティ・保守性]** ログアウト時スクラブ漏れを型構造で防止し、同期対象境界を自明化。
 - **依存関係**: `RF-CMN-04`
 - **採否**: `未決定`
@@ -585,7 +585,7 @@
 ## 8. 横断規約・衛生改善 (`XCT`)
 
 ### `RF-XCT-01`: レコードフィールド接頭辞・開閉フラグ・`unWrap`・`Show`/`ToText`・関数/キー命名統一
-- **優先度 / 規模 / 移行方式**: `P3` / `L` / `移行不要`（ストレージキー変更を含める場合は `互換吸収`）
+- **優先度 / 規模 / 移行方式**: `P3` / `L` / `移行不要 / 互換吸収`（ストレージキー変更を含める場合は `互換吸収`）
 - **対象箇所**: `Common/{Template,Preferences,Text,Document,Api,Auth,Revision}.hs`, `ExtensionApi.hs`, `Server/Storage/*.hs`, `Client/{State,Action,I18n}.hs`, `client/web/`
 - **現状と理想のギャップ**: `DuplicateRecordFields + NoFieldSelectors + OverloadedRecordDot` 採用にもかかわらず `tpl*`/`ss*`/`share*`/`pubShare*`/`macro*`/`psj*` 等の冗長接頭辞が混在（`st.shareModal.shareModalOpen` 等の二重修飾）。開閉 `Bool` 11 命名、位置引数 `newtype` と `unWrap` 混在、`Show`/`ToText` 二重定義、`ShortcutEditorOp` のみ非 `*Action`、Storage 関数の `User` / `*At` 揺れ、JS/HS 内部 JSON の snake/camel 混在、`I18n` サブレコード名揺れ。
 - **変更の概要**: [target-architecture.md](./target-architecture.md) §7-2 の規約に従い命名を一貫化する（外部 API JSON や既存 `localStorage`/IDB キー名を変える場合は互換読込または刷新マイルストーンに合わせる）。
@@ -642,11 +642,13 @@ flowchart LR
 
 | 暫定マイルストーン案 | 主な含まれる項目 ID（たたき台） | 狙い・特徴 |
 | --- | --- | --- |
-| **M75（P0 緊急品質・性能・ドリフト修正）** | `RF-DB-01`, `RF-DB-02`, `RF-DB-03`, `RF-CMN-01`, `RF-CMN-02`, `RF-SRV-03`, `RF-CLH-07`, `RF-WEB-04`（ドリフト 2 件）, `RF-UI-04`（ガード漏れ） | 破壊的変更ゼロで実バグ・O(N²)/OOM 地雷・Warp 障害接続バグ・描画ホットパスを最速解消 |
+| **M75（P0 緊急品質・性能・ドリフト修正）** | `RF-DB-01`, `RF-DB-02`, `RF-DB-03`, `RF-CMN-01`, `RF-CMN-02`, `RF-SRV-03`, `RF-CLH-07`, `RF-WEB-04`（ドリフト 2 件）, `RF-UI-04`（`isSwrPending` ガード漏れ） | 破壊的変更ゼロで実バグ・O(N²)/OOM 地雷・Warp 障害接続バグ・描画ホットパスを最速解消 |
 | **M76（共通層・拡張機構の型安全化＆共通基盤）** | `RF-CMN-03`, `RF-CMN-04`, `RF-CMN-05`, `RF-CMN-06`, `RF-CMN-07`, `RF-CMN-08`, `RF-API-07` | サーバ・クライアント双方の土台である `common` と `extension-api` を先に綺麗にする |
 | **M77（サーバ・DB・API 契約＆CGI 最適化）** | `RF-API-01`, `RF-API-02`, `RF-API-03`, `RF-API-04`, `RF-DB-04`, `RF-DB-05`, `RF-DB-06`, `RF-DB-07`, `RF-SRV-01`, `RF-SRV-02`, `RF-SRV-04`, `RF-SRV-05`, `RF-SRV-06` | ファントム型 Tx・サーバ分割・FTS5/制約/レート制限正規化・CGI 起動削減・OpenAPI 契約保証 |
-| **M78（UI 仕様合理化＋CSS/JS 境界刷新）** | `RF-UI-01`, `RF-UI-02`, `RF-UI-03`, `RF-UI-04`, `RF-UI-05`, `RF-WEB-01`, `RF-WEB-02`, `RF-WEB-03`, `RF-WEB-04`, `RF-WEB-05`, `RF-WEB-06` | 設定統合モーダル・ツールバー/インスペクタ/下部バー整理・CSS 4,000 行削減・JS 疑似クリック廃止・IDB 分離 |
-| **M79（クライアント Haskell 状態モデル・モジュール刷新）** | `RF-CLH-01`, `RF-CLH-02`, `RF-CLH-03`, `RF-CLH-04`, `RF-CLH-05`, `RF-CLH-06`, `RF-CLH-08`, `RF-CLH-09` | `SessionState`・`ActiveModal`・単一 `classifyAction`・`View` レイヤ健全化・巨大モジュール/I18n 分割 |
+| **M78（UI 仕様合理化＋CSS/JS 境界刷新）** | `RF-UI-01`, `RF-UI-02`, `RF-UI-03`, `RF-UI-04`（単一 DOM 化・`<datalist>` 置換）, `RF-UI-05`, `RF-WEB-01`, `RF-WEB-02`, `RF-WEB-04`（残りの分割・統合）, `RF-WEB-05`, `RF-WEB-06` | 設定統合モーダル・ツールバー/インスペクタ/下部バー整理・CSS 4,000 行削減・IDB 分離・JS 分割 |
+| **M79（クライアント Haskell 状態モデル・モジュール刷新＆JS 逆流廃止）** | `RF-CLH-01`, `RF-CLH-02`, `RF-CLH-03`, `RF-CLH-04`, `RF-CLH-05`, `RF-CLH-06`, `RF-CLH-08`, `RF-CLH-09`, `RF-WEB-03` | `SessionState`・`ActiveModal`・単一 `classifyAction`・`View` レイヤ健全化・巨大モジュール/I18n 分割・JS 疑似クリック廃止 |
 | **M80（API 名前空間刷新・カーソル・横断命名仕上げ）** | `RF-API-05`, `RF-API-06`, `RF-XCT-01`, `RF-XCT-02` | 破壊的 API 刷新（採択時）・カーソルページネーション・全パッケージ命名/粒度/死蔵コードの最終統一 |
 
-> **補足**: M78（UI 合理化）と M79（クライアント Haskell 状態モデル刷新）は `ActiveModal` (`RF-CLH-03`) や `View/*` 分割 (`RF-CLH-06`) で密接に連動するため、採択内容次第では「まず `RF-CLH-01`/`05`/`09` + CSS (`RF-WEB-01`/`02`) → 次に UI 合理化＋`SessionState`/`ActiveModal` 同時刷新」とする編成も有効です。Phase 3 の採否確定後に最適な依存順へ組み替えます。
+> **補足**:
+> - 全 11 件の `P0` のうち、`RF-CMN-04`（`MacroStore` 昇格・規模 L・互換吸収あり）は M76、`RF-API-01`（`RF-CMN-05` 依存）は M77 へ配置し、M75 は型刷新や互換吸収を伴わない即時修正 9 件に絞っています（必要なら `RF-CMN-04` のスロット名上限 64/128 文字の最小一致修正のみ M75 へ前倒し可能です）。
+> - `RF-WEB-03`（JS 疑似クリック廃止）は `RF-CLH-03`（`ActiveModal` ADT）に依存するため M79 へ配置しています。また M78（UI 合理化）と M79（クライアント Haskell 状態モデル刷新）は `RF-UI-01` ⇔ `RF-CLH-03` で相互連携するため、採択内容次第では「まず `RF-CLH-01`/`05`/`09` + CSS (`RF-WEB-01`/`02`) → 次に UI 合理化＋`SessionState`/`ActiveModal`＋`RF-WEB-03` 同時刷新」とする編成も有効です。Phase 3 の採否確定後に最適な依存順へ組み替えます。

@@ -20,7 +20,7 @@ TamaTsuzura は以下の 4 つの物理制約を同時に満たす必要があ�
 1. **単一真実源（Single Source of Truth）**: API 契約・ドメイン型・検証規則・設定スキーマ・拡張多言語メタデータ・CSS 密度トークンを複数層で重複定義しない。
 2. **不正状態の型レベル排除（Make Illegal States Unrepresentable）**: セッション境界・排他モーダル・非同期状態機械・検証前後・トランザクション種別・非負/範囲数値を ADT・Newtype・Phantom Type で表現する（ただし [coding_rules_haskell.md](../../coding_rules_haskell.md) 4-1 に従い、過度な型レベル複雑化より可読性を優先する）。
 3. **一方向レイヤリングと薄い境界**: 全パッケージ・全モジュールが一方向 DAG を成し、循環回避のための寄せ集めモジュールや、JS からの DOM スクレイピングによる状態の逆流を一切置かない。
-4. **データ指向・ゼロコピーに近い性能設計**: CGI の起動本数削減、SQLite の集合指向/カバリング索引/外部コンテンツ FTS5、Wasm の O(N) 単一パス・正格評価・`Builder`・メタ/本文分離エンベロープ・描画メモ化＋Keyed VDOM を標準とする。
+4. **データ指向・ゼロコピーに近い性能設計**: CGI の起動本数削減、SQLite の集合指向/カバリング索引/コンテンツレスまたは外部コンテンツ FTS5、Wasm の O(N) 単一パス・正格評価・`Builder`・メタ/本文分離エンベロープ・描画メモ化＋Keyed VDOM を標準とする。
 5. **UI 構造の合理化による全層簡素化**: 設定・モーダル・入出力・補助パネル・モバイル下部操作を少数の汎用 UI プリミティブへ統合することで、UX の見通し向上と State/Action/View/JS/CSS の構造簡素化を同時に達成する。
 
 ### 理想のパッケージ・内部レイヤー依存グラフ
@@ -68,7 +68,8 @@ flowchart TD
         ClDomain["Markdown.* / QuickPalette / Shortcuts / BackupZip / I18n.*"]
         ClUpdate["Update.* (純粋状態遷移 + ClientEnv)"]
         ClView["View.* (軽量射影・Keyed VDOM・App 非依存)"]
-        ClApp["App (MVU 組立・ポストフック) + ExtensionRegistry"]
+        ClApp["App (client-core: MVU 組立・ポストフック)"]
+        ClReg["ExtensionRegistry (結線層: src/)"]
         WebBridge["src/client/web (薄い JSFFI / IDB / CM6 / SW / CSS @layer)"]
 
         ClState --> ApiDto
@@ -82,7 +83,8 @@ flowchart TD
         ClView --> ClDomain
         ClApp --> ClUpdate
         ClApp --> ClView
-        ClApp -. 同梱登録のみ .-> Exts
+        ClReg --> ClApp
+        ClReg -. 同梱登録のみ .-> Exts
         ClEnv --> WebBridge
     end
 ```
@@ -115,7 +117,7 @@ flowchart TD
 - **HTTP ステータスとドメイン詳細理由の二層エラー型**:
   - `ApiError` に汎用 HTTP 連動コード（`error`: `conflict`, `payload_too_large` 等）に加え、機械判別可能な詳細コード **`reason`（または細分化された `ApiErrorCode`）**（例: `revision_conflict`, `updated_at_conflict`, `document_in_trash`, `document_not_trashed`, `quota_documents_exceeded`, `quota_storage_exceeded`, `quota_revisions_exceeded`, `quota_templates_exceeded`, `registration_closed`, `csrf_invalid`）を持たせる。クライアントは英語 `message` 文字列に一切依存せず分岐・多言語化できる。
 - **条件付き GET（`ETag` / `If-None-Match`）と冪等性**:
-  - `GET /api/me/preferences`（`version`）、`GET /api/documents/{id}`（`revision` + `updated_at` + `is_pinned`）、`GET /api/documents` / `tags` / `folders` / `templates` に軽量 `ETag` を付与し、未変更時は `304 Not Modified` でレスポンス生成・転送コストを削減する。
+  - プライバシー保護のため現行の `Cache-Control: no-store`（ブラウザのディスク HTTP キャッシュへ認証済み本文を残さない）を維持したまま、`GET /api/me/preferences`（`version`）・`GET /api/documents/{id}`（`revision` + `updated_at` + `is_pinned`）・一覧/タグ/フォルダ/テンプレートへ軽量 `ETag` を返却し、**クライアント側（`Client.Api` / IndexedDB）で ETag を保持して手動で `If-None-Match` を送信・`304 Not Modified` を処理する**方式とする（`no-store` 下ではブラウザ自動送信が行われないため。共有ホスティング Apache CGI での `HTTP_IF_NONE_MATCH` 透過も事前検証する）。
   - `POST /api/documents` の `Idempotency-Key` 既存ヒット時は `200 OK`（新規作成時のみ `201 Created`）または明示ヘッダで冪等リプレイを識別可能にする。
 - **JSON 出力ポリシーの統一**:
   - 省略可能フィールドの `null` 出力 vs キー省略ルールを全 DTO で統一する（例：リソース表現では明示的 `null` 許容項目を `required` かつ `nullable: true` として常に `null` 出力し、部分更新・任意メタ入力はキー省略を基本とする）。`.:?`（`null` を省略扱い）と `.:!`（`null` 拒否）の混在も解消する。
@@ -125,7 +127,7 @@ flowchart TD
 - **Servant ルートの完全型付け**:
   - `DocumentId`, `SessionId`, `ShareToken`, `RevisionNumber`, `TemplateId`, `DocumentStatusFilter`, `DocumentSortOrder`, `TagMatchMode`, `NonNegativeInt`, `PositiveInt` に `FromHttpApiData` を実装し、`Server/Api.hs` から生 `Text` の `Capture`/`QueryParam` と 16 位置引数ハンドラを排除する。
   - 複数クエリパラメータは Servant の `NamedRoutes` またはクエリレコード型へ集約する。
-  - 内部ミドルウェアが解決したクライアント IP やスライディング延長結果・認証ユーザー ID は `Wai.vault` を通じて受け渡し、公開 Servant API 型から `X-TamaTsuzura-Client-IP` や未使用 `Set-Cookie` ヘッダ型を撤去する。
+  - 認証済みルートのクライアント IP・事前認証済みセッション・スライディング延長および `Set-Cookie` / `X-TamaTsuzura-User-Id` 付与は、ルート属性表でゲートした WAI ミドルウェア（未認証の `/api/health` や `/api/public/*` での不要な DB 照合を回避）で完結させ、`Wai.vault`（`vault` パッケージ依存追加）経由でハンドラへ渡す。一方、ハンドラ内でユーザー ID を新規確定する未認証ルート（`handleLogin` / `handleRegister`）は Servant の `Headers` 戻り値型で直接 `X-TamaTsuzura-User-Id` を返すことで、応答方向の `IORef` 2 本と公開 API の内部ヘッダ `X-TamaTsuzura-Client-IP`・未使用 `Set-Cookie` 型を完全に撤去する。
 - **OpenAPI との自動契約テスト**:
   - `docs/api/openapi.yaml` を人手だけで保守し続けないよう、テストスイート内で Servant API の全エンドポイント（パス・HTTP メソッド）および全主要 DTO の `ToJSON`/`FromJSON` サンプル・必須キー・エラーコードが `openapi.yaml` と一致することを自動検証する契約テスト（あるいは Servant からのスキーマ検証・生成補助）を組み込む。
 
@@ -142,7 +144,7 @@ flowchart TD
 
 | テーブル | あるべき制約・構造設計 |
 | --- | --- |
-| **時刻列全般** | 現行の ISO 8601 UTC 文字列を維持する場合は固定 27 文字（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）の `CHECK (length(col) = 27 AND substr(col, 27, 1) = 'Z')` と厳格パーサを強制。抜本刷新（エクスポート＆インポート許容時）なら Unix マイクロ秒 `INTEGER`（8 バイト固定・辞書順バグ不可・索引省サイズ）を検討 |
+| **時刻列全般** | 現行の ISO 8601 UTC 文字列を維持する場合は固定 27 文字（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）の `CHECK (length(col) = 27 AND substr(col, 27, 1) = 'Z')` と厳格パーサを強制する（既存 DB に秒未満桁なしの旧形式行が存在し得る場合は制約付与前に正規化ステップを実行）。抜本刷新（[README.md](./README.md) §3 のデータ保全条件を満たすエクスポート＆インポート許容時）なら Unix マイクロ秒 `INTEGER`（8 バイト固定・辞書順バグ不可・索引省サイズ）を検討 |
 | **`documents`** | `UNIQUE (id, owner_id)`（子テーブルからの複合 FK 先）、`CHECK (deleted_at IS NULL OR is_pinned = 0)`（ゴミ箱内ピン留め不可）、`CHECK (revision >= 1)`、`CHECK (storage_bytes >= 0)` |
 | **`document_tags`** | `(document_id, tag)` 主キーに加え、マルチユーザー検索高速化のため `owner_id` を含めた複合 FK `(document_id, owner_id) REFERENCES documents(id, owner_id) ON DELETE CASCADE` と `(owner_id, lower_tag, document_id)` 索引（または生成列 `tag_lower TEXT GENERATED ALWAYS AS (lower(tag)) STORED`）を検討 |
 | **`document_revisions`** | `CHECK (added_lines >= 0 AND removed_lines >= 0)`、`CHECK (revision >= 1)`。チェックポイント間隔・本文上限の整合を維持 |
@@ -155,8 +157,11 @@ flowchart TD
 ### 2-3. FTS5 全文検索・索引・クエリ・使用量・接続プールの理想設計
 
 1. **スケーラブルな FTS5 設計**:
-   - **本文・タイトルのみ FTS5 索引対象とし、`folder` を FTS5 から分離する**: フォルダ名変更・一括フォルダ移動で無関係な数百件の本文が再トークナイズされるロック爆発を構造的に根絶する。フォルダ語句の検索は `(owner_id, deleted_at, folder)` インデックス（または軽量メタ検索）で十分に高速処理できる。
-   - **外部コンテンツ FTS5（`content='documents', content_rowid='rowid'`）または所有者分離索引**: 本文の DB ストレージ 3〜5 倍増幅を抑制しつつ、クエリ時は必ず対象 `owner_id` へ先にスコープを絞る（全ユーザー横断 `IN (...)` や非相関 `UNION` を禁止）。
+   - **本文・タイトルのみ FTS5 索引対象とし、`folder` を FTS5 から分離する**: フォルダ名変更・一括フォルダ移動で無関係な数百件の本文が再トークナイズされるロック爆発を構造的に根絶する。フォルダ語句の検索は `(owner_id, deleted_at, folder)` のカバリング索引スキャン（本文 BLOB 非読込）で高速処理する。
+   - **本文二重保持（`%_content` 約 1 倍分）の排除と SQLite FTS5 整合制約への適合**: 現行 `documents` は `TEXT PRIMARY KEY` であり明示 `INTEGER PRIMARY KEY` を持たないため（`VACUUM` で暗黙 `rowid` が変化し得る）、かつ `lower()`＋`tokenize='trigram case_sensitive 1'` を採用しているため、無条件に `content='documents', content_rowid='rowid'` へ切り替えると `VACUUM` 後の索引破損および `integrity-check` / `rebuild` 破綻を起こす。したがって以下の 2 案から選択する（いずれも削除・更新時は FTS5 専用の `'delete'` コマンドトリガを使用する）：
+     - **案 A（推奨：コンテンツレス FTS5 `content=''` ＋現行 `document_fts_map` 維持）**: `documents` テーブル無変更・`VACUUM` 安全・`lower()`＋`trigram case_sensitive 1` 仕様維持のまま `%_content` の本文コピーを撤廃する（`trigram` 転置索引本体 `%_data` は保持される）。SQLite 3.43+ が保証できる環境では `contentless_delete=1` の併用も検討する。
+     - **案 B（外部コンテンツ FTS5 `content='documents'`）**: `documents` へ明示 `seq_id INTEGER PRIMARY KEY`（`id TEXT NOT NULL UNIQUE`）と `VIRTUAL` 生成列（`title_lower` / `body_lower`）を追加し、`content_rowid='seq_id'` と `'delete'` トリガで `VACUUM`・`integrity-check`・`rebuild` すべてを整合させる。
+   - **マルチユーザー所有者スコープ**: `owner_id UNINDEXED` だけでは FTS5 `MATCH` の転置走査自体は絞れないため、実用上は `document_fts_map` へ `owner_id` を持たせて `(owner_id, fts_rowid)` 索引で結合絞り込みする（または `document_tags` へ `(owner_id, tag_lower, document_id)` 索引を持たせ、非相関 `UNION` の全ユーザー走査を排除する）。
    - **省メモリスニペット生成**: ヒット頁の本文を全件メモリ展開せず、SQLite `SQLite.fold` で 1 件ずつ逐次スニペット・一致件数・先頭一致行を抽出して即座に本文を解放する（最大数 MB の 1 文書分ピークメモリに抑える）。
 2. **インデックスの最適化**:
    - 包含関係にある冗長インデックス（`idx_documents_owner_deleted_updated` 等）や完全重複インデックス（`idx_document_shares_token`）を排除する。
@@ -205,7 +210,7 @@ flowchart TD
   - `MergeOutcome` / `DocumentBatchResponse` / `RevisionCompareResponse` から派生可能な冗長カウンタ／フラグを外し、不整合を型レベルで消す。
   - `ValidationError` をドメイン別または構造化 `FieldValidationError !ValidationField !ConstraintError` に再編し、`Common.Preferences` の `Either ApiError` や `Either Text` の分裂をすべて統一検証型へ揃える。
 - **ゼロ中間 AST シリアライズ**:
-  - 全 DTO へ `toEncoding`（`Aeson.pairs` または `DerivingVia` + `Generic`）を実装し、5 MiB 本文や 256 KiB 設定のシリアライズ時に中間 `Aeson.Value` ツリーを構築しない。
+  - 全 DTO へ `Aeson.pairs` による明示 `toEncoding` を基本として実装し、5 MiB 本文や 256 KiB 設定のシリアライズ時に中間 `Aeson.Value` ツリーを構築しない（`Generic` + `DerivingVia` を採用する場合は GHC Wasm バイナリサイズ増分を実測確認する）。
   - `DocumentId` 等へ `ToJSONKey` / `FromJSONKey` を実装し、`Map DocumentId v` の手書き `KeyMap` 変換を撤廃する。
 
 ### 3-3. `ExtensionApi` の理想設計（疎結合・多言語・外部 Wasm 対応）
@@ -262,7 +267,7 @@ runImmediateTx :: StorageHandle -> StorageTx 'ReadWrite a -> IO (Either StorageE
 | 層 | あるべきモジュール構成 | 解消される課題 |
 | --- | --- | --- |
 | **設定** | `Server/Config.hs`（`ConfigError` ADT＋`HttpSecurityConfig`, `AuthSessionConfig`, `StorageConfig`, `WarpConfig`, `AdminConfig` に責務分離）＋単一の `Origin` パーサ | `Auth/Cookie.hs` へのプロキシ/HSTS 混在、`Either Text` エラー、8 箇所の有界整数パーサ重複、Origin 二重実装 |
-| **ミドルウェア** | `Server/Middleware/{Security,BodyLimit,AuthContext,ErrorNormalize,Cgi}.hs` | Warp での二重適用、`IORef` 2 本の応答ハック、公開 API への内部ヘッダ漏洩、ハードコードパス 4 分散 |
+| **ミドルウェア** | `Server/Middleware/{Security,BodyLimit,AuthContext,ErrorNormalize,Cgi}.hs` | Warp での二重適用、`IORef` 2 本の応答ハック（認証済みルートはルート属性表ゲート付き `AuthContext` ミドルウェア＋`Wai.vault`、`login`/`register` は Servant `Headers` 直接返却）、公開 API への内部ヘッダ漏洩、ハードコードパス 4 分散 |
 | **ハンドラ** | `Server/Handler/{Health,Auth,Account,Preferences,Document,Revision,Organize,Template,Share,PublicShare}.hs` ＋ 共通 `withAuthRateLimit` ガード | `App.hs` 2,074 行の肥大化、Argon2id レート制限 6 ハンドラ重複、12 種のアプリ構築ラッパ乱立（`ServerAppOptions` レコード 1 本へ統合） |
 | **ストレージ** | `Server/Storage/{Tx,Time,Error,Connection,Pool,Migrations,Schema,Usage,IndexSync,Maintenance,Document,DocumentQuery,Organize,Backlink,Trash,Revision,Auth,RateLimit,Preferences,Share,Templates}.hs` | `Storage.hs` 2,604 行・`Schema.hs` 1,695 行の肥大化、`Logging.hs -> Schema.hs` 逆転依存、未使用エクスポート 20+ 個の整理、`FromRow` レコード化による 14 列タプル排除 |
 | **運用・ログ** | `Server/Admin/{Cli,Handlers}.hs`、`CgiMain.hs` 含む全エントリポイントの JSONL 構造化ログ統一 | 219 行手書き CLI パーサ＋330 行単一ディスパッチ、CGI プレーンテキスト stderr の不統一 |
@@ -331,7 +336,7 @@ data WorkspaceState = WorkspaceState
 - **`ClientEnv` DI の徹底**: `Update/*` からの直接 `Ffi.*` 呼び出し（`readLocationOrigin`, `scrollElementIntoViewById`, `discardBootPrefetch`）を全廃して `ClientEnv` へ収容し、認証応答ガードも `guardAuthResponse` へ統一する。
 - **描画メモ化・Keyed VDOM・大容量本文境界**:
   - Export 変換結果、Backup/ZIP 復元計画、マージプレビュー差分、コマンドパレット候補、公開共有 AST、履歴/比較 `ParsedDiff`、ハイライト済みコードトークンを状態側へメモ化し、`View/*` 内の毎描画フル再計算をゼロにする。
-  - 文書一覧・リビジョン一覧・診断行・アウトライン・Markdown ブロックへ Miso の **Keyed VDOM (`nodeHtmlKeyed`)** を導入し、重い領域は軽量メタ比較やコンポーネント境界で不要再構築を抑止する。
+  - 文書一覧・リビジョン一覧・診断行・アウトライン・Markdown ブロックへ Miso 1.15 の **Keyed VDOM（`Miso.Property.key_` / `keyProp` 等、`miso-1.15.0.0` 公開 API 準拠）** を導入し、重い領域は軽量メタ比較やコンポーネント境界で不要再構築を抑止する。
   - IndexedDB の大容量本文操作（`putCachedDocument`, `getCachedDocument`, `saveDraft`, `putPendingSave`）も `Ffi.hs` 同様のメタ JSON＋生本文エンベロープ分離へ統一し、静的ラベルの `MisoString` 事前エンコードと `Text.Lazy.Builder` を導入する。
 
 ---
@@ -353,13 +358,15 @@ data WorkspaceState = WorkspaceState
 
 ### 6-2. CSS アーキテクチャ刷新
 
-- **Cascade Layers の導入**:
+- **Cascade Layers の導入と 2 つの重要制約**:
   ```css
   @layer tokens, base, components, layout, density, utilities, print;
   ```
-  ファイル読み込み順に依存する脆いカスケードを廃止し、層ごとの優先順位を宣言的に保証する。
+  ファイル読み込み順に依存する脆いカスケードを廃止し、層ごとの優先順位を宣言的に保証する。ただし CSS Cascade Layers 仕様上、以下 2 点を厳守する：
+  1. **CodeMirror 6（`style-mod`）無層 `<style>` との共存**: CodeMirror 6 はランタイムで無層（unlayered）`<style>` を注入し、無層の通常ルールは全 `@layer` 通常ルールに勝つため、`.cm-*` 上書きは `EditorView.theme(...)` 側へ寄せるか意図的に無層（`@layer` 外）で管理する。
+  2. **`!important` の優先順位逆転防止**: `@layer` 内では `!important` の強さが層順と逆転（先頭層が最強）するため、`@layer print` より前の層（`prefers-reduced-motion` 等）から `!important` を除去して設計を整合させる。
 - **密度のトークン化＋単一属性**:
-  - JS 側（`matchMedia('(max-width: 600px)')` + ユーザー設定 `auto|standard|compact`）で単一属性 `data-effective-density="standard|compact"` を `<html ...>` に設定し、`tokens.css` 側で `--tt-ctrl-h`, `--tt-ctrl-px`, `--tt-ctrl-py`, `--tt-ctrl-font`, `--tt-bar-px`, `--tt-bar-py` 等の密度トークンを切り替える。
+  - JS 側（`matchMedia('(max-width: 600px)')` の初期評価＋`change` リスナー追従、およびユーザー設定 `auto|standard|compact`）で単一属性 `data-effective-density="standard|compact"` を `<html ...>` に設定し、`tokens.css` 側で `--tt-ctrl-h`, `--tt-ctrl-px`, `--tt-ctrl-py`, `--tt-ctrl-font`, `--tt-bar-px`, `--tt-bar-py` 等の密度トークンを切り替える（初回ペイント時の跳ねを防ぐため起動画面スタイルは属性未設定時の既定値と整合させる）。
   - これにより 934 セレクタに及ぶ `:root[data-layout-density="compact"]` と `@media (max-width: 600px) :root[data-layout-density="auto"]` の二重コピペ（約 3,000〜4,000 行）を撤廃する。
 - **責務別ファイル構成・3 ブレークポイント・トークン統一**:
   - マイルストーン年代順の 15 ファイルを、責務別（`tokens.css`, `base.css`, `layout.css`, `components/{buttons,header,sidebar,editor,preview,inspector,modals,diff,public-share}.css`, `print.css`）へ再編する。
