@@ -47,6 +47,7 @@ import qualified System.Directory.OsPath         as Dir
 import qualified System.OsPath                   as OS
 import           TamaTsuzura.Common.Document     (mkDocumentId)
 import           TamaTsuzura.Common.Share        (mkShareToken)
+import           TamaTsuzura.Server.Api          (isApiPathSegments)
 
 -- | 静的アセット配信時に選択される事前圧縮エンコーディング種別。
 data PrecompressedEncoding
@@ -274,7 +275,7 @@ staticFilesMiddleware rootDir = staticFilesMiddlewareWithRoot (prepareStaticRoot
 -- | キャッシュ済みルート供給関数を受け取る静的アセット配信ミドルウェア本体。
 staticFilesMiddlewareWithRoot :: IO (Maybe CachedStaticRoot) -> Wai.Middleware
 staticFilesMiddlewareWithRoot loadStaticRoot apiApp req respond
-    | isApiPath (Wai.pathInfo req) = apiApp req respond
+    | isApiPathSegments (Wai.pathInfo req) = apiApp req respond
     | method /= Http.methodGet && method /= Http.methodHead =
         respond methodNotAllowedResponse
     | otherwise = do
@@ -413,10 +414,6 @@ staticFilesMiddlewareWithRoot loadStaticRoot apiApp req respond
 
     method :: Http.Method
     method = Wai.requestMethod req
-
-    isApiPath :: [Text] -> Bool
-    isApiPath ("api" : _) = True
-    isApiPath _           = False
 
     notFoundResponse :: Wai.Response
     notFoundResponse = Wai.responseLBS

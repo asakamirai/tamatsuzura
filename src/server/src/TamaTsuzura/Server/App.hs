@@ -37,6 +37,7 @@ module TamaTsuzura.Server.App
     ) where
 
 import           Control.Exception                (Exception, SomeAsyncException, SomeException, catch, evaluate, fromException, throwIO)
+import           Control.Monad                    (unless)
 import           Control.Monad.IO.Class           (liftIO)
 import qualified Data.Aeson                       as Aeson
 import           Data.ByteString                  (ByteString)
@@ -44,11 +45,12 @@ import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.IORef                       (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import           Data.Maybe                       (fromMaybe, isJust)
+import           Data.Maybe                       (fromMaybe, isJust, isNothing)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import           Data.Time.Clock                  (getCurrentTime)
+import qualified Data.Vault.Lazy                  as Vault
 import           Data.Word                        (Word8)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
@@ -145,7 +147,8 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
-    ( AuthApi
+    ( ApiRoutePolicy(..)
+    , AuthApi
     , AuthPreferencesApi
     , CompareRevisionsQuery(..)
     , CsrfVerifiedSession(..)
@@ -156,19 +159,22 @@ import           TamaTsuzura.Server.Api
     , DocumentsApi
     , FoldersApi
     , PublicApi
-    , TagsApi
-    , TemplateByIdApi
-    , TemplatesApi
     , RawCookieHeader(..)
     , RawDocumentListQuery(..)
     , RawRevisionListQuery(..)
     , RawUserAgentHeader(..)
     , RevisionListQuery(..)
+    , RouteBodyLimitClass(..)
     , SessionAuthContext(..)
+    , TagsApi
     , TamaTsuzuraApi
+    , TemplateByIdApi
+    , TemplatesApi
     , apiErrorFormatters
     , apiErrorToServerError
+    , isApiPathSegments
     , jsonContentType
+    , normalizedRequestPathSegments
     , parseCompareRevisionsQuery
     , parseDiffContextParam
     , parseDocumentIdParam
@@ -179,6 +185,7 @@ import           TamaTsuzura.Server.Api
     , parseSessionIdParam
     , parseShareTokenParam
     , parseTemplateIdParam
+    , resolveApiRoutePolicy
     , tamaTsuzuraApiProxy
     )
 import           TamaTsuzura.Server.Auth.Cookie
@@ -206,8 +213,8 @@ import           TamaTsuzura.Server.Auth.Crypto
     )
 import           TamaTsuzura.Server.Auth.Middleware
     ( apiSecurityHeadersMiddlewareWith
-    , authUserIdResponseHeaderName
-    , csrfSessionAuthHandlerWithRunner
+    , authContextMiddleware
+    , csrfSessionAuthHandlerFromVault
     , defaultApiContentSecurityPolicy
     , defaultCrossOriginOpenerPolicy
     , defaultCrossOriginResourcePolicy
@@ -217,7 +224,7 @@ import           TamaTsuzura.Server.Auth.Middleware
     , normalizeRequestSecurityMiddlewareWith
     , originCheckMiddlewareWith
     , securityHeadersMiddlewareWith
-    , sessionAuthHandlerWithRunner
+    , sessionAuthHandlerFromVault
     )
 import           TamaTsuzura.Server.Config
     ( CgiConfig(..)
@@ -230,6 +237,7 @@ import           TamaTsuzura.Server.Config
     )
 import           TamaTsuzura.Server.Logging
     ( formatErrorLogLine
+    , lookupClientIpFromVault
     , sanitizeLogPath
     , structuredAccessLogMiddleware
     , writeLogLineStderr
@@ -438,7 +446,18 @@ mkApplicationWithRunner ::
     -> Wai.Application
 mkApplicationWithRunner withReqStorage mCgiRemoteAddr versionInfo authCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
-        . apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
+        (mkApiApplicationCore withReqStorage mCgiRemoteAddr versionInfo authCfg)
+
+-- | リクエストセキュリティ正規化 ('normalizeRequestSecurityMiddlewareWith') を含まない API コアアプリケーション。
+-- Warp 静的配信統合時は最外周で 1 回だけ正規化を適用し、二重実行を防ぐ (M75 RF-SRV-03)。
+mkApiApplicationCore ::
+       (forall b. (StorageRunner -> IO b) -> IO b)
+    -> Maybe Text
+    -> SystemVersionInfo
+    -> AuthConfig
+    -> Wai.Application
+mkApiApplicationCore withReqStorage mCgiRemoteAddr versionInfo authCfg =
+    apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
         . publicRobotsHeaderMiddleware
         . catchUncaughtExceptionsMiddleware
@@ -447,47 +466,45 @@ mkApplicationWithRunner withReqStorage mCgiRemoteAddr versionInfo authCfg =
         . normalizeCookieHeadersMiddleware
         . originCheckMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies authCfg.publicOrigin mCgiRemoteAddr
         $ \ req respond ->
-            withReqStorage $ \ storageRunner -> do
-                extendedCookieRef <- newIORef (Nothing :: Maybe Text)
-                authUserIdRef <- newIORef (Nothing :: Maybe UserId)
-                let respondWithAuthMeta :: Wai.Response -> IO Wai.ResponseReceived
-                    respondWithAuthMeta res = do
-                        mRefreshedCookie <- readIORef extendedCookieRef
-                        mAuthUserId <- readIORef authUserIdRef
-                        let withCookie :: Wai.Response
-                            withCookie = case mRefreshedCookie of
-                                Nothing -> res
-                                Just cookieHdr ->
-                                    let hasSetCookie :: Bool
-                                        hasSetCookie = any (\ (name, _) -> name == Http.hSetCookie) (Wai.responseHeaders res)
-                                    in  if hasSetCookie
-                                            then res
-                                            else Wai.mapResponseHeaders ((Http.hSetCookie, TxtEnc.encodeUtf8 cookieHdr) :) res
-
-                            statusCodeVal :: Int
-                            statusCodeVal = Http.statusCode (Wai.responseStatus withCookie)
-
-                            withUserId :: Wai.Response
-                            withUserId = case mAuthUserId of
-                                Just uid | statusCodeVal >= 200 && statusCodeVal < 300 ->
-                                    let hasUserHdr :: Bool
-                                        hasUserHdr = any (\ (name, _) -> name == authUserIdResponseHeaderName) (Wai.responseHeaders withCookie)
-                                    in  if hasUserHdr
-                                            then withCookie
-                                            else Wai.mapResponseHeaders ((authUserIdResponseHeaderName, TxtEnc.encodeUtf8 (toText uid)) :) withCookie
-                                _ -> withCookie
-                        respond withUserId
-
-                    servantApp :: Wai.Application
+            withReqStorage $ \ storageRunner ->
+                let servantApp :: Wai.Application
                     servantApp = Servant.serveWithContext
                         tamaTsuzuraApiProxy
                         ( apiErrorFormatters
-                            :. sessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef authUserIdRef
-                            :. csrfSessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef authUserIdRef
+                            :. sessionAuthHandlerFromVault
+                            :. csrfSessionAuthHandlerFromVault
                             :. EmptyContext
                         )
-                        (serverHandlers versionInfo authCfg storageRunner authUserIdRef)
-                servantApp req respondWithAuthMeta
+                        (serverHandlers versionInfo authCfg storageRunner)
+                in  authContextMiddleware authCfg storageRunner servantApp req respond
+
+-- | Warp アプリケーションの共通組立器。
+-- 最外周で 'normalizeRequestSecurityMiddlewareWith' とアクセスログを 1 回だけ適用し、
+-- @/api/*@ は直接 API コアへ、非 API パスは静的アセット配信＋Web セキュリティヘッダへ振り分ける (M75 RF-SRV-03)。
+assembleWarpApplication ::
+       AuthConfig
+    -> Maybe Wai.Middleware
+    -> Bool
+    -> Wai.Application
+    -> Wai.Application
+assembleWarpApplication authCfg mStaticMw accessLogOn apiAppCore =
+    normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
+        . accessLogMw
+        $ case mStaticMw of
+            Nothing -> apiAppCore
+            Just staticMw ->
+                let staticApp :: Wai.Application
+                    staticApp = securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains (staticMw apiAppCore)
+                in  \ req respond ->
+                        if isApiPathSegments (normalizedRequestPathSegments req)
+                            then apiAppCore req respond
+                            else staticApp req respond
+  where
+    accessLogMw :: Wai.Middleware
+    accessLogMw =
+        if accessLogOn
+            then structuredAccessLogMiddleware writeLogLineStderr
+            else id
 
 -- | 既定の 'defaultAuthConfig' を用いた Warp 開発・スタンドアロン運用向け WAI アプリケーションを構築する。
 -- @staticDir@ が指定された場合、@/api/...@ 以外へのリクエストを静的アセット配信へ振り分ける。
@@ -500,12 +517,12 @@ mkWarpApplicationWithAuth mDir = mkWarpApplicationWithAuthAndVersion mDir emptyS
 
 -- | 指定した 'SystemVersionInfo' および 'AuthConfig' を用いた Warp 運用向け WAI アプリケーションを構築する。
 mkWarpApplicationWithAuthAndVersion :: Maybe OsPath -> SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
-mkWarpApplicationWithAuthAndVersion Nothing versionInfo authCfg storageCfg =
-    mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg
-mkWarpApplicationWithAuthAndVersion (Just dir) versionInfo authCfg storageCfg =
-    normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
-        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
-        $ staticFilesMiddleware dir (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
+mkWarpApplicationWithAuthAndVersion mDir versionInfo authCfg storageCfg =
+    assembleWarpApplication
+        authCfg
+        (fmap staticFilesMiddleware mDir)
+        False
+        (mkApiApplicationCore (withRequestStorage storageCfg) Nothing versionInfo authCfg)
 
 -- | 静的配信ルートの正規化パスを起動時に 1 回キャッシュする Warp 向け WAI アプリケーションを構築する。
 mkWarpApplicationIO :: Maybe OsPath -> StorageConfig -> IO Wai.Application
@@ -517,14 +534,13 @@ mkWarpApplicationWithAuthIO mDir = mkWarpApplicationWithAuthAndVersionIO mDir em
 
 -- | 指定した 'SystemVersionInfo'・'AuthConfig'・起動時静的ルートキャッシュを用いた Warp 向け WAI アプリケーションを構築する。
 mkWarpApplicationWithAuthAndVersionIO :: Maybe OsPath -> SystemVersionInfo -> AuthConfig -> StorageConfig -> IO Wai.Application
-mkWarpApplicationWithAuthAndVersionIO Nothing versionInfo authCfg storageCfg =
-    pure (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
-mkWarpApplicationWithAuthAndVersionIO (Just dir) versionInfo authCfg storageCfg = do
-    staticMw <- mkStaticFilesMiddleware dir
-    pure
-        $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
-        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
-        $ staticMw (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
+mkWarpApplicationWithAuthAndVersionIO mDir versionInfo authCfg storageCfg = do
+    mStaticMw <- traverse mkStaticFilesMiddleware mDir
+    pure $ assembleWarpApplication
+        authCfg
+        mStaticMw
+        False
+        (mkApiApplicationCore (withRequestStorage storageCfg) Nothing versionInfo authCfg)
 
 -- | 接続プール ('StoragePool')・構造化 JSONL アクセスログ・起動時静的ルートキャッシュを統合した
 -- Warp 常駐モード向け WAI アプリケーションを構築する。
@@ -536,27 +552,12 @@ mkWarpApplicationWithPoolIO ::
     -> Bool
     -> IO Wai.Application
 mkWarpApplicationWithPoolIO mStaticDir versionInfo authCfg pool accessLogOn = do
-    let apiApp :: Wai.Application
-        apiApp = mkApplicationWithPool pool versionInfo authCfg
-
-        accessLogMw :: Wai.Middleware
-        accessLogMw =
-            if accessLogOn
-                then structuredAccessLogMiddleware writeLogLineStderr
-                else id
-    case mStaticDir of
-        Nothing ->
-            pure
-                $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
-                . accessLogMw
-                $ apiApp
-        Just dir -> do
-            staticMw <- mkStaticFilesMiddleware dir
-            pure
-                $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
-                . accessLogMw
-                . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
-                $ staticMw apiApp
+    mStaticMw <- traverse mkStaticFilesMiddleware mStaticDir
+    pure $ assembleWarpApplication
+        authCfg
+        mStaticMw
+        accessLogOn
+        (mkApiApplicationCore (withPooledRequestStorage pool) Nothing versionInfo authCfg)
 
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ / @REMOTE_ADDR@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
@@ -680,8 +681,11 @@ cgiRequestMiddleware mScriptName cgiHttps app req =
 
 limitRequestBodyMiddleware :: Int -> Int -> Int -> Wai.Middleware
 limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req respond =
-    let maxBytes :: Int
-        maxBytes = resolveRouteBodyLimit (Wai.requestMethod req) (Wai.pathInfo req)
+    let policy :: ApiRoutePolicy
+        policy = resolveApiRoutePolicy (Wai.requestMethod req) (normalizedRequestPathSegments req)
+
+        maxBytes :: Int
+        maxBytes = resolveBodyLimitBytes policy.bodyLimitClass
 
         scanJsonDepth :: Bool
         scanJsonDepth = isJsonContentTypeHeader (Wai.requestHeaders req)
@@ -696,19 +700,14 @@ limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req re
                     guardedReq = Wai.setRequestBodyChunks (readLimitedChunk maxBytes scanJsonDepth bytesReadRef depthStateRef) req
                 (app guardedReq respond `catch` handleTooLarge maxBytes) `catch` handleTooDeep
   where
-    -- 本文サイズ上限 (defaultMaxBytes) を許可するのは文書作成・文書更新の 2 ルートのみに限定し、
-    -- 設定同期・カーソルバッチ同期には専用上限を適用、それ以外の全エンドポイントは安全側で smallMaxBytes (16 KiB) を適用する。
-    resolveRouteBodyLimit :: Http.Method -> [Text] -> Int
-    resolveRouteBodyLimit method pathSegs =
-        case (method, filter (not . Txt.null) pathSegs) of
-            (m, ["api", "documents"])                       | m == Http.methodPost -> defaultMaxBytes
-            (m, ["api", "documents", "batch"])              | m == Http.methodPost -> min defaultMaxBytes maxBatchRequestBodyBytes
-            (m, ["api", "documents", _])                    | m == Http.methodPut  -> defaultMaxBytes
-            (m, ["api", "templates"])                       | m == Http.methodPost -> min defaultMaxBytes maxTemplateRequestBodyBytes
-            (m, ["api", "templates", _])                    | m == Http.methodPut  -> min defaultMaxBytes maxTemplateRequestBodyBytes
-            (m, ["api", "auth", "preferences"])             | m == Http.methodPut  -> min defaultMaxBytes maxPreferencesRequestBodyBytes
-            (m, ["api", "auth", "preferences", "cursors"])  | m == Http.methodPut  -> min defaultMaxBytes maxCursorRequestBodyBytes
-            _                                                                      -> smallMaxBytes
+    -- 本文サイズ上限区分は単一真実源である resolveApiRoutePolicy から解決する (M75 RF-SRV-03)。
+    resolveBodyLimitBytes :: RouteBodyLimitClass -> Int
+    resolveBodyLimitBytes BodyLimitDocument    = defaultMaxBytes
+    resolveBodyLimitBytes BodyLimitBatch       = min defaultMaxBytes maxBatchRequestBodyBytes
+    resolveBodyLimitBytes BodyLimitTemplate    = min defaultMaxBytes maxTemplateRequestBodyBytes
+    resolveBodyLimitBytes BodyLimitPreferences = min defaultMaxBytes maxPreferencesRequestBodyBytes
+    resolveBodyLimitBytes BodyLimitCursor      = min defaultMaxBytes maxCursorRequestBodyBytes
+    resolveBodyLimitBytes BodyLimitDefault     = smallMaxBytes
 
     isJsonContentTypeHeader :: Http.RequestHeaders -> Bool
     isJsonContentTypeHeader hdrs = case lookup Http.hContentType hdrs of
@@ -800,13 +799,14 @@ normalizeErrorResponseMiddleware app req respond =
 
     statusToFallbackApiError :: Http.Status -> ApiError
     statusToFallbackApiError status = case Http.statusCode status of
-        401 -> ApiError { code = ErrUnauthorized,     message = "Authentication required",                             field = Nothing }
-        403 -> ApiError { code = ErrForbidden,        message = "Forbidden",                                           field = Nothing }
-        404 -> ApiError { code = ErrNotFound,         message = "Endpoint not found",                                  field = Nothing }
-        405 -> ApiError { code = ErrMethodNotAllowed, message = "Method not allowed",                                  field = Nothing }
-        406 -> ApiError { code = ErrValidation,       message = "Not acceptable (only application/json is supported)", field = Nothing }
-        413 -> ApiError { code = ErrPayloadTooLarge,  message = "Request payload too large",                           field = Nothing }
-        415 -> ApiError { code = ErrValidation,       message = "Unsupported media type (expected application/json)",  field = Nothing }
+        401 -> ApiError { code = ErrUnauthorized,       message = "Authentication required",                             field = Nothing }
+        403 -> ApiError { code = ErrForbidden,          message = "Forbidden",                                           field = Nothing }
+        404 -> ApiError { code = ErrNotFound,           message = "Endpoint not found",                                  field = Nothing }
+        405 -> ApiError { code = ErrMethodNotAllowed,   message = "Method not allowed",                                  field = Nothing }
+        406 -> ApiError { code = ErrValidation,         message = "Not acceptable (only application/json is supported)", field = Nothing }
+        413 -> ApiError { code = ErrPayloadTooLarge,    message = "Request payload too large",                           field = Nothing }
+        415 -> ApiError { code = ErrValidation,         message = "Unsupported media type (expected application/json)",  field = Nothing }
+        503 -> ApiError { code = ErrServiceUnavailable, message = "Service temporarily unavailable",                     field = Nothing }
         code
             | code >= 500 -> ApiError { code = ErrInternalServer, message = "Internal server error", field = Nothing }
             | otherwise   -> ApiError { code = ErrValidation,     message = "Bad request",           field = Nothing }
@@ -822,30 +822,32 @@ jsonErrorResponse status apiErr =
 publicRobotsHeaderMiddleware :: Wai.Middleware
 publicRobotsHeaderMiddleware app req respond =
     app req $ \ res ->
-        case Wai.pathInfo req of
-            "api" : "public" : _ ->
-                let hasRobots :: Bool
-                    hasRobots = any (\ (name, _) -> name == "X-Robots-Tag") (Wai.responseHeaders res)
-                in  if hasRobots
-                        then respond res
-                        else respond (Wai.mapResponseHeaders (("X-Robots-Tag", "noindex, nofollow") :) res)
-            _ -> respond res
+        let policy :: ApiRoutePolicy
+            policy = resolveApiRoutePolicy (Wai.requestMethod req) (normalizedRequestPathSegments req)
+        in  if policy.publicRobotsNoIndex
+                then
+                    let hasRobots :: Bool
+                        hasRobots = any (\ (name, _) -> name == "X-Robots-Tag") (Wai.responseHeaders res)
+                    in  if hasRobots
+                            then respond res
+                            else respond (Wai.mapResponseHeaders (("X-Robots-Tag", "noindex, nofollow") :) res)
+                else respond res
 
-serverHandlers :: SystemVersionInfo -> AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server TamaTsuzuraApi
-serverHandlers versionInfo authCfg storageRunner authUserIdRef =
+serverHandlers :: SystemVersionInfo -> AuthConfig -> StorageRunner -> Server TamaTsuzuraApi
+serverHandlers versionInfo authCfg storageRunner =
     handleHealth authCfg storageRunner
         :<|> handleSystemVersion versionInfo
-        :<|> authHandlers authCfg storageRunner authUserIdRef
+        :<|> authHandlers authCfg storageRunner
         :<|> documentsHandlers authCfg storageRunner
         :<|> tagsHandlers storageRunner
         :<|> foldersHandlers storageRunner
         :<|> templatesHandlers storageRunner
         :<|> publicHandlers authCfg storageRunner
 
-authHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server AuthApi
-authHandlers authCfg storageRunner authUserIdRef =
-    handleRegister authCfg storageRunner authUserIdRef
-        :<|> handleLogin authCfg storageRunner authUserIdRef
+authHandlers :: AuthConfig -> StorageRunner -> Server AuthApi
+authHandlers authCfg storageRunner =
+    handleRegister authCfg storageRunner
+        :<|> handleLogin authCfg storageRunner
         :<|> handleLogout authCfg storageRunner
         :<|> handleMe
         :<|> handleUpdateProfile storageRunner
@@ -943,17 +945,69 @@ handleHealth authCfg storageRunner = do
 handleSystemVersion :: SystemVersionInfo -> SessionAuthContext -> Handler SystemVersionInfo
 handleSystemVersion versionInfo _authCtx = pure versionInfo
 
+-- | Argon2id 計算を伴う認証・共有パスコードハンドラ共通のレート制限計画 (M75 RF-SRV-03)。
+data AuthRateLimitPlan = AuthRateLimitPlan
+    { backoffLimits   :: ![(Text, Int)]
+      -- ^ 失敗累積バックオフ制限 (キー, ロック発動しきい値)
+    , burstLimits     :: ![BurstLimitSpec]
+      -- ^ 成功時にもリセットされない固定窓 Argon2id バースト制限
+    , ipOnlyKey       :: !(Maybe Text)
+      -- ^ 成功時減算レシート対象となる IP 単独キー
+    , releaseKeysOnOk :: ![Text]
+      -- ^ 認証・検証成功時に失敗カウンタをクリアするキー一覧
+    }
+
+argon2IpBurstSpec :: Text -> BurstLimitSpec
+argon2IpBurstSpec ipBucket = BurstLimitSpec
+    { rateKey       = "argon2-ip:" <> ipBucket
+    , maxRequests   = argon2IpBurstMaxRequests
+    , windowSeconds = argon2BurstWindowSeconds
+    }
+
+argon2UserBurstSpec :: Text -> BurstLimitSpec
+argon2UserBurstSpec unameText = BurstLimitSpec
+    { rateKey       = "argon2-user:" <> unameText
+    , maxRequests   = argon2UserBurstMaxRequests
+    , windowSeconds = argon2BurstWindowSeconds
+    }
+
+argon2ShareBurstSpec :: Text -> BurstLimitSpec
+argon2ShareBurstSpec tokHash = BurstLimitSpec
+    { rateKey       = "argon2-share:" <> tokHash
+    , maxRequests   = argon2ShareBurstMaxRequests
+    , windowSeconds = argon2BurstWindowSeconds
+    }
+
+-- | Argon2id 計算を伴う 6 ハンドラ共通のレート制限予約・成功時解放コンビネータ (M75 RF-SRV-03)。
+-- アクション実行前に @BEGIN IMMEDIATE@ で失敗バックオフ＋固定窓バーストを原子的に予約・検査し、
+-- アクションが正常終了した場合のみ 'releaseKeysOnOk' および 'ipOnlyKey' レシートを解放する。
+withAuthRateLimit ::
+       StorageRunner
+    -> AuthRateLimitPlan
+    -> Handler a
+    -> Handler a
+withAuthRateLimit storageRunner plan action = do
+    eReserve <- runStorage storageRunner $ \ h ->
+        reserveAuthLimits h plan.backoffLimits plan.burstLimits plan.ipOnlyKey
+    mIpReceipt <- case eReserve of
+        Left retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Right receipt -> pure receipt
+    result <- action
+    unless (null plan.releaseKeysOnOk && isNothing mIpReceipt) $
+        runStorage storageRunner (\ h -> releaseAuthSuccess h plan.releaseKeysOnOk mIpReceipt)
+    pure result
+
 handleRegister ::
        AuthConfig
     -> StorageRunner
-    -> IORef (Maybe UserId)
     -> IsSecure
     -> Maybe RawCookieHeader
-    -> Maybe Text
+    -> Vault.Vault
     -> Maybe RawUserAgentHeader
     -> RegisterRequest
-    -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUserAgentHdr req = do
+    -> Handler (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
+handleRegister authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
             Servant.throwError $ apiErrorToServerError ApiError
@@ -963,17 +1017,18 @@ handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mU
                 }
         RegistrationOpen -> pure ()
 
-    let ipBucket :: Text
+    let mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault reqVault
+
+        ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
-        registerIpKey :: Text
-        registerIpKey = "register-ip:" <> ipBucket
-
-        argon2IpBurst :: BurstLimitSpec
-        argon2IpBurst = BurstLimitSpec
-            { rateKey       = "argon2-ip:" <> ipBucket
-            , maxRequests   = argon2IpBurstMaxRequests
-            , windowSeconds = argon2BurstWindowSeconds
+        registerPlan :: AuthRateLimitPlan
+        registerPlan = AuthRateLimitPlan
+            { backoffLimits   = [("register-ip:" <> ipBucket, 5)]
+            , burstLimits     = [argon2IpBurstSpec ipBucket]
+            , ipOnlyKey       = Nothing
+            , releaseKeysOnOk = []
             }
 
     validatedReq <-
@@ -982,29 +1037,23 @@ handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mU
             pure
             (validateRegisterRequest req)
 
-    -- 同時バーストによる並列 Argon2id CPU/RAM 枯渇を防ぐため、検証・ハッシュ計算前に
-    -- BEGIN IMMEDIATE で失敗レート制限＋固定窓バースト制限を原子的に予約・検査する
-    eReserve <- runStorage storageRunner (\ h -> reserveAuthLimits h [(registerIpKey, 5)] [argon2IpBurst] Nothing)
-    case eReserve of
-        Left retryAfterSec ->
-            Servant.throwError (rateLimitedServerError retryAfterSec)
-        Right _ -> pure ()
+    -- 同時バーストによる並列 Argon2id CPU/RAM 枯渇を防ぐため、重複検査・ハッシュ計算前に原子予約する
+    pwHash <- withAuthRateLimit storageRunner registerPlan $ do
+        -- 重複ユーザー名の場合は高コストな Argon2id 計算を省略して即時 409 を返す
+        -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
+        mExisting <- runStorage storageRunner (`getUserByUsername` validatedReq.username)
+        case mExisting of
+            Just _ ->
+                Servant.throwError (apiErrorToServerError (storageErrorToApiError (UsernameAlreadyExists validatedReq.username)))
+            Nothing -> pure ()
 
-    -- 重複ユーザー名の場合は高コストな Argon2id 計算を省略して即時 409 を返す
-    -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
-    mExisting <- runStorage storageRunner (`getUserByUsername` validatedReq.username)
-    case mExisting of
-        Just _ ->
-            Servant.throwError (apiErrorToServerError (storageErrorToApiError (UsernameAlreadyExists validatedReq.username)))
-        Nothing -> pure ()
-
-    -- Argon2id 計算中は SQLite トランザクションを一切保持しない
-    ePwHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.password)
-    pwHash <- case ePwHash of
-        Right h -> pure h
-        Left cryptoErr -> do
-            logStderrText ("Password hashing failed: " <> toText cryptoErr)
-            Servant.throwError (apiErrorToServerError internalServerError)
+        -- Argon2id 計算中は SQLite トランザクションを一切保持しない
+        ePwHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.password)
+        case ePwHash of
+            Right h -> pure h
+            Left cryptoErr -> do
+                logStderrText ("Password hashing failed: " <> toText cryptoErr)
+                Servant.throwError (apiErrorToServerError internalServerError)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
@@ -1023,27 +1072,31 @@ handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mU
             mOldSessionHash
             clientMeta
 
-    liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
-    pure $ Servant.addHeader cookieHeader AuthSessionResponse
-        { user             = storedUser.profile
-        , csrfToken        = storedSession.csrfToken
-        , sessionExpiresAt = Just storedSession.expiresAt
-        }
+    pure
+        $ Servant.addHeader cookieHeader
+        $ Servant.addHeader (toText storedUser.profile.id)
+        AuthSessionResponse
+            { user             = storedUser.profile
+            , csrfToken        = storedSession.csrfToken
+            , sessionExpiresAt = Just storedSession.expiresAt
+            }
 
 handleLogin ::
        AuthConfig
     -> StorageRunner
-    -> IORef (Maybe UserId)
     -> IsSecure
     -> Maybe RawCookieHeader
-    -> Maybe Text
+    -> Vault.Vault
     -> Maybe RawUserAgentHeader
     -> LoginRequest
-    -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUserAgentHdr req = do
-    let ipBucket :: Text
+    -> Handler (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
+handleLogin authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req = do
+    let mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault reqVault
+
+        ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
         unameText :: Text
@@ -1058,48 +1111,30 @@ handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUser
         userOnlyKey :: Text
         userOnlyKey = "login-user:" <> unameText
 
-        burstSpecs :: [BurstLimitSpec]
-        burstSpecs =
-            [ BurstLimitSpec
-                { rateKey       = "argon2-user:" <> unameText
-                , maxRequests   = argon2UserBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            , BurstLimitSpec
-                { rateKey       = "argon2-ip:" <> ipBucket
-                , maxRequests   = argon2IpBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            ]
+        loginPlan :: AuthRateLimitPlan
+        loginPlan = AuthRateLimitPlan
+            { backoffLimits   = [(userIpKey, 5), (ipOnlyKey, 20), (userOnlyKey, loginUserFailureThreshold)]
+            , burstLimits     = [argon2UserBurstSpec unameText, argon2IpBurstSpec ipBucket]
+            , ipOnlyKey       = Just ipOnlyKey
+            , releaseKeysOnOk = [userIpKey, userOnlyKey]
+            }
 
     -- CGI 同時バースト・IPv6 回転・正常認証連打による並列 Argon2id DoS を防ぐため、
     -- 検証前に失敗バックオフ制限と成功時非リセットのバースト制限を原子的に予約・検査する
-    eReserve <- runStorage storageRunner $ \ h ->
-        reserveAuthLimits
-            h
-            [(userIpKey, 5), (ipOnlyKey, 20), (userOnlyKey, loginUserFailureThreshold)]
-            burstSpecs
-            (Just ipOnlyKey)
-    mIpReceipt <- case eReserve of
-        Left retryAfterSec ->
-            Servant.throwError (rateLimitedServerError retryAfterSec)
-        Right receipt -> pure receipt
-
-    mStoredUser <- runStorage storageRunner (`getUserByUsername` req.username)
-    storedUser <- case mStoredUser of
-        Nothing -> do
-            -- 未登録ユーザーでも同一パラメータの Argon2id 計算を正格評価してユーザー列挙を抑制する
-            let dummyHashResult = hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password
-            _ <- liftIO $ evaluate $ case dummyHashResult of
-                Right h  -> Txt.length (passwordHashToText h)
-                Left err -> Txt.length (toText err)
-            Servant.throwError (apiErrorToServerError invalidCredentialsError)
-        Just userRec ->
-            if verifyPassword req.password userRec.passwordHash
-                then pure userRec
-                else Servant.throwError (apiErrorToServerError invalidCredentialsError)
-
-    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [userIpKey, userOnlyKey] mIpReceipt)
+    storedUser <- withAuthRateLimit storageRunner loginPlan $ do
+        mStoredUser <- runStorage storageRunner (`getUserByUsername` req.username)
+        case mStoredUser of
+            Nothing -> do
+                -- 未登録ユーザーでも同一パラメータの Argon2id 計算を正格評価してユーザー列挙を抑制する
+                let dummyHashResult = hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password
+                _ <- liftIO $ evaluate $ case dummyHashResult of
+                    Right h  -> Txt.length (passwordHashToText h)
+                    Left err -> Txt.length (toText err)
+                Servant.throwError (apiErrorToServerError invalidCredentialsError)
+            Just userRec ->
+                if verifyPassword req.password userRec.passwordHash
+                    then pure userRec
+                    else Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
@@ -1116,14 +1151,16 @@ handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp mUser
             mOldSessionHash
             clientMeta
 
-    liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
-    pure $ Servant.addHeader cookieHeader AuthSessionResponse
-        { user             = storedUser.profile
-        , csrfToken        = storedSession.csrfToken
-        , sessionExpiresAt = Just storedSession.expiresAt
-        }
+    pure
+        $ Servant.addHeader cookieHeader
+        $ Servant.addHeader (toText storedUser.profile.id)
+        AuthSessionResponse
+            { user             = storedUser.profile
+            , csrfToken        = storedSession.csrfToken
+            , sessionExpiresAt = Just storedSession.expiresAt
+            }
 
 handleLogout ::
        AuthConfig
@@ -1139,13 +1176,11 @@ handleLogout authCfg storageRunner csrfSession isSec = do
 
 handleMe ::
        SessionAuthContext
-    -> IsSecure
-    -> Maybe RawCookieHeader
-    -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleMe sessionCtx _isSec _mCookieHdr =
-    -- スライディングセッション延長と Set-Cookie 付与は認証ハンドラおよび応答ラッパで
-    -- 全認証済みエンドポイント共通に処理される。
-    pure $ Servant.noHeader AuthSessionResponse
+    -> Handler AuthSessionResponse
+handleMe sessionCtx =
+    -- スライディングセッション延長と Set-Cookie / X-TamaTsuzura-User-Id 付与は
+    -- authContextMiddleware で全認証済みエンドポイント共通に処理される。
+    pure AuthSessionResponse
         { user             = sessionCtx.authenticated.user
         , csrfToken        = sessionCtx.authenticated.session.csrfToken
         , sessionExpiresAt = Just sessionCtx.authenticated.session.expiresAt
@@ -1164,13 +1199,16 @@ handleChangePassword ::
     -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
-    -> Maybe Text
+    -> Vault.Vault
     -> Maybe RawUserAgentHeader
     -> ChangePasswordRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleChangePassword authCfg storageRunner csrfSession isSec mClientIp mUserAgentHdr req = do
+handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgentHdr req = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
+
+        mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault reqVault
 
         ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
@@ -1184,19 +1222,13 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp mUserAgen
         pwUserKey :: Text
         pwUserKey = "pwchange-user:" <> unameText
 
-        burstSpecs :: [BurstLimitSpec]
-        burstSpecs =
-            [ BurstLimitSpec
-                { rateKey       = "argon2-user:" <> unameText
-                , maxRequests   = argon2UserBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            , BurstLimitSpec
-                { rateKey       = "argon2-ip:" <> ipBucket
-                , maxRequests   = argon2IpBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            ]
+        pwChangePlan :: AuthRateLimitPlan
+        pwChangePlan = AuthRateLimitPlan
+            { backoffLimits   = [(pwRateKey, 5), (pwUserKey, pwChangeUserFailureThreshold)]
+            , burstLimits     = [argon2UserBurstSpec unameText, argon2IpBurstSpec ipBucket]
+            , ipOnlyKey       = Nothing
+            , releaseKeysOnOk = [pwRateKey, pwUserKey]
+            }
 
     validatedReq <-
         either
@@ -1206,28 +1238,20 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp mUserAgen
 
     -- 同時バースト・正常変更連打による並列 Argon2id 検証 DoS を防ぐため、
     -- 検証前に失敗バックオフ制限と成功時非リセットのバースト制限を原子的に予約・検査する
-    eReserve <- runStorage storageRunner $ \ h ->
-        reserveAuthLimits h [(pwRateKey, 5), (pwUserKey, pwChangeUserFailureThreshold)] burstSpecs Nothing
-    case eReserve of
-        Left retryAfterSec ->
-            Servant.throwError (rateLimitedServerError retryAfterSec)
-        Right _ -> pure ()
-
-    mStoredUser <- runStorage storageRunner (`getUserById` uid)
-    case mStoredUser of
-        Nothing ->
-            Servant.throwError (apiErrorToServerError invalidCredentialsError)
-        Just userRec ->
-            if verifyPassword validatedReq.currentPassword userRec.passwordHash
-                then pure ()
-                else
-                    Servant.throwError $ apiErrorToServerError ApiError
-                        { code    = ErrUnauthorized
-                        , message = "Current password is incorrect"
-                        , field   = Just "current_password"
-                        }
-
-    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [pwRateKey, pwUserKey] Nothing)
+    withAuthRateLimit storageRunner pwChangePlan $ do
+        mStoredUser <- runStorage storageRunner (`getUserById` uid)
+        case mStoredUser of
+            Nothing ->
+                Servant.throwError (apiErrorToServerError invalidCredentialsError)
+            Just userRec ->
+                if verifyPassword validatedReq.currentPassword userRec.passwordHash
+                    then pure ()
+                    else
+                        Servant.throwError $ apiErrorToServerError ApiError
+                            { code    = ErrUnauthorized
+                            , message = "Current password is incorrect"
+                            , field   = Just "current_password"
+                            }
 
     -- Argon2id ハッシュ計算は SQLite トランザクション外で実行する
     eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
@@ -1320,12 +1344,15 @@ handleDeleteAccount ::
     -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
-    -> Maybe Text
+    -> Vault.Vault
     -> DeleteAccountRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] NoContent)
-handleDeleteAccount authCfg storageRunner csrfSession isSec mClientIp req = do
+handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault req = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
+
+        mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault reqVault
 
         ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
@@ -1339,43 +1366,30 @@ handleDeleteAccount authCfg storageRunner csrfSession isSec mClientIp req = do
         delUserKey :: Text
         delUserKey = "delacct-user:" <> unameText
 
-        burstSpecs :: [BurstLimitSpec]
-        burstSpecs =
-            [ BurstLimitSpec
-                { rateKey       = "argon2-user:" <> unameText
-                , maxRequests   = argon2UserBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            , BurstLimitSpec
-                { rateKey       = "argon2-ip:" <> ipBucket
-                , maxRequests   = argon2IpBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            ]
+        delAccountPlan :: AuthRateLimitPlan
+        delAccountPlan = AuthRateLimitPlan
+            { backoffLimits   = [(delRateKey, 5), (delUserKey, pwChangeUserFailureThreshold)]
+            , burstLimits     = [argon2UserBurstSpec unameText, argon2IpBurstSpec ipBucket]
+            , ipOnlyKey       = Nothing
+            , releaseKeysOnOk = [delRateKey, delUserKey]
+            }
 
     -- 同時バースト・総当たりによる並列 Argon2id DoS を防ぐため、検証前にレート制限を原子的に予約・検査する
-    eReserve <- runStorage storageRunner $ \ h ->
-        reserveAuthLimits h [(delRateKey, 5), (delUserKey, pwChangeUserFailureThreshold)] burstSpecs Nothing
-    case eReserve of
-        Left retryAfterSec ->
-            Servant.throwError (rateLimitedServerError retryAfterSec)
-        Right _ -> pure ()
+    withAuthRateLimit storageRunner delAccountPlan $ do
+        mStoredUser <- runStorage storageRunner (`getUserById` uid)
+        case mStoredUser of
+            Nothing ->
+                Servant.throwError (apiErrorToServerError invalidCredentialsError)
+            Just userRec ->
+                if verifyPassword req.currentPassword userRec.passwordHash
+                    then pure ()
+                    else
+                        Servant.throwError $ apiErrorToServerError ApiError
+                            { code    = ErrUnauthorized
+                            , message = "Current password is incorrect"
+                            , field   = Just "current_password"
+                            }
 
-    mStoredUser <- runStorage storageRunner (`getUserById` uid)
-    case mStoredUser of
-        Nothing ->
-            Servant.throwError (apiErrorToServerError invalidCredentialsError)
-        Just userRec ->
-            if verifyPassword req.currentPassword userRec.passwordHash
-                then pure ()
-                else
-                    Servant.throwError $ apiErrorToServerError ApiError
-                        { code    = ErrUnauthorized
-                        , message = "Current password is incorrect"
-                        , field   = Just "current_password"
-                        }
-
-    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [delRateKey, delUserKey] Nothing)
     () <- runStorage storageRunner (`deleteUserById` uid)
 
     let clearHeader :: Text
@@ -1628,10 +1642,10 @@ handleUpsertDocumentShare ::
     -> StorageRunner
     -> Text
     -> CsrfVerifiedSession
-    -> Maybe Text
+    -> Vault.Vault
     -> UpsertDocumentShareRequest
     -> Handler DocumentShareStatusResponse
-handleUpsertDocumentShare authCfg storageRunner rawId csrfSession mClientIp rawReq = do
+handleUpsertDocumentShare authCfg storageRunner rawId csrfSession reqVault rawReq = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
@@ -1643,36 +1657,29 @@ handleUpsertDocumentShare authCfg storageRunner rawId csrfSession mClientIp rawR
             (validateUpsertDocumentShareRequest now rawReq)
     passcodeUpdate <- case req.passcode of
         Just pc -> do
-            let ipBucket :: Text
+            let mClientIp :: Maybe Text
+                mClientIp = lookupClientIpFromVault reqVault
+
+                ipBucket :: Text
                 ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
                 unameText :: Text
                 unameText = toText csrfSession.authenticated.user.username
 
-                burstSpecs :: [BurstLimitSpec]
-                burstSpecs =
-                    [ BurstLimitSpec
-                        { rateKey       = "argon2-user:" <> unameText
-                        , maxRequests   = argon2UserBurstMaxRequests
-                        , windowSeconds = argon2BurstWindowSeconds
-                        }
-                    , BurstLimitSpec
-                        { rateKey       = "argon2-ip:" <> ipBucket
-                        , maxRequests   = argon2IpBurstMaxRequests
-                        , windowSeconds = argon2BurstWindowSeconds
-                        }
-                    ]
-            eReserve <- runStorage storageRunner (\ h -> reserveAuthLimits h [] burstSpecs Nothing)
-            case eReserve of
-                Left retryAfterSec ->
-                    Servant.throwError (rateLimitedServerError retryAfterSec)
-                Right _ -> pure ()
-            eHashed <- liftIO (hashSharePasscode authCfg.passwordHashParams pc)
-            case eHashed of
-                Right ph -> pure (SetPasscode ph)
-                Left cryptoErr -> do
-                    logStderrText ("Share passcode hashing failed: " <> toText cryptoErr)
-                    Servant.throwError (apiErrorToServerError internalServerError)
+                shareHashPlan :: AuthRateLimitPlan
+                shareHashPlan = AuthRateLimitPlan
+                    { backoffLimits   = []
+                    , burstLimits     = [argon2UserBurstSpec unameText, argon2IpBurstSpec ipBucket]
+                    , ipOnlyKey       = Nothing
+                    , releaseKeysOnOk = []
+                    }
+            withAuthRateLimit storageRunner shareHashPlan $ do
+                eHashed <- liftIO (hashSharePasscode authCfg.passwordHashParams pc)
+                case eHashed of
+                    Right ph -> pure (SetPasscode ph)
+                    Left cryptoErr -> do
+                        logStderrText ("Share passcode hashing failed: " <> toText cryptoErr)
+                        Servant.throwError (apiErrorToServerError internalServerError)
         Nothing ->
             pure (if req.clearPasscode then ClearPasscode else KeepPasscode)
     eFreshToken <- liftIO generateShareToken
@@ -1731,12 +1738,15 @@ handleUnlockPublicSharedDocument ::
        AuthConfig
     -> StorageRunner
     -> Text
-    -> Maybe Text
+    -> Vault.Vault
     -> UnlockSharedDocumentRequest
     -> Handler PublicSharedDocumentResponse
-handleUnlockPublicSharedDocument authCfg storageRunner rawToken mClientIp req = do
+handleUnlockPublicSharedDocument authCfg storageRunner rawToken reqVault req = do
     token <- parseShareTokenOrThrow rawToken
-    let ipBucket :: Text
+    let mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault reqVault
+
+        ipBucket :: Text
         ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
         tokHash :: Text
@@ -1751,57 +1761,40 @@ handleUnlockPublicSharedDocument authCfg storageRunner rawToken mClientIp req = 
         tokOnlyKey :: Text
         tokOnlyKey = "share-unlock-token:" <> tokHash
 
-        burstSpecs :: [BurstLimitSpec]
-        burstSpecs =
-            [ BurstLimitSpec
-                { rateKey       = "argon2-share:" <> tokHash
-                , maxRequests   = argon2ShareBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            , BurstLimitSpec
-                { rateKey       = "argon2-ip:" <> ipBucket
-                , maxRequests   = argon2IpBurstMaxRequests
-                , windowSeconds = argon2BurstWindowSeconds
-                }
-            ]
+        unlockPlan :: AuthRateLimitPlan
+        unlockPlan = AuthRateLimitPlan
+            { backoffLimits   = [(tokIpKey, 5), (ipOnlyKey, 20), (tokOnlyKey, shareUnlockTokenFailureThreshold)]
+            , burstLimits     = [argon2ShareBurstSpec tokHash, argon2IpBurstSpec ipBucket]
+            , ipOnlyKey       = Just ipOnlyKey
+            , releaseKeysOnOk = [tokIpKey, tokOnlyKey]
+            }
 
     -- Argon2id 計算前にレート制限と固定窓バースト制限を原子的に予約・検査する
-    eReserve <- runStorage storageRunner $ \ h ->
-        reserveAuthLimits
-            h
-            [(tokIpKey, 5), (ipOnlyKey, 20), (tokOnlyKey, shareUnlockTokenFailureThreshold)]
-            burstSpecs
-            (Just ipOnlyKey)
-    mIpReceipt <- case eReserve of
-        Left retryAfterSec ->
-            Servant.throwError (rateLimitedServerError retryAfterSec)
-        Right receipt -> pure receipt
-
-    mLookup <- runStorage storageRunner (`lookupPublicShareByToken` token)
-    case mLookup of
-        Just lookupRec | Just storedHash <- lookupRec.passcodeHash ->
-            if verifySharePasscode req.passcode storedHash
-                then do
-                    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [tokIpKey, tokOnlyKey] mIpReceipt)
-                    pure PublicSharedDocumentResponse
-                        { passcodeRequired = False
-                        , expiresAt        = lookupRec.document.expiresAt
-                        , document         = Just lookupRec.document
-                        }
-                else
-                    Servant.throwError $ apiErrorToServerError ApiError
-                        { code    = ErrUnauthorized
-                        , message = "Invalid passcode"
-                        , field   = Just "passcode"
-                        }
-        _ -> do
-            -- 未存在・期限切れ・パスコード不要トークンに対しても同一コストの Argon2id 計算を正格評価し
-            -- タイミング差によるトークン存在推定を抑制する
-            let dummyHashResult = hashSharePasscodeWithSalt authCfg.passwordHashParams dummyTimingSalt req.passcode
-            _ <- liftIO $ evaluate $ case dummyHashResult of
-                Right h  -> Txt.length (passwordHashToText h)
-                Left err -> Txt.length (toText err)
-            Servant.throwError (apiErrorToServerError (storageErrorToApiError SharedDocumentNotFound))
+    withAuthRateLimit storageRunner unlockPlan $ do
+        mLookup <- runStorage storageRunner (`lookupPublicShareByToken` token)
+        case mLookup of
+            Just lookupRec | Just storedHash <- lookupRec.passcodeHash ->
+                if verifySharePasscode req.passcode storedHash
+                    then
+                        pure PublicSharedDocumentResponse
+                            { passcodeRequired = False
+                            , expiresAt        = lookupRec.document.expiresAt
+                            , document         = Just lookupRec.document
+                            }
+                    else
+                        Servant.throwError $ apiErrorToServerError ApiError
+                            { code    = ErrUnauthorized
+                            , message = "Invalid passcode"
+                            , field   = Just "passcode"
+                            }
+            _ -> do
+                -- 未存在・期限切れ・パスコード不要トークンに対しても同一コストの Argon2id 計算を正格評価し
+                -- タイミング差によるトークン存在推定を抑制する
+                let dummyHashResult = hashSharePasscodeWithSalt authCfg.passwordHashParams dummyTimingSalt req.passcode
+                _ <- liftIO $ evaluate $ case dummyHashResult of
+                    Right h  -> Txt.length (passwordHashToText h)
+                    Left err -> Txt.length (toText err)
+                Servant.throwError (apiErrorToServerError (storageErrorToApiError SharedDocumentNotFound))
 
 handleListDocumentRevisions ::
        StorageRunner
@@ -2064,6 +2057,7 @@ runStorage storageRunner action = do
         UnsupportedSchemaVersion{} -> logStderrText (toText storageErr)
         CorruptedData{}            -> logStderrText (toText storageErr)
         SqliteOperationError{}     -> logStderrText (toText storageErr)
+        StoragePoolTimeout{}       -> logStderrText (toText storageErr)
         _                          -> pure ()
 
 logStderrText :: Text -> Handler ()

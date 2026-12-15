@@ -36,6 +36,9 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_DB_POOL_SIZE+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_DB_POOL_SIZE=${TAMATSUZURA_DB_POOL_SIZE}")
     fi
+    if [ -n "${TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS=${TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS}")
+    fi
     if [ -n "${TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS=${TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS}")
     fi

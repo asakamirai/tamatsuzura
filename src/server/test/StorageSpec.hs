@@ -13,6 +13,8 @@ import qualified Data.ByteString                   as BS
 import           Data.Int                          (Int64)
 import qualified Data.Map.Strict                   as Map
 import           Data.Maybe                        (isJust)
+import           Data.Set                          (Set)
+import qualified Data.Set                          as Set
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import qualified Data.Text.Encoding                as TxtEnc
@@ -201,14 +203,17 @@ import           TamaTsuzura.Server.Storage
 import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith, deleteUserById)
 import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Server.Storage.Schema
-    ( StorageHandle(..)
+    ( SchemaVersion(..)
+    , StorageHandle(..)
     , asciiToLower
     , computeExactUserStorageBytesInTx
     , currentSchemaVersion
     , escapeLikePattern
     , formatSqliteUtcTime
     , initializeSchema
+    , minSupportedSchemaVersion
     , parseSqliteUtcTime
+    , schemaMigrations
     , synchronousPragmaForJournalMode
     , truncateToMicros
     , userStorageBytesInTx
@@ -233,6 +238,7 @@ storageSpec = do
     m67BacklinksSpec
     m68RevisionMigrationSpec
     m71StorageUsageAndTrashRetentionSpec
+    m75MigrationAndSetBasedSqlSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -3446,6 +3452,315 @@ withTempDbPath relFileName action = do
         (DirOS.createDirectoryIfMissing True testDir >> pure dbPath)
         (const (DirOS.removePathForcibly testDir))
         action
+
+m75MigrationAndSetBasedSqlSpec :: Spec
+m75MigrationAndSetBasedSqlSpec = describe "M75 Phase 1: declarative migrations, schema equivalence, and set-based SQL (RF-DB-01 / RF-DB-03)" $ do
+    it "keeps declarative schemaMigrations strictly monotonic and contiguous up to currentSchemaVersion" $ do
+        let versions :: [Int]
+            versions = map (\ (SchemaVersion v, _) -> v) schemaMigrations
+        versions `shouldBe` [minSupportedSchemaVersion + 1 .. currentSchemaVersion]
+
+    it "produces equivalent sqlite_master tables, columns, foreign keys, indexes, and triggers between v4->v18 migrated DB and fresh DB" $
+        withTempDbPath "m75-fresh.sqlite3" $ \ freshPath ->
+            withTempDbPath "m75-migrated-v4.sqlite3" $ \ migratedPath -> do
+                -- 1. Fresh v18 DB
+                pFresh <- mustRight =<< withStorage (defaultStorageConfig freshPath) inspectStoragePragmas
+                pFresh.userVersion `shouldBe` currentSchemaVersion
+
+                -- 2. Realistic v4 DB (tables + v4 indexes + pre-existing rows) migrated through declarative steps to v18
+                migratedStr <- OS.decodeFS migratedPath
+                SQLite.withConnection migratedStr $ \ conn -> do
+                    SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                    SQLite.execute_ conn
+                        "CREATE TABLE users (\
+                        \ id TEXT PRIMARY KEY NOT NULL,\
+                        \ username TEXT NOT NULL UNIQUE CHECK (username = lower(username) AND username = trim(username)),\
+                        \ display_name TEXT,\
+                        \ password_hash TEXT NOT NULL,\
+                        \ created_at TEXT NOT NULL,\
+                        \ updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE sessions (\
+                        \ token_hash TEXT PRIMARY KEY NOT NULL,\
+                        \ user_id TEXT NOT NULL,\
+                        \ csrf_token TEXT NOT NULL,\
+                        \ created_at TEXT NOT NULL,\
+                        \ expires_at TEXT NOT NULL,\
+                        \ last_accessed_at TEXT NOT NULL,\
+                        \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE documents (\
+                        \ id TEXT PRIMARY KEY NOT NULL,\
+                        \ owner_id TEXT NOT NULL,\
+                        \ title TEXT NOT NULL,\
+                        \ body TEXT NOT NULL,\
+                        \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+                        \ folder TEXT,\
+                        \ revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),\
+                        \ created_at TEXT NOT NULL,\
+                        \ updated_at TEXT NOT NULL,\
+                        \ deleted_at TEXT,\
+                        \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_tags (\
+                        \ document_id TEXT NOT NULL,\
+                        \ tag TEXT NOT NULL,\
+                        \ PRIMARY KEY (document_id, tag),\
+                        \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_revisions (\
+                        \ id TEXT PRIMARY KEY NOT NULL,\
+                        \ document_id TEXT NOT NULL,\
+                        \ revision INTEGER NOT NULL CHECK (revision >= 1),\
+                        \ parent_revision_id TEXT,\
+                        \ title TEXT NOT NULL,\
+                        \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+                        \ diff TEXT NOT NULL,\
+                        \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
+                        \ created_at TEXT NOT NULL,\
+                        \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
+                        \ UNIQUE (document_id, revision),\
+                        \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
+                        \ FOREIGN KEY (parent_revision_id) REFERENCES document_revisions(id) DEFERRABLE INITIALLY DEFERRED)"
+                    -- v4 indexes
+                    SQLite.execute_ conn "CREATE INDEX idx_documents_owner_deleted_updated ON documents (owner_id, deleted_at, updated_at DESC, id ASC)"
+                    SQLite.execute_ conn "CREATE INDEX idx_documents_owner_folder ON documents (owner_id, folder) WHERE folder IS NOT NULL"
+                    SQLite.execute_ conn "CREATE INDEX idx_document_tags_tag ON document_tags (tag, document_id)"
+                    SQLite.execute_ conn "CREATE INDEX idx_document_revisions_parent ON document_revisions (parent_revision_id) WHERE parent_revision_id IS NOT NULL"
+                    SQLite.execute_ conn "CREATE INDEX idx_sessions_user_id ON sessions (user_id)"
+                    SQLite.execute_ conn "CREATE INDEX idx_sessions_expires_at ON sessions (expires_at)"
+                    -- Seed sample data including legacy session & multi-revision document for v13->v14 + v15->v16 + v17->v18
+                    SQLite.execute_ conn
+                        "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                        \ VALUES ('u-m75', 'm75_legacy', 'Legacy', 'dummyhash', '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')"
+                    SQLite.execute_ conn
+                        "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
+                        \ VALUES ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'u-m75', '47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU', '2026-11-20T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')"
+                    SQLite.execute_ conn
+                        "INSERT INTO documents (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at)\
+                        \ VALUES ('doc-m75', 'u-m75', 'M75文書', 'line1\nline2\n', 'markdown', 'work', 2, '2026-11-20T00:00:00.000000Z', '2026-11-20T00:01:00.000000Z', NULL)"
+                    SQLite.execute_ conn
+                        "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
+                        \ VALUES ('rev-m75-1', 'doc-m75', 1, NULL, 'M75文書', 'markdown', '', '0000000000000000000000000000000000000000000000000000000000000000', '2026-11-20T00:00:00.000000Z')"
+                    SQLite.execute_ conn
+                        "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
+                        \ VALUES ('rev-m75-2', 'doc-m75', 2, 'rev-m75-1', 'M75文書', 'markdown', '@@ -1,1 +1,2 @@\n line1\n+line2\n', '1111111111111111111111111111111111111111111111111111111111111111', '2026-11-20T00:01:00.000000Z')"
+                    SQLite.execute_ conn "PRAGMA user_version = 4"
+
+                pMigrated <- mustRight =<< withStorage (defaultStorageConfig migratedPath) inspectStoragePragmas
+                pMigrated.userVersion `shouldBe` currentSchemaVersion
+
+                -- 3. Compare normalized sqlite_master (tables, columns+NOT NULL+defaults+PK, foreign keys, indexes, triggers)
+                freshStr <- OS.decodeFS freshPath
+                freshSnap <- inspectNormalizedSchema freshStr
+                migratedSnap <- inspectNormalizedSchema migratedStr
+                migratedSnap `shouldBe` freshSnap
+
+                -- 4. Verify sessions column order matches fresh DB and NOT NULL on session_id is strictly enforced
+                freshSessCols <- inspectOrderedColumns freshStr "sessions"
+                migratedSessCols <- inspectOrderedColumns migratedStr "sessions"
+                migratedSessCols `shouldBe` freshSessCols
+
+                eNullInsert <- SQLite.withConnection migratedStr $ \ conn ->
+                    try
+                        ( SQLite.execute_
+                            conn
+                            "INSERT INTO sessions (token_hash, session_id, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
+                            \ VALUES ('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', NULL, 'u-m75', 'csrf', '2026-11-20T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')"
+                        ) :: IO (Either SQLite.SQLError ())
+                eNullInsert `shouldSatisfy` isLeft
+
+                -- 5. Verify v13->v14 line counts were accurately backfilled without concurrent cursor mutation
+                revCounts <- SQLite.withConnection migratedStr $ \ conn ->
+                    SQLite.query_ conn "SELECT revision, added_lines, removed_lines FROM document_revisions WHERE document_id = 'doc-m75' ORDER BY revision ASC"
+                        :: IO [(Int, Int, Int)]
+                revCounts `shouldBe` [(1, 1, 0), (2, 1, 0)]
+
+    it "repairs pre-M75 migrated v17 DB with nullable sessions.session_id during v17->v18 upgrade without data loss" $
+        withTempDbPath "m75-v17-repair.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            () <- mustRight =<< withStorage cfg (\ _ -> pure (Right ()))
+            dbStr <- OS.decodeFS dbPath
+            -- Downgrade to simulate a pre-M75 DB that had been migrated via old v15->v16 ALTER TABLE
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('u-v17', 'v17_user', NULL, 'hash', '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z')"
+                SQLite.execute_ conn "DROP TABLE sessions"
+                SQLite.execute_ conn
+                    "CREATE TABLE sessions (\
+                    \ token_hash TEXT PRIMARY KEY NOT NULL,\
+                    \ user_id TEXT NOT NULL,\
+                    \ csrf_token TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ expires_at TEXT NOT NULL,\
+                    \ last_accessed_at TEXT NOT NULL,\
+                    \ session_id TEXT,\
+                    \ user_agent_summary TEXT,\
+                    \ created_ip TEXT,\
+                    \ last_seen_ip TEXT,\
+                    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at, session_id)\
+                    \ VALUES ('1111111111111111111111111111111111111111111111111111111111111111', 'u-v17', 'csrf1', '2026-12-01T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z', 'existing-sid-1234')"
+                SQLite.execute_ conn
+                    "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at, session_id)\
+                    \ VALUES ('2222222222222222222222222222222222222222222222222222222222222222', 'u-v17', 'csrf2', '2026-12-01T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z', NULL)"
+                SQLite.execute_ conn "PRAGMA user_version = 17"
+
+            pUpgraded <- mustRight =<< withStorage cfg inspectStoragePragmas
+            pUpgraded.userVersion `shouldBe` currentSchemaVersion
+            rows <- SQLite.withConnection dbStr $ \ conn ->
+                SQLite.query_ conn "SELECT token_hash, session_id FROM sessions ORDER BY token_hash ASC"
+                    :: IO [(Text, Text)]
+            case rows of
+                [(_, sid1), (_, sid2)] -> do
+                    sid1 `shouldBe` "existing-sid-1234"
+                    sid2 `shouldSatisfy` (not . Txt.null)
+                other -> fail ("Expected 2 preserved session rows, got: " <> show other)
+            eNullInsert <- SQLite.withConnection dbStr $ \ conn ->
+                try
+                    ( SQLite.execute_
+                        conn
+                        "INSERT INTO sessions (token_hash, session_id, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
+                        \ VALUES ('3333333333333333333333333333333333333333333333333333333333333333', NULL, 'u-v17', 'csrf3', '2026-12-01T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z')"
+                    ) :: IO (Either SQLite.SQLError ())
+            eNullInsert `shouldSatisfy` isLeft
+
+    it "executes set-based batch mutations (60 docs x 10 tags) and set-based cursor LWW upsert accurately (RF-DB-03)" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "u-batch-alice" "batch_alice"
+            bob   <- seedUser storage "u-batch-bob" "batch_bob"
+            let t0 :: UTCTime
+                t0 = utcAt 2026 12 15 10 0 0 0
+
+                t1 :: UTCTime
+                t1 = utcAt 2026 12 15 10 5 0 0
+
+                tOld :: UTCTime
+                tOld = utcAt 2026 12 15 9 55 0 0
+            aliceDocs <- mapM
+                (\ i -> seedDoc storage alice ("bdoc-" <> Txt.pack (show i)) t0 ("Doc " <> Txt.pack (show i)) "body\n" Nothing ["seed"])
+                ([1 .. 60] :: [Int])
+            bobDoc <- seedDoc storage bob "bdoc-bob" t0 "Bob Doc" "body\n" Nothing []
+
+            let aliceIds :: [DocumentId]
+                aliceIds = map (.id) aliceDocs
+            addTags <- mustRight (mkTagSetFromTexts (map (\ i -> "t" <> Txt.pack (show i)) ([1 .. 10] :: [Int])))
+            remTags <- mustRight (mkTagSetFromTexts ["t1", "t2", "seed"])
+
+            -- Set-based BatchAddTags across 60 docs x 10 tags + 1 unowned skipped
+            resAdd <- mustRight =<< batchMutateDocumentsAt storage alice t1 DocumentBatchRequest
+                { documentIds = aliceIds <> [bobDoc.id]
+                , action      = BatchAddTags addTags
+                }
+            resAdd.affectedCount `shouldBe` 60
+            resAdd.skippedIds `shouldBe` [bobDoc.id]
+            dFirst <- mustRight =<< getDocument storage alice (case aliceIds of { x : _ -> x; [] -> bobDoc.id })
+            length (tagSetToList dFirst.tags) `shouldBe` 11
+
+            -- Set-based BatchRemoveTags
+            resRem <- mustRight =<< batchMutateDocumentsAt storage alice t1 DocumentBatchRequest
+                { documentIds = aliceIds
+                , action      = BatchRemoveTags remTags
+                }
+            resRem.affectedCount `shouldBe` 60
+            dAfterRem <- mustRight =<< getDocument storage alice (case aliceIds of { x : _ -> x; [] -> bobDoc.id })
+            length (tagSetToList dAfterRem.tags) `shouldBe` 8
+
+            -- Set-based upsertUserCursorPositionsAt: owned insert, unowned skip, newer update, equal update, stale skip
+            case aliceIds of
+                (d1 : d2 : d3 : _) -> do
+                    r1 <- mustRight =<< upsertUserCursorPositionsAt storage alice t0 BatchUpsertCursorsRequest
+                        { cursors =
+                            [ SyncedCursorPosition { documentId = d1, cursorOffset = 10, scrollTop = 20, updatedAt = t0 }
+                            , SyncedCursorPosition { documentId = d2, cursorOffset = 30, scrollTop = 40, updatedAt = t0 }
+                            , SyncedCursorPosition { documentId = bobDoc.id, cursorOffset = 50, scrollTop = 60, updatedAt = t0 }
+                            ]
+                        }
+                    r1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+
+                    r2 <- mustRight =<< upsertUserCursorPositionsAt storage alice t1 BatchUpsertCursorsRequest
+                        { cursors =
+                            [ SyncedCursorPosition { documentId = d1, cursorOffset = 99, scrollTop = 88, updatedAt = tOld }
+                            , SyncedCursorPosition { documentId = d2, cursorOffset = 77, scrollTop = 66, updatedAt = t1 }
+                            , SyncedCursorPosition { documentId = d3, cursorOffset = 12, scrollTop = 34, updatedAt = t1 }
+                            ]
+                        }
+                    r2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+
+                    listed <- mustRight =<< listUserCursorPositions storage alice
+                    let byId :: Map.Map DocumentId SyncedCursorPosition
+                        byId = Map.fromList (map (\ c -> (c.documentId, c)) listed.cursors)
+                    fmap (.cursorOffset) (Map.lookup d1 byId) `shouldBe` Just 10
+                    fmap (.cursorOffset) (Map.lookup d2 byId) `shouldBe` Just 77
+                    fmap (.cursorOffset) (Map.lookup d3 byId) `shouldBe` Just 12
+                    Map.lookup bobDoc.id byId `shouldBe` Nothing
+                _ -> fail "Expected at least 3 seeded documents"
+  where
+    normalizeSql :: Text -> Text
+    normalizeSql = Txt.unwords . Txt.words
+
+    inspectOrderedColumns :: String -> Text -> IO [(Text, Text, Int, Maybe Text, Int)]
+    inspectOrderedColumns dbStr tblName = SQLite.withConnection dbStr $ \ conn -> do
+        rows <- SQLite.query_ conn (SQLite.Query ("PRAGMA table_info(" <> tblName <> ")"))
+            :: IO [(Int, Text, Text, Int, Maybe Text, Int)]
+        pure (map (\ (_, name, colType, notNull, mDflt, pk) -> (name, colType, notNull, mDflt, pk)) rows)
+
+    inspectNormalizedSchema ::
+           String
+        -> IO
+            ( Set Text
+            , Map.Map Text (Map.Map Text (Text, Int, Maybe Text, Int))
+            , Map.Map Text (Set (Text, Text, Text, Text, Text))
+            , Set (Text, Text, Text)
+            , Set (Text, Text, Text)
+            )
+    inspectNormalizedSchema dbStr = SQLite.withConnection dbStr $ \ conn -> do
+        tblRows <- SQLite.query_
+            conn
+            "SELECT name FROM sqlite_master\
+            \ WHERE type = 'table'\
+            \   AND name NOT LIKE 'sqlite_%'\
+            \   AND name NOT LIKE 'documents_fts_%'"
+            :: IO [Only Text]
+        let tblNames :: [Text]
+            tblNames = [n | Only n <- tblRows]
+        colPairs <- mapM (\ tbl -> do
+            rows <- SQLite.query_ conn (SQLite.Query ("PRAGMA table_info(" <> tbl <> ")"))
+                :: IO [(Int, Text, Text, Int, Maybe Text, Int)]
+            let colMap :: Map.Map Text (Text, Int, Maybe Text, Int)
+                colMap = Map.fromList
+                    (map (\ (_, name, colType, notNull, mDflt, pk) -> (name, (colType, notNull, mDflt, pk))) rows)
+            pure (tbl, colMap)
+            ) tblNames
+        fkPairs <- mapM (\ tbl -> do
+            rows <- SQLite.query_ conn (SQLite.Query ("PRAGMA foreign_key_list(" <> tbl <> ")"))
+                :: IO [(Int, Int, Text, Text, Text, Text, Text, Text)]
+            let fkSet :: Set (Text, Text, Text, Text, Text)
+                fkSet = Set.fromList
+                    (map (\ (_, _, targetTbl, fromCol, toCol, onUpd, onDel, _) -> (targetTbl, fromCol, toCol, onUpd, onDel)) rows)
+            pure (tbl, fkSet)
+            ) tblNames
+        idxRows <- SQLite.query_
+            conn
+            "SELECT name, tbl_name, sql FROM sqlite_master\
+            \ WHERE type = 'index' AND sql IS NOT NULL"
+            :: IO [(Text, Text, Text)]
+        trgRows <- SQLite.query_
+            conn
+            "SELECT name, tbl_name, sql FROM sqlite_master\
+            \ WHERE type = 'trigger' AND sql IS NOT NULL"
+            :: IO [(Text, Text, Text)]
+        pure
+            ( Set.fromList tblNames
+            , Map.fromList colPairs
+            , Map.fromList fkPairs
+            , Set.fromList (map (\ (n, t, s) -> (n, t, normalizeSql s)) idxRows)
+            , Set.fromList (map (\ (n, t, s) -> (n, t, normalizeSql s)) trgRows)
+            )
 
 seedUser :: StorageHandle -> Text -> Text -> IO UserId
 seedUser storage rawUid rawUname = do

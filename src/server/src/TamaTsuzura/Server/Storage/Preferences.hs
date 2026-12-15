@@ -18,8 +18,11 @@ module TamaTsuzura.Server.Storage.Preferences
 import           Control.Monad                     (when)
 import qualified Data.Aeson                        as Aeson
 import           Data.Int                          (Int64)
+import           Data.List                         (partition)
 import           Data.Map.Strict                   (Map)
 import qualified Data.Map.Strict                   as Map
+import           Data.Set                          (Set)
+import qualified Data.Set                          as Set
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import qualified Data.Text.Encoding                as TxtEnc
@@ -246,13 +249,25 @@ upsertUserCursorPositionsAt handle uid now req =
 
                         dedupedList :: [SyncedCursorPosition]
                         dedupedList = Map.elems (foldl' insertLatest Map.empty req.cursors)
-                    (applied, skipped) <- applyEntries handle.connection uid maxAllowedTime dedupedList 0 0
-                    when (applied > 0) $
-                        pruneExcessCursorsInTx handle.connection uid
-                    pure $ Right BatchUpsertCursorsResponse
-                        { appliedCount = applied
-                        , skippedCount = skipped
-                        }
+                    if null dedupedList
+                        then pure $ Right BatchUpsertCursorsResponse
+                            { appliedCount = 0
+                            , skippedCount = 0
+                            }
+                        else do
+                            ownedDocIds <- fetchOwnedDocIdsInTx handle.connection uid (map (.documentId) dedupedList)
+                            let (ownedEntries, unownedEntries) =
+                                    partition (\ entry -> Set.member (toText entry.documentId) ownedDocIds) dedupedList
+
+                                unownedSkipped :: Int
+                                unownedSkipped = length unownedEntries
+                            (applied, staleSkipped) <- upsertOwnedCursorsSetBasedInTx handle.connection uid maxAllowedTime ownedEntries
+                            when (applied > 0) $
+                                pruneExcessCursorsInTx handle.connection uid
+                            pure $ Right BatchUpsertCursorsResponse
+                                { appliedCount = applied
+                                , skippedCount = unownedSkipped + staleSkipped
+                                }
   where
     insertLatest ::
            Map DocumentId SyncedCursorPosition
@@ -266,61 +281,103 @@ upsertUserCursorPositionsAt handle uid now req =
         | incoming.updatedAt >= existing.updatedAt = incoming
         | otherwise                                = existing
 
-    applyEntries ::
+    -- 所有者確認をチャンク単位の単一 IN クエリで一括実行する (M75 RF-DB-03)。
+    fetchOwnedDocIdsInTx :: SQLite.Connection -> UserId -> [DocumentId] -> IO (Set Text)
+    fetchOwnedDocIdsInTx conn ownerId docIds =
+        go Set.empty (chunkCursorItems maxOwnershipInChunk docIds)
+      where
+        maxOwnershipInChunk :: Int
+        maxOwnershipInChunk = 400
+
+        go :: Set Text -> [[DocumentId]] -> IO (Set Text)
+        go !acc [] = pure acc
+        go !acc (chunk : rest) = do
+            let placeholders :: Text
+                placeholders = Txt.intercalate ", " (replicate (length chunk) "?")
+
+                sql :: SQLite.Query
+                sql = SQLite.Query
+                    ( "SELECT id FROM documents WHERE owner_id = ? AND id IN ("
+                        <> placeholders
+                        <> ")"
+                    )
+
+                params :: [SQLite.SQLData]
+                params = SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk
+            rows <- SQLite.query conn sql params :: IO [Only Text]
+            let !nextAcc = foldl' (\ s (Only d) -> Set.insert d s) acc rows
+            go nextAcc rest
+
+    -- LWW 条件付き ON CONFLICT DO UPDATE WHERE を複数行 VALUES で集合指向実行する (M75 RF-DB-03)。
+    -- SQLite.changes により実際に挿入または LWW 条件を満たして更新された件数だけを正確に集計する。
+    upsertOwnedCursorsSetBasedInTx ::
            SQLite.Connection
         -> UserId
         -> UTCTime
         -> [SyncedCursorPosition]
-        -> Int
-        -> Int
         -> IO (Int, Int)
-    applyEntries _ _ _ [] !applied !skipped = pure (applied, skipped)
-    applyEntries conn ownerId maxTime (entry : rest) !applied !skipped = do
-        let safeOffset :: Int
-            safeOffset = min maxCursorOffsetValue (max 0 entry.cursorOffset)
+    upsertOwnedCursorsSetBasedInTx conn ownerId maxTime entries =
+        go 0 0 (chunkCursorItems maxUpsertRowChunk entries)
+      where
+        -- 1 行あたり 5 パラメータのため 100 行 = 500 パラメータで SQLITE_MAX_VARIABLE_NUMBER (999) 未満に抑える
+        maxUpsertRowChunk :: Int
+        maxUpsertRowChunk = 100
 
-            safeScroll :: Int
-            safeScroll = min maxScrollTopValue (max 0 entry.scrollTop)
+        ownerTxt :: Text
+        ownerTxt = toText ownerId
 
-            effectiveTime :: UTCTime
-            effectiveTime = min maxTime (truncateToMicros entry.updatedAt)
+        entryRowParams :: SyncedCursorPosition -> [SQLite.SQLData]
+        entryRowParams entry =
+            let safeOffset :: Int
+                safeOffset = min maxCursorOffsetValue (max 0 entry.cursorOffset)
 
-            effectiveTimeSql :: Text
-            effectiveTimeSql = formatSqliteUtcTime effectiveTime
+                safeScroll :: Int
+                safeScroll = min maxScrollTopValue (max 0 entry.scrollTop)
 
-        ownedRows <- SQLite.query
-            conn
-            "SELECT 1 FROM documents WHERE id = ? AND owner_id = ?"
-            (toText entry.documentId, toText ownerId)
-            :: IO [Only Int]
-        case ownedRows of
-            [] ->
-                -- 他ユーザー所有または完全削除済み文書はエラーで存在を漏洩せず静かにスキップ
-                applyEntries conn ownerId maxTime rest applied (skipped + 1)
-            _ -> do
-                existingRows <- SQLite.query
-                    conn
-                    "SELECT updated_at FROM user_cursor_positions WHERE user_id = ? AND document_id = ?"
-                    (toText ownerId, toText entry.documentId)
-                    :: IO [Only Text]
-                let shouldWrite :: Bool
-                    shouldWrite = case existingRows of
-                        []                     -> True
-                        (Only existingSql : _) -> effectiveTimeSql >= existingSql
-                if shouldWrite
-                    then do
-                        SQLite.execute
-                            conn
-                            "INSERT INTO user_cursor_positions (user_id, document_id, cursor_offset, scroll_top, updated_at)\
-                            \ VALUES (?, ?, ?, ?, ?)\
-                            \ ON CONFLICT(user_id, document_id) DO UPDATE SET\
-                            \   cursor_offset = excluded.cursor_offset,\
-                            \   scroll_top    = excluded.scroll_top,\
-                            \   updated_at    = excluded.updated_at"
-                            (toText ownerId, toText entry.documentId, safeOffset, safeScroll, effectiveTimeSql)
-                        applyEntries conn ownerId maxTime rest (applied + 1) skipped
-                    else
-                        applyEntries conn ownerId maxTime rest applied (skipped + 1)
+                effectiveTime :: UTCTime
+                effectiveTime = min maxTime (truncateToMicros entry.updatedAt)
+
+                effectiveTimeSql :: Text
+                effectiveTimeSql = formatSqliteUtcTime effectiveTime
+            in  [ SQLite.SQLText ownerTxt
+                , SQLite.SQLText (toText entry.documentId)
+                , SQLite.SQLInteger (fromIntegral safeOffset)
+                , SQLite.SQLInteger (fromIntegral safeScroll)
+                , SQLite.SQLText effectiveTimeSql
+                ]
+
+        go :: Int -> Int -> [[SyncedCursorPosition]] -> IO (Int, Int)
+        go !appliedAcc !skippedAcc [] = pure (appliedAcc, skippedAcc)
+        go !appliedAcc !skippedAcc (chunk : rest) = do
+            let valuesSql :: Text
+                valuesSql = Txt.intercalate ", " (replicate (length chunk) "(?, ?, ?, ?, ?)")
+
+                upsertSql :: SQLite.Query
+                upsertSql = SQLite.Query
+                    ( "INSERT INTO user_cursor_positions (user_id, document_id, cursor_offset, scroll_top, updated_at)\
+                      \ VALUES "
+                        <> valuesSql
+                        <> " ON CONFLICT(user_id, document_id) DO UPDATE SET\
+                      \   cursor_offset = excluded.cursor_offset,\
+                      \   scroll_top    = excluded.scroll_top,\
+                      \   updated_at    = excluded.updated_at\
+                      \ WHERE excluded.updated_at >= user_cursor_positions.updated_at"
+                    )
+
+                params :: [SQLite.SQLData]
+                params = concatMap entryRowParams chunk
+            SQLite.execute conn upsertSql params
+            changed <- SQLite.changes conn
+            let !chunkLen = length chunk
+                !appliedNow = max 0 (min chunkLen changed)
+                !skippedNow = chunkLen - appliedNow
+            go (appliedAcc + appliedNow) (skippedAcc + skippedNow) rest
+
+    chunkCursorItems :: Int -> [a] -> [[a]]
+    chunkCursorItems _ [] = []
+    chunkCursorItems size xs =
+        let (hd, tl) = splitAt size xs
+        in  hd : chunkCursorItems size tl
 
 pruneExcessCursorsInTx :: SQLite.Connection -> UserId -> IO ()
 pruneExcessCursorsInTx conn uid =

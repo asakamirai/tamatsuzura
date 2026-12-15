@@ -9,7 +9,10 @@ module TamaTsuzura.Server.Storage.Schema
     , StorageRunner(..)
     , runStorageWith
       -- * スキーマバージョンと初期化
+    , SchemaVersion(..)
+    , minSupportedSchemaVersion
     , currentSchemaVersion
+    , schemaMigrations
     , prepareTargetPath
     , configureConnection
     , synchronousPragmaForJournalMode
@@ -152,6 +155,22 @@ runStorageWith ::
     -> IO (Either StorageError a)
 runStorageWith (StorageRunner fn) = fn
 
+-- | SQLite スキーマバージョン番号 (@PRAGMA user_version@)。
+newtype SchemaVersion = SchemaVersion
+    { unWrap :: Int
+      -- ^ 正の整数スキーマバージョン番号
+    } deriving (Eq, Ord)
+
+instance ToText SchemaVersion where
+    toText ver = Txt.pack (show ver.unWrap)
+
+instance Show SchemaVersion where
+    show = Txt.unpack . toText
+
+-- | 自動マイグレーションで受け入れる最古の SQLite スキーマバージョン (v4)。
+minSupportedSchemaVersion :: Int
+minSupportedSchemaVersion = 4
+
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。
 -- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
 -- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加し、
@@ -166,9 +185,31 @@ runStorageWith (StorageRunner fn) = fn
 -- v14 でリビジョンメモ (@note@)・名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) およびラベル部分インデックスを追加し、
 -- v15 でユーザー別ゴミ箱自動期限削除保持日数 (@users.trash_retention_days@) を追加し、
 -- v16 でアクティブセッション管理用の公開 @sessions.session_id@・@user_agent_summary@・@created_ip@・@last_seen_ip@ 列および一意インデックスを追加し、
--- v17 で読み取り専用公開共有リンクテーブル @document_shares@ およびトークン・所有者インデックスを追加した。
+-- v17 で読み取り専用公開共有リンクテーブル @document_shares@ およびトークン・所有者インデックスを追加し、
+-- v18 で旧版移行済み DB における @sessions.session_id NOT NULL@ 制約・列順乖離を新規作成 DB と完全一致させた (M75)。
 currentSchemaVersion :: Int
-currentSchemaVersion = 17
+currentSchemaVersion = 18
+
+-- | 宣言的スキーママイグレーション一覧 (移行後バージョンの厳密昇順)。
+-- 'initializeSchema' は現在バージョンより大きいステップを順次実行し、各ステップ完了後に
+-- @PRAGMA user_version@ を当該移行後バージョンへ更新する。
+schemaMigrations :: [(SchemaVersion, SQLite.Connection -> IO ())]
+schemaMigrations =
+    [ (SchemaVersion 5,  migrateV4ToV5)
+    , (SchemaVersion 6,  migrateV5ToV6)
+    , (SchemaVersion 7,  migrateV6ToV7)
+    , (SchemaVersion 8,  migrateV7ToV8)
+    , (SchemaVersion 9,  migrateV8ToV9)
+    , (SchemaVersion 10, migrateV9ToV10)
+    , (SchemaVersion 11, migrateV10ToV11)
+    , (SchemaVersion 12, migrateV11ToV12)
+    , (SchemaVersion 13, migrateV12ToV13)
+    , (SchemaVersion 14, migrateV13ToV14)
+    , (SchemaVersion 15, migrateV14ToV15)
+    , (SchemaVersion 16, migrateV15ToV16)
+    , (SchemaVersion 17, migrateV16ToV17)
+    , (SchemaVersion 18, migrateV17ToV18)
+    ]
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -238,8 +279,8 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@16@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
--- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
+-- 未初期化 (@0@) または移行対象バージョン ('minSupportedSchemaVersion'〜'currentSchemaVersion' - 1) の場合のみ
+-- @BEGIN IMMEDIATE@ トランザクションへ入り、再確認した上で初期スキーマ作成または宣言的マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
     eVersion <- readSingleIntPragma conn "PRAGMA user_version"
@@ -248,138 +289,37 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 16) ->
+            | isSupportedMigrationStart version ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
                         Left err -> pure (Left err)
                         Right rechecked
+                            | rechecked == currentSchemaVersion ->
+                                pure (Right ())
                             | rechecked == 0 -> do
                                 applyInitialSchema conn
                                 pure (Right ())
-                            | rechecked == 4 -> do
-                                migrateV4ToV5 conn
-                                migrateV5ToV6 conn
-                                migrateV6ToV7 conn
-                                migrateV7ToV8 conn
-                                migrateV8ToV9 conn
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 5 -> do
-                                migrateV5ToV6 conn
-                                migrateV6ToV7 conn
-                                migrateV7ToV8 conn
-                                migrateV8ToV9 conn
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 6 -> do
-                                migrateV6ToV7 conn
-                                migrateV7ToV8 conn
-                                migrateV8ToV9 conn
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 7 -> do
-                                migrateV7ToV8 conn
-                                migrateV8ToV9 conn
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 8 -> do
-                                migrateV8ToV9 conn
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 9 -> do
-                                migrateV9ToV10 conn
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 10 -> do
-                                migrateV10ToV11 conn
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 11 -> do
-                                migrateV11ToV12 conn
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 12 -> do
-                                migrateV12ToV13 conn
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 13 -> do
-                                migrateV13ToV14 conn
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 14 -> do
-                                migrateV14ToV15 conn
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 15 -> do
-                                migrateV15ToV16 conn
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == 16 -> do
-                                migrateV16ToV17 conn
-                                pure (Right ())
-                            | rechecked == currentSchemaVersion ->
+                            | isSupportedMigrationStart rechecked -> do
+                                applyMigrationsFrom conn (SchemaVersion rechecked)
                                 pure (Right ())
                             | otherwise ->
                                 pure (Left (UnsupportedSchemaVersion rechecked currentSchemaVersion))
             | otherwise ->
                 pure (Left (UnsupportedSchemaVersion version currentSchemaVersion))
+  where
+    isSupportedMigrationStart :: Int -> Bool
+    isSupportedMigrationStart v =
+        v == 0 || (v >= minSupportedSchemaVersion && v < currentSchemaVersion)
+
+applyMigrationsFrom :: SQLite.Connection -> SchemaVersion -> IO ()
+applyMigrationsFrom conn startVer =
+    forM_ pendingSteps $ \ (targetVer, stepAction) -> do
+        stepAction conn
+        SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> toText targetVer))
+  where
+    pendingSteps :: [(SchemaVersion, SQLite.Connection -> IO ())]
+    pendingSteps = filter (\ (targetVer, _) -> targetVer > startVer) schemaMigrations
 
 -- | SQLite の @VACUUM INTO ?@ を用いて、稼働中の WAL DB から一貫したスナップショットを
 -- 指定先のファイルへ安全にオンラインバックアップする。既存パス (ファイル・ディレクトリ・シンボリックリンク) の上書きは行わない。
@@ -1135,14 +1075,12 @@ migrateV4ToV5 conn = do
     unless hasSnapshotCol $
         SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN snapshot_body TEXT"
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 5"
 
 -- | v5 スキーマから v6 スキーマへブルートフォース防御テーブルを追加する。
 migrateV5ToV6 :: SQLite.Connection -> IO ()
 migrateV5ToV6 conn = do
     SQLite.execute_ conn createAuthRateLimitsTableSql
     SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 6"
 
 -- | v6 スキーマから v7 スキーマへオフライン新規作成の冪等同期用列および部分一意インデックスを追加する。
 migrateV6ToV7 :: SQLite.Connection -> IO ()
@@ -1151,7 +1089,6 @@ migrateV6ToV7 conn = do
     unless hasClientReqCol $
         SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN client_request_id TEXT"
     SQLite.execute_ conn createOwnerClientRequestIdIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 7"
 
 -- | v7 スキーマから v8 スキーマへピン留めフラグ列 (@is_pinned@) およびピン優先ソート用インデックスを追加する。
 migrateV7ToV8 :: SQLite.Connection -> IO ()
@@ -1160,7 +1097,6 @@ migrateV7ToV8 conn = do
     unless hasPinnedCol $
         SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))"
     SQLite.execute_ conn createOwnerDeletedPinnedUpdatedIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 8"
 
 -- | v8 スキーマから v9 スキーマへユーザー設定同期テーブル (@user_preferences@) および
 -- 文書別カーソル位置同期テーブル (@user_cursor_positions@) を追加する。
@@ -1170,7 +1106,6 @@ migrateV8ToV9 conn = do
     SQLite.execute_ conn createUserCursorPositionsTableSql
     SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
     SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 9"
 
 -- | v9 スキーマから v10 スキーマへ文書別使用バイト列 (@documents.storage_bytes@) および
 -- ユーザー別使用量内訳カウンタテーブル (@user_storage_usage@) を追加し、既存データから初期値を無損失集計する。
@@ -1181,7 +1116,6 @@ migrateV9ToV10 conn = do
         SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN storage_bytes INTEGER NOT NULL DEFAULT 0 CHECK (storage_bytes >= 0)"
     SQLite.execute_ conn createUserStorageUsageTableSql
     void (recalculateStorageUsageInTx conn)
-    SQLite.execute_ conn "PRAGMA user_version = 10"
 
 -- | v10 スキーマから v11 スキーマへ FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル、
 -- @VACUUM@ 耐性用の @INTEGER PRIMARY KEY@ マッピングテーブル @document_fts_map@、
@@ -1194,7 +1128,6 @@ migrateV10ToV11 conn = do
     SQLite.execute_ conn createDocumentsFtsUpdateTriggerSql
     SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
     void (rebuildFtsIndexInTx conn)
-    SQLite.execute_ conn "PRAGMA user_version = 11"
 
 -- | v11 スキーマから v12 スキーマへ文書テンプレートテーブル (@document_templates@) および
 -- 所有者・更新日時降順インデックスを追加する (M66 Phase 3)。
@@ -1202,7 +1135,6 @@ migrateV11ToV12 :: SQLite.Connection -> IO ()
 migrateV11ToV12 conn = do
     SQLite.execute_ conn createDocumentTemplatesTableSql
     SQLite.execute_ conn createDocumentTemplatesOwnerUpdatedIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 12"
 
 -- | v12 スキーマから v13 スキーマへ文書間リンク索引テーブル (@document_links@) および
 -- バックリンク検索インデックスを追加し、既存全文書のリンク索引を構築する (M67 Phase 3)。
@@ -1213,11 +1145,12 @@ migrateV12ToV13 conn = do
     SQLite.execute_ conn createDocumentLinksOwnerTargetTitleIndexSql
     SQLite.execute_ conn createDocumentLinksSourceIndexSql
     void (rebuildDocumentLinksIndexInTx conn)
-    SQLite.execute_ conn "PRAGMA user_version = 13"
 
 -- | v13 スキーマから v14 スキーマへ @document_revisions@ の任意メモ (@note@)・
 -- 名前付きスナップショットラベル (@snapshot_label@)・変更行数 (@added_lines@ / @removed_lines@) 列および
 -- 部分インデックスを追加し、既存リビジョンの変更行数を無損失でバックフィルする (M68 Phase 1)。
+-- 同一接続でカーソル走査中に同テーブルへ UPDATE を行わないよう、軽量な (revId, 行数) タプルのみを
+-- ストリーム集計してからカーソル終了後に一括更新する (M75 RF-DB-01)。
 migrateV13ToV14 :: SQLite.Connection -> IO ()
 migrateV13ToV14 conn = do
     hasNoteCol <- hasTableColumn conn "document_revisions" "note"
@@ -1234,24 +1167,26 @@ migrateV13ToV14 conn = do
         SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0)"
     SQLite.execute_ conn createRevisionsSnapshotLabelIndexSql
 
-    -- 既存の保存済み diff 行を 1 行ずつストリーム処理して (added, removed) をバックフィルする
-    SQLite.fold_
+    -- 既存の保存済み diff 行を 1 行ずつストリーム集計し、本文・diff を保持せず (id, added, removed) のみ収集する
+    diffUpdatesRev <- SQLite.fold_
         conn
         "SELECT id, diff FROM document_revisions WHERE diff <> ''"
-        ()
-        ( \ () (revId :: Text, rawDiff :: Text) -> do
-            let !(addedCnt, removedCnt) = countUnifiedDiffLines (UnifiedDiff rawDiff)
-            when (addedCnt > 0 || removedCnt > 0) $
-                SQLite.execute
-                    conn
-                    "UPDATE document_revisions SET added_lines = ?, removed_lines = ? WHERE id = ?"
-                    (addedCnt, removedCnt, revId)
+        ([] :: [(Text, Int, Int)])
+        ( \ acc (revId :: Text, rawDiff :: Text) -> do
+            let (!addedCnt, !removedCnt) = countUnifiedDiffLines (UnifiedDiff rawDiff)
+            if addedCnt > 0 || removedCnt > 0
+                then pure ((revId, addedCnt, removedCnt) : acc)
+                else pure acc
         )
+    forM_ (reverse diffUpdatesRev) $ \ (revId, addedCnt, removedCnt) ->
+        SQLite.execute
+            conn
+            "UPDATE document_revisions SET added_lines = ?, removed_lines = ? WHERE id = ?"
+            (addedCnt, removedCnt, revId)
 
-    -- 初版 r1 で diff が空の行を 1 行ずつストリーム処理して追加行数をバックフィルする。
-    -- snapshot_body が NULL の複数リビジョン文書では、L(N) - L(1) = SUM_{k=2..N}(added_k - removed_k) の
-    -- 望遠和恒等式を用いて r2..rN の集計値と現在本文行数から r1 の行数を復元する。
-    SQLite.fold_
+    -- 初版 r1 で diff が空の行を 1 行ずつストリーム集計し、r2..rN の集計値と現在本文行数から r1 の行数を復元する。
+    -- カーソル走査終了後に UPDATE を実行する。
+    r1UpdatesRev <- SQLite.fold_
         conn
         "SELECT r.id, r.snapshot_body, d.body,\
         \ COALESCE((SELECT SUM(r2.added_lines - r2.removed_lines)\
@@ -1260,19 +1195,20 @@ migrateV13ToV14 conn = do
         \ FROM document_revisions r\
         \ INNER JOIN documents d ON d.id = r.document_id\
         \ WHERE r.revision = 1 AND r.diff = ''"
-        ()
-        ( \ () (revId :: Text, mSnapBody :: Maybe Text, curDocBody :: Text, netDelta :: Int) -> do
+        ([] :: [(Text, Int)])
+        ( \ acc (revId :: Text, mSnapBody :: Maybe Text, curDocBody :: Text, netDelta :: Int) -> do
             let !addedCnt = case mSnapBody of
                     Just snapBody -> length (splitTextLines snapBody)
                     Nothing       -> max 0 (length (splitTextLines curDocBody) - netDelta)
-            when (addedCnt > 0) $
-                SQLite.execute
-                    conn
-                    "UPDATE document_revisions SET added_lines = ? WHERE id = ?"
-                    (addedCnt, revId)
+            if addedCnt > 0
+                then pure ((revId, addedCnt) : acc)
+                else pure acc
         )
-
-    SQLite.execute_ conn "PRAGMA user_version = 14"
+    forM_ (reverse r1UpdatesRev) $ \ (revId, addedCnt) ->
+        SQLite.execute
+            conn
+            "UPDATE document_revisions SET added_lines = ? WHERE id = ?"
+            (addedCnt, revId)
 
 -- | v14 スキーマから v15 スキーマへ @users@ テーブルのゴミ箱自動期限削除保持日数列
 -- (@trash_retention_days@) を追加する (M71 Phase 1)。
@@ -1284,7 +1220,6 @@ migrateV14ToV15 conn = do
             conn
             "ALTER TABLE users ADD COLUMN trash_retention_days INTEGER\
             \ CHECK (trash_retention_days IS NULL OR (trash_retention_days >= 1 AND trash_retention_days <= 3650))"
-    SQLite.execute_ conn "PRAGMA user_version = 15"
 
 -- | v15 スキーマから v16 スキーマへ @sessions@ テーブルの公開用 @session_id@・@user_agent_summary@・
 -- @created_ip@・@last_seen_ip@ 列および一意インデックスを追加し、既存セッション行へ UUIDv4 の @session_id@ を
@@ -1304,7 +1239,60 @@ migrateV15ToV16 conn = do
     hasLastSeenIpCol <- hasTableColumn conn "sessions" "last_seen_ip"
     unless hasLastSeenIpCol $
         SQLite.execute_ conn "ALTER TABLE sessions ADD COLUMN last_seen_ip TEXT"
+    backfillMissingSessionIdsInTx conn
+    SQLite.execute_ conn createSessionsSessionIdIndexSql
 
+-- | v16 スキーマから v17 スキーマへ読み取り専用公開共有リンクテーブル (@document_shares@) および
+-- トークン一意インデックス・所有者インデックスを追加する (M71 Phase 3)。
+migrateV16ToV17 :: SQLite.Connection -> IO ()
+migrateV16ToV17 conn = do
+    SQLite.execute_ conn createDocumentSharesTableSql
+    SQLite.execute_ conn createDocumentSharesTokenIndexSql
+    SQLite.execute_ conn createDocumentSharesOwnerIndexSql
+
+-- | v17 スキーマから v18 スキーマへ、旧版からの @ALTER TABLE sessions ADD COLUMN session_id TEXT@ 移行によって
+-- 生じていた @sessions.session_id NOT NULL@ 欠落および列順乖離を修復し、新規作成 DB と完全一致させる (M75 RF-DB-01)。
+-- 新規 v17 作成済み DB ではすでに定義が一致するため、余計なテーブル再構築を行わず即座に完了する。
+migrateV17ToV18 :: SQLite.Connection -> IO ()
+migrateV17ToV18 conn = do
+    backfillMissingSessionIdsInTx conn
+    colRows <- SQLite.query_ conn "PRAGMA table_info(sessions)"
+        :: IO [(Int, Text, Text, Int, Maybe Text, Int)]
+    let actualCols :: [(Text, Text, Int)]
+        actualCols = map (\ (_, colName, colType, notNull, _, _) -> (colName, colType, notNull)) colRows
+
+        expectedCols :: [(Text, Text, Int)]
+        expectedCols =
+            [ ("token_hash",         "TEXT", 1)
+            , ("session_id",         "TEXT", 1)
+            , ("user_id",            "TEXT", 1)
+            , ("csrf_token",         "TEXT", 1)
+            , ("created_at",         "TEXT", 1)
+            , ("expires_at",         "TEXT", 1)
+            , ("last_accessed_at",   "TEXT", 1)
+            , ("user_agent_summary", "TEXT", 0)
+            , ("created_ip",         "TEXT", 0)
+            , ("last_seen_ip",       "TEXT", 0)
+            ]
+    unless (actualCols == expectedCols) $ do
+        SQLite.execute_ conn "DROP TABLE IF EXISTS sessions_v18_rebuild"
+        SQLite.execute_ conn (createSessionsTableSqlNamed "sessions_v18_rebuild")
+        SQLite.execute_
+            conn
+            "INSERT INTO sessions_v18_rebuild (\
+            \ token_hash, session_id, user_id, csrf_token, created_at, expires_at,\
+            \ last_accessed_at, user_agent_summary, created_ip, last_seen_ip)\
+            \ SELECT token_hash, session_id, user_id, csrf_token, created_at, expires_at,\
+            \        last_accessed_at, user_agent_summary, created_ip, last_seen_ip\
+            \ FROM sessions"
+        SQLite.execute_ conn "DROP TABLE sessions"
+        SQLite.execute_ conn "ALTER TABLE sessions_v18_rebuild RENAME TO sessions"
+        SQLite.execute_ conn createSessionsUserIndexSql
+        SQLite.execute_ conn createSessionsExpiresIndexSql
+        SQLite.execute_ conn createSessionsSessionIdIndexSql
+
+backfillMissingSessionIdsInTx :: SQLite.Connection -> IO ()
+backfillMissingSessionIdsInTx conn = do
     -- 既存セッション行へ公開用 session_id (UUIDv4) を採番する (token_hash を絶対に API へ露出しないため)
     missingRows <- SQLite.query_
         conn
@@ -1316,18 +1304,6 @@ migrateV15ToV16 conn = do
             conn
             "UPDATE sessions SET session_id = ? WHERE token_hash = ?"
             (UUID.toText rawUuid, tokHash)
-
-    SQLite.execute_ conn createSessionsSessionIdIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 16"
-
--- | v16 スキーマから v17 スキーマへ読み取り専用公開共有リンクテーブル (@document_shares@) および
--- トークン一意インデックス・所有者インデックスを追加する (M71 Phase 3)。
-migrateV16ToV17 :: SQLite.Connection -> IO ()
-migrateV16ToV17 conn = do
-    SQLite.execute_ conn createDocumentSharesTableSql
-    SQLite.execute_ conn createDocumentSharesTokenIndexSql
-    SQLite.execute_ conn createDocumentSharesOwnerIndexSql
-    SQLite.execute_ conn "PRAGMA user_version = 17"
 
 createDocumentSharesTableSql :: SQLite.Query
 createDocumentSharesTableSql =
@@ -1597,20 +1573,27 @@ createUsersTableSql =
     \)"
 
 createSessionsTableSql :: SQLite.Query
-createSessionsTableSql =
-    "CREATE TABLE IF NOT EXISTS sessions (\
-    \ token_hash TEXT PRIMARY KEY NOT NULL,\
-    \ session_id TEXT NOT NULL,\
-    \ user_id TEXT NOT NULL,\
-    \ csrf_token TEXT NOT NULL,\
-    \ created_at TEXT NOT NULL,\
-    \ expires_at TEXT NOT NULL,\
-    \ last_accessed_at TEXT NOT NULL,\
-    \ user_agent_summary TEXT,\
-    \ created_ip TEXT,\
-    \ last_seen_ip TEXT,\
-    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\
-    \)"
+createSessionsTableSql = createSessionsTableSqlNamed "sessions"
+
+createSessionsTableSqlNamed :: Text -> SQLite.Query
+createSessionsTableSqlNamed tableName =
+    SQLite.Query
+        ( "CREATE TABLE IF NOT EXISTS "
+            <> tableName
+            <> " (\
+            \ token_hash TEXT PRIMARY KEY NOT NULL,\
+            \ session_id TEXT NOT NULL,\
+            \ user_id TEXT NOT NULL,\
+            \ csrf_token TEXT NOT NULL,\
+            \ created_at TEXT NOT NULL,\
+            \ expires_at TEXT NOT NULL,\
+            \ last_accessed_at TEXT NOT NULL,\
+            \ user_agent_summary TEXT,\
+            \ created_ip TEXT,\
+            \ last_seen_ip TEXT,\
+            \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\
+            \)"
+        )
 
 createOwnerDeletedUpdatedIndexSql :: SQLite.Query
 createOwnerDeletedUpdatedIndexSql =

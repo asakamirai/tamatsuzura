@@ -4,19 +4,27 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Storage.Pool
-    ( -- * プールサイズ設定
+    ( -- * プールサイズ・タイムアウト設定
       PoolSize
     , minPoolSize
     , maxPoolSize
     , defaultPoolSize
     , mkPoolSize
     , poolSizeValue
+    , PoolAcquireTimeoutMs
+    , minPoolAcquireTimeoutMs
+    , maxPoolAcquireTimeoutMs
+    , defaultPoolAcquireTimeoutMs
+    , mkPoolAcquireTimeoutMs
+    , poolAcquireTimeoutMsValue
       -- * SQLite 接続プール
     , StoragePool
     , PoolMetrics(..)
     , newStoragePool
+    , newStoragePoolWithTimeout
     , closeStoragePool
     , withStoragePool
+    , withStoragePoolWithTimeout
     , withPooledConnection
     , withPooledRequestStorage
     , inspectPoolMetrics
@@ -24,12 +32,15 @@ module TamaTsuzura.Server.Storage.Pool
 
 import           Control.Concurrent.MVar             (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
 import           Control.Exception                   (SomeException, catch, finally, mask, onException, uninterruptibleMask_)
-import           Control.Monad                       (forM_, unless)
+import           Control.Monad                       (forM_, unless, when)
 import           Data.IORef                          (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Maybe                          (fromMaybe)
+import           Data.Sequence                       (Seq((:<|), Empty), (|>))
+import qualified Data.Sequence                       as Seq
 import           Data.Text                           (Text)
 import qualified Data.Text                           as Txt
 import qualified Database.SQLite.Simple              as SQLite
+import           System.Timeout                      (timeout)
 import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Schema
@@ -88,6 +99,48 @@ mkPoolSize n
 poolSizeValue :: PoolSize -> Int
 poolSizeValue sz = sz.unWrap
 
+-- | Warp 接続プールからの接続取得待機タイムアウト (ミリ秒、'minPoolAcquireTimeoutMs'〜'maxPoolAcquireTimeoutMs')。
+-- 全接続が閉塞している状態で HTTP リクエストが永久ハングするのを防ぎ、超過時に HTTP 503 を返す。
+newtype PoolAcquireTimeoutMs = PoolAcquireTimeoutMs
+    { unWrap :: Int
+    } deriving (Eq, Ord)
+
+instance ToText PoolAcquireTimeoutMs where
+    toText t = Txt.pack (show t.unWrap) <> "ms"
+
+instance Show PoolAcquireTimeoutMs where
+    show = Txt.unpack . toText
+
+-- | 接続取得待機タイムアウトの下限 (1 ms)。
+minPoolAcquireTimeoutMs :: Int
+minPoolAcquireTimeoutMs = 1
+
+-- | 接続取得待機タイムアウトの上限 (5 分 = 300,000 ms)。
+maxPoolAcquireTimeoutMs :: Int
+maxPoolAcquireTimeoutMs = 300000
+
+-- | 接続取得待機タイムアウトの既定値 (5,000 ms)。
+defaultPoolAcquireTimeoutMs :: PoolAcquireTimeoutMs
+defaultPoolAcquireTimeoutMs = PoolAcquireTimeoutMs 5000
+
+-- | 'minPoolAcquireTimeoutMs'〜'maxPoolAcquireTimeoutMs' の範囲を検証して 'PoolAcquireTimeoutMs' を構築する。
+mkPoolAcquireTimeoutMs :: Int -> Either Text PoolAcquireTimeoutMs
+mkPoolAcquireTimeoutMs ms
+    | ms < minPoolAcquireTimeoutMs || ms > maxPoolAcquireTimeoutMs =
+        Left
+            ( "Database pool acquire timeout must be between "
+                <> Txt.pack (show minPoolAcquireTimeoutMs)
+                <> " and "
+                <> Txt.pack (show maxPoolAcquireTimeoutMs)
+                <> " ms, got "
+                <> Txt.pack (show ms)
+            )
+    | otherwise = Right (PoolAcquireTimeoutMs ms)
+
+-- | 検証済み 'PoolAcquireTimeoutMs' から生のミリ秒値を取り出す。
+poolAcquireTimeoutMsValue :: PoolAcquireTimeoutMs -> Int
+poolAcquireTimeoutMsValue t = t.unWrap
+
 -- | SQLite 接続プールの現在状態スナップショット (運用診断・単体テスト向け)。
 data PoolMetrics = PoolMetrics
     { maxConnections        :: !Int
@@ -115,32 +168,43 @@ data PoolState = PoolState
     { idle    :: ![StorageHandle]
     , active  :: !Int
     , closed  :: !Bool
-    , waiters :: ![MVar WaiterGrant]
+    , waiters :: !(Seq (MVar WaiterGrant))
     }
 
 -- | Warp 常駐サーバ向けの SQLite 接続プール。
 -- 接続ごとの PRAGMA 適用およびスキーマ初期化の繰り返しオーバーヘッドを削減し、
--- 並行リクエスト数を上限内に制御する。例外発生時は当該接続を破棄して汚染接続の再利用を防ぐ。
+-- 並行リクエスト数を上限内に制御する。例外発生時および 'SqliteOperationError' 返却時は
+-- 当該接続を破棄して汚染・破損接続の再利用を防ぐ。
 -- またインメモリ DB ('StorageMemory') では実効上限を 1 に固定し、単一 DB を安全に直列共有する。
 data StoragePool = StoragePool
-    { config       :: !StorageConfig
-    , effectiveMax :: !Int
-    , stateVar     :: !(MVar PoolState)
+    { config           :: !StorageConfig
+    , effectiveMax     :: !Int
+    , acquireTimeoutMs :: !PoolAcquireTimeoutMs
+    , stateVar         :: !(MVar PoolState)
     }
 
--- | SQLite 接続プールを初期化し、起動時に 1 本のウォーム接続を開いて PRAGMA 設定・
--- スキーマ初期化を完了した状態でプールを作成する。
+-- | 既定の取得タイムアウト ('defaultPoolAcquireTimeoutMs') で SQLite 接続プールを初期化し、
+-- 起動時に 1 本のウォーム接続を開いて PRAGMA 設定・スキーマ初期化を完了した状態でプールを作成する。
 -- 初期化失敗時は即座に 'Left' を返し、接続リークを残さない。
 newStoragePool :: PoolSize -> StorageConfig -> IO (Either StorageError StoragePool)
-newStoragePool poolSz cfg =
-    mask $ \ restore -> newStoragePoolWithRestore restore poolSz cfg
+newStoragePool poolSz = newStoragePoolWithTimeout poolSz defaultPoolAcquireTimeoutMs
+
+-- | 明示的な取得待機タイムアウトを指定して SQLite 接続プールを初期化する。
+newStoragePoolWithTimeout ::
+       PoolSize
+    -> PoolAcquireTimeoutMs
+    -> StorageConfig
+    -> IO (Either StorageError StoragePool)
+newStoragePoolWithTimeout poolSz acquireTimeout cfg =
+    mask $ \ restore -> newStoragePoolWithRestore restore poolSz acquireTimeout cfg
 
 newStoragePoolWithRestore ::
        (forall x. IO x -> IO x)
     -> PoolSize
+    -> PoolAcquireTimeoutMs
     -> StorageConfig
     -> IO (Either StorageError StoragePool)
-newStoragePoolWithRestore restore poolSz cfg = do
+newStoragePoolWithRestore restore poolSz acquireTimeout cfg = do
     let cap :: Int
         cap = case cfg.target of
             StorageMemory -> 1
@@ -153,12 +217,13 @@ newStoragePoolWithRestore restore poolSz cfg = do
                 { idle    = [initialHandle]
                 , active  = 0
                 , closed  = False
-                , waiters = []
+                , waiters = Seq.empty
                 }
             pure $ Right StoragePool
-                { config       = cfg
-                , effectiveMax = cap
-                , stateVar     = stVar
+                { config           = cfg
+                , effectiveMax     = cap
+                , acquireTimeoutMs = acquireTimeout
+                , stateVar         = stVar
                 }
 
 -- | 接続プールをクローズし、アイドル中の全 SQLite 接続を閉じて待機中スレッドを起床させる。
@@ -170,29 +235,38 @@ closeStoragePool pool = uninterruptibleMask_ $ do
             ( st
                 { idle    = []
                 , closed  = True
-                , waiters = []
+                , waiters = Seq.empty
                 }
             , (st.idle, st.waiters)
             )
     forM_ waitingVars (`putMVar` GrantClosed)
     forM_ idleHandles closeHandleQuietly
 
--- | 'StoragePool' のライフサイクルを 'bracket' で管理してアクションを実行する。
+-- | 既定の取得タイムアウトを用いて 'StoragePool' のライフサイクルを管理しアクションを実行する。
 -- 終了時 (正常・例外問わず) にすべてのアイドル接続を確実に閉じる。
 withStoragePool ::
        PoolSize
     -> StorageConfig
     -> (StoragePool -> IO (Either StorageError a))
     -> IO (Either StorageError a)
-withStoragePool poolSz cfg action =
+withStoragePool poolSz = withStoragePoolWithTimeout poolSz defaultPoolAcquireTimeoutMs
+
+-- | 明示的な取得待機タイムアウトを指定して 'StoragePool' のライフサイクルを管理しアクションを実行する。
+withStoragePoolWithTimeout ::
+       PoolSize
+    -> PoolAcquireTimeoutMs
+    -> StorageConfig
+    -> (StoragePool -> IO (Either StorageError a))
+    -> IO (Either StorageError a)
+withStoragePoolWithTimeout poolSz acquireTimeout cfg action =
     mask $ \ restore -> do
-        ePool <- newStoragePoolWithRestore restore poolSz cfg
+        ePool <- newStoragePoolWithRestore restore poolSz acquireTimeout cfg
         case ePool of
             Left err   -> pure (Left err)
             Right pool -> restore (action pool) `finally` closeStoragePool pool
 
 -- | プールから 1 本の 'StorageHandle' を借り出してアクションを実行し、
--- 正常終了時はプールへ返却、例外発生時は接続を破棄してクローズする。
+-- 正常終了時はプールへ返却、例外発生時または 'SqliteOperationError' 返却時は接続を破棄してクローズする。
 withPooledConnection ::
        StoragePool
     -> (StorageHandle -> IO (Either StorageError a))
@@ -204,13 +278,15 @@ withPooledConnection pool action =
             Left err -> pure (Left err)
             Right handle -> do
                 res <- restore (action handle) `onException` discardConnection pool (Just handle)
-                releaseConnection pool handle
+                if shouldDiscardOnResult res
+                    then discardConnection pool (Just handle)
+                    else releaseConnection pool handle
                 pure res
 
 -- | 1 HTTP リクエストのスコープで接続プール経由の遅延取得型 'StorageRunner' を提供する。
 -- DB を参照しないリクエストではプールから一切接続を借り出さず、
 -- 初回 DB アクセス時のみ 1 本借り出して同一リクエスト内で再利用する。
--- リクエスト正常完了時は接続をプールへ返却し、例外中断時は接続を破棄して閉じる。
+-- リクエスト正常完了時は接続をプールへ返却し、例外中断時または 'SqliteOperationError' 返却時は接続を破棄して閉じる。
 withPooledRequestStorage :: StoragePool -> (StorageRunner -> IO b) -> IO b
 withPooledRequestStorage pool body = do
     handleRef <- newIORef (Nothing :: Maybe StorageHandle)
@@ -233,20 +309,30 @@ withPooledRequestStorage pool body = do
                     writeIORef handleRef (Just handle)
                     pure (Right handle)
 
+        runWithCheckedOut :: StorageHandle -> (StorageHandle -> IO (Either StorageError a)) -> IO (Either StorageError a)
+        runWithCheckedOut handle action = do
+            res <- action handle `onException` discardIfHeld
+            when (shouldDiscardOnResult res) discardIfHeld
+            pure res
+
         runner :: StorageRunner
         runner = StorageRunner $ \ action -> do
             mExisting <- readIORef handleRef
             case mExisting of
-                Just handle -> action handle
+                Just handle -> runWithCheckedOut handle action
                 Nothing -> do
                     eHandle <- checkoutAndCache
                     case eHandle of
                         Left err     -> pure (Left err)
-                        Right handle -> action handle
+                        Right handle -> runWithCheckedOut handle action
     mask $ \ restore -> do
         res <- restore (body runner) `onException` discardIfHeld
         releaseIfHeld
         pure res
+
+shouldDiscardOnResult :: Either StorageError a -> Bool
+shouldDiscardOnResult (Left SqliteOperationError{}) = True
+shouldDiscardOnResult _                             = False
 
 -- | 接続プールの現在メトリクスを取得する。
 inspectPoolMetrics :: StoragePool -> IO PoolMetrics
@@ -272,7 +358,7 @@ acquireHandle restore pool = do
                         pure (st { active = st.active + 1 }, AcquireOpenNew)
                     | otherwise -> do
                         waiterVar <- newEmptyMVar
-                        pure (st { waiters = st.waiters <> [waiterVar] }, AcquireWait waiterVar)
+                        pure (st { waiters = st.waiters |> waiterVar }, AcquireWait waiterVar)
     case decision of
         AcquireClosed ->
             pure (Left (SqliteOperationError "Storage connection pool is closed"))
@@ -281,14 +367,25 @@ acquireHandle restore pool = do
         AcquireOpenNew ->
             openForReservedSlot restore pool
         AcquireWait waiterVar -> do
-            -- acquireHandle は mask 下で実行されており、takeMVar はブロック中のみ非同期例外で
-            -- 割り込み可能かつ値取得後はマスク状態を維持するため、restore で包まずに
-            -- 取得直後〜返却間のデッドロック／ハンドルリーク窓を完全に排除する。
-            grant <- takeMVar waiterVar `onException` cancelWaiter pool waiterVar
-            case grant of
-                GrantClosed    -> pure (Left (SqliteOperationError "Storage connection pool is closed"))
-                GrantHandle h  -> pure (Right h)
-                GrantOpenSlot  -> openForReservedSlot restore pool
+            -- acquireHandle は mask 下で実行されている。threaded RTS の System.Timeout.timeout は
+            -- タイマー登録自体が割り込み可能であるため、onException を timeout の外側に配置し、
+            -- 外部キャンセル時・タイムアウト時 (Nothing) の双方で cancelWaiter を漏れなく 1 回実行する。
+            let timeoutMs :: Int
+                timeoutMs = poolAcquireTimeoutMsValue pool.acquireTimeoutMs
+
+                timeoutMicros :: Int
+                timeoutMicros = timeoutMs * 1000
+            mGrant <- timeout timeoutMicros (takeMVar waiterVar) `onException` cancelWaiter pool waiterVar
+            case mGrant of
+                Nothing -> do
+                    cancelWaiter pool waiterVar
+                    pure (Left (StoragePoolTimeout timeoutMs))
+                Just GrantClosed ->
+                    pure (Left (SqliteOperationError "Storage connection pool is closed"))
+                Just (GrantHandle h) ->
+                    pure (Right h)
+                Just GrantOpenSlot ->
+                    openForReservedSlot restore pool
 
 openForReservedSlot :: (forall x. IO x -> IO x) -> StoragePool -> IO (Either StorageError StorageHandle)
 openForReservedSlot restore pool = do
@@ -303,9 +400,11 @@ openForReservedSlot restore pool = do
 cancelWaiter :: StoragePool -> MVar WaiterGrant -> IO ()
 cancelWaiter pool waiterVar = uninterruptibleMask_ $ do
     wasQueued <- modifyMVar pool.stateVar $ \ st ->
-        if waiterVar `elem` st.waiters
-            then pure (st { waiters = filter (/= waiterVar) st.waiters }, True)
-            else pure (st, False)
+        let filtered :: Seq (MVar WaiterGrant)
+            filtered = Seq.filter (/= waiterVar) st.waiters
+        in  if Seq.length filtered < Seq.length st.waiters
+                then pure (st { waiters = filtered }, True)
+                else pure (st, False)
     unless wasQueued $ do
         -- 既に別スレッドが waiters から取り出して putMVar する直前/直後であるため、
         -- 渡された所有権を受領して漏れなく返却／破棄する。
@@ -321,9 +420,9 @@ releaseConnection pool handle = uninterruptibleMask_ $ do
         if st.closed
             then pure (st { active = max 0 (st.active - 1) }, Just (closeHandleQuietly handle))
             else case st.waiters of
-                w : ws ->
+                w :<| ws ->
                     pure (st { waiters = ws }, Just (putMVar w (GrantHandle handle)))
-                [] ->
+                Empty ->
                     pure (st { idle = handle : st.idle, active = max 0 (st.active - 1) }, Nothing)
     fromMaybe (pure ()) mCloseAction
 
@@ -334,9 +433,9 @@ discardConnection pool mHandle = uninterruptibleMask_ $ do
         if st.closed
             then pure (st { active = max 0 (st.active - 1) }, Nothing)
             else case st.waiters of
-                w : ws ->
+                w :<| ws ->
                     pure (st { waiters = ws }, Just (putMVar w GrantOpenSlot))
-                [] ->
+                Empty ->
                     pure (st { active = max 0 (st.active - 1) }, Nothing)
     fromMaybe (pure ()) mWake
 

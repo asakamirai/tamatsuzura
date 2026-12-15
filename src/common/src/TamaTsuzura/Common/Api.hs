@@ -1203,18 +1203,21 @@ data ApiErrorCode
       -- ^ 未許可の HTTP メソッド (HTTP 405)
     | ErrInternalServer
       -- ^ 予期しないサーバ内部エラー (HTTP 500)
+    | ErrServiceUnavailable
+      -- ^ 接続プール枯渇や一時的過負荷によるサービス利用不可 (HTTP 503)
     deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText ApiErrorCode where
-    toText ErrValidation       = "validation_error"
-    toText ErrUnauthorized     = "unauthorized"
-    toText ErrForbidden        = "forbidden"
-    toText ErrNotFound         = "not_found"
-    toText ErrConflict         = "conflict"
-    toText ErrPayloadTooLarge  = "payload_too_large"
-    toText ErrRateLimited      = "rate_limited"
-    toText ErrMethodNotAllowed = "method_not_allowed"
-    toText ErrInternalServer   = "internal_error"
+    toText ErrValidation         = "validation_error"
+    toText ErrUnauthorized       = "unauthorized"
+    toText ErrForbidden          = "forbidden"
+    toText ErrNotFound           = "not_found"
+    toText ErrConflict           = "conflict"
+    toText ErrPayloadTooLarge    = "payload_too_large"
+    toText ErrRateLimited        = "rate_limited"
+    toText ErrMethodNotAllowed   = "method_not_allowed"
+    toText ErrInternalServer     = "internal_error"
+    toText ErrServiceUnavailable = "service_unavailable"
 
 instance Show ApiErrorCode where
     show = Txt.unpack . toText
@@ -1229,16 +1232,17 @@ instance FromJSON ApiErrorCode where
 
 -- | 文字列表現から 'ApiErrorCode' を復元する。
 parseApiErrorCode :: Text -> Either Text ApiErrorCode
-parseApiErrorCode "validation_error"   = Right ErrValidation
-parseApiErrorCode "unauthorized"       = Right ErrUnauthorized
-parseApiErrorCode "forbidden"          = Right ErrForbidden
-parseApiErrorCode "not_found"          = Right ErrNotFound
-parseApiErrorCode "conflict"           = Right ErrConflict
-parseApiErrorCode "payload_too_large"  = Right ErrPayloadTooLarge
-parseApiErrorCode "rate_limited"       = Right ErrRateLimited
-parseApiErrorCode "method_not_allowed" = Right ErrMethodNotAllowed
-parseApiErrorCode "internal_error"     = Right ErrInternalServer
-parseApiErrorCode raw                  = Left ("Unknown API error code: " <> raw)
+parseApiErrorCode "validation_error"    = Right ErrValidation
+parseApiErrorCode "unauthorized"        = Right ErrUnauthorized
+parseApiErrorCode "forbidden"           = Right ErrForbidden
+parseApiErrorCode "not_found"           = Right ErrNotFound
+parseApiErrorCode "conflict"            = Right ErrConflict
+parseApiErrorCode "payload_too_large"   = Right ErrPayloadTooLarge
+parseApiErrorCode "rate_limited"        = Right ErrRateLimited
+parseApiErrorCode "method_not_allowed"  = Right ErrMethodNotAllowed
+parseApiErrorCode "internal_error"      = Right ErrInternalServer
+parseApiErrorCode "service_unavailable" = Right ErrServiceUnavailable
+parseApiErrorCode raw                   = Left ("Unknown API error code: " <> raw)
 
 -- | 全エラーレスポンスで共通利用する構造化エラー DTO。
 -- JSON 表現のキー名は OpenAPI 仕様に従い @"error"@ としつつ、

@@ -52,8 +52,8 @@
      - `<meta name="tamatsuzura-api-base">`（または `globalThis.__TAMATSUZURA_API_BASE__`）が空の場合は、`index.js` の `import.meta.url` または `window.location.pathname`（`/documents/<docId>`・`/shared/<token>` 除去後）から自動的に API ベース URL を解決します。明示値を設定した場合は明示値が優先され、同一オリジンのルーティング用アプリベースパス (`tamatsuzura-app-base`) とは独立して扱われます。
 2. **スタンドアロン HTTP サーバ / Docker コンテナ**:
    - Warp HTTP サーバ（`tamatsuzura-server`、`warp` ベース）と静的アセットを同梱した構成。ローカル開発や VPS / リバースプロキシ（Nginx / Cloudflare 等）背後での常駐運用に使用。
-   - 常駐運用向けに SQLite 接続プール（既定 `8` 本、遅延リクエスト借用・例外時接続破棄）、標準エラー出力への構造化 JSONL アクセス／エラー／ライフサイクルログ（クエリ文字列除去および `/shared/<token>`・`/api/public/shared/<token>` 秘匿マスク付き）、および `SIGTERM` / `SIGINT` 受信時のグレースフルシャットダウン（既定 `15` 秒ドレイン後に接続プールをクローズ）を内蔵しています。
-   - 起動例: `tamatsuzura-server --host 127.0.0.1 --port 8080 --db-path /var/lib/tamatsuzura/tamatsuzura.sqlite3 --busy-timeout-ms 5000 --db-pool-size 8 --graceful-shutdown-seconds 15`（環境変数 `PORT` / `TAMATSUZURA_BIND_HOST` / `TAMATSUZURA_DB_PATH` / `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` / `TAMATSUZURA_DB_POOL_SIZE` / `TAMATSUZURA_SQLITE_JOURNAL_MODE` / `TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS` / `TAMATSUZURA_ACCESS_LOG` も使用可能。アクセスログ抑止は `--no-access-log` または `TAMATSUZURA_ACCESS_LOG=false`）。
+   - 常駐運用向けに SQLite 接続プール（既定 `8` 本、遅延リクエスト借用・例外／`SqliteOperationError` 時接続破棄・取得待機タイムアウト超過時 HTTP `503`）、標準エラー出力への構造化 JSONL アクセス／エラー／ライフサイクルログ（クエリ文字列除去および `/shared/<token>`・`/api/public/shared/<token>` 秘匿マスク付き）、および `SIGTERM` / `SIGINT` 受信時のグレースフルシャットダウン（既定 `15` 秒ドレイン後に接続プールをクローズ）を内蔵しています。
+   - 起動例: `tamatsuzura-server --host 127.0.0.1 --port 8080 --db-path /var/lib/tamatsuzura/tamatsuzura.sqlite3 --busy-timeout-ms 5000 --db-pool-size 8 --graceful-shutdown-seconds 15`（環境変数 `PORT` / `TAMATSUZURA_BIND_HOST` / `TAMATSUZURA_DB_PATH` / `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` / `TAMATSUZURA_DB_POOL_SIZE` / `TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS` / `TAMATSUZURA_SQLITE_JOURNAL_MODE` / `TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS` / `TAMATSUZURA_ACCESS_LOG` も使用可能。アクセスログ抑止は `--no-access-log` または `TAMATSUZURA_ACCESS_LOG=false`）。
 
 ---
 

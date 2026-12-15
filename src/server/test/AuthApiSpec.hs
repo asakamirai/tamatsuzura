@@ -21,10 +21,13 @@ import qualified Data.Text.Encoding                as TxtEnc
 import           Data.Time.Clock                   (UTCTime, addUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
+import qualified Data.Vault.Lazy                   as Vault
 import qualified Database.SQLite.Simple            as SQLite
 import qualified Network.HTTP.Types                as Http
 import qualified Network.Wai                       as Wai
 import qualified Network.Wai.Test                  as WaiTest
+import qualified Servant
+import           Servant.Server.Experimental.Auth  (unAuthHandler)
 import qualified System.Directory.OsPath           as DirOS
 import           System.OsPath                     (OsPath)
 import qualified System.OsPath                     as OS
@@ -50,6 +53,7 @@ import           TamaTsuzura.Common.Auth
     , mkCsrfToken
     , mkSessionId
     , mkUserId
+    , mkUsername
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentFormat(..), DocumentSummary(..))
 import           TamaTsuzura.Common.Share
@@ -75,7 +79,7 @@ import           TamaTsuzura.Common.Preferences
     , maxUserPreferencesBytes
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication)
+import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication, mkWarpApplicationWithAuthAndVersion)
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieSecureMode(..)
@@ -104,11 +108,17 @@ import           TamaTsuzura.Server.Auth.Crypto
     , mkSessionToken
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( authUserIdResponseHeaderName
+    ( PreAuthenticatedContext(..)
+    , authContextVaultKey
+    , authUserIdResponseHeaderName
     , csrfHeaderName
+    , csrfSessionAuthHandlerFromVault
+    , defaultApiContentSecurityPolicy
+    , defaultContentSecurityPolicy
     , isRequestHttps
     , isRequestHttpsWith
     , resolveClientIpWith
+    , sessionAuthHandlerFromVault
     , shouldExtendSession
     , slidingExtensionThreshold
     , validateRequestOrigin
@@ -122,7 +132,8 @@ import           TamaTsuzura.Server.Storage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
-    ( StoredSession(..)
+    ( AuthenticatedSession(..)
+    , StoredSession(..)
     , createSessionWith
     , defaultSessionTtlSeconds
     , mkMaxSessionsPerUser
@@ -147,6 +158,7 @@ authApiSpec = do
     systemVersionSpec
     m71StorageUsageApiSpec
     m71SessionsAndAccountDeleteApiSpec
+    m75VaultMiddlewareSpec
 
 cookieUtilSpec :: Spec
 cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ do
@@ -2177,6 +2189,135 @@ defaultFastAuthConfig = defaultAuthConfig
     { passwordHashParams = fastTestPasswordHashParams
     , sessionTtl         = defaultSessionTtlSeconds
     }
+
+m75VaultMiddlewareSpec :: Spec
+m75VaultMiddlewareSpec = describe "M75 Phase 1: WAI AuthContext + Vault middleware and single-pass Warp assembly (RF-SRV-03)" $ do
+    it "bypasses DB auth on unauthenticated routes even with bogus session cookies and emits X-TamaTsuzura-User-Id directly from register/login" $
+        withFastTestApp defaultFastAuthConfig $ \ app _ -> do
+            let bogusCookie :: Http.RequestHeaders
+                bogusCookie = [(Http.hCookie, "tamatsuzura_session=not-a-valid-token-at-all")]
+            resHealth <- sendRequest app Http.methodGet "/api/health" bogusCookie Nothing
+            assertStatusCode 200 resHealth
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resHealth) `shouldBe` Nothing
+
+            -- Public share endpoint with bogus session cookie returns 404 (not 401) + X-Robots-Tag
+            resPub <- sendRequest app Http.methodGet "/api/public/shared/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd" bogusCookie Nothing
+            assertStatusCode 404 resPub
+            lookup "X-Robots-Tag" (WaiTest.simpleHeaders resPub) `shouldBe` Just "noindex, nofollow"
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resPub) `shouldBe` Nothing
+
+            -- Register and login emit both Set-Cookie and X-TamaTsuzura-User-Id via Servant Headers directly
+            alice <- registerUser app "m75_vault_alice" "m75-secret-pass-1"
+            let expectedUid :: ByteString
+                expectedUid = TxtEnc.encodeUtf8 (toText alice.profile.id)
+
+                loginPayload :: LazyBS.ByteString
+                loginPayload = Aeson.encode $ Aeson.object
+                    [ "username" Aeson..= ("m75_vault_alice" :: Text)
+                    , "password" Aeson..= ("m75-secret-pass-1" :: Text)
+                    ]
+            resLogin <- sendRequest app Http.methodPost "/api/auth/login" [] (Just loginPayload)
+            assertStatusCode 200 resLogin
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resLogin) `shouldBe` Just expectedUid
+            lookup Http.hSetCookie (WaiTest.simpleHeaders resLogin) `shouldSatisfy` (/= Nothing)
+
+            -- Authenticated GET /api/auth/me works via Vault AuthContext without extra Servant cookie/IsSecure params
+            resMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resMe
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe) `shouldBe` Just expectedUid
+
+            -- Authenticated 404 does NOT leak X-TamaTsuzura-User-Id
+            resMissing <- sendRequest app Http.methodGet "/api/documents/missing-doc" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 404 resMissing
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMissing) `shouldBe` Nothing
+
+    it "applies distinct strict API CSP vs Web App CSP cleanly in Warp single-pass middleware assembly" $
+        withTempDbPath "m75-warp-single-pass.sqlite3" $ \ dbPath -> do
+            staticName <- OS.encodeFS "m75-static"
+            indexName <- OS.encodeFS "index.html"
+            let staticRoot :: OsPath
+                staticRoot = OS.takeDirectory dbPath OS.</> staticName
+            DirOS.createDirectoryIfMissing True staticRoot
+            indexStr <- OS.decodeFS (staticRoot OS.</> indexName)
+            writeFile indexStr "<!doctype html><html><body>OK</body></html>"
+
+            let warpApp :: Wai.Application
+                warpApp = mkWarpApplicationWithAuthAndVersion
+                    (Just staticRoot)
+                    emptySystemVersionInfo
+                    defaultFastAuthConfig
+                    (defaultStorageConfig dbPath)
+
+            resApi <- sendRequest warpApp Http.methodGet "/api/health" [] Nothing
+            assertStatusCode 200 resApi
+            lookup "Content-Security-Policy" (WaiTest.simpleHeaders resApi)
+                `shouldBe` Just defaultApiContentSecurityPolicy
+
+            resWeb <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/")) warpApp
+            assertStatusCode 200 resWeb
+            lookup "Content-Security-Policy" (WaiTest.simpleHeaders resWeb)
+                `shouldBe` Just defaultContentSecurityPolicy
+
+    it "fails closed in vault-backed Servant auth handlers when vault context is missing or CSRF is unverified" $ do
+        let emptyReq :: Wai.Request
+            emptyReq = WaiTest.defaultRequest
+        eSessMissing <- Servant.runHandler (unAuthHandler sessionAuthHandlerFromVault emptyReq)
+        case eSessMissing of
+            Left err -> Servant.errHTTPCode err `shouldBe` 401
+            Right _  -> expectationFailure "Expected 401 when authContextVaultKey is missing"
+
+        eCsrfMissing <- Servant.runHandler (unAuthHandler csrfSessionAuthHandlerFromVault emptyReq)
+        case eCsrfMissing of
+            Left err -> Servant.errHTTPCode err `shouldBe` 401
+            Right _  -> expectationFailure "Expected 401 when authContextVaultKey is missing for CSRF handler"
+
+        now <- getCurrentTime
+        uid <- mustRight (mkUserId "vault-test-uid")
+        uname <- mustRight (mkUsername "vault_test_user")
+        sid <- mustRight (mkSessionId "11111111-1111-4111-8111-111111111111")
+        tok <- mustRight (mkSessionToken (Txt.replicate 43 "a"))
+        csrf <- mustRight (mkCsrfToken (Txt.replicate 43 "b"))
+        let dummyAuth :: AuthenticatedSession
+            dummyAuth = AuthenticatedSession
+                { user = UserProfile
+                    { id          = uid
+                    , username    = uname
+                    , displayName = Nothing
+                    , createdAt   = now
+                    }
+                , session = StoredSession
+                    { tokenHash        = hashSessionToken tok
+                    , sessionId        = sid
+                    , userId           = uid
+                    , csrfToken        = csrf
+                    , createdAt        = now
+                    , expiresAt        = addUTCTime 3600 now
+                    , lastAccessedAt   = now
+                    , userAgentSummary = Nothing
+                    , createdIp        = Nothing
+                    , lastSeenIp       = Nothing
+                    }
+                }
+
+            readOnlyCtx :: PreAuthenticatedContext
+            readOnlyCtx = PreAuthenticatedContext
+                { authenticated = dummyAuth
+                , csrfVerified  = False
+                }
+
+            readOnlyReq :: Wai.Request
+            readOnlyReq = WaiTest.defaultRequest
+                { Wai.vault = Vault.insert authContextVaultKey readOnlyCtx (Wai.vault WaiTest.defaultRequest)
+                }
+        eReadOk <- Servant.runHandler (unAuthHandler sessionAuthHandlerFromVault readOnlyReq)
+        case eReadOk of
+            Right _  -> pure ()
+            Left err -> expectationFailure ("Expected Right for read-only vault context, got: " <> show err)
+
+        eCsrfBlocked <- Servant.runHandler (unAuthHandler csrfSessionAuthHandlerFromVault readOnlyReq)
+        case eCsrfBlocked of
+            Left err -> Servant.errHTTPCode err `shouldBe` 403
+            Right _  -> expectationFailure "Expected 403 when csrfVerified is False"
 
 withFastTestApp :: AuthConfig -> (Wai.Application -> OsPath -> IO a) -> IO a
 withFastTestApp authCfg action =

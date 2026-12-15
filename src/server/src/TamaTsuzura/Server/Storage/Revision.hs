@@ -16,6 +16,7 @@ module TamaTsuzura.Server.Storage.Revision
     , insertPreparedRevisionInTx
     , appendRevisionInTx
     , reconstructRevisionSnapshotInTx
+    , reconstructRevisionBodyInTx
     , reconstructRevisionDetailInTx
       -- * リビジョン履歴取得・メタデータ更新 (所有者分離)
     , RevisionListFilter(..)
@@ -29,7 +30,7 @@ module TamaTsuzura.Server.Storage.Revision
     , updateRevisionMetadata
     ) where
 
-import           Control.Exception                 (evaluate)
+import           Control.Exception                 (Exception, catch, evaluate, throwIO)
 import           Crypto.Hash                       (Digest, SHA256(..))
 import qualified Crypto.Hash                       as Hash
 import           Data.Bifunctor                    (first)
@@ -509,21 +510,21 @@ getDocumentRevisionWithContext handle ownerId docId targetRev rawContextLines
                 case eMeta of
                     Left err -> pure (Left err)
                     Right (currentBody, currentRev) -> do
-                        eTarget <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev targetRev
+                        eTarget <- reconstructRevisionBodyInTx handle.connection docId currentBody currentRev targetRev
                         case eTarget of
                             Left err -> pure (Left err)
-                            Right (summary, targetBody, _) ->
+                            Right (summary, targetBody) ->
                                 case mkRevisionNumber (revisionNumberValue targetRev - 1) of
                                     Left _ ->
                                         pure (Right (summary, DocumentBody "", targetBody))
                                     Right prevRev -> do
-                                        ePrev <- reconstructRevisionSnapshotInTx
+                                        ePrev <- reconstructRevisionBodyInTx
                                             handle.connection
                                             docId
                                             targetBody
                                             targetRev
                                             prevRev
-                                        pure (fmap (\ (_, prevBody, _) -> (summary, prevBody, targetBody)) ePrev)
+                                        pure (fmap (\ (_, prevBody) -> (summary, prevBody, targetBody)) ePrev)
             case ePair of
                 Left err -> pure (Left err)
                 Right (summary, prevBody, targetBody) -> do
@@ -630,26 +631,26 @@ compareDocumentRevisionsWithContext handle ownerId docId fromRev toRev rawContex
                 Right (currentBody, currentRev) ->
                     if fromRev == toRev
                         then do
-                            eSingle <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev fromRev
-                            pure $ fmap (\ (summary, _, _) -> Left summary) eSingle
+                            eSingle <- reconstructRevisionBodyInTx handle.connection docId currentBody currentRev fromRev
+                            pure $ fmap (\ (summary, _) -> Left summary) eSingle
                         else do
                             let higherRev :: RevisionNumber
                                 higherRev = max fromRev toRev
 
                                 lowerRev :: RevisionNumber
                                 lowerRev = min fromRev toRev
-                            eHigher <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev higherRev
+                            eHigher <- reconstructRevisionBodyInTx handle.connection docId currentBody currentRev higherRev
                             case eHigher of
                                 Left err -> pure (Left err)
-                                Right (higherSummary, higherBody, _) -> do
-                                    eLower <- reconstructRevisionSnapshotInTx
+                                Right (higherSummary, higherBody) -> do
+                                    eLower <- reconstructRevisionBodyInTx
                                         handle.connection
                                         docId
                                         higherBody
                                         higherSummary.revision
                                         lowerRev
                                     pure $ fmap
-                                        ( \ (lowerSummary, lowerBody, _) ->
+                                        ( \ (lowerSummary, lowerBody) ->
                                             if fromRev <= toRev
                                                 then Right (lowerSummary, lowerBody, higherSummary, higherBody)
                                                 else Right (higherSummary, higherBody, lowerSummary, lowerBody)
@@ -680,7 +681,8 @@ compareDocumentRevisionsWithContext handle ownerId docId fromRev toRev rawContex
                     }
 
 -- | トランザクション内で指定リビジョン番号のサマリ・再構成済み本文・保存済み diff を取得・整合性検証する。
--- 初版 @r1@ の空 diff のオンデマンド展開を行わないため、比較 API や復元操作で不要な diff 計算を避けられる。
+-- 初版 @r1@ の空 diff のオンデマンド展開を行わず、@targetRev == currentRev@ のときは
+-- 未使用となる巨大な @snapshot_body@ の読み出し自体を省略する (M75 RF-DB-03)。
 reconstructRevisionSnapshotInTx ::
        SQLite.Connection
     -> DocumentId
@@ -688,13 +690,50 @@ reconstructRevisionSnapshotInTx ::
     -> RevisionNumber
     -> RevisionNumber
     -> IO (Either StorageError (RevisionSummary, DocumentBody, UnifiedDiff))
-reconstructRevisionSnapshotInTx conn docId currentBody currentRev targetRev = do
+reconstructRevisionSnapshotInTx = reconstructRevisionSnapshotInTxWith True
+
+-- | トランザクション内で指定リビジョン番号のサマリと再構成済み本文のみを取得・整合性検証する。
+-- 比較・復元・カスタムコンテキスト再生成など保存済み @diff@ 列を使わない経路で、
+-- 不要な @diff@ および (最新リビジョン時の) @snapshot_body@ 読み出しを省略する (M75 RF-DB-03)。
+reconstructRevisionBodyInTx ::
+       SQLite.Connection
+    -> DocumentId
+    -> DocumentBody
+    -> RevisionNumber
+    -> RevisionNumber
+    -> IO (Either StorageError (RevisionSummary, DocumentBody))
+reconstructRevisionBodyInTx conn docId currentBody currentRev targetRev = do
+    eSnap <- reconstructRevisionSnapshotInTxWith False conn docId currentBody currentRev targetRev
+    pure (fmap (\ (summary, body, _) -> (summary, body)) eSnap)
+
+reconstructRevisionSnapshotInTxWith ::
+       Bool
+    -> SQLite.Connection
+    -> DocumentId
+    -> DocumentBody
+    -> RevisionNumber
+    -> RevisionNumber
+    -> IO (Either StorageError (RevisionSummary, DocumentBody, UnifiedDiff))
+reconstructRevisionSnapshotInTxWith includeStoredDiff conn docId currentBody currentRev targetRev = do
+    let diffColSql :: Text
+        diffColSql = if includeStoredDiff then "diff" else "''"
+
+        snapshotColSql :: Text
+        snapshotColSql = if targetRev == currentRev then "NULL" else "snapshot_body"
+
+        selectSql :: SQLite.Query
+        selectSql = SQLite.Query
+            ( "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at, "
+                <> diffColSql
+                <> ", "
+                <> snapshotColSql
+                <> ", note, snapshot_label, added_lines, removed_lines\
+                \ FROM document_revisions\
+                \ WHERE document_id = ? AND revision = ?"
+            )
     rows <- SQLite.query
         conn
-        "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
-        \ diff, snapshot_body, note, snapshot_label, added_lines, removed_lines\
-        \ FROM document_revisions\
-        \ WHERE document_id = ? AND revision = ?"
+        selectSql
         (toText docId, revisionNumberValue targetRev)
         :: IO [RevisionDetailRow]
     case rows of
@@ -859,6 +898,17 @@ fetchRevisionIdInTx conn docId rev = do
         _ ->
             Left (CorruptedData ("Duplicate revision " <> toText rev <> " for document: " <> toText docId))
 
+newtype RewindAbort = RewindAbort StorageError
+    deriving (Show)
+
+instance Exception RewindAbort
+
+data RewindFoldState = RewindFoldState
+    { expectedRev :: !Int
+    , accBody     :: !Text
+    , accBytes    :: !Int64
+    }
+
 rewindBodyToRevisionInTx ::
        SQLite.Connection
     -> DocumentId
@@ -876,55 +926,82 @@ rewindBodyToRevisionInTx conn docId currentBody currentRev targetRev
                 <> " is not older than current r"
                 <> toText currentRev
             )
-    | otherwise =
-        stepRewind (toText currentBody) 0 [revisionNumberValue currentRev, revisionNumberValue currentRev - 1 .. revisionNumberValue targetRev + 1]
+    | otherwise = do
+        let startRev :: Int
+            startRev = revisionNumberValue targetRev + 1
+
+            endRev :: Int
+            endRev = revisionNumberValue currentRev
+
+            initState :: RewindFoldState
+            initState = RewindFoldState
+                { expectedRev = endRev
+                , accBody     = toText currentBody
+                , accBytes    = 0
+                }
+
+            -- 単一の範囲クエリ (BETWEEN ... ORDER BY revision DESC) を SQLite.fold で 1 行ずつ
+            -- ストリーミング逆適用する。累積差分上限超過・破損検知時は RewindAbort で即座に
+            -- カーソルをクローズ中断し、余分な行読み込みと OOM を防ぐ (M75 RF-DB-03)。
+            runFold :: IO (Either StorageError DocumentBody)
+            runFold = do
+                finalState <- SQLite.fold
+                    conn
+                    "SELECT revision, LENGTH(CAST(diff AS BLOB)),\
+                    \       CASE WHEN LENGTH(CAST(diff AS BLOB)) <= ? THEN diff ELSE NULL END\
+                    \ FROM document_revisions\
+                    \ WHERE document_id = ? AND revision BETWEEN ? AND ?\
+                    \ ORDER BY revision DESC"
+                    (maxRewindTotalDiffBytes, toText docId, startRev, endRev)
+                    initState
+                    stepRow
+                if finalState.expectedRev == revisionNumberValue targetRev
+                    then pure (Right (DocumentBody finalState.accBody))
+                    else pure $ Left $ CorruptedData
+                        ( "Missing revision in diff chain for "
+                            <> toText docId
+                            <> ": expected r"
+                            <> Txt.pack (show finalState.expectedRev)
+                        )
+        runFold `catch` (\ (RewindAbort err) -> pure (Left err))
   where
-    -- 全世代の diff を一括メモリ展開せず 1 リビジョンずつ読み込み・逆適用し、
-    -- 累積差分バイト数が maxRewindTotalDiffBytes を超えた時点で即座に中断して OOM を防ぐ。
-    stepRewind :: Text -> Int64 -> [Int] -> IO (Either StorageError DocumentBody)
-    stepRewind !accBody !_accBytes [] =
-        pure (Right (DocumentBody accBody))
-    stepRewind !accBody !accBytes (expectedRev : restExpected) = do
-        let remainingBudget :: Int64
-            remainingBudget = max 0 (maxRewindTotalDiffBytes - accBytes)
-        rows <- SQLite.query
-            conn
-            "SELECT LENGTH(CAST(diff AS BLOB)), CASE WHEN LENGTH(CAST(diff AS BLOB)) <= ? THEN diff ELSE NULL END\
-            \ FROM document_revisions WHERE document_id = ? AND revision = ?"
-            (remainingBudget, toText docId, expectedRev)
-            :: IO [(Int64, Maybe Text)]
-        case rows of
-            [] ->
-                pure $ Left $ CorruptedData
-                    ( "Missing revision in diff chain for "
-                        <> toText docId
-                        <> ": expected r"
-                        <> Txt.pack (show expectedRev)
-                    )
-            [(diffBytes, mRawDiff)] ->
-                let nextAccBytes :: Int64
-                    nextAccBytes = accBytes + diffBytes
-                in  case mRawDiff of
-                        Nothing ->
-                            pure (Left (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
-                        Just rawDiff
-                            | nextAccBytes > maxRewindTotalDiffBytes ->
-                                pure (Left (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
-                            | otherwise ->
-                                case applyUnifiedDiffReverse accBody (UnifiedDiff rawDiff) of
-                                    Left diffErr ->
-                                        pure $ Left $ CorruptedData
-                                            ( "Failed to reverse-apply diff for "
-                                                <> toText docId
-                                                <> "@r"
-                                                <> Txt.pack (show expectedRev)
-                                                <> ": "
-                                                <> toText diffErr
-                                            )
-                                    Right prevBody ->
-                                        stepRewind prevBody nextAccBytes restExpected
-            _ ->
-                pure (Left (CorruptedData ("Duplicate revision r" <> Txt.pack (show expectedRev) <> " for document: " <> toText docId)))
+    stepRow :: RewindFoldState -> (Int, Int64, Maybe Text) -> IO RewindFoldState
+    stepRow !st (rowRev, diffBytes, mRawDiff)
+        | rowRev > st.expectedRev =
+            throwIO $ RewindAbort $ CorruptedData
+                ("Duplicate revision r" <> Txt.pack (show rowRev) <> " for document: " <> toText docId)
+        | rowRev < st.expectedRev =
+            throwIO $ RewindAbort $ CorruptedData
+                ( "Missing revision in diff chain for "
+                    <> toText docId
+                    <> ": expected r"
+                    <> Txt.pack (show st.expectedRev)
+                )
+        | otherwise =
+            let !nextAccBytes = st.accBytes + diffBytes
+            in  case mRawDiff of
+                    Nothing ->
+                        throwIO (RewindAbort (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
+                    Just rawDiff
+                        | nextAccBytes > maxRewindTotalDiffBytes ->
+                            throwIO (RewindAbort (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
+                        | otherwise ->
+                            case applyUnifiedDiffReverse st.accBody (UnifiedDiff rawDiff) of
+                                Left diffErr ->
+                                    throwIO $ RewindAbort $ CorruptedData
+                                        ( "Failed to reverse-apply diff for "
+                                            <> toText docId
+                                            <> "@r"
+                                            <> Txt.pack (show rowRev)
+                                            <> ": "
+                                            <> toText diffErr
+                                        )
+                                Right !prevBody ->
+                                    pure RewindFoldState
+                                        { expectedRev = st.expectedRev - 1
+                                        , accBody     = prevBody
+                                        , accBytes    = nextAccBytes
+                                        }
 
 decodeRevisionSummaryRow :: RevisionSummaryRow -> Either StorageError RevisionSummary
 decodeRevisionSummaryRow ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) SQLite.:. (mRawNote, mRawLabel, rawAdded, rawRemoved)) = do

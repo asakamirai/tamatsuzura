@@ -5,11 +5,13 @@
 {-# LANGUAGE ScopedTypeVariables   #-}
 
 module TamaTsuzura.Server.Auth.Middleware
-    ( -- * 定数
+    ( -- * 定数・Vault 認証コンテキスト
       csrfHeaderName
-    , clientIpInternalHeaderName
     , authUserIdResponseHeaderName
-      -- * HTTPS・Cookie・キャッシュ・Origin・セキュリティヘッダ検証ミドルウェア
+    , PreAuthenticatedContext(..)
+    , authContextVaultKey
+    , lookupAuthContextFromVault
+      -- * HTTPS・Cookie・キャッシュ・Origin・セキュリティヘッダ・認証ミドルウェア
     , isRequestHttps
     , isRequestHttpsWith
     , resolveClientIp
@@ -30,6 +32,7 @@ module TamaTsuzura.Server.Auth.Middleware
     , validateRequestOriginWith
     , originCheckMiddleware
     , originCheckMiddlewareWith
+    , authContextMiddleware
       -- * スライディングセッション延長判定
     , slidingExtensionThreshold
     , shouldExtendSession
@@ -39,39 +42,44 @@ module TamaTsuzura.Server.Auth.Middleware
       -- * Servant Cookie セッション＋CSRF 認証ハンドラ
     , sessionAuthHandler
     , sessionAuthHandlerWith
-    , sessionAuthHandlerWithRunner
+    , sessionAuthHandlerFromVault
     , csrfSessionAuthHandler
     , csrfSessionAuthHandlerWith
-    , csrfSessionAuthHandlerWithRunner
+    , csrfSessionAuthHandlerFromVault
     ) where
 
 import           Control.Applicative              ((<|>))
-import           Control.Monad                    (unless)
 import           Control.Monad.IO.Class           (liftIO)
 import qualified Data.Aeson                       as Aeson
 import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
-import           Data.IORef                       (IORef, writeIORef)
 import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
+import qualified Data.Vault.Lazy                  as Vault
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
 import           Servant                          (Handler)
 import qualified Servant
 import           Servant.Server.Experimental.Auth (AuthHandler, mkAuthHandler)
+import           System.IO.Unsafe                 (unsafePerformIO)
 import           TamaTsuzura.Common.Api           (ApiError(..), ApiErrorCode(..))
-import           TamaTsuzura.Common.Auth          (CsrfToken, UserId, mkCsrfToken)
+import           TamaTsuzura.Common.Auth          (CsrfToken, mkCsrfToken)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
-    ( CsrfVerifiedSession(..)
+    ( ApiRoutePolicy(..)
+    , CsrfVerifiedSession(..)
+    , RouteAuthMode(..)
     , SessionAuthContext(..)
+    , apiErrorHttpStatus
     , apiErrorToServerError
     , jsonContentType
+    , normalizedRequestPathSegments
+    , resolveApiRoutePolicy
     )
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
@@ -90,8 +98,9 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyCsrfToken
     )
 import           TamaTsuzura.Server.Logging
-    ( clientIpInternalHeaderName
-    , formatErrorLogLine
+    ( formatErrorLogLine
+    , lookupClientIpFromVault
+    , setClientIpInVault
     , writeLogLineStderr
     )
 import           TamaTsuzura.Server.Storage
@@ -124,6 +133,25 @@ csrfHeaderName = "X-CSRF-Token"
 -- マルチタブでのアカウント切替時にクライアント側が別ユーザー応答の取り込み・IndexedDB 汚染を検知するための多層防御として使用する。
 authUserIdResponseHeaderName :: Http.HeaderName
 authUserIdResponseHeaderName = "X-TamaTsuzura-User-Id"
+
+-- | WAI 'authContextMiddleware' が認証・CSRF 照合・スライディング延長を完了した結果を
+-- 'Wai.vault' 経由で Servant 'AuthHandler' へ渡すための不変コンテキスト (M75 RF-SRV-03)。
+data PreAuthenticatedContext = PreAuthenticatedContext
+    { authenticated :: !AuthenticatedSession
+      -- ^ 検証済み (および必要に応じスライディング延長済み) のセッション
+    , csrfVerified  :: !Bool
+      -- ^ @X-CSRF-Token@ 定数時間照合を通過済みかどうか
+    } deriving (Eq, Show)
+
+-- | 'PreAuthenticatedContext' を 'Wai.vault' へ格納・参照するための型安全キー。
+-- 'Vault.newKey' をプロセス内で 1 回のみ生成する WAI 標準パターンのため 'NOINLINE' を付与する。
+{-# NOINLINE authContextVaultKey #-}
+authContextVaultKey :: Vault.Key PreAuthenticatedContext
+authContextVaultKey = unsafePerformIO Vault.newKey
+
+-- | 'Wai.vault' から事前認証済みコンテキストを取り出す。
+lookupAuthContextFromVault :: Vault.Vault -> Maybe PreAuthenticatedContext
+lookupAuthContextFromVault = Vault.lookup authContextVaultKey
 
 -- | リクエストの送信元 IP アドレスを解決する (単一ホップ互換ラッパ)。
 resolveClientIp :: Bool -> Wai.Request -> Text
@@ -260,18 +288,18 @@ normalizeRequestSecurityMiddleware trustProxyHeaders =
     normalizeRequestSecurityMiddlewareWith trustProxyHeaders [] Nothing
 
 -- | 信頼プロキシ許可リストおよび CGI @REMOTE_ADDR@ を考慮して HTTPS 判定結果と信頼済みクライアント IP を
--- リクエストへ正規化するミドルウェア。クライアントから偽装送信された内部 IP ヘッダは必ず除去する。
+-- リクエストへ正規化するミドルウェア。クライアント IP は合成 HTTP ヘッダではなく 'Wai.vault' へ
+-- 直接格納するため、外部リクエストヘッダによる偽装は構造的に不可能 (M75 RF-SRV-03)。
 normalizeRequestSecurityMiddlewareWith :: Bool -> [TrustedProxyRange] -> Maybe Text -> Wai.Middleware
 normalizeRequestSecurityMiddlewareWith trustProxyHeaders trustedProxies mCgiRemoteAddr app req =
-    let clientIpBytes :: ByteString
-        clientIpBytes = TxtEnc.encodeUtf8 (resolveClientIpWith trustProxyHeaders trustedProxies mCgiRemoteAddr req)
+    let resolvedIp :: Text
+        resolvedIp = resolveClientIpWith trustProxyHeaders trustedProxies mCgiRemoteAddr req
 
-        strippedHeaders :: Http.RequestHeaders
-        strippedHeaders = filter (\ (name, _) -> name /= clientIpInternalHeaderName) (Wai.requestHeaders req)
-    in  app req
-            { Wai.isSecure       = isRequestHttpsWith trustProxyHeaders trustedProxies mCgiRemoteAddr req
-            , Wai.requestHeaders = (clientIpInternalHeaderName, clientIpBytes) : strippedHeaders
+        normalizedReq :: Wai.Request
+        normalizedReq = setClientIpInVault resolvedIp req
+            { Wai.isSecure = isRequestHttpsWith trustProxyHeaders trustedProxies mCgiRemoteAddr req
             }
+    in  app normalizedReq
 
 -- | すべての API レスポンスへ @Cache-Control: no-store@ を付与するミドルウェア。
 -- セッション Cookie・CSRF トークンおよび認証済みユーザーの個人文書が中間プロキシや
@@ -438,6 +466,113 @@ shouldExtendSession :: SessionTtlSeconds -> UTCTime -> StoredSession -> Bool
 shouldExtendSession ttl now sess =
     diffUTCTime now sess.lastAccessedAt >= slidingExtensionThreshold ttl
 
+-- | ルート属性表 ('resolveApiRoutePolicy') でゲートされた WAI 認証コンテキストミドルウェア (M75 RF-SRV-03)。
+-- 未認証ルート (@/api/health@・@/api/auth/login@・@/api/public/*@) や未一致ルート (404/405 対象) では
+-- DB 照合を一切行わずに通過させ、認証必須ルートでのみセッション検証・CSRF 照合・スライディング延長・
+-- 'Wai.vault' 格納・@Set-Cookie@ / 2xx @X-TamaTsuzura-User-Id@ 応答ヘッダ付与を 'IORef' なしで完結させる。
+authContextMiddleware :: AuthConfig -> StorageRunner -> Wai.Middleware
+authContextMiddleware authCfg runner app req respond =
+    let policy :: ApiRoutePolicy
+        policy = resolveApiRoutePolicy (Wai.requestMethod req) (normalizedRequestPathSegments req)
+    in  case policy.authMode of
+            RouteAuthNone ->
+                app req respond
+            RouteAuthSession ->
+                authenticateAndDispatch policy False
+            RouteAuthSessionCsrf ->
+                authenticateAndDispatch policy True
+  where
+    authenticateAndDispatch :: ApiRoutePolicy -> Bool -> IO Wai.ResponseReceived
+    authenticateAndDispatch policy requireCsrf = do
+        eAuth <- lookupAuthenticatedSessionIO authCfg.cookieName runner req
+        case eAuth of
+            Left apiErr ->
+                respond (jsonApiErrorWaiResponse apiErr)
+            Right (rawToken, authSess) ->
+                case verifyOptionalCsrf requireCsrf authSess (Wai.requestHeaders req) of
+                    Left apiErr ->
+                        respond (jsonApiErrorWaiResponse apiErr)
+                    Right () -> do
+                        (finalSess, mRefreshedCookie) <-
+                            if policy.slidingExtension
+                                then applySlidingExtensionIO authCfg runner req rawToken authSess
+                                else pure (authSess, Nothing)
+                        let ctx :: PreAuthenticatedContext
+                            ctx = PreAuthenticatedContext
+                                { authenticated = finalSess
+                                , csrfVerified  = requireCsrf
+                                }
+
+                            reqWithAuth :: Wai.Request
+                            reqWithAuth = req
+                                { Wai.vault = Vault.insert authContextVaultKey ctx (Wai.vault req)
+                                }
+                        app reqWithAuth $ \ res ->
+                            respond (attachAuthResponseHeaders policy finalSess mRefreshedCookie res)
+
+    verifyOptionalCsrf :: Bool -> AuthenticatedSession -> Http.RequestHeaders -> Either ApiError ()
+    verifyOptionalCsrf False _ _ = Right ()
+    verifyOptionalCsrf True authSess hdrs = do
+        providedCsrf <- extractAndValidateCsrfHeaderPure hdrs
+        if verifyCsrfToken authSess.session.csrfToken providedCsrf
+            then Right ()
+            else Left invalidCsrfError
+
+    attachAuthResponseHeaders ::
+           ApiRoutePolicy
+        -> AuthenticatedSession
+        -> Maybe Text
+        -> Wai.Response
+        -> Wai.Response
+    attachAuthResponseHeaders policy authSess mRefreshedCookie res =
+        let withCookie :: Wai.Response
+            withCookie = case mRefreshedCookie of
+                Nothing -> res
+                Just cookieHdr ->
+                    let hasSetCookie :: Bool
+                        hasSetCookie = any (\ (name, _) -> name == Http.hSetCookie) (Wai.responseHeaders res)
+                    in  if hasSetCookie
+                            then res
+                            else Wai.mapResponseHeaders ((Http.hSetCookie, TxtEnc.encodeUtf8 cookieHdr) :) res
+
+            statusCodeVal :: Int
+            statusCodeVal = Http.statusCode (Wai.responseStatus withCookie)
+        in  if policy.emitAuthUserIdHeader && statusCodeVal >= 200 && statusCodeVal < 300
+                then
+                    let hasUserHdr :: Bool
+                        hasUserHdr = any (\ (name, _) -> name == authUserIdResponseHeaderName) (Wai.responseHeaders withCookie)
+                    in  if hasUserHdr
+                            then withCookie
+                            else Wai.mapResponseHeaders
+                                ((authUserIdResponseHeaderName, TxtEnc.encodeUtf8 (toText authSess.session.userId)) :)
+                                withCookie
+                else withCookie
+
+    jsonApiErrorWaiResponse :: ApiError -> Wai.Response
+    jsonApiErrorWaiResponse apiErr =
+        Wai.responseLBS
+            (apiErrorHttpStatus apiErr.code)
+            [(Http.hContentType, jsonContentType)]
+            (Aeson.encode apiErr)
+
+-- | 'authContextMiddleware' が 'Wai.vault' へ格納した認証済みセッションを取り出す読み取り専用ハンドラ。
+-- Vault 未格納時は fail-closed で 401 を返す。
+sessionAuthHandlerFromVault :: AuthHandler Wai.Request SessionAuthContext
+sessionAuthHandlerFromVault = mkAuthHandler $ \ req ->
+    case lookupAuthContextFromVault (Wai.vault req) of
+        Just ctx -> pure SessionAuthContext { authenticated = ctx.authenticated }
+        Nothing  -> Servant.throwError (apiErrorToServerError unauthorizedError)
+
+-- | 'authContextMiddleware' が 'Wai.vault' へ格納した CSRF 検証済みセッションを取り出す状態変更向けハンドラ。
+-- Vault 未格納時は 401、CSRF 未検証時は fail-closed で 403 を返す。
+csrfSessionAuthHandlerFromVault :: AuthHandler Wai.Request CsrfVerifiedSession
+csrfSessionAuthHandlerFromVault = mkAuthHandler $ \ req ->
+    case lookupAuthContextFromVault (Wai.vault req) of
+        Just ctx
+            | ctx.csrfVerified -> pure CsrfVerifiedSession { authenticated = ctx.authenticated }
+            | otherwise        -> Servant.throwError (apiErrorToServerError invalidCsrfError)
+        Nothing -> Servant.throwError (apiErrorToServerError unauthorizedError)
+
 -- | 読み取り専用エンドポイント向けの既定 Cookie 名 Servant Cookie セッション認証ハンドラ。
 sessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request SessionAuthContext
 sessionAuthHandler = sessionAuthHandlerWith defaultSessionCookieName
@@ -452,25 +587,6 @@ sessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -> do
         { authenticated = authSess
         }
 
--- | 1 リクエスト共有の 'StorageRunner' を用いた読み取り専用エンドポイント向け認証ハンドラ。
--- セッション有効確認後、閾値経過時のみベストエフォートでスライディング延長を行い、
--- 延長した場合は @extendedCookieRef@ へ更新済み @Set-Cookie@ ヘッダ値を記録する。
--- また応答ヘッダ付与用に @authUserIdRef@ へ認証済み 'UserId' を記録する。
-sessionAuthHandlerWithRunner ::
-       AuthConfig
-    -> StorageRunner
-    -> IORef (Maybe Text)
-    -> IORef (Maybe UserId)
-    -> AuthHandler Wai.Request SessionAuthContext
-sessionAuthHandlerWithRunner authCfg runner extendedCookieRef authUserIdRef = mkAuthHandler $ \ req -> do
-    (rawToken, authSess) <- lookupAuthenticatedSession authCfg.cookieName runner req
-    extendedSess <- applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
-    unless (skipsAuthUserIdHeader (normalizedRequestPathSegments req)) $
-        liftIO (writeIORef authUserIdRef (Just extendedSess.session.userId))
-    pure SessionAuthContext
-        { authenticated = extendedSess
-        }
-
 -- | 状態変更エンドポイント向けの既定 Cookie 名 Servant Cookie セッション＋CSRF トークン認証ハンドラ。
 csrfSessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
 csrfSessionAuthHandler = csrfSessionAuthHandlerWith defaultSessionCookieName
@@ -481,34 +597,11 @@ csrfSessionAuthHandler = csrfSessionAuthHandlerWith defaultSessionCookieName
 csrfSessionAuthHandlerWith :: CookieName -> StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
 csrfSessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -> do
     authSess <- authenticateSessionRequest targetCookieName storageCfg req
-    providedCsrf <- extractAndValidateCsrfHeader (Wai.requestHeaders req)
+    providedCsrf <- either (Servant.throwError . apiErrorToServerError) pure (extractAndValidateCsrfHeaderPure (Wai.requestHeaders req))
     if verifyCsrfToken authSess.session.csrfToken providedCsrf
         then pure CsrfVerifiedSession
             { authenticated = authSess
             }
-        else Servant.throwError (apiErrorToServerError invalidCsrfError)
-
--- | 1 リクエスト共有の 'StorageRunner' を用いた状態変更エンドポイント向け認証＋CSRF 検証ハンドラ。
--- CSRF 検証通過後、セッション破棄・ローテーション系エンドポイント (@logout@ / @sessions/revoke-all@ / @password@) 以外では、
--- 閾値経過時にスライディング延長を行い @extendedCookieRef@ へ更新済み Cookie を記録する。
--- またセッション破棄系エンドポイント (@logout@ / @sessions/revoke-all@) 以外では @authUserIdRef@ へ認証済み 'UserId' を記録する。
-csrfSessionAuthHandlerWithRunner ::
-       AuthConfig
-    -> StorageRunner
-    -> IORef (Maybe Text)
-    -> IORef (Maybe UserId)
-    -> AuthHandler Wai.Request CsrfVerifiedSession
-csrfSessionAuthHandlerWithRunner authCfg runner extendedCookieRef authUserIdRef = mkAuthHandler $ \ req -> do
-    (rawToken, authSess) <- lookupAuthenticatedSession authCfg.cookieName runner req
-    providedCsrf <- extractAndValidateCsrfHeader (Wai.requestHeaders req)
-    if verifyCsrfToken authSess.session.csrfToken providedCsrf
-        then do
-            extendedSess <- applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
-            unless (skipsAuthUserIdHeader (normalizedRequestPathSegments req)) $
-                liftIO (writeIORef authUserIdRef (Just extendedSess.session.userId))
-            pure CsrfVerifiedSession
-                { authenticated = extendedSess
-                }
         else Servant.throwError (apiErrorToServerError invalidCsrfError)
 
 authenticateSessionRequest ::
@@ -516,83 +609,54 @@ authenticateSessionRequest ::
     -> StorageConfig
     -> Wai.Request
     -> Handler AuthenticatedSession
-authenticateSessionRequest targetCookieName storageCfg req =
-    snd <$> lookupAuthenticatedSession
+authenticateSessionRequest targetCookieName storageCfg req = do
+    eAuth <- liftIO $ lookupAuthenticatedSessionIO
         targetCookieName
         StorageRunner { runWithStorage = Storage.withStorage storageCfg }
         req
+    either (Servant.throwError . apiErrorToServerError) (pure . snd) eAuth
 
-lookupAuthenticatedSession ::
+lookupAuthenticatedSessionIO ::
        CookieName
     -> StorageRunner
     -> Wai.Request
-    -> Handler (SessionToken, AuthenticatedSession)
-lookupAuthenticatedSession targetCookieName runner req = do
-    rawToken <- extractValidSessionToken targetCookieName (Wai.requestHeaders req)
-    eLookup <- liftIO (runStorageWith runner (`lookupValidSession` rawToken))
-    case eLookup of
-        Right (Just authSess) -> pure (rawToken, authSess)
-        Right Nothing         -> Servant.throwError (apiErrorToServerError unauthorizedError)
-        Left storageErr       -> do
-            logIfInternalError storageErr
-            Servant.throwError (apiErrorToServerError (storageErrorToApiError storageErr))
+    -> IO (Either ApiError (SessionToken, AuthenticatedSession))
+lookupAuthenticatedSessionIO targetCookieName runner req =
+    case extractValidSessionTokenPure targetCookieName (Wai.requestHeaders req) of
+        Left apiErr -> pure (Left apiErr)
+        Right rawToken -> do
+            eLookup <- runStorageWith runner (`lookupValidSession` rawToken)
+            case eLookup of
+                Right (Just authSess) -> pure (Right (rawToken, authSess))
+                Right Nothing         -> pure (Left unauthorizedError)
+                Left storageErr       -> do
+                    logIfInternalErrorIO storageErr
+                    pure (Left (storageErrorToApiError storageErr))
 
-applySlidingExtension ::
+applySlidingExtensionIO ::
        AuthConfig
     -> StorageRunner
-    -> IORef (Maybe Text)
     -> Wai.Request
     -> SessionToken
     -> AuthenticatedSession
-    -> Handler AuthenticatedSession
-applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
-    | skipsSlidingExtension (normalizedRequestPathSegments req) = pure authSess
-    | otherwise = do
-        let mClientIp :: Maybe Text
-            mClientIp = case lookup clientIpInternalHeaderName (Wai.requestHeaders req) of
-                Nothing    -> Nothing
-                Just bytes -> either (const Nothing) Just (TxtEnc.decodeUtf8' bytes)
-        (updatedSess, wasExtended) <-
-            liftIO (maybeExtendSessionWithRunnerAndIp authCfg.sessionTtl runner mClientIp authSess)
-        if wasExtended
-            then do
-                let cookieHdr :: Text
-                    cookieHdr = buildSessionCookieHeaderWithPath
-                        authCfg.cookieName
-                        authCfg.cookiePath
-                        authCfg.cookieSecureMode
-                        (Wai.isSecure req)
-                        authCfg.sessionTtl
-                        rawToken
-                liftIO (writeIORef extendedCookieRef (Just cookieHdr))
-                pure updatedSess
-            else pure updatedSess
-  where
-    skipsSlidingExtension :: [Text] -> Bool
-    skipsSlidingExtension pathSegs = case pathSegs of
-        ["api", "auth", "logout"]                 -> True
-        ["api", "auth", "password"]               -> True
-        ["api", "auth", "sessions", "revoke-all"] -> True
-        ["api", "auth", "account"]                -> True
-        _                                         -> False
-
-skipsAuthUserIdHeader :: [Text] -> Bool
-skipsAuthUserIdHeader pathSegs = case pathSegs of
-    ["api", "auth", "logout"]                 -> True
-    ["api", "auth", "sessions", "revoke-all"] -> True
-    ["api", "auth", "account"]                -> True
-    _                                         -> False
-
--- | Servant の内部ルータが 'Wai.pathInfo' を消費した場合でも元のパスを正確に判定できるよう、
--- 'Wai.rawPathInfo' (空なら 'Wai.pathInfo') からパスセグメント列を正規化取得する。
-normalizedRequestPathSegments :: Wai.Request -> [Text]
-normalizedRequestPathSegments req =
-    let rawSegs :: [Text]
-        rawSegs =
-            if BS.null (Wai.rawPathInfo req)
-                then Wai.pathInfo req
-                else Http.decodePathSegments (Wai.rawPathInfo req)
-    in  filter (not . Txt.null) rawSegs
+    -> IO (AuthenticatedSession, Maybe Text)
+applySlidingExtensionIO authCfg runner req rawToken authSess = do
+    let mClientIp :: Maybe Text
+        mClientIp = lookupClientIpFromVault (Wai.vault req)
+    (updatedSess, wasExtended) <-
+        maybeExtendSessionWithRunnerAndIp authCfg.sessionTtl runner mClientIp authSess
+    if wasExtended
+        then
+            let cookieHdr :: Text
+                cookieHdr = buildSessionCookieHeaderWithPath
+                    authCfg.cookieName
+                    authCfg.cookiePath
+                    authCfg.cookieSecureMode
+                    (Wai.isSecure req)
+                    authCfg.sessionTtl
+                    rawToken
+            in  pure (updatedSess, Just cookieHdr)
+        else pure (updatedSess, Nothing)
 
 -- | 最終アクセス時刻が閾値以上古い場合にのみベストエフォートで 'touchSessionAt' を実行し、
 -- 延長されたセッションと延長有無フラグを返す。SQLite の一時的なロック競合時は延長をスキップして
@@ -642,24 +706,24 @@ maybeExtendSessionWithRunnerAndIp ttl runner mClientIp authSess = do
                     in  pure (authSess { session = updatedSess }, True)
                 _ -> pure (authSess, False)
 
-extractValidSessionToken :: CookieName -> Http.RequestHeaders -> Handler SessionToken
-extractValidSessionToken targetCookieName headers =
+extractValidSessionTokenPure :: CookieName -> Http.RequestHeaders -> Either ApiError SessionToken
+extractValidSessionTokenPure targetCookieName headers =
     case extractSessionTokenFromHeadersWith targetCookieName headers of
-        Nothing -> Servant.throwError (apiErrorToServerError unauthorizedError)
+        Nothing -> Left unauthorizedError
         Just rawText -> case mkSessionToken rawText of
-            Left _      -> Servant.throwError (apiErrorToServerError unauthorizedError)
-            Right token -> pure token
+            Left _      -> Left unauthorizedError
+            Right token -> Right token
 
-extractAndValidateCsrfHeader :: Http.RequestHeaders -> Handler CsrfToken
-extractAndValidateCsrfHeader headers =
+extractAndValidateCsrfHeaderPure :: Http.RequestHeaders -> Either ApiError CsrfToken
+extractAndValidateCsrfHeaderPure headers =
     case lookupAll csrfHeaderName headers of
         [rawBytes] ->
             case TxtEnc.decodeUtf8' (trimAsciiBS rawBytes) of
-                Left _ -> Servant.throwError (apiErrorToServerError invalidCsrfError)
+                Left _ -> Left invalidCsrfError
                 Right tokenText -> case mkCsrfToken tokenText of
-                    Left _      -> Servant.throwError (apiErrorToServerError invalidCsrfError)
-                    Right token -> pure token
-        _ -> Servant.throwError (apiErrorToServerError invalidCsrfError)
+                    Left _      -> Left invalidCsrfError
+                    Right token -> Right token
+        _ -> Left invalidCsrfError
 
 data NormalizedOrigin = NormalizedOrigin
     { scheme :: !ByteString
@@ -904,16 +968,16 @@ forbiddenError msg = ApiError
     , field   = Nothing
     }
 
-logIfInternalError :: StorageError -> Handler ()
-logIfInternalError storageErr = case storageErr of
+logIfInternalErrorIO :: StorageError -> IO ()
+logIfInternalErrorIO storageErr = case storageErr of
     UnsupportedSchemaVersion{} -> logStderr storageErr
     CorruptedData{}            -> logStderr storageErr
     SqliteOperationError{}     -> logStderr storageErr
+    StoragePoolTimeout{}       -> logStderr storageErr
     _                          -> pure ()
   where
-    logStderr :: StorageError -> Handler ()
-    logStderr err =
+    logStderr :: StorageError -> IO ()
+    logStderr err = do
         -- CGI 環境では stdout が HTTP レスポンス本体となるため、診断ログは必ず stderr へ構造化 JSONL で出力する
-        liftIO $ do
-            now <- getCurrentTime
-            writeLogLineStderr (formatErrorLogLine now "auth_storage_error" Nothing Nothing (toText err))
+        now <- getCurrentTime
+        writeLogLineStderr (formatErrorLogLine now "auth_storage_error" Nothing Nothing (toText err))

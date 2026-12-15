@@ -30,6 +30,13 @@ module TamaTsuzura.Server.Api
     , TemplatesApi
     , TemplateByIdApi
     , tamaTsuzuraApiProxy
+      -- * ルート属性表 (単一真実源)
+    , RouteAuthMode(..)
+    , RouteBodyLimitClass(..)
+    , ApiRoutePolicy(..)
+    , isApiPathSegments
+    , normalizedRequestPathSegments
+    , resolveApiRoutePolicy
       -- * リクエストパラメータ検証
     , RawDocumentListQuery(..)
     , emptyRawDocumentListQuery
@@ -58,6 +65,7 @@ module TamaTsuzura.Server.Api
 import           Data.Aeson                       (encode)
 import           Data.Bifunctor                   (first)
 import           Data.ByteString                  (ByteString)
+import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.Proxy                       (Proxy(..))
@@ -65,6 +73,7 @@ import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import qualified Network.HTTP.Types               as Http
+import qualified Network.Wai                      as Wai
 import           Servant
     ( AuthProtect
     , Capture
@@ -84,6 +93,7 @@ import           Servant
     , ReqBody
     , ServerError(..)
     , StdMethod(DELETE, POST)
+    , Vault
     , Verb
     , defaultErrorFormatters
     , type (:<|>)
@@ -288,26 +298,24 @@ type AuthApi
     =      "register"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
-        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Vault
         :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] RegisterRequest
-        :> PostCreated '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+        :> PostCreated '[JSON] (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
       :<|> "login"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
-        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Vault
         :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] LoginRequest
-        :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+        :> Post '[JSON] (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
       :<|> "logout"
         :> SessionCsrfAuth
         :> IsSecure
         :> Verb 'POST 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
       :<|> "me"
         :> SessionAuth
-        :> IsSecure
-        :> Header "Cookie" RawCookieHeader
-        :> Get '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+        :> Get '[JSON] AuthSessionResponse
       :<|> "profile"
         :> SessionCsrfAuth
         :> ReqBody '[JSON] UpdateProfileRequest
@@ -315,7 +323,7 @@ type AuthApi
       :<|> "password"
         :> SessionCsrfAuth
         :> IsSecure
-        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Vault
         :> Header "User-Agent" RawUserAgentHeader
         :> ReqBody '[JSON] ChangePasswordRequest
         :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
@@ -338,7 +346,7 @@ type AuthApi
       :<|> "account"
         :> SessionCsrfAuth
         :> IsSecure
-        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Vault
         :> ReqBody '[JSON] DeleteAccountRequest
         :> Verb 'DELETE 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
       :<|> "storage-usage"
@@ -427,7 +435,7 @@ type DocumentShareApi
     =      SessionAuth
         :> Get '[JSON] DocumentShareStatusResponse
       :<|> SessionCsrfAuth
-        :> Header "X-TamaTsuzura-Client-IP" Text
+        :> Vault
         :> ReqBody '[JSON] UpsertDocumentShareRequest
         :> Post '[JSON] DocumentShareStatusResponse
       :<|> SessionCsrfAuth
@@ -439,7 +447,7 @@ type PublicApi
         :> Capture "token" Text
         :> (    Get '[JSON] PublicSharedDocumentResponse
            :<|> "unlock"
-                  :> Header "X-TamaTsuzura-Client-IP" Text
+                  :> Vault
                   :> ReqBody '[JSON] UnlockSharedDocumentRequest
                   :> Post '[JSON] PublicSharedDocumentResponse
            )
@@ -526,6 +534,200 @@ type TemplateByIdApi
 -- | Servant のルーティング解決に用いる API プロキシ。
 tamaTsuzuraApiProxy :: Proxy TamaTsuzuraApi
 tamaTsuzuraApiProxy = Proxy
+
+-- | WAI ミドルウェア層でルート単位に適用する認証ゲート種別。
+data RouteAuthMode
+    = RouteAuthNone
+      -- ^ 未認証エンドポイントまたは未一致ルート (DB セッション照合を行わない)
+    | RouteAuthSession
+      -- ^ Cookie セッション認証のみ (読み取り系)
+    | RouteAuthSessionCsrf
+      -- ^ Cookie セッション認証＋@X-CSRF-Token@ 照合 (状態変更系)
+    deriving (Eq, Show)
+
+-- | ルート単位のリクエストボディ上限区分。
+data RouteBodyLimitClass
+    = BodyLimitDefault
+      -- ^ 既定の安全上限 (16 KiB)
+    | BodyLimitDocument
+      -- ^ 文書作成・更新用の最大本文上限 (16 MiB)
+    | BodyLimitPreferences
+      -- ^ ユーザー設定同期用の上限 (512 KiB)
+    | BodyLimitCursor
+      -- ^ カーソル位置バッチ同期用の上限 (64 KiB)
+    | BodyLimitBatch
+      -- ^ 文書一括操作用の上限 (64 KiB)
+    | BodyLimitTemplate
+      -- ^ 文書テンプレート作成・更新用の上限 (256 KiB)
+    deriving (Eq, Show)
+
+-- | ミドルウェア横断で共有する API ルート属性 (単一真実源、M75 RF-SRV-03)。
+-- ボディ上限・認証要否・スライディング延長・@X-TamaTsuzura-User-Id@ 付与・公開 @X-Robots-Tag@ を
+-- 'TamaTsuzuraApi' の定義直下で一元管理し、複数ミドルウェア間のパス判定乖離を防ぐ。
+data ApiRoutePolicy = ApiRoutePolicy
+    { authMode             :: !RouteAuthMode
+      -- ^ 当該 (HTTP メソッド, パス) に対する認証ゲート種別
+    , bodyLimitClass       :: !RouteBodyLimitClass
+      -- ^ リクエストボディ上限区分
+    , slidingExtension     :: !Bool
+      -- ^ 認証通過時にスライディングセッション延長を行うか (セッション破棄・ローテーション系は 'False')
+    , emitAuthUserIdHeader :: !Bool
+      -- ^ 認証済み 2xx 応答へ @X-TamaTsuzura-User-Id@ を付与するか (ログアウト・全失効・退会は 'False')
+    , publicRobotsNoIndex  :: !Bool
+      -- ^ 未認証公開 API として @X-Robots-Tag: noindex, nofollow@ を付与するか
+    } deriving (Eq, Show)
+
+-- | パスセグメント列が API 名前空間 (@/api/...@) に属するか判定する。
+-- 'TamaTsuzura.Server.Static' と 'TamaTsuzura.Server.App' の双方で同一境界を共有する。
+isApiPathSegments :: [Text] -> Bool
+isApiPathSegments ("api" : _) = True
+isApiPathSegments _           = False
+
+-- | Servant の内部ルータが 'Wai.pathInfo' を消費した場合でも元のパスを正確に判定できるよう、
+-- 'Wai.rawPathInfo' (空なら 'Wai.pathInfo') から空セグメントを除いたパスセグメント列を返す。
+normalizedRequestPathSegments :: Wai.Request -> [Text]
+normalizedRequestPathSegments req =
+    let rawSegs :: [Text]
+        rawSegs =
+            if BS.null (Wai.rawPathInfo req)
+                then Wai.pathInfo req
+                else Http.decodePathSegments (Wai.rawPathInfo req)
+    in  filter (not . Txt.null) rawSegs
+
+-- | (HTTP メソッド, 正規化パスセグメント列) から当該ルートのミドルウェア属性を解決する。
+-- 未一致ルートや許可外メソッドには 'RouteAuthNone' を返し、Servant 本来の 404/405 応答を妨げない。
+resolveApiRoutePolicy :: Http.Method -> [Text] -> ApiRoutePolicy
+resolveApiRoutePolicy method segs = case (method, segs) of
+    -- 未認証公開 API (/api/public/*): 全メソッド・全配下に X-Robots-Tag を付与
+    (_, "api" : "public" : _) ->
+        unauthedPolicy { publicRobotsNoIndex = True }
+
+    -- システム
+    (m, ["api", "system", "version"]) | m == Http.methodGet ->
+        readAuthPolicy
+
+    -- 認証・セッション管理
+    (m, ["api", "auth", "logout"]) | m == Http.methodPost ->
+        writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
+    (m, ["api", "auth", "me"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "profile"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "auth", "password"]) | m == Http.methodPut ->
+        writeAuthPolicy { slidingExtension = False }
+    (m, ["api", "auth", "sessions"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "sessions", "revoke-others"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "auth", "sessions", "revoke-all"]) | m == Http.methodPost ->
+        writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
+    (m, ["api", "auth", "sessions", _]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "auth", "account"]) | m == Http.methodDelete ->
+        writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
+    (m, ["api", "auth", "storage-usage"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "trash-retention"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "auth", "preferences"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "preferences"]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitPreferences }
+    (m, ["api", "auth", "preferences", "cursors"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "preferences", "cursors"]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitCursor }
+
+    -- 文書 CRUD・バッチ・共有・リビジョン
+    (m, ["api", "documents"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents"]) | m == Http.methodPost ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitDocument }
+    (m, ["api", "documents", "batch"]) | m == Http.methodPost ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitBatch }
+    (m, ["api", "documents", _]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents", _]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitDocument }
+    (m, ["api", "documents", _]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "pin"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "restore"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "permanent"]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "backlinks"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents", _, "share"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents", _, "share"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "share"]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "revisions"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents", _, "revisions", _]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "documents", _, "revisions", _, "metadata"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "documents", _, "revisions", _, "restore"]) | m == Http.methodPost ->
+        writeAuthPolicy
+
+    -- タグ・フォルダ・テンプレート
+    (m, ["api", "tags"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "tags", "rename"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "tags"]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "tags", _]) | m == Http.methodDelete ->
+        writeAuthPolicy
+    (m, ["api", "folders"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "folders", "rename"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "folders", "delete"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "templates"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "templates"]) | m == Http.methodPost ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitTemplate }
+    (m, ["api", "templates", _]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitTemplate }
+    (m, ["api", "templates", _]) | m == Http.methodDelete ->
+        writeAuthPolicy
+
+    -- その他 (health, register, login, 404/405 対象)
+    _ ->
+        unauthedPolicy
+  where
+    unauthedPolicy :: ApiRoutePolicy
+    unauthedPolicy = ApiRoutePolicy
+        { authMode             = RouteAuthNone
+        , bodyLimitClass       = BodyLimitDefault
+        , slidingExtension     = False
+        , emitAuthUserIdHeader = False
+        , publicRobotsNoIndex  = False
+        }
+
+    readAuthPolicy :: ApiRoutePolicy
+    readAuthPolicy = ApiRoutePolicy
+        { authMode             = RouteAuthSession
+        , bodyLimitClass       = BodyLimitDefault
+        , slidingExtension     = True
+        , emitAuthUserIdHeader = True
+        , publicRobotsNoIndex  = False
+        }
+
+    writeAuthPolicy :: ApiRoutePolicy
+    writeAuthPolicy = ApiRoutePolicy
+        { authMode             = RouteAuthSessionCsrf
+        , bodyLimitClass       = BodyLimitDefault
+        , slidingExtension     = True
+        , emitAuthUserIdHeader = True
+        , publicRobotsNoIndex  = False
+        }
 
 -- | @GET /api/documents@ の未検証クエリパラメータ群。
 -- 各パラメータを 'Text' として受け取り、'parseDocumentListQuery' でドメイン型へ検証変換することで
@@ -904,15 +1106,16 @@ jsonContentType = "application/json; charset=utf-8"
 
 -- | 'ApiErrorCode' を対応する HTTP ステータスコードへ写像する。
 apiErrorHttpStatus :: ApiErrorCode -> Http.Status
-apiErrorHttpStatus ErrValidation       = Http.status400
-apiErrorHttpStatus ErrUnauthorized     = Http.status401
-apiErrorHttpStatus ErrForbidden        = Http.status403
-apiErrorHttpStatus ErrNotFound         = Http.status404
-apiErrorHttpStatus ErrConflict         = Http.status409
-apiErrorHttpStatus ErrPayloadTooLarge  = Http.status413
-apiErrorHttpStatus ErrRateLimited      = Http.status429
-apiErrorHttpStatus ErrMethodNotAllowed = Http.status405
-apiErrorHttpStatus ErrInternalServer   = Http.status500
+apiErrorHttpStatus ErrValidation         = Http.status400
+apiErrorHttpStatus ErrUnauthorized       = Http.status401
+apiErrorHttpStatus ErrForbidden          = Http.status403
+apiErrorHttpStatus ErrNotFound           = Http.status404
+apiErrorHttpStatus ErrConflict           = Http.status409
+apiErrorHttpStatus ErrPayloadTooLarge    = Http.status413
+apiErrorHttpStatus ErrRateLimited        = Http.status429
+apiErrorHttpStatus ErrMethodNotAllowed   = Http.status405
+apiErrorHttpStatus ErrInternalServer     = Http.status500
+apiErrorHttpStatus ErrServiceUnavailable = Http.status503
 
 -- | 構造化 'ApiError' を Servant の JSON 'ServerError' へ変換する。
 apiErrorToServerError :: ApiError -> ServerError

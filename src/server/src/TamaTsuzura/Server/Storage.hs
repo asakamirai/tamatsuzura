@@ -93,11 +93,19 @@ module TamaTsuzura.Server.Storage
     , defaultPoolSize
     , mkPoolSize
     , poolSizeValue
+    , PoolAcquireTimeoutMs
+    , minPoolAcquireTimeoutMs
+    , maxPoolAcquireTimeoutMs
+    , defaultPoolAcquireTimeoutMs
+    , mkPoolAcquireTimeoutMs
+    , poolAcquireTimeoutMsValue
     , StoragePool
     , PoolMetrics(..)
     , newStoragePool
+    , newStoragePoolWithTimeout
     , closeStoragePool
     , withStoragePool
+    , withStoragePoolWithTimeout
     , withPooledConnection
     , withPooledRequestStorage
     , inspectPoolMetrics
@@ -235,20 +243,28 @@ import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Common.Validation       (ValidationError(..), maxTagsPerDocument)
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Pool
-    ( PoolMetrics(..)
+    ( PoolAcquireTimeoutMs
+    , PoolMetrics(..)
     , PoolSize
     , StoragePool
     , closeStoragePool
+    , defaultPoolAcquireTimeoutMs
     , defaultPoolSize
     , inspectPoolMetrics
+    , maxPoolAcquireTimeoutMs
     , maxPoolSize
+    , minPoolAcquireTimeoutMs
     , minPoolSize
+    , mkPoolAcquireTimeoutMs
     , mkPoolSize
     , newStoragePool
+    , newStoragePoolWithTimeout
+    , poolAcquireTimeoutMsValue
     , poolSizeValue
     , withPooledConnection
     , withPooledRequestStorage
     , withStoragePool
+    , withStoragePoolWithTimeout
     )
 import           TamaTsuzura.Server.Storage.Preferences
     ( getUserPreferences
@@ -272,7 +288,7 @@ import           TamaTsuzura.Server.Storage.Revision
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
     , prepareNextRevision
-    , reconstructRevisionSnapshotInTx
+    , reconstructRevisionBodyInTx
     , updateRevisionMetadata
     )
 import           TamaTsuzura.Server.Storage.Schema
@@ -1098,7 +1114,7 @@ updateDocumentAt handle ownerId docId now req =
             handle.connection
             handle.quotas
             ownerId
-            docId
+            currentRev
             contentChanged
             totalDeltaBytes
         eQuota <- case eQuotaInitial of
@@ -1109,7 +1125,7 @@ updateDocumentAt handle ownerId docId now req =
                         handle.connection
                         handle.quotas
                         ownerId
-                        docId
+                        currentRev
                         contentChanged
                         totalDeltaBytes
                     else pure eQuotaInitial
@@ -1389,7 +1405,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                     | expectedRev /= currentDoc.revision ->
                                         pure (Left (RevisionConflict docId expectedRev currentDoc.revision))
                                 _ -> do
-                                    eSnap <- reconstructRevisionSnapshotInTx
+                                    eSnap <- reconstructRevisionBodyInTx
                                         handle.connection
                                         docId
                                         currentDoc.body
@@ -1398,7 +1414,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                     pure (fmap (currentDoc, ) eSnap)
         case eRead of
             Left err -> pure (Left err)
-            Right (currentDoc, (targetSummary, targetBody, _)) ->
+            Right (currentDoc, (targetSummary, targetBody)) ->
                 case computeRevisionContentHash currentDoc.title currentDoc.format currentDoc.body of
                     Left err -> pure (Left err)
                     Right currentHash
@@ -1447,7 +1463,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                     case currentDoc.deletedAt of
                         Just _ -> pure (Left (DocumentInTrash docId))
                         Nothing -> do
-                            eSnap <- reconstructRevisionSnapshotInTx
+                            eSnap <- reconstructRevisionBodyInTx
                                 handle.connection
                                 docId
                                 currentDoc.body
@@ -1455,7 +1471,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                 targetRev
                             case eSnap of
                                 Left err -> pure (Left err)
-                                Right (targetSummary, targetBody, _) ->
+                                Right (targetSummary, targetBody) ->
                                     case computeRevisionContentHash currentDoc.title currentDoc.format currentDoc.body of
                                         Left err -> pure (Left err)
                                         Right currentHash
@@ -1491,7 +1507,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
             handle.connection
             handle.quotas
             ownerId
-            docId
+            currentDoc.revision
             True
             totalDeltaBytes
         eQuota <- case eQuotaInitial of
@@ -1502,7 +1518,7 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                         handle.connection
                         handle.quotas
                         ownerId
-                        docId
+                        currentDoc.revision
                         True
                         totalDeltaBytes
                     else pure eQuotaInitial
@@ -1655,23 +1671,7 @@ batchMutateDocumentsAt handle ownerId now rawReq =
         Right req -> runImmediateTx handle $ do
             let requestedIds :: [DocumentId]
                 requestedIds = req.documentIds
-
-                placeholders :: Text
-                placeholders = Txt.intercalate ", " (replicate (length requestedIds) "?")
-
-                fetchSql :: SQLite.Query
-                fetchSql = SQLite.Query
-                    ( "SELECT id, deleted_at, storage_bytes\
-                      \ FROM documents\
-                      \ WHERE owner_id = ? AND id IN (" <> placeholders <> ")"
-                    )
-
-                fetchParams :: [SQLite.SQLData]
-                fetchParams =
-                    SQLite.SQLText (toText ownerId)
-                        : map (SQLite.SQLText . toText) requestedIds
-            ownedRows <- SQLite.query handle.connection fetchSql fetchParams
-                :: IO [(Text, Maybe Text, Int64)]
+            ownedRows <- fetchOwnedRowsInChunks handle.connection ownerId requestedIds
             let eOwnedMap :: Either StorageError (Map DocumentId (Maybe Text, Int64))
                 eOwnedMap = foldM insertOwnedRow Map.empty ownedRows
             case eOwnedMap of
@@ -1719,6 +1719,41 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                                     , skippedIds    = skipped
                                     }
   where
+    maxBatchSqlChunk :: Int
+    maxBatchSqlChunk = 400
+
+    chunkBatchList :: Int -> [a] -> [[a]]
+    chunkBatchList _ [] = []
+    chunkBatchList size xs =
+        let (hd, tl) = splitAt size xs
+        in  hd : chunkBatchList size tl
+
+    placeholdersFor :: [a] -> Text
+    placeholdersFor xs = Txt.intercalate ", " (replicate (length xs) "?")
+
+    fetchOwnedRowsInChunks ::
+           SQLite.Connection
+        -> UserId
+        -> [DocumentId]
+        -> IO [(Text, Maybe Text, Int64)]
+    fetchOwnedRowsInChunks conn uid docIds =
+        concat <$> mapM fetchOneChunk (chunkBatchList maxBatchSqlChunk docIds)
+      where
+        fetchOneChunk :: [DocumentId] -> IO [(Text, Maybe Text, Int64)]
+        fetchOneChunk chunk =
+            let sql :: SQLite.Query
+                sql = SQLite.Query
+                    ( "SELECT id, deleted_at, storage_bytes\
+                      \ FROM documents\
+                      \ WHERE owner_id = ? AND id IN ("
+                        <> placeholdersFor chunk
+                        <> ")"
+                    )
+
+                params :: [SQLite.SQLData]
+                params = SQLite.SQLText (toText uid) : map (SQLite.SQLText . toText) chunk
+            in  SQLite.query conn sql params
+
     insertOwnedRow ::
            Map DocumentId (Maybe Text, Int64)
         -> (Text, Maybe Text, Int64)
@@ -1730,13 +1765,19 @@ batchMutateDocumentsAt handle ownerId now rawReq =
     executeBatchAction :: [DocumentId] -> Int64 -> DocumentBatchAction -> IO (Either StorageError ())
     executeBatchAction eligibleIds totalBytes batchAct = case batchAct of
         BatchSetFolder mFolder -> do
-            let folderParam :: Maybe Text
-                folderParam = fmap toText mFolder
-            forM_ eligibleIds $ \ did ->
+            let folderParam :: SQLite.SQLData
+                folderParam = maybe SQLite.SQLNull (SQLite.SQLText . toText) mFolder
+            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
                 SQLite.execute
                     handle.connection
-                    "UPDATE documents SET folder = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
-                    (folderParam, toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "UPDATE documents SET folder = ?\
+                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                            <> placeholdersFor chunk
+                            <> ")"
+                        )
+                    )
+                    (folderParam : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
             pure (Right ())
         BatchAddTags addTagSet -> do
             let addTagTexts :: [Text]
@@ -1745,77 +1786,169 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                 addTagTextSet :: Set Text
                 addTagTextSet = Set.fromList addTagTexts
 
-                checkTagCapacity :: [DocumentId] -> IO (Either StorageError ())
-                checkTagCapacity [] = pure (Right ())
-                checkTagCapacity (did : rest) = do
-                    existingRows <- SQLite.query
+                fetchExistingTagsByDoc :: IO (Map Text (Set Text))
+                fetchExistingTagsByDoc =
+                    foldM fetchTagsChunk Map.empty (chunkBatchList maxBatchSqlChunk eligibleIds)
+
+                fetchTagsChunk :: Map Text (Set Text) -> [DocumentId] -> IO (Map Text (Set Text))
+                fetchTagsChunk acc chunk = do
+                    rows <- SQLite.query
                         handle.connection
-                        "SELECT tag FROM document_tags WHERE document_id = ?"
-                        (Only (toText did))
-                        :: IO [Only Text]
-                    let mergedSize :: Int
-                        mergedSize = Set.size (Set.union addTagTextSet (Set.fromList [t | Only t <- existingRows]))
-                    if mergedSize > maxTagsPerDocument
-                        then pure (Left (StorageValidationError (TooManyTags mergedSize maxTagsPerDocument)))
-                        else checkTagCapacity rest
-            eCap <- checkTagCapacity eligibleIds
-            case eCap of
+                        ( SQLite.Query
+                            ( "SELECT document_id, tag FROM document_tags WHERE document_id IN ("
+                                <> placeholdersFor chunk
+                                <> ")"
+                            )
+                        )
+                        (map (SQLite.SQLText . toText) chunk)
+                        :: IO [(Text, Text)]
+                    pure $ foldl'
+                        (\ m (docTxt, tgTxt) -> Map.insertWith Set.union docTxt (Set.singleton tgTxt) m)
+                        acc
+                        rows
+
+                checkCapacity :: Map Text (Set Text) -> [DocumentId] -> Either StorageError ()
+                checkCapacity _ [] = Right ()
+                checkCapacity existingMap (did : rest) =
+                    let existingSet :: Set Text
+                        existingSet = Map.findWithDefault Set.empty (toText did) existingMap
+
+                        mergedSize :: Int
+                        mergedSize = Set.size (Set.union addTagTextSet existingSet)
+                    in  if mergedSize > maxTagsPerDocument
+                            then Left (StorageValidationError (TooManyTags mergedSize maxTagsPerDocument))
+                            else checkCapacity existingMap rest
+
+            existingMap <- fetchExistingTagsByDoc
+            case checkCapacity existingMap eligibleIds of
                 Left err -> pure (Left err)
                 Right () -> do
-                    forM_ eligibleIds $ \ did ->
-                        forM_ addTagTexts $ \ tgTxt ->
-                            SQLite.execute
-                                handle.connection
-                                "INSERT OR IGNORE INTO document_tags (document_id, tag) VALUES (?, ?)"
-                                (toText did, tgTxt)
+                    unless (null addTagTexts) $ do
+                        let tagValuesSql :: Text
+                            tagValuesSql = Txt.intercalate ", " (replicate (length addTagTexts) "(?)")
+
+                            tagParams :: [SQLite.SQLData]
+                            tagParams = map SQLite.SQLText addTagTexts
+
+                            docChunkSize :: Int
+                            docChunkSize = max 1 (maxBatchSqlChunk - length addTagTexts)
+                        -- 200 文書 × 50 タグを最大 10,000 クエリから単一 CROSS JOIN INSERT へ集約 (M75 RF-DB-03)
+                        forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk -> do
+                            let docValuesSql :: Text
+                                docValuesSql = Txt.intercalate ", " (replicate (length docChunk) "(?)")
+
+                                insertSql :: SQLite.Query
+                                insertSql = SQLite.Query
+                                    ( "WITH target_docs(id) AS (VALUES "
+                                        <> docValuesSql
+                                        <> "), new_tags(tag) AS (VALUES "
+                                        <> tagValuesSql
+                                        <> ") INSERT OR IGNORE INTO document_tags (document_id, tag)\
+                                        \ SELECT target_docs.id, new_tags.tag\
+                                        \ FROM target_docs CROSS JOIN new_tags"
+                                    )
+
+                                params :: [SQLite.SQLData]
+                                params = map (SQLite.SQLText . toText) docChunk <> tagParams
+                            SQLite.execute handle.connection insertSql params
                     pure (Right ())
         BatchRemoveTags remTagSet -> do
             let remTagTexts :: [Text]
                 remTagTexts = map toText (tagSetToList remTagSet)
-            forM_ eligibleIds $ \ did ->
-                forM_ remTagTexts $ \ tgTxt ->
+            unless (null remTagTexts) $ do
+                let tagPlaceholders :: Text
+                    tagPlaceholders = placeholdersFor remTagTexts
+
+                    tagParams :: [SQLite.SQLData]
+                    tagParams = map SQLite.SQLText remTagTexts
+
+                    docChunkSize :: Int
+                    docChunkSize = max 1 (maxBatchSqlChunk - length remTagTexts)
+                forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk ->
                     SQLite.execute
                         handle.connection
-                        "DELETE FROM document_tags WHERE document_id = ? AND tag = ?"
-                        (toText did, tgTxt)
+                        ( SQLite.Query
+                            ( "DELETE FROM document_tags WHERE document_id IN ("
+                                <> placeholdersFor docChunk
+                                <> ") AND tag IN ("
+                                <> tagPlaceholders
+                                <> ")"
+                            )
+                        )
+                        (map (SQLite.SQLText . toText) docChunk <> tagParams)
             pure (Right ())
         BatchSetPinned pinned -> do
-            let pinnedInt :: Int
-                pinnedInt = if pinned then 1 else 0
-            forM_ eligibleIds $ \ did ->
+            let pinnedVal :: SQLite.SQLData
+                pinnedVal = SQLite.SQLInteger (if pinned then 1 else 0)
+            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
                 SQLite.execute
                     handle.connection
-                    "UPDATE documents SET is_pinned = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
-                    (pinnedInt, toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "UPDATE documents SET is_pinned = ?\
+                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                            <> placeholdersFor chunk
+                            <> ")"
+                        )
+                    )
+                    (pinnedVal : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
             pure (Right ())
         BatchSoftDelete -> do
             let deletedAtTxt :: Text
                 deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
-            forM_ eligibleIds $ \ did -> do
+            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk -> do
+                let idPlaceholders :: Text
+                    idPlaceholders = placeholdersFor chunk
+
+                    idParams :: [SQLite.SQLData]
+                    idParams = map (SQLite.SQLText . toText) chunk
                 SQLite.execute
                     handle.connection
-                    "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
-                    (deletedAtTxt, toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "UPDATE documents SET deleted_at = ?, is_pinned = 0\
+                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                            <> idPlaceholders
+                            <> ")"
+                        )
+                    )
+                    (SQLite.SQLText deletedAtTxt : SQLite.SQLText (toText ownerId) : idParams)
                 SQLite.execute
                     handle.connection
-                    "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
-                    (toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "DELETE FROM document_shares\
+                          \ WHERE owner_id = ? AND document_id IN ("
+                            <> idPlaceholders
+                            <> ")"
+                        )
+                    )
+                    (SQLite.SQLText (toText ownerId) : idParams)
             adjustUserStorageUsageInTx handle.connection ownerId (negate totalBytes) totalBytes 0
             pure (Right ())
         BatchRestore -> do
-            forM_ eligibleIds $ \ did ->
+            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
                 SQLite.execute
                     handle.connection
-                    "UPDATE documents SET deleted_at = NULL WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL"
-                    (toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "UPDATE documents SET deleted_at = NULL\
+                          \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
+                            <> placeholdersFor chunk
+                            <> ")"
+                        )
+                    )
+                    (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
             adjustUserStorageUsageInTx handle.connection ownerId totalBytes (negate totalBytes) 0
             pure (Right ())
         BatchPermanentDelete -> do
-            forM_ eligibleIds $ \ did ->
+            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
                 SQLite.execute
                     handle.connection
-                    "DELETE FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL"
-                    (toText did, toText ownerId)
+                    ( SQLite.Query
+                        ( "DELETE FROM documents\
+                          \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
+                            <> placeholdersFor chunk
+                            <> ")"
+                        )
+                    )
+                    (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
             adjustUserStorageUsageInTx handle.connection ownerId 0 (negate totalBytes) 0
             pure (Right ())
 
@@ -2526,43 +2659,28 @@ checkCreateQuotaInTx conn quotas ownerId addedBytes = do
                     ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
                 else pure (Right ())
 
+-- | 追記型リビジョン番号 ('currentRev' == 既存リビジョン件数) とユーザー別総容量クォータを検証する。
+-- 毎回 @SELECT COUNT(*) FROM document_revisions@ を発行せず既知の @currentRev@ で O(1) 判定する (M75 RF-DB-03)。
 checkRevisionAndStorageQuotaInTx ::
        SQLite.Connection
     -> UserStorageQuotas
     -> UserId
-    -> DocumentId
+    -> RevisionNumber
     -> Bool
     -> Int64
     -> IO (Either StorageError ())
-checkRevisionAndStorageQuotaInTx conn quotas ownerId docId addsRevision deltaBytes = do
-    eRevOk <-
-        if not addsRevision
-            then pure (Right ())
-            else do
-                revRows <- SQLite.query
-                    conn
-                    "SELECT COUNT(*) FROM document_revisions WHERE document_id = ?"
-                    (Only (toText docId))
-                    :: IO [Only Int]
-                let currentRevs :: Int
-                    currentRevs = case revRows of
-                        [Only n] -> n
-                        _        -> 0
-                pure $
-                    if currentRevs >= quotas.maxRevisionsPerDocument
-                        then Left $ UserQuotaExceeded
-                            ("Maximum revision count reached for document (" <> Txt.pack (show quotas.maxRevisionsPerDocument) <> ")")
-                        else Right ()
-    case eRevOk of
-        Left err -> pure (Left err)
-        Right ()
-            | deltaBytes <= 0 -> pure (Right ())
-            | otherwise -> do
-                currentBytes <- userStorageBytesInTx conn ownerId
-                if currentBytes + deltaBytes > quotas.maxTotalStorageBytesPerUser
-                    then pure $ Left $ UserQuotaExceeded
-                        ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
-                    else pure (Right ())
+checkRevisionAndStorageQuotaInTx conn quotas ownerId currentRev addsRevision deltaBytes
+    | addsRevision && revisionNumberValue currentRev >= quotas.maxRevisionsPerDocument =
+        pure $ Left $ UserQuotaExceeded
+            ("Maximum revision count reached for document (" <> Txt.pack (show quotas.maxRevisionsPerDocument) <> ")")
+    | deltaBytes <= 0 =
+        pure (Right ())
+    | otherwise = do
+        currentBytes <- userStorageBytesInTx conn ownerId
+        if currentBytes + deltaBytes > quotas.maxTotalStorageBytesPerUser
+            then pure $ Left $ UserQuotaExceeded
+                ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
+            else pure (Right ())
 
 purgeExpiredTrashForUserWithDaysInTx :: SQLite.Connection -> UserId -> Int -> UTCTime -> IO Int
 purgeExpiredTrashForUserWithDaysInTx conn ownerId =

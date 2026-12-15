@@ -32,17 +32,23 @@ import qualified Network.Wai.Test                  as WaiTest
 import qualified System.Directory.OsPath           as DirOS
 import           System.OsPath                     (OsPath)
 import qualified System.OsPath                     as OS
-import           TamaTsuzura.Server.Auth.Middleware (clientIpInternalHeaderName, resolveClientIp)
+import           TamaTsuzura.Server.Auth.Middleware (resolveClientIp)
 import           TamaTsuzura.Server.Config         (parseWarpArgs, warpUsageText)
 import           TamaTsuzura.Server.Logging
     ( formatAccessLogLine
     , formatErrorLogLine
     , formatLifecycleLogLine
     , sanitizeLogPath
+    , setClientIpInVault
     , structuredAccessLogMiddleware
     )
 import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
-import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest, emptySystemVersionInfo)
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , defaultCreateDocumentRequest
+    , emptySystemVersionInfo
+    )
 import           TamaTsuzura.Server.App            (mkWarpApplicationWithPoolIO)
 import           TamaTsuzura.Server.Auth.Cookie    (defaultAuthConfig)
 import           TamaTsuzura.Common.Auth
@@ -109,6 +115,7 @@ import           TamaTsuzura.Server.Storage
     , inspectPoolMetrics
     , inspectStoragePragmas
     , mkBusyTimeoutMs
+    , mkPoolAcquireTimeoutMs
     , mkPoolSize
     , newStoragePool
     , purgeTrashedDocumentsAt
@@ -122,6 +129,7 @@ import           TamaTsuzura.Server.Storage
     , withRequestStorage
     , withStorage
     , withStoragePool
+    , withStoragePoolWithTimeout
     )
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
@@ -188,7 +196,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , updateUserDisplayName
     , updateUserPassword
     )
-import           TamaTsuzura.Server.Storage.Schema (currentSchemaVersion)
+import           TamaTsuzura.Server.Storage.Schema (StorageHandle(..), currentSchemaVersion)
 import           TamaTsuzura.Server.Storage.Share
     ( PublicShareLookup(..)
     , SharePasscodeUpdate(..)
@@ -1408,7 +1416,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 SQLite.execute_ conn "PRAGMA user_version = 16"
 
             pragmas <- mustRight =<< withStorage cfg inspectStoragePragmas
-            pragmas.userVersion `shouldBe` 17
+            pragmas.userVersion `shouldBe` currentSchemaVersion
 
             aliceName <- mustRight (mkUsername "m71_p3_alice")
             bobName   <- mustRight (mkUsername "m71_p3_bob")
@@ -1800,6 +1808,75 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 length users `shouldBe` 1
                 pure (Right ()))
 
+            -- 6. M75 RF-DB-02: discards poisoned connections on Left (SqliteOperationError ...) in both
+            --    withPooledConnection and withPooledRequestStorage, and returns StoragePoolTimeout / HTTP 503 on timeout
+            oneConnSz <- mustRight (mkPoolSize 1)
+            shortTimeout <- mustRight (mkPoolAcquireTimeoutMs 50)
+            mustRight =<< withStoragePoolWithTimeout oneConnSz shortTimeout cfg (\ poisonPool -> do
+                -- Force an uncommitted transaction AND return Left (SqliteOperationError ...) — if reused, next tx would fail
+                ePoison1 <- withPooledConnection poisonPool $ \ h -> do
+                    SQLite.execute_ h.connection "BEGIN IMMEDIATE"
+                    pure (Left (SqliteOperationError "simulated failure with dirty tx") :: Either StorageError ())
+                ePoison1 `shouldSatisfy` isLeft
+                mAfterPoison <- inspectPoolMetrics poisonPool
+                mAfterPoison.idleConnections `shouldBe` 0
+                mAfterPoison.checkedOutConnections `shouldBe` 0
+
+                -- Next checkout opens a clean fresh connection without transaction collision
+                pragFresh <- mustRight =<< withPooledConnection poisonPool inspectStoragePragmas
+                pragFresh.foreignKeys `shouldBe` True
+
+                -- Same discard guarantee inside withPooledRequestStorage (both Left SqliteOperationError and inner-caught exceptions)
+                withPooledRequestStorage poisonPool $ \ runner -> do
+                    ePoisonReq <- runStorageWith runner $ \ h -> do
+                        SQLite.execute_ h.connection "BEGIN IMMEDIATE"
+                        pure (Left (SqliteOperationError "simulated request-scoped failure") :: Either StorageError ())
+                    ePoisonReq `shouldSatisfy` isLeft
+                    pragSecondInReq <- mustRight =<< runStorageWith runner inspectStoragePragmas
+                    pragSecondInReq.foreignKeys `shouldBe` True
+
+                    eCaughtEx <- try $ runStorageWith runner $ \ h -> do
+                        SQLite.execute_ h.connection "BEGIN IMMEDIATE"
+                        fail "simulated inner exception caught by caller" :: IO (Either StorageError ())
+                    (eCaughtEx :: Either SomeException (Either StorageError ())) `shouldSatisfy` isLeft
+                    pragThirdInReq <- mustRight =<< runStorageWith runner inspectStoragePragmas
+                    pragThirdInReq.foreignKeys `shouldBe` True
+                mAfterReq <- inspectPoolMetrics poisonPool
+                mAfterReq.checkedOutConnections `shouldBe` 0
+                mAfterReq.idleConnections `shouldBe` 1
+
+                -- Pool acquire timeout returns Left (StoragePoolTimeout 50) and HTTP 503 service_unavailable
+                holderEntered <- newEmptyMVar
+                releaseHolder <- newEmptyMVar
+                holderDone <- newEmptyMVar
+                void $ forkIO $ do
+                    _ <- withPooledConnection poisonPool $ \ _ -> do
+                        putMVar holderEntered ()
+                        takeMVar releaseHolder
+                        pure (Right ())
+                    putMVar holderDone ()
+                takeMVar holderEntered
+
+                eTimedOut <- withPooledConnection poisonPool inspectStoragePragmas
+                eTimedOut `shouldBe` Left (StoragePoolTimeout 50)
+
+                poolWarpApp <- mkWarpApplicationWithPoolIO Nothing emptySystemVersionInfo defaultAuthConfig poisonPool False
+                res503 <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/api/health")) poolWarpApp
+                WaiTest.simpleStatus res503 `shouldBe` Http.status503
+                case Aeson.eitherDecode (WaiTest.simpleBody res503) :: Either String ApiError of
+                    Right apiErr -> apiErr.code `shouldBe` ErrServiceUnavailable
+                    Left err     -> expectationFailure ("Expected ApiError JSON on 503, got: " <> err)
+
+                putMVar releaseHolder ()
+                takeMVar holderDone
+                mRecovered <- inspectPoolMetrics poisonPool
+                mRecovered.checkedOutConnections `shouldBe` 0
+                mRecovered.idleConnections `shouldBe` 1
+
+                res200 <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/api/health")) poolWarpApp
+                WaiTest.simpleStatus res200 `shouldBe` Http.status200
+                pure (Right ()))
+
     it "formats structured JSONL access/error/lifecycle logs while redacting share tokens and query strings" $ do
         sanitizeLogPath "/api/health?verbose=1" `shouldBe` "/api/health"
         sanitizeLogPath "/api/public/shared/SECRET_TOKEN_0123456789abcdef0123456789" `shouldBe` "/api/public/shared/<redacted>"
@@ -1849,10 +1926,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 respond (Wai.responseLBS Http.status204 [] LazyBS.empty)
 
             req :: Wai.Request
-            req = (WaiTest.setPath WaiTest.defaultRequest "/api/public/shared/TOP_SECRET_SHARE_TOKEN_999999999999/unlock?leak=1")
-                { Wai.requestMethod  = Http.methodPost
-                , Wai.requestHeaders = [(clientIpInternalHeaderName, "203.0.113.42")]
-                }
+            req = setClientIpInVault "203.0.113.42"
+                (WaiTest.setPath WaiTest.defaultRequest "/api/public/shared/TOP_SECRET_SHARE_TOKEN_999999999999/unlock?leak=1")
+                    { Wai.requestMethod = Http.methodPost
+                    }
         res <- WaiTest.runSession (WaiTest.request req) app
         WaiTest.simpleStatus res `shouldBe` Http.status204
         logged <- readIORef linesRef

@@ -60,6 +60,7 @@ Warp サーバ (`tamatsuzura-server`) および CGI バイナリ (`tamatsuzura-c
 | SQLite DB パス | `TAMATSUZURA_DB_PATH` | `--db-path PATH` | `data/tamatsuzura.sqlite3` |
 | SQLite `busy_timeout` (ms) | `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` | `--busy-timeout-ms MS` | `5000` (範囲: `0..300000`) |
 | SQLite 接続プール上限 (Warp 専用) | `TAMATSUZURA_DB_POOL_SIZE` | `--db-pool-size N` | `8` (範囲: `1..64`) |
+| SQLite 接続プール取得待機タイムアウト (Warp 専用、ms) | `TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS` | — | `5000` (範囲: `1..300000`、超過時 HTTP 503) |
 | SQLite ジャーナルモード | `TAMATSUZURA_SQLITE_JOURNAL_MODE` | — | `wal` (`wal` / `delete`) |
 | グレースフルシャットダウン待機秒数 (Warp 専用) | `TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS` | `--graceful-shutdown-seconds SEC` | `15` (範囲: `0..300`) |
 | 構造化 JSONL アクセスログ (Warp 専用) | `TAMATSUZURA_ACCESS_LOG` | `--no-access-log` | `true` (`--no-access-log` または `false` で抑止) |

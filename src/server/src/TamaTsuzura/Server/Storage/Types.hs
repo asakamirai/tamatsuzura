@@ -412,6 +412,8 @@ data StorageError
       -- ^ 永続化データがドメイン不変条件または期待形式を満たしていない
     | SqliteOperationError !Text
       -- ^ SQLite 接続・ロックタイムアウト・I/O 等のインフラ層エラー
+    | StoragePoolTimeout !Int
+      -- ^ 接続プールの接続取得タイムアウト超過 (待機時間ミリ秒、HTTP 503 相当)
     deriving (Eq)
 
 instance ToText StorageError where
@@ -482,6 +484,10 @@ instance ToText StorageError where
         "Corrupted storage data: " <> detail
     toText (SqliteOperationError detail) =
         "SQLite operation failed: " <> detail
+    toText (StoragePoolTimeout timeoutMs) =
+        "Timed out waiting for a database connection from the pool ("
+            <> Txt.pack (show timeoutMs)
+            <> "ms)"
 
 instance Show StorageError where
     show = Txt.unpack . toText
@@ -602,5 +608,10 @@ storageErrorToApiError CorruptedData{}                  = ApiError
 storageErrorToApiError SqliteOperationError{}           = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
+    , field   = Nothing
+    }
+storageErrorToApiError StoragePoolTimeout{}             = ApiError
+    { code    = ErrServiceUnavailable
+    , message = "Service temporarily unavailable"
     , field   = Nothing
     }

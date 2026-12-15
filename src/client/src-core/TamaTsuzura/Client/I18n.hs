@@ -5578,15 +5578,16 @@ formatApiClientError msgs (ClientValidationError vErr) =
 formatApiClientError msgs (ClientNetworkError detail) =
     msgs.errNetworkPrefix <> " (" <> detail <> ")"
 formatApiClientError msgs (ClientApiError _status apiErr) = case apiErr.code of
-    ErrUnauthorized     -> msgs.errUnauthorizedMessage
-    ErrForbidden        -> msgs.errForbiddenMessage
-    ErrNotFound         -> msgs.errNotFoundMessage
-    ErrConflict         -> msgs.errConflictMessage
-    ErrPayloadTooLarge  -> msgs.errPayloadTooLarge
-    ErrRateLimited      -> msgs.errRateLimitedMessage
-    ErrValidation       -> msgs.errValidationPrefix <> " (" <> apiErr.message <> ")"
-    ErrMethodNotAllowed -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
-    ErrInternalServer   -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+    ErrUnauthorized       -> msgs.errUnauthorizedMessage
+    ErrForbidden          -> msgs.errForbiddenMessage
+    ErrNotFound           -> msgs.errNotFoundMessage
+    ErrConflict           -> msgs.errConflictMessage
+    ErrPayloadTooLarge    -> msgs.errPayloadTooLarge
+    ErrRateLimited        -> msgs.errRateLimitedMessage
+    ErrValidation         -> msgs.errValidationPrefix <> " (" <> apiErr.message <> ")"
+    ErrMethodNotAllowed   -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+    ErrInternalServer     -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+    ErrServiceUnavailable -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
 formatApiClientError msgs (ClientHttpError status detail)
     | Txt.null detail = msgs.errServerPrefix <> " (HTTP " <> Txt.pack (show status) <> ")"
     | otherwise       = msgs.errServerPrefix <> " (HTTP " <> Txt.pack (show status) <> ": " <> detail <> ")"

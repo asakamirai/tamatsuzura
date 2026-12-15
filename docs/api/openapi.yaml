@@ -3733,6 +3733,7 @@ components:
         - rate_limited
         - method_not_allowed
         - internal_error
+        - service_unavailable
 
     ApiError:
       type: object

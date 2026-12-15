@@ -74,11 +74,16 @@ import           TamaTsuzura.Common.Template        (DocumentTemplate(..), Templ
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes, maxTemplateBodyBytes)
 import           TamaTsuzura.Server.Api
-    ( RawDocumentListQuery(..)
+    ( ApiRoutePolicy(..)
+    , RawDocumentListQuery(..)
+    , RouteAuthMode(..)
+    , RouteBodyLimitClass(..)
     , emptyRawDocumentListQuery
+    , isApiPathSegments
     , parseDocumentIdParam
     , parseDocumentListQuery
     , parseFoldersStatusQuery
+    , resolveApiRoutePolicy
     )
 import           TamaTsuzura.Server.App
     ( maxJsonNestingDepth
@@ -112,6 +117,7 @@ import           TamaTsuzura.Server.Config
     , envCookieSecure
     , envDbBusyTimeoutMs
     , envDbPath
+    , envDbPoolAcquireTimeoutMs
     , envDbPoolSize
     , envDeployedAt
     , envGracefulShutdownSeconds
@@ -134,6 +140,7 @@ import           TamaTsuzura.Server.Config
     , mkServerPort
     , parsePortArgs
     , parseWarpArgs
+    , poolAcquireTimeoutMsValue
     , poolSizeValue
     , resolveAuthConfig
     , resolveCgiConfig
@@ -297,6 +304,7 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         cfgDefault.bindHost `shouldBe` "127.0.0.1"
         busyTimeoutMsValue cfgDefault.storage.busyTimeoutMs `shouldBe` 5000
         poolSizeValue cfgDefault.dbPoolSize `shouldBe` 8
+        poolAcquireTimeoutMsValue cfgDefault.dbPoolAcquireTimeoutMs `shouldBe` 5000
         gracefulShutdownSecondsValue cfgDefault.gracefulShutdownSeconds `shouldBe` 15
         cfgDefault.accessLogEnabled `shouldBe` True
         cfgDefault.auth `shouldBe` defaultAuthConfig
@@ -307,6 +315,7 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
                 , (envDbPath, "/tmp/env.sqlite3")
                 , (envDbBusyTimeoutMs, "1200")
                 , (envDbPoolSize, "16")
+                , (envDbPoolAcquireTimeoutMs, "2500")
                 , (envGracefulShutdownSeconds, "45")
                 , (envAccessLog, "false")
                 , (envAllowRegistration, "false")
@@ -315,6 +324,7 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         serverPortValue cfgFromEnv.port `shouldBe` 4000
         busyTimeoutMsValue cfgFromEnv.storage.busyTimeoutMs `shouldBe` 1200
         poolSizeValue cfgFromEnv.dbPoolSize `shouldBe` 16
+        poolAcquireTimeoutMsValue cfgFromEnv.dbPoolAcquireTimeoutMs `shouldBe` 2500
         gracefulShutdownSecondsValue cfgFromEnv.gracefulShutdownSeconds `shouldBe` 45
         cfgFromEnv.accessLogEnabled `shouldBe` False
         cfgFromEnv.auth.registrationPolicy `shouldBe` RegistrationClosed
@@ -334,8 +344,65 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         eBadTimeout `shouldSatisfy` isLeft
         resolveWarpConfig [] [(envDbPoolSize, "0")] >>= (`shouldSatisfy` isLeft)
         resolveWarpConfig [] [(envDbPoolSize, "65")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envDbPoolAcquireTimeoutMs, "0")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envDbPoolAcquireTimeoutMs, "300001")] >>= (`shouldSatisfy` isLeft)
+        resolveWarpConfig [] [(envDbPoolAcquireTimeoutMs, "abc")] >>= (`shouldSatisfy` isLeft)
         resolveWarpConfig [] [(envGracefulShutdownSeconds, "301")] >>= (`shouldSatisfy` isLeft)
         resolveWarpConfig [] [(envAccessLog, "yes")] >>= (`shouldSatisfy` isLeft)
+
+    it "resolves centralized API route policies consistently for auth, body limits, sliding extension, user-id header, and robots tag (M75 RF-SRV-03)" $ do
+        isApiPathSegments ["api", "health"] `shouldBe` True
+        isApiPathSegments ["documents", "123"] `shouldBe` False
+
+        -- Unauthenticated endpoints & wrong-method 405 pass-through
+        (resolveApiRoutePolicy Http.methodGet ["api", "health"]).authMode `shouldBe` RouteAuthNone
+        (resolveApiRoutePolicy Http.methodPost ["api", "auth", "register"]).authMode `shouldBe` RouteAuthNone
+        (resolveApiRoutePolicy Http.methodPost ["api", "auth", "login"]).authMode `shouldBe` RouteAuthNone
+        (resolveApiRoutePolicy Http.methodDelete ["api", "documents"]).authMode `shouldBe` RouteAuthNone
+        (resolveApiRoutePolicy Http.methodGet ["api", "documents", "d1", "restore"]).authMode `shouldBe` RouteAuthNone
+
+        let pubPolicy :: ApiRoutePolicy
+            pubPolicy = resolveApiRoutePolicy Http.methodGet ["api", "public", "shared", "tok"]
+        pubPolicy.authMode `shouldBe` RouteAuthNone
+        pubPolicy.publicRobotsNoIndex `shouldBe` True
+
+        -- Authenticated read routes
+        let mePolicy :: ApiRoutePolicy
+            mePolicy = resolveApiRoutePolicy Http.methodGet ["api", "auth", "me"]
+        mePolicy.authMode `shouldBe` RouteAuthSession
+        mePolicy.slidingExtension `shouldBe` True
+        mePolicy.emitAuthUserIdHeader `shouldBe` True
+
+        -- Authenticated write routes with specialized body limits & session-teardown exceptions
+        (resolveApiRoutePolicy Http.methodPost ["api", "documents"]).bodyLimitClass `shouldBe` BodyLimitDocument
+        (resolveApiRoutePolicy Http.methodPut ["api", "documents", "d1"]).bodyLimitClass `shouldBe` BodyLimitDocument
+        (resolveApiRoutePolicy Http.methodPost ["api", "documents", "batch"]).bodyLimitClass `shouldBe` BodyLimitBatch
+        (resolveApiRoutePolicy Http.methodPut ["api", "auth", "preferences"]).bodyLimitClass `shouldBe` BodyLimitPreferences
+        (resolveApiRoutePolicy Http.methodPut ["api", "auth", "preferences", "cursors"]).bodyLimitClass `shouldBe` BodyLimitCursor
+        (resolveApiRoutePolicy Http.methodPost ["api", "templates"]).bodyLimitClass `shouldBe` BodyLimitTemplate
+        (resolveApiRoutePolicy Http.methodPut ["api", "templates", "t1"]).bodyLimitClass `shouldBe` BodyLimitTemplate
+
+        let logoutPol :: ApiRoutePolicy
+            logoutPol = resolveApiRoutePolicy Http.methodPost ["api", "auth", "logout"]
+        logoutPol.authMode `shouldBe` RouteAuthSessionCsrf
+        logoutPol.slidingExtension `shouldBe` False
+        logoutPol.emitAuthUserIdHeader `shouldBe` False
+
+        let pwPol :: ApiRoutePolicy
+            pwPol = resolveApiRoutePolicy Http.methodPut ["api", "auth", "password"]
+        pwPol.authMode `shouldBe` RouteAuthSessionCsrf
+        pwPol.slidingExtension `shouldBe` False
+        pwPol.emitAuthUserIdHeader `shouldBe` True
+
+        let revokeAllPol :: ApiRoutePolicy
+            revokeAllPol = resolveApiRoutePolicy Http.methodPost ["api", "auth", "sessions", "revoke-all"]
+        revokeAllPol.slidingExtension `shouldBe` False
+        revokeAllPol.emitAuthUserIdHeader `shouldBe` False
+
+        let delAcctPol :: ApiRoutePolicy
+            delAcctPol = resolveApiRoutePolicy Http.methodDelete ["api", "auth", "account"]
+        delAcctPol.slidingExtension `shouldBe` False
+        delAcctPol.emitAuthUserIdHeader `shouldBe` False
 
     it "resolves CgiConfig from CGI environment variables including HTTPS detection" $ do
         cfg <- mustRight =<< resolveCgiConfig

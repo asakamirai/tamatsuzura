@@ -1,8 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module TamaTsuzura.Server.Logging
-    ( -- * 内部ヘッダ定数
-      clientIpInternalHeaderName
+    ( -- * リクエスト Vault キー (クライアント IP 伝播)
+      clientIpVaultKey
+    , lookupClientIpFromVault
+    , setClientIpInVault
       -- * 構造化 JSONL ログ生成 (純粋関数)
     , sanitizeLogPath
     , sanitizeLogMessage
@@ -25,17 +27,30 @@ import           Data.Text                           (Text)
 import qualified Data.Text                           as Txt
 import qualified Data.Text.Encoding                  as TxtEnc
 import           Data.Time.Clock                     (UTCTime, getCurrentTime)
+import qualified Data.Vault.Lazy                     as Vault
 import           Data.Word                           (Word64)
 import           GHC.Clock                           (getMonotonicTimeNSec)
 import qualified Network.HTTP.Types                  as Http
 import qualified Network.Wai                         as Wai
 import qualified System.IO                           as Sys
+import           System.IO.Unsafe                    (unsafePerformIO)
 import           TamaTsuzura.Server.Storage.Schema   (formatSqliteUtcTime)
 
--- | ミドルウェアで正規化したクライアント IP を Servant ハンドラおよびアクセスログへ渡すための内部ヘッダ名。
--- 'TamaTsuzura.Server.Auth.Middleware.normalizeRequestSecurityMiddleware' がクライアント送信値を必ず除去して上書きするため、スプーフィング不可。
-clientIpInternalHeaderName :: Http.HeaderName
-clientIpInternalHeaderName = "X-TamaTsuzura-Client-IP"
+-- | WAI 'Wai.vault' 経由で正規化済みクライアント IP をミドルウェアからハンドラ・アクセスログへ
+-- 型安全に渡すためのキー。HTTP リクエストヘッダを介さないためクライアントからの偽装が構造的に不可能。
+-- 'Vault.newKey' はプロセス内で一意なキーを 1 度だけ確保する WAI 標準イディオムのため 'NOINLINE' を付与する。
+{-# NOINLINE clientIpVaultKey #-}
+clientIpVaultKey :: Vault.Key Text
+clientIpVaultKey = unsafePerformIO Vault.newKey
+
+-- | WAI 'Vault.Vault' から正規化済みクライアント IP を取り出す。
+lookupClientIpFromVault :: Vault.Vault -> Maybe Text
+lookupClientIpFromVault = Vault.lookup clientIpVaultKey
+
+-- | 正規化済みクライアント IP を 'Wai.Request' の 'Wai.vault' へ格納する。
+setClientIpInVault :: Text -> Wai.Request -> Wai.Request
+setClientIpInVault clientIp req =
+    req { Wai.vault = Vault.insert clientIpVaultKey clientIp (Wai.vault req) }
 
 -- | HTTP リクエストパスをログ出力向けに正規化・秘匿化する。
 -- クエリ文字列および制御文字を除去し、公開共有リンクの秘匿トークンを含むルート
@@ -157,7 +172,7 @@ structuredAccessLogMiddleware emitLine app req respond = do
             statusCode = Http.statusCode (Wai.responseStatus res)
 
             mClientIp :: Maybe Text
-            mClientIp = fmap TxtEnc.decodeUtf8Lenient (lookup clientIpInternalHeaderName (Wai.requestHeaders req))
+            mClientIp = lookupClientIpFromVault (Wai.vault req)
         emitLine (formatAccessLogLine now methodTxt pathTxt statusCode durationMs mClientIp)
         pure received
 

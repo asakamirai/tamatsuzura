@@ -44,7 +44,7 @@ import           TamaTsuzura.Server.Logging
     , sanitizeLogPath
     , writeLogLineStderr
     )
-import           TamaTsuzura.Server.Storage (withStoragePool)
+import           TamaTsuzura.Server.Storage (withStoragePoolWithTimeout)
 
 -- | ローカル開発およびスタンドアロン運用向けの Warp HTTP サーバエントリポイント。
 -- SQLite 接続プール・構造化 JSONL アクセス／エラーログ・SIGTERM/SIGINT グレースフルシャットダウンを
@@ -63,7 +63,7 @@ main = do
                     TxtIO.hPutStrLn Sys.stderr errMsg
                     Exit.exitFailure
                 Right cfg -> do
-                    eRun <- withStoragePool cfg.dbPoolSize cfg.storage $ \ pool -> do
+                    eRun <- withStoragePoolWithTimeout cfg.dbPoolSize cfg.dbPoolAcquireTimeoutMs cfg.storage $ \ pool -> do
                         let onExceptionRes :: SomeException -> Wai.Response
                             onExceptionRes ex = case fromException ex :: Maybe Warp.InvalidRequest of
                                 Just _  -> warpBadRequestResponse

@@ -20,6 +20,7 @@ module TamaTsuzura.Server.Config
     , envDbPath
     , envDbBusyTimeoutMs
     , envDbPoolSize
+    , envDbPoolAcquireTimeoutMs
     , envSqliteJournalMode
     , envGracefulShutdownSeconds
     , envAccessLog
@@ -74,6 +75,12 @@ module TamaTsuzura.Server.Config
     , defaultPoolSize
     , mkPoolSize
     , poolSizeValue
+    , PoolAcquireTimeoutMs
+    , minPoolAcquireTimeoutMs
+    , maxPoolAcquireTimeoutMs
+    , defaultPoolAcquireTimeoutMs
+    , mkPoolAcquireTimeoutMs
+    , poolAcquireTimeoutMsValue
     ) where
 
 import           Control.Exception                (IOException, try)
@@ -122,11 +129,17 @@ import           TamaTsuzura.Server.Storage.Auth
     , parseTrustedProxiesList
     )
 import           TamaTsuzura.Server.Storage.Pool
-    ( PoolSize
+    ( PoolAcquireTimeoutMs
+    , PoolSize
+    , defaultPoolAcquireTimeoutMs
     , defaultPoolSize
+    , maxPoolAcquireTimeoutMs
     , maxPoolSize
+    , minPoolAcquireTimeoutMs
     , minPoolSize
+    , mkPoolAcquireTimeoutMs
     , mkPoolSize
+    , poolAcquireTimeoutMsValue
     , poolSizeValue
     )
 import           TamaTsuzura.Server.Storage.Types
@@ -229,6 +242,10 @@ envDbBusyTimeoutMs = "TAMATSUZURA_DB_BUSY_TIMEOUT_MS"
 -- | Warp 常駐モードの SQLite 接続プール上限 (1〜64、既定 8) を指定する環境変数名。
 envDbPoolSize :: String
 envDbPoolSize = "TAMATSUZURA_DB_POOL_SIZE"
+
+-- | Warp 常駐モードの SQLite 接続プール取得待機タイムアウト (ミリ秒、1〜300000、既定 5000) を指定する環境変数名。
+envDbPoolAcquireTimeoutMs :: String
+envDbPoolAcquireTimeoutMs = "TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS"
 
 -- | SQLite ジャーナルモード (@wal@ / @delete@、既定 @wal@) を指定する環境変数名。
 envSqliteJournalMode :: String
@@ -394,6 +411,8 @@ data WarpConfig = WarpConfig
       -- ^ SQLite ストレージ設定
     , dbPoolSize              :: !PoolSize
       -- ^ SQLite 接続プール上限 (1〜64、既定 8)
+    , dbPoolAcquireTimeoutMs  :: !PoolAcquireTimeoutMs
+      -- ^ SQLite 接続プール取得待機タイムアウト (ミリ秒、1〜300000、既定 5000)
     , gracefulShutdownSeconds :: !GracefulShutdownSeconds
       -- ^ グレースフルシャットダウン待機上限秒数 (0〜300、既定 15)
     , accessLogEnabled        :: !Bool
@@ -787,17 +806,18 @@ resolveWarpConfig args envList =
                                 mJournal :: Maybe String
                                 mJournal = lookup envSqliteJournalMode envList
 
-                                eRuntimeExtras :: Either Text (Text, UserStorageQuotas, PoolSize, GracefulShutdownSeconds, Bool)
+                                eRuntimeExtras :: Either Text (Text, UserStorageQuotas, PoolSize, PoolAcquireTimeoutMs, GracefulShutdownSeconds, Bool)
                                 eRuntimeExtras = do
-                                    bindHostVal <- resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList)
-                                    quotasCfg   <- resolveStorageQuotas envList
-                                    poolSz      <- resolvePoolSize rawOpts.rawDbPoolSize (lookup envDbPoolSize envList)
-                                    shutdownSec <- resolveShutdownSeconds rawOpts.rawGracefulShutdownSeconds (lookup envGracefulShutdownSeconds envList)
-                                    accessLogOn <- resolveAccessLog rawOpts.rawAccessLog (lookup envAccessLog envList)
-                                    Right (bindHostVal, quotasCfg, poolSz, shutdownSec, accessLogOn)
+                                    bindHostVal    <- resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList)
+                                    quotasCfg      <- resolveStorageQuotas envList
+                                    poolSz         <- resolvePoolSize rawOpts.rawDbPoolSize (lookup envDbPoolSize envList)
+                                    poolAcqTimeout <- resolvePoolAcquireTimeout (lookup envDbPoolAcquireTimeoutMs envList)
+                                    shutdownSec    <- resolveShutdownSeconds rawOpts.rawGracefulShutdownSeconds (lookup envGracefulShutdownSeconds envList)
+                                    accessLogOn    <- resolveAccessLog rawOpts.rawAccessLog (lookup envAccessLog envList)
+                                    Right (bindHostVal, quotasCfg, poolSz, poolAcqTimeout, shutdownSec, accessLogOn)
                             case eRuntimeExtras of
                                 Left err -> pure (Left err)
-                                Right (bindHostVal, quotasCfg, poolSz, shutdownSec, accessLogOn) -> do
+                                Right (bindHostVal, quotasCfg, poolSz, poolAcqTimeout, shutdownSec, accessLogOn) -> do
                                     eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
                                     case eStorage of
                                         Left err         -> pure (Left err)
@@ -809,6 +829,7 @@ resolveWarpConfig args envList =
                                                     , bindHost                = bindHostVal
                                                     , storage                 = storageCfg { quotas = quotasCfg }
                                                     , dbPoolSize              = poolSz
+                                                    , dbPoolAcquireTimeoutMs  = poolAcqTimeout
                                                     , gracefulShutdownSeconds = shutdownSec
                                                     , accessLogEnabled        = accessLogOn
                                                     , staticDir               = mDir
@@ -840,6 +861,23 @@ resolveWarpConfig args envList =
                                 <> Txt.pack raw
                             )
                     | otherwise -> mkPoolSize (fromInteger n)
+
+    resolvePoolAcquireTimeout :: Maybe String -> Either Text PoolAcquireTimeoutMs
+    resolvePoolAcquireTimeout Nothing = Right defaultPoolAcquireTimeoutMs
+    resolvePoolAcquireTimeout (Just raw) =
+        case parseStrictInteger raw of
+            Nothing -> Left ("Invalid " <> Txt.pack envDbPoolAcquireTimeoutMs <> " value: " <> Txt.pack raw)
+            Just n
+                | n < toInteger minPoolAcquireTimeoutMs || n > toInteger maxPoolAcquireTimeoutMs ->
+                    Left
+                        ( "Database pool acquire timeout must be between "
+                            <> Txt.pack (show minPoolAcquireTimeoutMs)
+                            <> " and "
+                            <> Txt.pack (show maxPoolAcquireTimeoutMs)
+                            <> " ms, got "
+                            <> Txt.pack raw
+                        )
+                | otherwise -> mkPoolAcquireTimeoutMs (fromInteger n)
 
     resolveShutdownSeconds :: Maybe String -> Maybe String -> Either Text GracefulShutdownSeconds
     resolveShutdownSeconds mCli mEnv = case firstJust mCli mEnv of
