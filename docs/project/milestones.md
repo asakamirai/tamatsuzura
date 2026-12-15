@@ -1590,3 +1590,35 @@
     - Playwright E2E テストを追加し、モバイル幅での `/documents/<id>` 直接アクセス時に一覧 API 未発行・`.tt-sidebar` 未マウントのまま最速で編集開始でき「一覧へ戻る」で遅延取得されること、PC 2 ペイン展開時でも文書優先表示後に一覧が遅延取得されること（折りたたみ時は未発行・展開／リサイズ時に遅延取得され CodeMirror Undo 履歴が維持されること）、SWR 即時表示と裏検証、および `addInitScript` による `matchMedia("(display-mode: standalone)")` スタブを用いた PWA スタンドアロン復帰と通常ブラウザ複数タブ非干渉を自動検証する。
     - 文書ダイレクト起動時の初期 API 発行本数（CGI プロセス起動数）と編集開始までの所要時間を前後計測し、`docs/project/architecture.md`・`docs/project/features.md`・`docs/MANUAL_TESTS.md`（スマホ実機 PWA メモリ破棄復帰・ディープリンク直接オープン・SWR 挙動確認手順）・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/backlog.md`・`docs/project/history/M73.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
 - **完了条件**: モバイル・PC 双方で `/documents/<id>` 直接アクセス時および PWA スタンドアロンでのメモリ破棄復帰時に、文書一覧 API 呼び出し・IDB 全件走査・一覧 DOM 構築を待たずに対象文書を最速で編集開始でき、一覧や補完・スイッチャー・パレット等の必要時遅延ロードと未読込時ログアウト／他文書同期保護、SWR 裏検証とセキュリティ境界、および通常ブラウザ複数タブへの非干渉が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M74: 全体リファクタリングのあるべき姿設計・ギャップ分析・項目カタログ策定
+- **目的**: M0〜M73 の機能拡充を経て約 22.5 万行規模へ成長したコードベース全体（API 仕様・構成、DB スキーマ、モジュール構成、データ構造、関数の粒度、命名、および波及合理化効果の大きい UI 仕様）について、現行ソースコードの延長にとらわれず「本来あるべき姿」を検討し、現状とのギャップから網羅的なリファクタリング項目カタログ（変更概要・変更規模・リスク・メリット）を文書化するとともに、実対応する項目の採否と実装マイルストーン（M75〜）の計画を確定する。
+- **前提・制約**:
+  - **ゼロベース検討と評価軸**: 現行コードをベースにする前提を置かず、可読性・拡張性・型による保証範囲（「Make Illegal States Unrepresentable」）・パフォーマンス（応答速度・実行速度・32-bit Wasm メモリ効率・CGI 1 リクエスト 1 プロセス起動効率）・スケーラビリティの観点から本来あるべき姿を設計する。UI 仕様を合理化することで状態管理・View・JSFFI・CSS・API 等が大きく簡素化できる場合は、UI 仕様の見直しも積極的に対象に含める。
+  - **データ保全と移行方針**: 既存ユーザーデータ（SQLite 内の文書・履歴・アカウント等）はマイグレーションによる保全をベースとしつつ、直接マイグレーションのコストや制約が大きい構造刷新については、一括エクスポート（JSON/ZIP）→ 刷新後システムへのインポートによるデータ保全方式も許容する（現在実用ユーザーは 1 名想定のため、一括エクスポートでの移行が現実的である前提）。API 仕様・DB スキーマ・UI 仕様・IndexedDB 構造の刷新案も検討段階では制約を置かず積極的に洗い出し、採用可否はカタログ化後に規模・リスク・メリットを比較して判断する。
+  - **根幹要件の維持**: CGI 最優先＋Warp 両対応（完全ステートレス）、SQLite 標準採用、Haskell（Miso + GHC Wasm）によるモバイルファースト PWA、厳格 CSP / セキュリティ境界、日本語優先・多言語化（i18n）など [REQUIREMENTS.md](../REQUIREMENTS.md) のプロダクト根幹要件は維持する。
+  - **ドキュメント永続化**: リファクタリング項目は実際に対応するか否かにかかわらず、すべて変更概要・規模・リスク・メリット・採否判断理由を含めて `docs/project/refactoring/` 配下にドキュメントとして残し、見送り・先送り項目は必要に応じて [backlog.md](./backlog.md) と連携する。
+  - **2 段階構成（M74 の責務境界）**: M74 は「本来あるべき姿の設計・ギャップ分析・項目カタログ文書化・採否決定・実装マイルストーン（M75〜）の起票」までをスコープとし、実コードのリファクタリング実装本体は M74 で合意した M75 以降の領域別マイルストーンで段階的に実施する。
+- **作業項目**:
+  - **Phase 1（本来あるべき姿の設計：API・DB・共通／拡張・サーバ・クライアント・Web／UI 仕様・横断規約）**:
+    - `docs/project/refactoring/README.md`（検討方針・評価軸・移行スタンス・文書構成）および `docs/project/refactoring/target-architecture.md`（本来あるべき姿設計書）を作成する。
+    - 以下の全対象領域について、現行コードに引きずられずに理想設計を明文化する（括弧内の項目は事前調査で見えた代表的な検討観点であり、これに限定せずゼロベースで設計する）：
+      1. **API 仕様・構成**：リソース境界（`/api/auth/*` とユーザーリソースの分離等）、HTTP メソッド・ステータス・エラーコード体系・`ApiError.field` 契約、Servant 型保証（ドメイン型 `Capture`/`QueryParam`・`Wai.vault` 活用）、OpenAPI 契約の一元化／自動検証、CGI ラウンドトリップ最適化（ブートストラップ・バッチ取得・条件付き GET/`ETag` 等）。
+      2. **DB スキーマ・永続化**：テーブル正規化・制約（`PRIMARY KEY`/`UNIQUE`/`CHECK`/複合 FK/時刻形式等）、宣言的マイグレーション基盤、FTS5 索引・マルチユーザー分離・省メモリ検索、レート制限テーブル正規化、使用量カウンタ整合、集合指向／ストリーミング SQL、接続プール障害処理等。
+      3. **共通層・拡張機構（`src/common/`・`src/extension-api/`・`src/extensions/`）**：依存グラフ（`ToText` 葉モジュール化・Markdown 構文共通基盤・Myers 差分エンジン共通化等）、型保証強化（`Preferences.keyboardMacros` の `MacroStore` 共通型化・`SavedSearch`/`Share`/`ExtensionParamSpec`・検証前後型区別・非負整数型等）、`ExtensionApi` の多言語メタデータ・構造化エラー設計、32-bit Wasm・数 MB 文書向けの計算量（O(N²) 解消）・正格性・メモリ設計等。
+      4. **サーバ実装（`src/server/`）**：巨大モジュール（`Storage`/`App`/`Schema`/`Config` 等）のドメイン別分割方針、ファントム型トランザクション境界（`ReadOnly`/`ReadWrite`）、設定・ミドルウェア・ハンドラ・CLI の責務分離とレガシー互換層の整理等。
+      5. **クライアント Haskell（`src/client/src-core/`）**：セッション境界（`AuthState` への `WorkspaceState` 封じ込め）・排他モーダル（`ActiveModal` ADT）・状態機械の直和型化、`Action` サブアクション体系と単一効果分類器・世代／ハンドル `newtype` 化、レイヤリング健全化（`View/*` の `App` 依存排除、`OfflineSync`/`Markdown`/`I18n`/`Update.Core` 分割等）、Miso 描画メモ化・Keyed VDOM・`ClientEnv` DI 徹底・IndexedDB エンベロープ分離等。
+      6. **Web / JS / CSS・UI 仕様（`src/client/web/`・`View/*`）**：設定 UI の統合モーダル集約・モーダル構造整理・ヘッダ／ツールバー／入出力導線／文書インスペクタ／モバイル下部バー DOM の合理化、CSS Cascade Layers (`@layer`)・密度トークン化・ブレークポイント／`z-index` 統一、JSFFI 境界の純化（DOM スクレイピング＋疑似 `.click()` に依存しない構造、`offline-store.js`/`editor-entry.js` 分割、`user_ext_prefs` 責務分離、グローバル名前空間・定数統一等）。
+      7. **横断規約（関数の粒度・命名規則）**：モジュール配置基準、関数分割基準、レコードフィールド接頭辞・`newtype`・アクション・エラー・JSON キー・ストレージキー・DOM/CSS 命名の一貫基準等。
+  - **Phase 2（現状ギャップ分析と全リファクタリング項目カタログの文書化）**:
+    - Phase 1 の「本来あるべき姿」と現行コードベース全体（[openapi.yaml](../api/openapi.yaml) および `src/{common,server,client,extension-api,extensions}/`）を対比し、構造的ギャップ・実バグ・仕様ドリフト・性能／メモリボトルネック・重複・型保証の穴・命名不統一・UI 冗長性を漏れなく洗い出す。
+    - `docs/project/refactoring/catalog.md`（必要に応じて領域別補助文書を含む）へ、すべてのリファクタリング項目を採番 ID 付きで整理し、各項目に **対象領域・該当箇所／現状と理想のギャップ／変更の概要／変更規模（S・M・L・XL 目安）／リスク（互換性・データ移行・回帰影響）／メリット（可読性・拡張性・型保証・性能・スケーラビリティ）／移行方式（直接マイグレーション・エクスポート＆インポート・移行不要）／依存関係／採否ステータス** を記録する。
+    - 既存の [backlog.md](./backlog.md) 記載項目との関連・包含関係も整理する。
+  - **Phase 3（客観レビュー・ユーザーとの採否決定・実装マイルストーン M75〜 起票・完了アーカイブ）**:
+    - `docs/project/refactoring/` 配下の設計書・カタログについて `deliverable-review` スキル（独立コンテキストの読み取り専用サブエージェント）で整合性・網羅性・実現可能性をレビューし、指摘事項を反映する。
+    - 全リファクタリング項目カタログと推奨優先順位・依存関係・領域別マイルストーン分割案をユーザーへ提示し、対話を通じて各項目の **採否（採用／保留／見送り）および移行方式** を決定する。
+    - 採否結果と判断理由を `docs/project/refactoring/catalog.md` へ確定記録し、見送り・先送り項目のうち追跡が必要なものを [backlog.md](./backlog.md) へ反映する。
+    - 採用項目について `add-milestone` スキルで後続の実装マイルストーン群（M75〜）を `docs/project/milestones.md`・[PROJECT.md](../PROJECT.md) へ追加し、M74 の完了記録（`docs/project/history/M74.md`・`docs/project/history/README.md`）を同期更新したうえで、`add-milestone` スキルに基づく最終整合性検証（確定版カタログおよび M75〜 定義の `deliverable-review` を含む）を経て完了アーカイブする。
+- **完了条件**: `docs/project/refactoring/` 配下に「本来あるべき姿設計書」と「全リファクタリング項目カタログ（対応有無にかかわらず変更概要・規模・リスク・メリット・採否判断理由を網羅）」が整備され、ユーザーとの合意のもとで採用項目の実装マイルストーン（M75〜）が起票され、関連ドキュメント（`docs/project/milestones.md`・[backlog.md](./backlog.md)・[PROJECT.md](../PROJECT.md)・完了履歴）の整合性検証および `deliverable-review` を通過して同期・完了アーカイブされていること。
