@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NoFieldSelectors           #-}
@@ -40,8 +41,14 @@ module TamaTsuzura.Common.Document
     , folderParent
     , isFolderPrefixOf
       -- * 文書エンティティ・サマリ
+    , DocumentLifecycle(..)
+    , lifecycleFromFlags
+    , lifecycleIsPinned
+    , lifecycleDeletedAt
     , DocumentSummary(..)
     , Document(..)
+    , mkDocument
+    , withDocumentSummary
     , toDocumentSummary
     , isTrashed
     , isSummaryTrashed
@@ -54,7 +61,6 @@ import qualified Data.Char                     as Char
 import qualified Data.Foldable                 as Foldable
 import           Data.List.NonEmpty            (NonEmpty(..))
 import qualified Data.List.NonEmpty            as NE
-import           Data.Maybe                    (isJust)
 import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
 import           Data.String                   (IsString)
@@ -62,9 +68,12 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
+import           GHC.Records                   (HasField(..))
 import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( DocumentValidationError(..)
+    , RevisionValidationError(..)
+    , ValidationError(..)
     , maxDocumentBodyBytes
     , maxDocumentIdLength
     , maxDocumentTitleLength
@@ -103,9 +112,9 @@ instance FromJSONKey DocumentId where
 -- | 文字列を検証して 'DocumentId' を構築するスマートコンストラクタ。
 mkDocumentId :: Text -> Either ValidationError DocumentId
 mkDocumentId raw
-    | Txt.null raw                        = Left EmptyDocumentId
-    | len > maxDocumentIdLength           = Left (DocumentIdTooLong len maxDocumentIdLength)
-    | not (Txt.all isDocumentIdChar raw)  = Left (InvalidDocumentIdChar raw)
+    | Txt.null raw                        = Left (DocumentValError EmptyDocumentId)
+    | len > maxDocumentIdLength           = Left (DocumentValError (DocumentIdTooLong len maxDocumentIdLength))
+    | not (Txt.all isDocumentIdChar raw)  = Left (DocumentValError (InvalidDocumentIdChar raw))
     | otherwise                           = Right (DocumentId raw)
   where
     len :: Int
@@ -141,8 +150,8 @@ emptyDocumentTitle = DocumentTitle ""
 -- 空文字列は有効なタイトルとして受け入れる。
 mkDocumentTitle :: Text -> Either ValidationError DocumentTitle
 mkDocumentTitle raw
-    | Txt.any Char.isControl raw   = Left TitleContainsControlChar
-    | len > maxDocumentTitleLength = Left (TitleTooLong len maxDocumentTitleLength)
+    | Txt.any Char.isControl raw   = Left (DocumentValError TitleContainsControlChar)
+    | len > maxDocumentTitleLength = Left (DocumentValError (TitleTooLong len maxDocumentTitleLength))
     | otherwise                    = Right (DocumentTitle trimmed)
   where
     trimmed :: Text
@@ -182,7 +191,7 @@ documentBodyByteLength = TxtForeign.lengthWord8 . toText
 -- | 文書本文の UTF-8 バイト長が 'maxDocumentBodyBytes' 以内であることを検証する。
 validateDocumentBody :: DocumentBody -> Either ValidationError DocumentBody
 validateDocumentBody body
-    | byteLen > maxDocumentBodyBytes = Left (BodyTooLarge byteLen maxDocumentBodyBytes)
+    | byteLen > maxDocumentBodyBytes = Left (DocumentValError (BodyTooLarge byteLen maxDocumentBodyBytes))
     | otherwise                      = Right body
   where
     byteLen :: Int
@@ -225,7 +234,7 @@ instance FromJSON DocumentFormat where
 parseDocumentFormat :: Text -> Either ValidationError DocumentFormat
 parseDocumentFormat "markdown"   = Right FormatMarkdown
 parseDocumentFormat "plain_text" = Right FormatPlainText
-parseDocumentFormat raw          = Left (InvalidDocumentFormat raw)
+parseDocumentFormat raw          = Left (DocumentValError (InvalidDocumentFormat raw))
 
 -- | 文書内で単調増加する 1 始まりのリビジョン番号。
 -- 0 以下の不正な版番号の混入を防ぐためコンストラクタを非公開とする。
@@ -251,7 +260,7 @@ instance FromJSON RevisionNumber where
 -- | 1 以上であることを検証して 'RevisionNumber' を構築するスマートコンストラクタ。
 mkRevisionNumber :: Int -> Either ValidationError RevisionNumber
 mkRevisionNumber n
-    | n < minRevisionNumber = Left (InvalidRevisionNumber n)
+    | n < minRevisionNumber = Left (RevisionValError (InvalidRevisionNumber n))
     | otherwise             = Right (RevisionNumber n)
 
 -- | 新規作成時の初期リビジョン番号 (1)。
@@ -286,9 +295,9 @@ instance FromJSON Tag where
 -- | 文字列を検証・正規化して 'Tag' を構築するスマートコンストラクタ。
 mkTag :: Text -> Either ValidationError Tag
 mkTag raw
-    | Txt.any Char.isControl raw = Left (TagContainsControlChar raw)
-    | Txt.null trimmed           = Left EmptyTag
-    | len > maxTagLength         = Left (TagTooLong len maxTagLength)
+    | Txt.any Char.isControl raw = Left (DocumentValError (TagContainsControlChar raw))
+    | Txt.null trimmed           = Left (DocumentValError EmptyTag)
+    | len > maxTagLength         = Left (DocumentValError (TagTooLong len maxTagLength))
     | otherwise                  = Right (Tag trimmed)
   where
     trimmed :: Text
@@ -318,7 +327,7 @@ instance FromJSON TagSet where
         let rawCount :: Int
             rawCount = length arr
         in  if rawCount > maxTagsPerDocument
-                then fail (Txt.unpack (toText (TooManyTags rawCount maxTagsPerDocument)))
+                then fail (Txt.unpack (toText (DocumentValError (TooManyTags rawCount maxTagsPerDocument))))
                 else do
                     rawTags <- traverse parseJSON (Foldable.toList arr)
                     either (fail . Txt.unpack . toText) pure (mkTagSet rawTags)
@@ -332,7 +341,7 @@ emptyTagSet = TagSet Set.empty
 -- OpenAPI の @maxItems: 50@ と一致させ、重複を含む過大な入力配列を早期に拒否する。
 mkTagSet :: [Tag] -> Either ValidationError TagSet
 mkTagSet rawTags
-    | rawCount > maxTagsPerDocument = Left (TooManyTags rawCount maxTagsPerDocument)
+    | rawCount > maxTagsPerDocument = Left (DocumentValError (TooManyTags rawCount maxTagsPerDocument))
     | otherwise                     = Right (TagSet (Set.fromList rawTags))
   where
     rawCount :: Int
@@ -377,11 +386,11 @@ instance FromJSON FolderPath where
 -- 先頭および末尾の @/@ は正規化のため取り除かれるが、空結果や中間の空セグメント (@//@) は拒否する。
 mkFolderPath :: Text -> Either ValidationError FolderPath
 mkFolderPath raw
-    | hasForbiddenChar                  = Left (InvalidFolderPathSegment raw)
-    | Txt.null strippedSlashes          = Left EmptyFolderPath
-    | not (all isValidSegment segments) = Left (InvalidFolderPathSegment raw)
-    | depth > maxFolderDepth            = Left (FolderPathTooDeep depth maxFolderDepth)
-    | len > maxFolderPathLength         = Left (FolderPathTooLong len maxFolderPathLength)
+    | hasForbiddenChar                  = Left (DocumentValError (InvalidFolderPathSegment raw))
+    | Txt.null strippedSlashes          = Left (DocumentValError EmptyFolderPath)
+    | not (all isValidSegment segments) = Left (DocumentValError (InvalidFolderPathSegment raw))
+    | depth > maxFolderDepth            = Left (DocumentValError (FolderPathTooDeep depth maxFolderDepth))
+    | len > maxFolderPathLength         = Left (DocumentValError (FolderPathTooLong len maxFolderPathLength))
     | otherwise                         = Right (FolderPath normalized)
   where
     hasForbiddenChar :: Bool
@@ -428,6 +437,32 @@ isFolderPrefixOf :: FolderPath -> FolderPath -> Bool
 isFolderPrefixOf prefix target =
     prefix == target || Txt.isPrefixOf (toText prefix <> "/") (toText target)
 
+-- | 文書の稼働状態 (ピン留め有無) と論理削除状態 (ゴミ箱) を排他的に表す直和型。
+-- 「ゴミ箱内かつピン留め」という矛盾状態をコンパイル時に排除する。
+data DocumentLifecycle
+    = DocActive !Bool
+      -- ^ 稼働中文書 (引数が 'True' のとき一覧先頭へピン留め)
+    | DocTrashed !UTCTime
+      -- ^ ゴミ箱内文書 (論理削除日時 UTC。ピン留めは常に無効)
+    deriving (Eq, Show)
+
+-- | 従来の @(isPinned, deletedAt)@ フラグ対から矛盾のない 'DocumentLifecycle' を構築する。
+-- @isPinned == True@ かつ @deletedAt == Just _@ の矛盾入力は 'Left' として拒否する。
+lifecycleFromFlags :: Bool -> Maybe UTCTime -> Either Text DocumentLifecycle
+lifecycleFromFlags True  (Just _)  = Left "Trashed document cannot be pinned"
+lifecycleFromFlags False (Just ts) = Right (DocTrashed ts)
+lifecycleFromFlags pin   Nothing   = Right (DocActive pin)
+
+-- | 'DocumentLifecycle' がピン留め中かどうかを返す (ゴミ箱内文書は常に 'False')。
+lifecycleIsPinned :: DocumentLifecycle -> Bool
+lifecycleIsPinned (DocActive pin) = pin
+lifecycleIsPinned DocTrashed{}    = False
+
+-- | 'DocumentLifecycle' から論理削除日時を取り出す (稼働中文書は 'Nothing')。
+lifecycleDeletedAt :: DocumentLifecycle -> Maybe UTCTime
+lifecycleDeletedAt DocActive{}     = Nothing
+lifecycleDeletedAt (DocTrashed ts) = Just ts
+
 -- | 文書一覧 API で返却する軽量な文書サマリ (本文を除くメタデータ)。
 -- 1 文書あたり最大数 MB の本文を一覧取得時に転送しないことで、モバイル環境での帯域と描画負荷を抑える。
 data DocumentSummary = DocumentSummary
@@ -441,17 +476,21 @@ data DocumentSummary = DocumentSummary
       -- ^ 所属フォルダパス (ルート直下は 'Nothing')
     , tags      :: !TagSet
       -- ^ 付与されたタグ集合
-    , isPinned  :: !Bool
-      -- ^ 一覧先頭へピン留めされているか (ゴミ箱内文書は常に 'False')
+    , lifecycle :: !DocumentLifecycle
+      -- ^ 稼働状態 (ピン留め有無) または論理削除状態 (ゴミ箱)
     , revision  :: !RevisionNumber
       -- ^ 現在の最新リビジョン番号 (1 始まり)
     , createdAt :: !UTCTime
       -- ^ 作成日時 (UTC)
     , updatedAt :: !UTCTime
       -- ^ 最終更新日時 (UTC)
-    , deletedAt :: !(Maybe UTCTime)
-      -- ^ 論理削除日時 (UTC)。稼働中文書は 'Nothing'、ゴミ箱内文書は 'Just'
     } deriving (Eq, Show)
+
+instance HasField "isPinned" DocumentSummary Bool where
+    getField summary = lifecycleIsPinned summary.lifecycle
+
+instance HasField "deletedAt" DocumentSummary (Maybe UTCTime) where
+    getField summary = lifecycleDeletedAt summary.lifecycle
 
 instance ToText DocumentSummary where
     toText summary = toText summary.id <> ": " <> toText summary.title
@@ -484,111 +523,131 @@ instance ToJSON DocumentSummary where
         )
 
 instance FromJSON DocumentSummary where
-    parseJSON = Aeson.withObject "DocumentSummary" $ \ obj ->
-        DocumentSummary
-            <$> obj Aeson..:  "id"
-            <*> obj Aeson..:  "title"
-            <*> obj Aeson..:  "format"
-            <*> obj Aeson..:  "folder"
-            <*> obj Aeson..:  "tags"
-            <*> obj Aeson..:! "is_pinned" Aeson..!= False
-            <*> obj Aeson..:  "revision"
-            <*> obj Aeson..:  "created_at"
-            <*> obj Aeson..:  "updated_at"
-            <*> obj Aeson..:  "deleted_at"
+    parseJSON = Aeson.withObject "DocumentSummary" $ \ obj -> do
+        docId     <- obj Aeson..:  "id"
+        docTitle  <- obj Aeson..:  "title"
+        docFmt    <- obj Aeson..:  "format"
+        docFolder <- obj Aeson..:  "folder"
+        docTags   <- obj Aeson..:  "tags"
+        pinned    <- obj Aeson..:! "is_pinned" Aeson..!= False
+        rev       <- obj Aeson..:  "revision"
+        created   <- obj Aeson..:  "created_at"
+        updated   <- obj Aeson..:  "updated_at"
+        mDeleted  <- obj Aeson..:  "deleted_at"
+        lc        <- either (fail . Txt.unpack) pure (lifecycleFromFlags pinned mDeleted)
+        pure DocumentSummary
+            { id        = docId
+            , title     = docTitle
+            , format    = docFmt
+            , folder    = docFolder
+            , tags      = docTags
+            , lifecycle = lc
+            , revision  = rev
+            , createdAt = created
+            , updatedAt = updated
+            }
 
 -- | 本文を含む完全な文書エンティティ。
+-- メタデータは 'DocumentSummary' を合成して重複定義を排除し、JSON ワイヤ表現はフラット構造を維持する。
 data Document = Document
-    { id        :: !DocumentId
-      -- ^ 文書の一意な識別子
-    , title     :: !DocumentTitle
-      -- ^ 文書タイトル (空文字可)
-    , body      :: !DocumentBody
+    { summary :: !DocumentSummary
+      -- ^ 文書メタデータサマリ
+    , body    :: !DocumentBody
       -- ^ 文書本文 (UTF-8)
-    , format    :: !DocumentFormat
-      -- ^ 文書フォーマット種別
-    , folder    :: !(Maybe FolderPath)
-      -- ^ 所属フォルダパス (ルート直下は 'Nothing')
-    , tags      :: !TagSet
-      -- ^ 付与されたタグ集合
-    , isPinned  :: !Bool
-      -- ^ 一覧先頭へピン留めされているか (ゴミ箱内文書は常に 'False')
-    , revision  :: !RevisionNumber
-      -- ^ 現在の最新リビジョン番号 (1 始まり)
-    , createdAt :: !UTCTime
-      -- ^ 作成日時 (UTC)
-    , updatedAt :: !UTCTime
-      -- ^ 最終更新日時 (UTC)
-    , deletedAt :: !(Maybe UTCTime)
-      -- ^ 論理削除日時 (UTC)。稼働中文書は 'Nothing'、ゴミ箱内文書は 'Just'
     } deriving (Eq, Show)
 
+instance HasField "id" Document DocumentId where
+    getField doc = doc.summary.id
+
+instance HasField "title" Document DocumentTitle where
+    getField doc = doc.summary.title
+
+instance HasField "format" Document DocumentFormat where
+    getField doc = doc.summary.format
+
+instance HasField "folder" Document (Maybe FolderPath) where
+    getField doc = doc.summary.folder
+
+instance HasField "tags" Document TagSet where
+    getField doc = doc.summary.tags
+
+instance HasField "lifecycle" Document DocumentLifecycle where
+    getField doc = doc.summary.lifecycle
+
+instance HasField "isPinned" Document Bool where
+    getField doc = doc.summary.isPinned
+
+instance HasField "revision" Document RevisionNumber where
+    getField doc = doc.summary.revision
+
+instance HasField "createdAt" Document UTCTime where
+    getField doc = doc.summary.createdAt
+
+instance HasField "updatedAt" Document UTCTime where
+    getField doc = doc.summary.updatedAt
+
+instance HasField "deletedAt" Document (Maybe UTCTime) where
+    getField doc = doc.summary.deletedAt
+
+-- | 'DocumentSummary' と 'DocumentBody' から 'Document' を構築する。
+mkDocument :: DocumentSummary -> DocumentBody -> Document
+mkDocument = Document
+
+-- | 'Document' のメタデータサマリ部へ変換関数を適用する。
+withDocumentSummary :: (DocumentSummary -> DocumentSummary) -> Document -> Document
+withDocumentSummary f doc = doc { summary = f doc.summary }
+
 instance ToText Document where
-    toText doc = toText doc.id <> ": " <> toText doc.title
+    toText doc = toText doc.summary
 
 instance ToJSON Document where
     toJSON doc = Aeson.object
-        [ "id"         Aeson..= doc.id
-        , "title"      Aeson..= doc.title
+        [ "id"         Aeson..= doc.summary.id
+        , "title"      Aeson..= doc.summary.title
         , "body"       Aeson..= doc.body
-        , "format"     Aeson..= doc.format
-        , "folder"     Aeson..= doc.folder
-        , "tags"       Aeson..= doc.tags
-        , "is_pinned"  Aeson..= doc.isPinned
-        , "revision"   Aeson..= doc.revision
-        , "created_at" Aeson..= doc.createdAt
-        , "updated_at" Aeson..= doc.updatedAt
-        , "deleted_at" Aeson..= doc.deletedAt
+        , "format"     Aeson..= doc.summary.format
+        , "folder"     Aeson..= doc.summary.folder
+        , "tags"       Aeson..= doc.summary.tags
+        , "is_pinned"  Aeson..= doc.summary.isPinned
+        , "revision"   Aeson..= doc.summary.revision
+        , "created_at" Aeson..= doc.summary.createdAt
+        , "updated_at" Aeson..= doc.summary.updatedAt
+        , "deleted_at" Aeson..= doc.summary.deletedAt
         ]
 
     toEncoding doc = Aeson.pairs
-        (  "id"         Aeson..= doc.id
-        <> "title"      Aeson..= doc.title
+        (  "id"         Aeson..= doc.summary.id
+        <> "title"      Aeson..= doc.summary.title
         <> "body"       Aeson..= doc.body
-        <> "format"     Aeson..= doc.format
-        <> "folder"     Aeson..= doc.folder
-        <> "tags"       Aeson..= doc.tags
-        <> "is_pinned"  Aeson..= doc.isPinned
-        <> "revision"   Aeson..= doc.revision
-        <> "created_at" Aeson..= doc.createdAt
-        <> "updated_at" Aeson..= doc.updatedAt
-        <> "deleted_at" Aeson..= doc.deletedAt
+        <> "format"     Aeson..= doc.summary.format
+        <> "folder"     Aeson..= doc.summary.folder
+        <> "tags"       Aeson..= doc.summary.tags
+        <> "is_pinned"  Aeson..= doc.summary.isPinned
+        <> "revision"   Aeson..= doc.summary.revision
+        <> "created_at" Aeson..= doc.summary.createdAt
+        <> "updated_at" Aeson..= doc.summary.updatedAt
+        <> "deleted_at" Aeson..= doc.summary.deletedAt
         )
 
 instance FromJSON Document where
-    parseJSON = Aeson.withObject "Document" $ \ obj ->
-        Document
-            <$> obj Aeson..:  "id"
-            <*> obj Aeson..:  "title"
-            <*> obj Aeson..:  "body"
-            <*> obj Aeson..:  "format"
-            <*> obj Aeson..:  "folder"
-            <*> obj Aeson..:  "tags"
-            <*> obj Aeson..:! "is_pinned" Aeson..!= False
-            <*> obj Aeson..:  "revision"
-            <*> obj Aeson..:  "created_at"
-            <*> obj Aeson..:  "updated_at"
-            <*> obj Aeson..:  "deleted_at"
+    parseJSON = Aeson.withObject "Document" $ \ obj -> do
+        summaryVal <- parseJSON (Aeson.Object obj)
+        docBody    <- obj Aeson..: "body"
+        pure Document
+            { summary = summaryVal
+            , body    = docBody
+            }
 
--- | 完全な 'Document' から本文を除いた 'DocumentSummary' を生成する。
+-- | 完全な 'Document' から本文を除いた 'DocumentSummary' を O(1) で取り出す。
 toDocumentSummary :: Document -> DocumentSummary
-toDocumentSummary doc = DocumentSummary
-    { id        = doc.id
-    , title     = doc.title
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = doc.deletedAt
-    }
+toDocumentSummary doc = doc.summary
 
 -- | 文書が論理削除済み (ゴミ箱内) かどうかを返す。
 isTrashed :: Document -> Bool
-isTrashed doc = isJust doc.deletedAt
+isTrashed doc = isSummaryTrashed doc.summary
 
 -- | 文書サマリが論理削除済み (ゴミ箱内) かどうかを返す。
 isSummaryTrashed :: DocumentSummary -> Bool
-isSummaryTrashed summary = isJust summary.deletedAt
+isSummaryTrashed summary = case summary.lifecycle of
+    DocActive{}  -> False
+    DocTrashed{} -> True

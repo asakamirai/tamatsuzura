@@ -204,6 +204,7 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , FolderPath
     , RevisionNumber
@@ -215,7 +216,9 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , mkTagSet
     , toDocumentSummary
+    , withDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity      (nonNegativeIntValue)
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     , RevisionListResponse(..)
@@ -566,7 +569,7 @@ handleBulkExportPageLoaded env seqNo exportSeq accSummaries ePage =
                         nextOff = length merged
 
                         (incTrashed, _) = st.bulkExport.bulkExportOptions
-                    in  if not (null page.documents) && nextOff < page.total
+                    in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
                             then case mkListOffset nextOff of
                                 Left _ -> startBulkExportBodyFetch env seqNo exportSeq merged
                                 Right off ->
@@ -658,7 +661,7 @@ handleBulkExportDocRevisionsLoaded env seqNo exportSeq handle doneCnt totalCnt e
 
                         remCap :: Int
                         remCap = maxBackupRevisionsPerDoc - nextOff
-                    in  if not (null page.revisions) && nextOff < page.total && remCap > 0
+                    in  if not (null page.revisions) && nextOff < nonNegativeIntValue page.total && remCap > 0
                             then case (mkListLimit (min 100 remCap), mkListOffset nextOff) of
                                 (Right lim, Right off) ->
                                     withAuthedApi env $ \ api ->
@@ -930,7 +933,7 @@ handleZipExportPageLoaded env seqNo zipSeq effectiveScope accSummaries ePage =
 
                         nextOff :: Int
                         nextOff = length merged
-                    in  if not (null page.documents) && nextOff < page.total
+                    in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
                             then case mkListOffset nextOff of
                                 Left _ -> startZipExportBodyFetch env seqNo zipSeq effectiveScope merged
                                 Right off ->
@@ -1320,7 +1323,7 @@ handleBackupRestoreExistingPageLoaded env seqNo existingSeq accSummaries ePage =
 
                         nextOff :: Int
                         nextOff = length merged
-                    in  if not (null page.documents) && nextOff < page.total
+                    in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
                             then case mkListOffset nextOff of
                                 Left _ ->
                                     let finalSums :: [DocumentSummary]
@@ -2707,17 +2710,18 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm im
                             Right localId ->
                                 let localDoc :: Document
                                     localDoc = Document
-                                        { id        = localId
-                                        , title     = createReq.title
-                                        , body      = createReq.body
-                                        , format    = createReq.format
-                                        , folder    = createReq.folder
-                                        , tags      = createReq.tags
-                                        , isPinned  = createReq.isPinned
-                                        , revision  = initialRevisionNumber
-                                        , createdAt = now
-                                        , updatedAt = now
-                                        , deletedAt = Nothing
+                                        { summary = DocumentSummary
+                                            { id        = localId
+                                            , title     = createReq.title
+                                            , format    = createReq.format
+                                            , folder    = createReq.folder
+                                            , tags      = createReq.tags
+                                            , lifecycle = DocActive createReq.isPinned
+                                            , revision  = initialRevisionNumber
+                                            , createdAt = now
+                                            , updatedAt = now
+                                            }
+                                        , body = createReq.body
                                         }
 
                                     pendingItem :: PendingSyncSave
@@ -3002,11 +3006,12 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries =
                               , format    = ps.format
                               , folder    = ps.folder
                               , tags      = ps.tags
-                              , isPinned  = fromMaybe cs.summary.isPinned ps.isPinned
+                              , lifecycle = case cs.summary.lifecycle of
+                                  DocActive curPinned -> DocActive (fromMaybe curPinned ps.isPinned)
+                                  DocTrashed ts       -> DocTrashed ts
                               , revision  = cs.summary.revision
                               , createdAt = cs.summary.createdAt
                               , updatedAt = ps.queuedAt
-                              , deletedAt = cs.summary.deletedAt
                               }
                       Nothing -> cs.summary
             ]
@@ -3186,19 +3191,9 @@ stepZipExportBodyFetch env seqNo zipSeq handle doneCnt totalCnt usedPaths remain
                             && cd.document.updatedAt == summary.updatedAt
                             && cd.document.deletedAt == summary.deletedAt ->
                             let pinSyncedDoc :: Document
-                                pinSyncedDoc = Document
-                                    { id        = cd.document.id
-                                    , title     = cd.document.title
-                                    , body      = cd.document.body
-                                    , format    = cd.document.format
-                                    , folder    = cd.document.folder
-                                    , tags      = cd.document.tags
-                                    , isPinned  = summary.isPinned
-                                    , revision  = cd.document.revision
-                                    , createdAt = cd.document.createdAt
-                                    , updatedAt = cd.document.updatedAt
-                                    , deletedAt = cd.document.deletedAt
-                                    }
+                                pinSyncedDoc = withDocumentSummary
+                                    (\ sm -> sm { lifecycle = summary.lifecycle })
+                                    cd.document
 
                                 effectiveDoc :: Document
                                 effectiveDoc = maybe pinSyncedDoc (`overlayPendingSaveOnDocument` pinSyncedDoc) mPending
@@ -3382,11 +3377,12 @@ overlayLocalPendingSummaries (Just uid) pendingMap baseSums =
                         , format    = ps.format
                         , folder    = ps.folder
                         , tags      = ps.tags
-                        , isPinned  = fromMaybe existing.isPinned ps.isPinned
+                        , lifecycle = case existing.lifecycle of
+                            DocActive curPinned -> DocActive (fromMaybe curPinned ps.isPinned)
+                            DocTrashed ts       -> DocTrashed ts
                         , revision  = existing.revision
                         , createdAt = existing.createdAt
                         , updatedAt = ps.queuedAt
-                        , deletedAt = existing.deletedAt
                         }
                     acc
                 Nothing ->
@@ -3444,17 +3440,18 @@ stepBackupRestore env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirst
                                     Right localId -> do
                                         let localDoc :: Document
                                             localDoc = Document
-                                                { id        = localId
-                                                , title     = entry.title
-                                                , body      = entry.body
-                                                , format    = entry.format
-                                                , folder    = entry.folder
-                                                , tags      = entry.tags
-                                                , isPinned  = entry.isPinned
-                                                , revision  = initialRevisionNumber
-                                                , createdAt = now
-                                                , updatedAt = now
-                                                , deletedAt = Nothing
+                                                { summary = DocumentSummary
+                                                    { id        = localId
+                                                    , title     = entry.title
+                                                    , format    = entry.format
+                                                    , folder    = entry.folder
+                                                    , tags      = entry.tags
+                                                    , lifecycle = DocActive entry.isPinned
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = now
+                                                    , updatedAt = now
+                                                    }
+                                                , body = entry.body
                                                 }
 
                                             pendingItem :: PendingSyncSave
@@ -3599,17 +3596,18 @@ persistOfflineCreatedRequest env uid now seqIdx createReq =
         Right localId -> do
             let localDoc :: Document
                 localDoc = Document
-                    { id        = localId
-                    , title     = createReq.title
-                    , body      = createReq.body
-                    , format    = createReq.format
-                    , folder    = createReq.folder
-                    , tags      = createReq.tags
-                    , isPinned  = createReq.isPinned
-                    , revision  = initialRevisionNumber
-                    , createdAt = now
-                    , updatedAt = now
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = localId
+                        , title     = createReq.title
+                        , format    = createReq.format
+                        , folder    = createReq.folder
+                        , tags      = createReq.tags
+                        , lifecycle = DocActive createReq.isPinned
+                        , revision  = initialRevisionNumber
+                        , createdAt = now
+                        , updatedAt = now
+                        }
+                    , body = createReq.body
                     }
 
                 pendingItem :: PendingSyncSave

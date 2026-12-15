@@ -278,6 +278,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , emptyDocumentTitle
     , emptyTagSet
@@ -288,13 +289,20 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , mkTagSet
     , toDocumentSummary
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.Merge             (ConflictBlock(..), ConflictChoice(..), MergeOutcome(..), MergeRegion(..))
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , nextConflictIndex
+    , zeroConflictIndex
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Revision          (RevisionSummary(..), mkContentHash, mkRevisionId, mkRevisionNumber)
 import           TamaTsuzura.Common.Share             (PublicSharedDocument(..), mkShareToken)
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
-import           TamaTsuzura.Common.Validation        (ValidationError(..))
+import           TamaTsuzura.Common.Validation        (DocumentValidationError(..), ValidationError(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , DiagnosticRange(..)
@@ -844,19 +852,7 @@ spec = do
             let plainState :: ClientState
                 plainState = s2 { draft = withDraftFormat FormatPlainText s2.draft }
                 trashedDoc :: Document
-                trashedDoc = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = doc.body
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = False
-                    , revision  = doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = doc.updatedAt
-                    , deletedAt = Just sampleUtcTime
-                    }
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
                 trashedState :: ClientState
                 trashedState = s2 { selectedDocument = Just trashedDoc }
                 previewState :: ClientState
@@ -953,19 +949,7 @@ spec = do
 
             -- Trashed (read-only) document renders tt-editor-toolbar-readonly, status role, and compact delete label
             let trashedDoc :: Document
-                trashedDoc = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = doc.body
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = False
-                    , revision  = doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = doc.updatedAt
-                    , deletedAt = Just sampleUtcTime
-                    }
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
                 trashedSt :: ClientState
                 trashedSt = activeSt { selectedDocument = Just trashedDoc }
                 trashedHtml :: Text
@@ -1201,19 +1185,7 @@ spec = do
 
             -- 5. Trashed (read-only) document keeps toggle interactive while disabling command buttons
             let trashedDoc :: Document
-                trashedDoc = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = doc.body
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = False
-                    , revision  = doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = doc.updatedAt
-                    , deletedAt = Just sampleUtcTime
-                    }
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
                 trashedExpandedFooter :: Text
                 trashedExpandedFooter = extractStatusBar (renderHtml compactExpandedSt { selectedDocument = Just trashedDoc })
                 (trashedToggleSlice, trashedActionsSlice) = Txt.breakOn "tt-ext-bar-actions" trashedExpandedFooter
@@ -1473,32 +1445,20 @@ spec = do
             authBase <- mkAuthenticatedState
             savedExtPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
             let trashedDoc1 :: Document
-                trashedDoc1 = Document
-                    { id        = doc1.id
-                    , title     = doc1.title
-                    , body      = doc1.body
-                    , format    = doc1.format
-                    , folder    = doc1.folder
-                    , tags      = doc1.tags
-                    , isPinned  = False
-                    , revision  = doc1.revision
-                    , createdAt = doc1.createdAt
-                    , updatedAt = doc1.updatedAt
-                    , deletedAt = Just sampleUtcTime
-                    }
+                trashedDoc1 = withDocDeletedAt (Just sampleUtcTime) doc1
             (baseEnv, reqRef, _, _, _, exportedRef) <- mkFullMockClientEnv
                 (\ req ->
                     case (req.method, req.url) of
                         (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
                             pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
                                 { documents     = [toDocumentSummary trashedDoc1]
-                                , total         = 1
+                                , total         = clampNonNegativeInt 1
                                 , searchMatches = Map.empty
                                 }
                         (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
                             pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
                                 { documents     = [toDocumentSummary doc1, toDocumentSummary doc2]
-                                , total         = 2
+                                , total         = clampNonNegativeInt 2
                                 , searchMatches = Map.empty
                                 }
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
@@ -1506,7 +1466,7 @@ spec = do
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
                         (MethodPost, u) | Txt.isSuffixOf "/api/documents/batch" u ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentBatchResponse 1 [trashedDoc1.id] [])))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentBatchResponse [trashedDoc1.id] [])))))
                         (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
@@ -1690,7 +1650,7 @@ spec = do
             metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
             formatApiClientError jaMessages (ClientApiError 404 (ApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
-            formatValidationError jaMessages TitleContainsControlChar
+            formatValidationError jaMessages (DocumentValError TitleContainsControlChar)
                 `shouldSatisfy` Txt.isInfixOf jaMessages.errValidationPrefix
             formatSearchMatchCounter jaMessages emptySearchPanelState `shouldBe` ""
             formatSearchMatchCounter jaMessages (mkTestSearchPanel "abc" 0 0 Nothing)
@@ -1831,17 +1791,18 @@ spec = do
             docTitle <- expectRight (mkDocumentTitle "元タイトル")
             let doc :: Document
                 doc = Document
-                    { id        = docId
-                    , title     = docTitle
-                    , body      = DocumentBody (Txt.replicate 2000 "長い本文テキスト\n")
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId
+                        , title     = docTitle
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody (Txt.replicate 2000 "長い本文テキスト\n")
                     }
                 sd :: StoredDraft
                 sd = toStoredDraft uid doc (draftFromDocument doc) sampleUtcTime
@@ -1901,28 +1862,27 @@ spec = do
             let cleanBlock :: [Text]
                 cleanBlock = map (\ i -> "line-" <> Txt.pack (show i) <> "\n") [1 :: Int .. 20]
                 cb0 :: ConflictBlock
-                cb0 = ConflictBlock 0 ["b0\n"] ["o0\n"] ["t0\n"]
+                cb0 = ConflictBlock zeroConflictIndex ["b0\n"] ["o0\n"] ["t0\n"]
                 cb1 :: ConflictBlock
-                cb1 = ConflictBlock 1 ["b1\n"] ["o1\n"] ["t1\n"]
+                cb1 = ConflictBlock (nextConflictIndex zeroConflictIndex) ["b1\n"] ["o1\n"] ["t1\n"]
                 outcome :: MergeOutcome
                 outcome = MergeOutcome
-                    { regions       = [MergeClean cleanBlock, MergeConflict cb0, MergeClean cleanBlock, MergeConflict cb1]
-                    , hasConflicts  = True
-                    , conflictCount = 2
+                    { regions = [MergeClean cleanBlock, MergeConflict cb0, MergeClean cleanBlock, MergeConflict cb1]
                     }
                 docSrv :: Document
                 docSrv = Document
-                    { id        = docId
-                    , title     = docTitle
-                    , body      = DocumentBody "body"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId
+                        , title     = docTitle
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "body"
                     }
                 ps :: PendingSyncSave
                 ps = PendingSyncSave
@@ -1958,7 +1918,7 @@ spec = do
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabResolve
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -1981,9 +1941,9 @@ spec = do
             (sJump3, _) <- runActionQueue env0 [DraftCenterMergeAct JumpToNextUnresolvedConflict] sJump2
             case (sJump1.conflictMerge, sJump2.conflictMerge, sJump3.conflictMerge) of
                 (Just (MergeReady m1), Just (MergeReady m2), Just (MergeReady m3)) -> do
-                    m1.lastJumpedConflictIdx `shouldBe` Just 0
-                    m2.lastJumpedConflictIdx `shouldBe` Just 1
-                    m3.lastJumpedConflictIdx `shouldBe` Just 0
+                    m1.lastJumpedConflictIdx `shouldBe` Just zeroConflictIndex
+                    m2.lastJumpedConflictIdx `shouldBe` Just (nextConflictIndex zeroConflictIndex)
+                    m3.lastJumpedConflictIdx `shouldBe` Just zeroConflictIndex
                 _ -> expectationFailure "Expected MergeReady for jump sequence"
 
             (sExpanded, _) <- runActionQueue env0
@@ -2036,17 +1996,18 @@ spec = do
             localTitle <- expectRight (mkDocumentTitle "ローカル新規文書")
             let srvDoc :: Document
                 srvDoc = Document
-                    { id        = srvId
-                    , title     = srvTitle
-                    , body      = DocumentBody "server-old-body"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = srvId
+                        , title     = srvTitle
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "server-old-body"
                     }
                 pendingOverlay :: PendingSyncSave
                 pendingOverlay = PendingSyncSave
@@ -2170,17 +2131,18 @@ spec = do
             docTitle <- expectRight (mkDocumentTitle "検証文書")
             let doc :: Document
                 doc = Document
-                    { id        = docId
-                    , title     = docTitle
-                    , body      = DocumentBody "alpha beta gamma"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId
+                        , title     = docTitle
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "alpha beta gamma"
                     }
                 sOpen :: ClientState
                 sOpen = authState0 { selectedDocument = Just doc, draft = draftFromDocument doc }
@@ -2232,7 +2194,7 @@ spec = do
                     , draft               = draftFromDocument doc
                     , cachedDocuments     = Map.singleton doc.id (CachedDocument uidTrash doc sampleUtcTime)
                     }
-            (sAfterStep1, _) <- runUpdateStep env0 (BulkTrashStepCompleted authState0.authSessionSeq 3 True 2 1 [docId2] [] 0 (Right (DocumentBatchResponse 1 [doc.id] []))) sTrashBusy
+            (sAfterStep1, _) <- runUpdateStep env0 (BulkTrashStepCompleted authState0.authSessionSeq 3 True 2 1 [docId2] [] 0 (Right (DocumentBatchResponse [doc.id] []))) sTrashBusy
             sAfterStep1.selectedDocument `shouldBe` Nothing
             Map.member doc.id sAfterStep1.cachedDocuments `shouldBe` False
             (sTrashCancelled, _) <- runActionQueue env0 [CancelBulkTrash] sAfterStep1
@@ -2628,19 +2590,13 @@ spec = do
             tagSet <- expectRight (mkTagSet [tagJp, tagEn])
             baseDoc <- mkSampleDocument "doc-meta-search" "無題メモ"
             let docMeta :: Document
-                docMeta = Document
-                    { id        = baseDoc.id
-                    , title     = baseDoc.title
-                    , body      = DocumentBody "本文には一致しない文字列"
-                    , format    = baseDoc.format
-                    , folder    = Just fp
-                    , tags      = tagSet
-                    , isPinned  = baseDoc.isPinned
-                    , revision  = baseDoc.revision
-                    , createdAt = baseDoc.createdAt
-                    , updatedAt = baseDoc.updatedAt
-                    , deletedAt = baseDoc.deletedAt
-                    }
+                docMeta = withDocumentSummary
+                    (\ sm -> sm
+                        { folder    = Just fp
+                        , tags      = tagSet
+                        , lifecycle = sm.lifecycle
+                        })
+                    (withDocBody (DocumentBody "本文には一致しない文字列") baseDoc)
                 cached :: CachedDocument
                 cached = CachedDocument uid docMeta sampleUtcTime
                 cachedSummary :: CachedDocumentSummary
@@ -3447,19 +3403,12 @@ spec = do
 
             -- 5. PlainText vertical preview renders mode switch, vertical button, ruby, and TCY
             let plainDoc :: Document
-                plainDoc = Document
-                    { id        = taskDoc.id
-                    , title     = taskDoc.title
-                    , body      = DocumentBody "第12章\n｜漢字《かんじ》と《《強調》》"
-                    , format    = FormatPlainText
-                    , folder    = taskDoc.folder
-                    , tags      = taskDoc.tags
-                    , isPinned  = False
-                    , revision  = taskDoc.revision
-                    , createdAt = taskDoc.createdAt
-                    , updatedAt = taskDoc.updatedAt
-                    , deletedAt = Nothing
-                    }
+                plainDoc = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatPlainText
+                        , lifecycle = DocActive False
+                        })
+                    (withDocBody (DocumentBody "第12章\n｜漢字《かんじ》と《《強調》》") taskDoc)
             (stPlainVert, _) <- runActionQueue env
                 [ SetEditorViewMode ModePreview ]
                 authBase
@@ -3834,7 +3783,7 @@ spec = do
                             , snippet   = "詳しくは[[世界観設定]]を参照。"
                             }
                         ]
-                    , total = 1
+                    , total = clampNonNegativeInt 1
                     }
             (env, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
                 (\ req ->
@@ -3987,33 +3936,9 @@ spec = do
                 docDifferentUpd :: Document
                 docDifferentUpd = withDocUpdatedAt sampleLaterUtcTime docA
                 docDifferentTitle :: Document
-                docDifferentTitle = Document
-                    { id        = docA.id
-                    , title     = newTitle
-                    , body      = docA.body
-                    , format    = docA.format
-                    , folder    = docA.folder
-                    , tags      = docA.tags
-                    , isPinned  = docA.isPinned
-                    , revision  = docA.revision
-                    , createdAt = docA.createdAt
-                    , updatedAt = docA.updatedAt
-                    , deletedAt = docA.deletedAt
-                    }
+                docDifferentTitle = withDocumentSummary (\ sm -> sm { title = newTitle, lifecycle = sm.lifecycle }) docA
                 docPinned :: Document
-                docPinned = Document
-                    { id        = docA.id
-                    , title     = docA.title
-                    , body      = docA.body
-                    , format    = docA.format
-                    , folder    = docA.folder
-                    , tags      = docA.tags
-                    , isPinned  = True
-                    , revision  = docA.revision
-                    , createdAt = docA.createdAt
-                    , updatedAt = docA.updatedAt
-                    , deletedAt = docA.deletedAt
-                    }
+                docPinned = withDocumentSummary (\ sm -> sm { lifecycle = DocActive True }) docA
             sameSelectedDocumentLightweight Nothing Nothing `shouldBe` True
             sameSelectedDocumentLightweight (Just docA) Nothing `shouldBe` False
             sameSelectedDocumentLightweight (Just docA) (Just docDifferentBody) `shouldBe` True
@@ -4124,18 +4049,7 @@ spec = do
             let doc1Sum :: DocumentSummary
                 doc1Sum = toDocumentSummary doc1
                 doc1PlainSummary :: DocumentSummary
-                doc1PlainSummary = DocumentSummary
-                    { id        = doc1Sum.id
-                    , title     = doc1Sum.title
-                    , format    = FormatPlainText
-                    , folder    = doc1Sum.folder
-                    , tags      = doc1Sum.tags
-                    , isPinned  = doc1Sum.isPinned
-                    , revision  = doc1Sum.revision
-                    , createdAt = doc1Sum.createdAt
-                    , updatedAt = doc1Sum.updatedAt
-                    , deletedAt = doc1Sum.deletedAt
-                    }
+                doc1PlainSummary = doc1Sum { format = FormatPlainText, lifecycle = doc1Sum.lifecycle }
                 stBackupFormatChanged :: ClientState
                 stBackupFormatChanged = syncBackupPlanCache stBackupDone
                     { backupZip = stBackupDone.backupZip { existingSummaries = Just [doc1PlainSummary, toDocumentSummary doc2] } }
@@ -4265,22 +4179,20 @@ spec = do
                         { regions =
                             [ MergeClean ["line1\n"]
                             , MergeConflict ConflictBlock
-                                { conflictIndex = 0
+                                { conflictIndex = zeroConflictIndex
                                 , baseLines     = ["base\n"]
                                 , oursLines     = ["local\n"]
                                 , theirsLines   = ["server\n"]
                                 }
                             ]
-                        , conflictCount = 1
-                        , hasConflicts  = True
                         }
-                    , choices               = Map.singleton 0 ChooseOurs
+                    , choices               = Map.singleton zeroConflictIndex ChooseOurs
                     , metadataChoices       = Map.empty
                     , isSavingMerge         = False
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabPreview
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -4335,8 +4247,8 @@ spec = do
                     , createdAt        = sampleUtcTime
                     , note             = Nothing
                     , snapshotLabel    = Nothing
-                    , addedLines       = 2
-                    , removedLines     = 0
+                    , addedLines       = clampNonNegativeInt 2
+                    , removedLines     = zeroNonNegativeInt
                     }
                 revSum2 :: RevisionSummary
                 revSum2 = RevisionSummary

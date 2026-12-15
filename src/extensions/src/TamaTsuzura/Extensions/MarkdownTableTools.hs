@@ -17,6 +17,7 @@ module TamaTsuzura.Extensions.MarkdownTableTools
     ) where
 
 import qualified Data.Char                       as Char
+import           Data.List.NonEmpty              (NonEmpty(..))
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe, isJust)
 import           Data.Text                       (Text)
@@ -25,22 +26,25 @@ import           TamaTsuzura.Common.Document     (DocumentBody(..))
 import           TamaTsuzura.Common.Ruby         (MatchOutcome(..), matchBraceRubyAt)
 import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandExecutionProfile(..)
+    , CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionError(..)
+    , ExtensionErrorCode(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
+    , LocalizedText
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , jaEnText
     , mkSelectParam
+    , withExecutionProfile
     )
 import           TamaTsuzura.Extensions.Internal
     ( BacktickRuns
@@ -51,7 +55,6 @@ import           TamaTsuzura.Extensions.Internal
     , decrementBacktickRuns
     , formatCountEn
     , isClosingFence
-    , isEnglishLocale
     , joinLinesPreservingEnd
     , matchExactBacktickSpan
     , normalizeLineEndings
@@ -84,117 +87,108 @@ markdownTableToolsExtension :: Extension
 markdownTableToolsExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "markdown-table-tools"
-        , name           = ExtensionName "Markdown テーブルツール"
-        , description    = "全角幅を考慮した GFM テーブル列揃え整形と、CSV / TSV ⇔ Markdown テーブル相互変換を行います。"
+        , name           = jaEnText "Markdown テーブルツール" "Markdown Table Tools"
+        , description    = jaEnText
+            "全角幅を考慮した GFM テーブル列揃え整形と、CSV / TSV ⇔ Markdown テーブル相互変換を行います。"
+            "Aligns GFM tables with East Asian character width support and converts between CSV/TSV and Markdown tables."
         , version        = defaultExtensionVersion
         , category       = CategoryMarkdown
         , defaultEnabled = False
         }
     , commands =
-        [ (defaultExtensionCommand
-            (CommandId "align-tables")
-            (CommandName "GFM テーブルを列揃え整形")
-            "全角文字を幅 2・半角文字を幅 1 として各列の幅を揃え、配置記号（:--- 等）を保ったまま整形します。"
-            True
-            []
-            (\ ctx ->
-                let (nextBody, nextSel, tableCount) =
-                        transformSelectionWithContext
-                            ctx.selection
-                            True
-                            alignMarkdownTablesWithCtx
-                            ctx.body
-                    summaryTxt :: Text
-                    summaryTxt
-                        | isEnglishLocale ctx.locale && tableCount > 0 =
-                            "Aligned GFM tables (" <> formatCountEn tableCount "table" "tables" <> ")."
-                        | isEnglishLocale ctx.locale =
-                            "No GFM tables found to align."
-                        | tableCount > 0 =
-                            "GFM テーブルを列揃え整形しました（" <> Txt.pack (show tableCount) <> " 個のテーブル）。"
-                        | otherwise =
-                            "整形対象の GFM テーブルは見つかりませんでした。"
-                in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just summaryTxt
-                        , nextSelection = nextSel
-                        }))
-            { supportsSaveHook = True }
-        , defaultExtensionCommand
-            (CommandId "csv-tsv-to-table")
-            (CommandName "CSV / TSV → Markdown テーブル")
-            "選択範囲または本文全体の CSV / TSV を列揃え済み GFM テーブルへ変換します。"
-            True
-            [ mkSelectParam
-                "delimiter"
-                "区切り形式"
-                "auto"
-                [ ExtensionParamOption "auto" "自動判別（タブがあれば TSV）"
-                , ExtensionParamOption "csv" "CSV（カンマ区切り）"
-                , ExtensionParamOption "tsv" "TSV（タブ区切り）"
+        withExecutionProfile (TransformCommand True)
+            (defaultExtensionCommand
+                (CommandId "align-tables")
+                (jaEnText "GFM テーブルを列揃え整形" "Align GFM tables")
+                (jaEnText
+                    "全角文字を幅 2・半角文字を幅 1 として各列の幅を揃え、配置記号（:--- 等）を保ったまま整形します。"
+                    "Aligns GFM Markdown table columns accounting for fullwidth/CJK character widths.")
+                MarkdownOnly
+                []
+                (\ ctx ->
+                    let (nextBody, nextSel, tableCount) =
+                            transformSelectionWithContext
+                                ctx.selection
+                                True
+                                alignMarkdownTablesWithCtx
+                                ctx.body
+                        summaryTxt :: LocalizedText
+                        summaryTxt
+                            | tableCount > 0 = jaEnText
+                                ("GFM テーブルを列揃え整形しました（" <> Txt.pack (show tableCount) <> " 個のテーブル）。")
+                                ("Aligned GFM tables (" <> formatCountEn tableCount "table" "tables" <> ").")
+                            | otherwise = jaEnText
+                                "整形対象の GFM テーブルは見つかりませんでした。"
+                                "No GFM tables found to align."
+                    in  Right (defaultExtensionResult nextBody)
+                            { summary       = Just summaryTxt
+                            , nextSelection = nextSel
+                            }))
+        :| [ defaultExtensionCommand
+                (CommandId "csv-tsv-to-table")
+                (jaEnText "CSV / TSV → Markdown テーブル" "CSV / TSV -> Markdown table")
+                (jaEnText
+                    "選択範囲または本文全体の CSV / TSV を列揃え済み GFM テーブルへ変換します。"
+                    "Converts CSV or TSV in the selection or document into an aligned GFM table.")
+                MarkdownOnly
+                [ mkSelectParam
+                    "delimiter"
+                    (jaEnText "区切り形式" "Input delimiter")
+                    "auto"
+                    ( ExtensionParamOption "auto" (jaEnText "自動判別（タブがあれば TSV）" "Auto-detect (TSV if tabs present)")
+                    :| [ ExtensionParamOption "csv" (jaEnText "CSV（カンマ区切り）" "CSV (comma-separated)")
+                       , ExtensionParamOption "tsv" (jaEnText "TSV（タブ区切り）" "TSV (tab-separated)")
+                       ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let delim :: TableDelimiter
-                    delim = case Map.lookup "delimiter" ctx.params of
-                        Just "csv" -> DelimCsv
-                        Just "tsv" -> DelimTsv
-                        _          -> DelimAuto
-                in  case transformSelectionEitherWithContext ctx.selection False (\ _ _ _ -> csvTsvToMarkdownTable delim) ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed (localizeTableError (isEnglishLocale ctx.locale) errMsg))
-                        Right (nextBody, nextSel) ->
-                            Right (defaultExtensionResult nextBody)
-                                { summary       = Just (if isEnglishLocale ctx.locale then "Converted CSV / TSV to Markdown table." else "CSV / TSV を Markdown テーブルへ変換しました。")
-                                , nextSelection = nextSel
-                                })
-        , defaultExtensionCommand
-            (CommandId "table-to-csv-tsv")
-            (CommandName "Markdown テーブル → CSV / TSV")
-            "選択範囲または本文内の GFM テーブルを CSV または TSV 形式へ変換します。"
-            True
-            [ mkSelectParam
-                "delimiter"
-                "出力形式"
-                "csv"
-                [ ExtensionParamOption "csv" "CSV（カンマ区切り）"
-                , ExtensionParamOption "tsv" "TSV（タブ区切り）"
-                ]
-            ]
-            (\ ctx ->
-                let delim :: TableDelimiter
-                    delim = if Map.lookup "delimiter" ctx.params == Just "tsv" then DelimTsv else DelimCsv
-                in  case transformSelectionEitherWithContext ctx.selection True (markdownTableToCsvTsvWithCtx delim) ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed (localizeTableError (isEnglishLocale ctx.locale) errMsg))
-                        Right (nextBody, nextSel) ->
-                            let summaryTxt :: Text
-                                summaryTxt
-                                    | isEnglishLocale ctx.locale =
-                                        if delim == DelimTsv
-                                            then "Converted Markdown table to TSV."
-                                            else "Converted Markdown table to CSV."
-                                    | otherwise =
-                                        if delim == DelimTsv
-                                            then "Markdown テーブルを TSV へ変換しました。"
-                                            else "Markdown テーブルを CSV へ変換しました。"
-                            in  Right (defaultExtensionResult nextBody)
-                                    { summary       = Just summaryTxt
+                (\ ctx ->
+                    let delim :: TableDelimiter
+                        delim = case Map.lookup "delimiter" ctx.params of
+                            Just "csv" -> DelimCsv
+                            Just "tsv" -> DelimTsv
+                            _          -> DelimAuto
+                    in  case transformSelectionEitherWithContext ctx.selection False (\ _ _ _ -> csvTsvToMarkdownTable delim) ctx.body of
+                            Left err -> Left err
+                            Right (nextBody, nextSel) ->
+                                Right (defaultExtensionResult nextBody)
+                                    { summary       = Just (jaEnText "CSV / TSV を Markdown テーブルへ変換しました。" "Converted CSV / TSV to Markdown table.")
                                     , nextSelection = nextSel
                                     })
-        ]
-    , transformBuffer = alignMarkdownTablesBody
+           , defaultExtensionCommand
+                (CommandId "table-to-csv-tsv")
+                (jaEnText "Markdown テーブル → CSV / TSV" "Markdown table -> CSV / TSV")
+                (jaEnText
+                    "選択範囲または本文内の GFM テーブルを CSV または TSV 形式へ変換します。"
+                    "Converts GFM tables in the selection or document into CSV or TSV.")
+                MarkdownOnly
+                [ mkSelectParam
+                    "delimiter"
+                    (jaEnText "出力形式" "Output format")
+                    "csv"
+                    ( ExtensionParamOption "csv" (jaEnText "CSV（カンマ区切り）" "CSV (comma-separated)")
+                    :| [ ExtensionParamOption "tsv" (jaEnText "TSV（タブ区切り）" "TSV (tab-separated)") ]
+                    )
+                ]
+                (\ ctx ->
+                    let delim :: TableDelimiter
+                        delim = if Map.lookup "delimiter" ctx.params == Just "tsv" then DelimTsv else DelimCsv
+                    in  case transformSelectionEitherWithContext ctx.selection True (markdownTableToCsvTsvWithCtx delim) ctx.body of
+                            Left err -> Left err
+                            Right (nextBody, nextSel) ->
+                                let summaryTxt :: LocalizedText
+                                    summaryTxt
+                                        | delim == DelimTsv = jaEnText
+                                            "Markdown テーブルを TSV へ変換しました。"
+                                            "Converted Markdown table to TSV."
+                                        | otherwise = jaEnText
+                                            "Markdown テーブルを CSV へ変換しました。"
+                                            "Converted Markdown table to CSV."
+                                in  Right (defaultExtensionResult nextBody)
+                                        { summary       = Just summaryTxt
+                                        , nextSelection = nextSel
+                                        })
+           ]
     }
-  where
-    localizeTableError :: Bool -> Text -> Text
-    localizeTableError False msg = msg
-    localizeTableError True msg = case msg of
-        "変換対象の CSV / TSV 行がありません。" ->
-            "No CSV / TSV rows found to convert."
-        "変換対象の Markdown テーブルが見つかりませんでした。" ->
-            "No Markdown tables found to convert."
-        "CSV の引用符の閉じ位置が不正です。" ->
-            "Invalid closing quote position in CSV."
-        "CSV の引用符が閉じられていません。" ->
-            "Unclosed quote in CSV."
-        other -> other
 
 -- | 東アジア文字幅を考慮したテキスト表示幅を算出する (結合文字 = 0、全角・絵文字 = 2、半角 = 1)。
 eastAsianTextWidth :: Text -> Int
@@ -296,7 +290,7 @@ alignMarkdownTablesWithCtx initFence startsAtBol allowFm body =
                 (reverse accRows, l : ls)
 
 -- | CSV または TSV テキストを列揃え済みの GFM テーブルへ変換する。
-csvTsvToMarkdownTable :: TableDelimiter -> DocumentBody -> Either Text DocumentBody
+csvTsvToMarkdownTable :: TableDelimiter -> DocumentBody -> Either ExtensionError DocumentBody
 csvTsvToMarkdownTable delim body =
     let normalized :: Text
         normalized = normalizeLineEndings (toText body)
@@ -305,8 +299,11 @@ csvTsvToMarkdownTable delim body =
         (rawLines, _) = splitLinesPreservingEnd normalized
         nonEmptyLines :: [Text]
         nonEmptyLines = filter (not . Txt.null . Txt.strip) rawLines
+        noRowsErr :: ExtensionError
+        noRowsErr = ExtensionExecutionError ExtErrNoTargetFound
+            (jaEnText "変換対象の CSV / TSV 行がありません。" "No CSV / TSV rows found to convert.")
     in  if null nonEmptyLines
-            then Left "変換対象の CSV / TSV 行がありません。"
+            then Left noRowsErr
             else do
                 let useTsv :: Bool
                     useTsv = case delim of
@@ -325,7 +322,7 @@ csvTsvToMarkdownTable delim body =
                     colCount :: Int
                     colCount = foldl' (\ acc r -> max acc (length r)) 1 escapedRows
                 case escapedRows of
-                    [] -> Left "変換対象の CSV / TSV 行がありません。"
+                    [] -> Left noRowsErr
                     (hdr : bodyRs) ->
                         let normHdr :: [Text]
                             normHdr = normalizeCellCount colCount hdr
@@ -339,7 +336,7 @@ csvTsvToMarkdownTable delim body =
 
 -- | 本文内の GFM テーブルを CSV または TSV 形式へ変換する。
 -- テーブル以外の行（YAML Frontmatter・コードブロック含む）はそのまま保持しつつ、検出された GFM テーブル群を置換する。
-markdownTableToCsvTsv :: TableDelimiter -> DocumentBody -> Either Text DocumentBody
+markdownTableToCsvTsv :: TableDelimiter -> DocumentBody -> Either ExtensionError DocumentBody
 markdownTableToCsvTsv delim = markdownTableToCsvTsvWithCtx delim Nothing True True
 
 markdownTableToCsvTsvWithCtx ::
@@ -348,7 +345,7 @@ markdownTableToCsvTsvWithCtx ::
     -> Bool
     -> Bool
     -> DocumentBody
-    -> Either Text DocumentBody
+    -> Either ExtensionError DocumentBody
 markdownTableToCsvTsvWithCtx delim initFence startsAtBol allowFm body =
     let (rawLines, hadTrailing) = splitLinesPreservingEnd (toText body)
         (outLines, convertedCount) =
@@ -360,7 +357,9 @@ markdownTableToCsvTsvWithCtx delim initFence startsAtBol allowFm body =
                     Nothing -> convertLines initFence startsAtBol 0 [] rawLines
                 else convertLines initFence startsAtBol 0 [] rawLines
     in  if convertedCount == 0
-            then Left "変換対象の Markdown テーブルが見つかりませんでした。"
+            then Left
+                (ExtensionExecutionError ExtErrNoTargetFound
+                    (jaEnText "変換対象の Markdown テーブルが見つかりませんでした。" "No Markdown tables found to convert."))
             else Right (DocumentBody (joinLinesPreservingEnd outLines hadTrailing))
   where
     convertLines :: Maybe FenceState -> Bool -> Int -> [Text] -> [Text] -> ([Text], Int)
@@ -608,37 +607,41 @@ parseTsvRow = map Txt.strip . Txt.splitOn "\t"
 
 -- | RFC 4180 準拠の CSV レコードパーサ (引用符内カンマ・引用符内改行・エスケープ済み @""@ に対応)。
 -- 閉じ引用符直後の不正な余剰文字や未閉鎖引用符を検出し、後続行の黙殺を防ぐ。
-parseCsvRecords :: Text -> Either Text [[Text]]
+parseCsvRecords :: Text -> Either ExtensionError [[Text]]
 parseCsvRecords raw = do
     rows <- goRows [] (normalizeLineEndings raw)
     Right (filter (not . all (Txt.null . Txt.strip)) rows)
   where
-    goRows :: [[Text]] -> Text -> Either Text [[Text]]
+    goRows :: [[Text]] -> Text -> Either ExtensionError [[Text]]
     goRows acc remTxt
         | Txt.null remTxt = Right (reverse acc)
         | otherwise = do
             (row, afterRow) <- parseRow [] remTxt
             goRows (row : acc) afterRow
 
-    parseRow :: [Text] -> Text -> Either Text ([Text], Text)
+    parseRow :: [Text] -> Text -> Either ExtensionError ([Text], Text)
     parseRow fields remTxt = do
         (field, afterField) <- parseField remTxt
         case Txt.uncons afterField of
             Nothing           -> Right (reverse (field : fields), "")
             Just (',', rest)  -> parseRow (field : fields) rest
             Just ('\n', rest) -> Right (reverse (field : fields), rest)
-            Just _            -> Left "CSV の引用符の閉じ位置が不正です。"
+            Just _            ->
+                Left (ExtensionExecutionError ExtErrInvalidInput
+                    (jaEnText "CSV の引用符の閉じ位置が不正です。" "Invalid closing quote position in CSV."))
 
-    parseField :: Text -> Either Text (Text, Text)
+    parseField :: Text -> Either ExtensionError (Text, Text)
     parseField remTxt = case Txt.uncons remTxt of
         Just ('"', afterOpen) -> parseQuoted [] afterOpen
         _ ->
             let (val, rest) = Txt.break (\ c -> c == ',' || c == '\n') remTxt
             in  Right (Txt.strip val, rest)
 
-    parseQuoted :: [Char] -> Text -> Either Text (Text, Text)
+    parseQuoted :: [Char] -> Text -> Either ExtensionError (Text, Text)
     parseQuoted acc remTxt = case Txt.uncons remTxt of
-        Nothing -> Left "CSV の引用符が閉じられていません。"
+        Nothing ->
+            Left (ExtensionExecutionError ExtErrInvalidInput
+                (jaEnText "CSV の引用符が閉じられていません。" "Unclosed quote in CSV."))
         Just ('"', rest) -> case Txt.uncons rest of
             Just ('"', afterEsc) -> parseQuoted ('"' : acc) afterEsc
             _ ->

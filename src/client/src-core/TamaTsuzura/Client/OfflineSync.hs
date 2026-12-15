@@ -253,6 +253,7 @@ import           TamaTsuzura.Common.DocLink
     , maxBacklinksPerQuery
     , normalizeDocLinkTitle
     )
+import           TamaTsuzura.Common.Quantity   (nonNegativeLength)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody
@@ -2762,7 +2763,7 @@ computeOfflineBacklinks targetDocId targetTitle docs =
         ordered = take maxBacklinksPerQuery (sortOn (\ it -> (Down it.updatedAt, it.id)) matched)
     in  BacklinksResponse
             { backlinks = ordered
-            , total     = length ordered
+            , total     = nonNegativeLength ordered
             }
   where
     matchDoc :: Text -> Document -> Maybe BacklinkItem

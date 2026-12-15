@@ -11,7 +11,10 @@ module TamaTsuzura.Common.Search
     , maxSearchMatchCountCap
     , snippetContextBefore
     , snippetContextAfter
-    , SearchTerm(..)
+    , SearchTerm
+    , mkSearchTerm
+    , searchTermRaw
+    , searchTermNormalized
     , ParsedSearchQuery(..)
     , SearchMatchInfo(..)
     , emptyParsedSearchQuery
@@ -32,12 +35,19 @@ module TamaTsuzura.Common.Search
 import           Data.Aeson                         (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                         as Aeson
 import qualified Data.Char                          as Char
+import           Data.Either                        (fromRight)
 import           Data.Set                           (Set)
 import qualified Data.Set                           as Set
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import           TamaTsuzura.Common.Document        (FolderPath, TagSet, tagSetToList)
 import           TamaTsuzura.Common.Markdown.Syntax (normalizeLineEndings)
+import           TamaTsuzura.Common.Quantity
+    ( PositiveInt
+    , mkPositiveInt
+    , onePositiveInt
+    , positiveIntValue
+    )
 import           TamaTsuzura.Common.ToText          (ToText(..))
 
 -- | 単一検索クエリから展開して評価する最大検索語数 (肯定語・除外語の合計)。
@@ -67,9 +77,9 @@ snippetContextAfter = 80
 data SearchMatchInfo = SearchMatchInfo
     { snippet      :: !Text
       -- ^ 前後コンテキストを含む抽出スニペット (本文一致なし・メタデータのみ一致時は空文字)
-    , matchCount   :: !Int
+    , matchCount   :: !PositiveInt
       -- ^ 肯定語の総一致件数 (1 以上、上限 'maxSearchMatchCountCap')
-    , firstHitLine :: !(Maybe Int)
+    , firstHitLine :: !(Maybe PositiveInt)
       -- ^ 本文内の先頭一致行番号 (1 始まり。本文内に一致がない場合は 'Nothing')
     } deriving (Eq, Show)
 
@@ -90,24 +100,40 @@ instance FromJSON SearchMatchInfo where
         snip <- obj Aeson..:! "snippet" Aeson..!= ""
         cnt  <- obj Aeson..:  "match_count"
         mLn  <- obj Aeson..:? "first_hit_line"
-        if cnt < 1 || cnt > maxSearchMatchCountCap
+        if positiveIntValue cnt > maxSearchMatchCountCap
             then fail "match_count must be between 1 and 999"
-            else case mLn of
-                Just ln | ln < 1 -> fail "first_hit_line must be >= 1"
-                _ -> pure SearchMatchInfo
-                    { snippet      = snip
-                    , matchCount   = cnt
-                    , firstHitLine = mLn
-                    }
+            else pure SearchMatchInfo
+                { snippet      = snip
+                , matchCount   = cnt
+                , firstHitLine = mLn
+                }
 
 -- | クエリから切り出された単一の検索語。
 -- 表示・ハイライト用の元テキストと、SQLite @lower()@ 準拠で正規化済みのテキストを対で保持する。
+-- コンストラクタを非公開とし、非空性および @normalizedText == normalizeSearchText rawText@ の不変条件を型で保証する。
 data SearchTerm = SearchTerm
     { rawText        :: !Text
       -- ^ 引用符除去後の元検索語 (非空)
     , normalizedText :: !Text
       -- ^ ASCII 小文字化済みの照合用テキスト (非空)
     } deriving (Eq, Ord, Show)
+
+-- | 非空テキストから不変条件を満たす 'SearchTerm' を構築するスマートコンストラクタ。
+mkSearchTerm :: Text -> Maybe SearchTerm
+mkSearchTerm raw
+    | Txt.null raw = Nothing
+    | otherwise    = Just SearchTerm
+        { rawText        = raw
+        , normalizedText = normalizeSearchText raw
+        }
+
+-- | 'SearchTerm' の元の検索語テキストを取り出す。
+searchTermRaw :: SearchTerm -> Text
+searchTermRaw term = term.rawText
+
+-- | 'SearchTerm' の ASCII 小文字正規化済みテキストを取り出す。
+searchTermNormalized :: SearchTerm -> Text
+searchTermNormalized term = term.normalizedText
 
 -- | 複数語 AND・除外 (@-term@)・引用符フレーズを解析済みの構造化検索クエリ。
 -- オンライン (SQLite FTS5 + LIKE) とオフライン (Haskell / IndexedDB JS) で同一の解析仕様を共有する。
@@ -347,15 +373,15 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
                     Nothing ->
                         Just SearchMatchInfo
                             { snippet      = ""
-                            , matchCount   = totalHits
+                            , matchCount   = fromRight onePositiveInt (mkPositiveInt totalHits)
                             , firstHitLine = Nothing
                             }
                     Just firstPos ->
                         let (hitLine, extracted) = extractBodySnippetAndLine lfBody firstPos
                         in  Just SearchMatchInfo
                                 { snippet      = extracted
-                                , matchCount   = totalHits
-                                , firstHitLine = Just hitLine
+                                , matchCount   = fromRight onePositiveInt (mkPositiveInt totalHits)
+                                , firstHitLine = Just (fromRight onePositiveInt (mkPositiveInt hitLine))
                                 }
   where
     stepBody :: Text -> (Int, Maybe Int) -> Text -> (Int, Maybe Int)

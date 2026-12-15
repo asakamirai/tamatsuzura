@@ -37,6 +37,7 @@ library
     TamaTsuzura.Common.Merge
     TamaTsuzura.Common.Myers
     TamaTsuzura.Common.Preferences
+    TamaTsuzura.Common.Quantity
     TamaTsuzura.Common.Revision
     TamaTsuzura.Common.Ruby
     TamaTsuzura.Common.Search

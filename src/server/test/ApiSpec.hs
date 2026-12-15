@@ -69,6 +69,7 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , tagSetToList
     )
+import           TamaTsuzura.Common.Quantity        (nonNegativeIntValue, positiveIntValue)
 import           TamaTsuzura.Common.Search          (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Template        (DocumentTemplate(..), TemplateListResponse(..))
 import           TamaTsuzura.Common.Text            (ToText(..))
@@ -719,7 +720,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                         Nothing
                     WaiTest.assertStatus 200 resListFiltered
                     filteredList <- liftDecode resListFiltered :: WaiTest.Session DocumentListResponse
-                    liftEq filteredList.total 1
+                    liftEq (nonNegativeIntValue filteredList.total) 1
                     liftEq (map (\ s -> s.id) filteredList.documents) [fullDoc.id]
 
                     -- 6. タグ・フォルダ一覧 (GET /api/tags, GET /api/folders)
@@ -766,7 +767,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     resTrashedList <- sendJsonRequest Http.methodGet "/api/documents?status=trashed" readHdrs Nothing
                     WaiTest.assertStatus 200 resTrashedList
                     trashedList <- liftDecode resTrashedList :: WaiTest.Session DocumentListResponse
-                    liftEq trashedList.total 1
+                    liftEq (nonNegativeIntValue trashedList.total) 1
                     liftEq (map (\ s -> s.id) trashedList.documents) [fullDoc.id]
 
                     resEmptyTags <- sendJsonRequest Http.methodGet "/api/tags" readHdrs Nothing
@@ -909,7 +910,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     resUnfoldered <- sendJsonRequest Http.methodGet "/api/documents?unfoldered=true" aliceRead Nothing
                     WaiTest.assertStatus 200 resUnfoldered
                     unfolderedList <- liftDecode resUnfoldered :: WaiTest.Session DocumentListResponse
-                    liftEq unfolderedList.total 1
+                    liftEq (nonNegativeIntValue unfolderedList.total) 1
                     liftEq (map (.id) unfolderedList.documents) [docRoot.id]
 
                     resConflictParams <- sendJsonRequest Http.methodGet "/api/documents?folder=novel&unfoldered=true" aliceRead Nothing
@@ -935,24 +936,24 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     WaiTest.assertStatus 200 resFoldersActive
                     flActive <- liftDecode resFoldersActive :: WaiTest.Session FolderListResponse
                     liftEq (map toText flActive.folders) ["novel/ch1"]
-                    liftEq (map (\ fc -> (toText fc.folder, fc.count)) flActive.folderCounts) [("novel/ch1", 1)]
-                    liftEq flActive.rootCount 0
-                    liftEq flActive.totalCount 1
+                    liftEq (map (\ fc -> (toText fc.folder, nonNegativeIntValue fc.count)) flActive.folderCounts) [("novel/ch1", 1)]
+                    liftEq (nonNegativeIntValue flActive.rootCount) 0
+                    liftEq (nonNegativeIntValue flActive.totalCount) 1
 
                     resFoldersTrashed <- sendJsonRequest Http.methodGet "/api/folders?status=trashed" aliceRead Nothing
                     WaiTest.assertStatus 200 resFoldersTrashed
                     flTrashed <- liftDecode resFoldersTrashed :: WaiTest.Session FolderListResponse
                     liftEq flTrashed.folders []
                     liftEq flTrashed.folderCounts []
-                    liftEq flTrashed.rootCount 1
-                    liftEq flTrashed.totalCount 1
+                    liftEq (nonNegativeIntValue flTrashed.rootCount) 1
+                    liftEq (nonNegativeIntValue flTrashed.totalCount) 1
 
                     resFoldersAll <- sendJsonRequest Http.methodGet "/api/folders?status=all" aliceRead Nothing
                     WaiTest.assertStatus 200 resFoldersAll
                     flAll <- liftDecode resFoldersAll :: WaiTest.Session FolderListResponse
                     liftEq (map toText flAll.folders) ["novel/ch1"]
-                    liftEq flAll.rootCount 1
-                    liftEq flAll.totalCount 2
+                    liftEq (nonNegativeIntValue flAll.rootCount) 1
+                    liftEq (nonNegativeIntValue flAll.totalCount) 2
 
                     resFoldersBad <- sendJsonRequest Http.methodGet "/api/folders?status=invalid" aliceRead Nothing
                     WaiTest.assertStatus 400 resFoldersBad
@@ -1082,7 +1083,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     resTagCounts <- sendJsonRequest Http.methodGet "/api/tags" aliceRead Nothing
                     WaiTest.assertStatus 200 resTagCounts
                     tl <- liftDecode resTagCounts :: WaiTest.Session TagListResponse
-                    liftEq (map (\ e -> (toText e.tag, e.count)) tl.tagCounts) [("C/C++", 1), ("企画", 2)]
+                    liftEq (map (\ e -> (toText e.tag, nonNegativeIntValue e.count)) tl.tagCounts) [("C/C++", 1), ("企画", 2)]
 
                     -- POST /api/tags/rename (Japanese tag -> merged tag)
                     resTagRen <- sendJsonRequest Http.methodPost "/api/tags/rename" aliceWrite $ Just $ Aeson.encode $ Aeson.object
@@ -1091,19 +1092,19 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                         ]
                     WaiTest.assertStatus 200 resTagRen
                     tagRen <- liftDecode resTagRen :: WaiTest.Session TagMutationResponse
-                    liftEq tagRen.affectedCount 2
+                    liftEq (nonNegativeIntValue tagRen.affectedCount) 2
 
                     -- DELETE /api/tags/{tag} with percent-encoded Japanese tag
                     resTagDelPath <- sendJsonRequest Http.methodDelete "/api/tags/%E7%A2%BA%E5%AE%9A" aliceWrite Nothing
                     WaiTest.assertStatus 200 resTagDelPath
                     tagDelPath <- liftDecode resTagDelPath :: WaiTest.Session TagMutationResponse
-                    liftEq tagDelPath.affectedCount 2
+                    liftEq (nonNegativeIntValue tagDelPath.affectedCount) 2
 
                     -- DELETE /api/tags?tag=... slash-safe fallback for "C/C++"
                     resTagDelQuery <- sendJsonRequest Http.methodDelete "/api/tags?tag=C%2FC%2B%2B" aliceWrite Nothing
                     WaiTest.assertStatus 200 resTagDelQuery
                     tagDelQuery <- liftDecode resTagDelQuery :: WaiTest.Session TagMutationResponse
-                    liftEq tagDelQuery.affectedCount 1
+                    liftEq (nonNegativeIntValue tagDelQuery.affectedCount) 1
 
                     -- POST /api/folders/rename (descendants included) + 400 on descendant target
                     resFolderBad <- sendJsonRequest Http.methodPost "/api/folders/rename" aliceWrite $ Just $ Aeson.encode $ Aeson.object
@@ -1118,7 +1119,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                         ]
                     WaiTest.assertStatus 200 resFolderRen
                     folderRen <- liftDecode resFolderRen :: WaiTest.Session FolderMutationResponse
-                    liftEq folderRen.affectedCount 2
+                    liftEq (nonNegativeIntValue folderRen.affectedCount) 2
 
                     -- POST /api/folders/delete (trash_documents) -> batch permanent_delete
                     resFolderDel <- sendJsonRequest Http.methodPost "/api/folders/delete" aliceWrite $ Just $ Aeson.encode $ Aeson.object
@@ -1127,7 +1128,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                         ]
                     WaiTest.assertStatus 200 resFolderDel
                     folderDel <- liftDecode resFolderDel :: WaiTest.Session FolderMutationResponse
-                    liftEq folderDel.affectedCount 2
+                    liftEq (nonNegativeIntValue folderDel.affectedCount) 2
 
                     resBatchPerm <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceWrite $ Just $ Aeson.encode $ Aeson.object
                         [ "document_ids" Aeson..= [toText d1.id, toText d2.id]
@@ -1182,7 +1183,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     resBl <- sendJsonRequest Http.methodGet ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tgt.id) <> "/backlinks") aliceRead Nothing
                     WaiTest.assertStatus 200 resBl
                     bl <- liftDecode resBl :: WaiTest.Session BacklinksResponse
-                    liftEq bl.total 1
+                    liftEq (nonNegativeIntValue bl.total) 1
                     liftEq (map (.id) bl.backlinks) [src.id]
 
                     -- Bob cannot inspect Alice's document backlinks (404)
@@ -1709,7 +1710,7 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     listExcl <- liftDecode resExcl :: WaiTest.Session DocumentListResponse
                     liftEq (map (.id) listExcl.documents) [d1.id]
                     -- M65 Phase 2: positive q includes search_matches with match_count; non-search omits search_matches
-                    liftEq (fmap (.matchCount) (Map.lookup d1.id listExcl.searchMatches)) (Just 1)
+                    liftEq (fmap (positiveIntValue . (.matchCount)) (Map.lookup d1.id listExcl.searchMatches)) (Just 1)
                     liftEq (Map.null listAnd.searchMatches) True
                     liftEq (BS.isInfixOf "search_matches" (LazyBS.toStrict (WaiTest.simpleBody resAnd))) False
 
@@ -1719,8 +1720,8 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     case Map.lookup d1.id listBodyHit.searchMatches of
                         Nothing -> liftIO (expectationFailure "Expected search_matches entry for trigram hit")
                         Just info -> do
-                            liftEq info.firstHitLine (Just 1)
-                            liftEq info.matchCount 1
+                            liftEq (fmap positiveIntValue info.firstHitLine) (Just 1)
+                            liftEq (positiveIntValue info.matchCount) 1
                             liftEq (Txt.isInfixOf "trigram" info.snippet) True
 
                     -- Contradictory untagged + tag must return 400 validation error on field "untagged"

@@ -257,6 +257,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , RevisionNumber
     , emptyDocumentTitle
@@ -269,8 +270,15 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.Merge             (ConflictChoice(..), MergeOutcome(..), mergeThreeWay)
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , nextConflictIndex
+    , zeroConflictIndex
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     , RevisionListResponse(..)
@@ -897,19 +905,13 @@ spec = do
             docA    <- mkSampleDocument "doc-cache-a" "仕事メモ"
             docB    <- mkSampleDocument "doc-cache-b" "他ユーザー文書"
             let docAFull :: Document
-                docAFull = Document
-                    { id        = docA.id
-                    , title     = docA.title
-                    , body      = DocumentBody "オフライン検索対象キーワード"
-                    , format    = docA.format
-                    , folder    = Just subFp
-                    , tags      = expectPureTagSet tagImp
-                    , isPinned  = docA.isPinned
-                    , revision  = docA.revision
-                    , createdAt = docA.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = docA.deletedAt
-                    }
+                docAFull = withDocumentSummary
+                    (\ sm -> sm
+                        { folder    = Just subFp
+                        , tags      = expectPureTagSet tagImp
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "オフライン検索対象キーワード") docA)
 
                 cachedItems :: [CachedDocument]
                 cachedItems =
@@ -926,19 +928,12 @@ spec = do
         it "queues saves while offline, serves cached docs offline, and auto-syncs on reconnect" $ do
             doc <- mkSampleDocument "doc-sync-ok" "同期テスト"
             let syncedDoc :: Document
-                syncedDoc = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = DocumentBody "オフライン追記内容"
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = doc.isPinned
-                    , revision  = nextRevisionNumber doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = doc.deletedAt
-                    }
+                syncedDoc = withDocumentSummary
+                    (\ sm -> sm
+                        { revision  = nextRevisionNumber doc.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "オフライン追記内容") doc)
             authBase <- mkAuthenticatedState
             putPendingRef  <- newIORef []
             delPendingRef  <- newIORef []
@@ -1670,19 +1665,12 @@ spec = do
         it "prevents self-409 on dirty SyncItemCompleted, blocks concurrent save during sync, and recovers NetworkOnline on HealthChecked" $ do
             doc <- mkSampleDocument "doc-sync-edge" "エッジケース"
             let rev2Doc :: Document
-                rev2Doc = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = DocumentBody "オフライン保存分"
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = doc.isPinned
-                    , revision  = nextRevisionNumber doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = doc.deletedAt
-                    }
+                rev2Doc = withDocumentSummary
+                    (\ sm -> sm
+                        { revision  = nextRevisionNumber doc.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "オフライン保存分") doc)
             authBase <- mkAuthenticatedState
             (env, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPut && req.url == "/api/documents/doc-sync-edge"
@@ -1731,19 +1719,12 @@ spec = do
         it "fetches latest server revision on ApplyConflictLocalCopy, guards unsaved edits, and preserves error on ConnError cache fallback" $ do
             doc <- mkSampleDocument "doc-conf-apply" "競合反映"
             let serverLatest :: Document
-                serverLatest = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = DocumentBody "サーバ最新本文"
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = doc.isPinned
-                    , revision  = nextRevisionNumber doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = doc.deletedAt
-                    }
+                serverLatest = withDocumentSummary
+                    (\ sm -> sm
+                        { revision  = nextRevisionNumber doc.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "サーバ最新本文") doc)
             authBase <- mkAuthenticatedState
             uid <- mkSampleUserId "user-alice"
             (env, _, _) <- mkMockClientEnv $ \ req ->
@@ -1988,19 +1969,13 @@ spec = do
             docV1 <- mkSampleDocument "doc-reopen-1" "初版タイトル"
             v2Title <- expectRight (mkDocumentTitle "PC編集後タイトル")
             let docV2 :: Document
-                docV2 = Document
-                    { id        = docV1.id
-                    , title     = v2Title
-                    , body      = DocumentBody "# 更新後\nPCから保存した最新本文"
-                    , format    = docV1.format
-                    , folder    = docV1.folder
-                    , tags      = docV1.tags
-                    , isPinned  = docV1.isPinned
-                    , revision  = nextRevisionNumber docV1.revision
-                    , createdAt = docV1.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = docV1.deletedAt
-                    }
+                docV2 = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = v2Title
+                        , revision  = nextRevisionNumber docV1.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "# 更新後\nPCから保存した最新本文") docV1)
             serverDocRef <- newIORef docV1
             (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-1") -> do
@@ -2178,34 +2153,22 @@ spec = do
             docB <- mkSampleDocument "doc-reopen-edge-b" "文書B"
             metaTitle <- expectRight (mkDocumentTitle "メタのみ更新タイトル")
             let docAV2 :: Document
-                docAV2 = Document
-                    { id        = docA.id
-                    , title     = docA.title
-                    , body      = DocumentBody "最新版A本文"
-                    , format    = docA.format
-                    , folder    = docA.folder
-                    , tags      = docA.tags
-                    , isPinned  = docA.isPinned
-                    , revision  = nextRevisionNumber docA.revision
-                    , createdAt = docA.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docAV2 = withDocumentSummary
+                    (\ sm -> sm
+                        { lifecycle = DocActive docA.isPinned
+                        , revision  = nextRevisionNumber docA.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "最新版A本文") docA)
 
                 docAMetaOnly :: Document
-                docAMetaOnly = Document
-                    { id        = docA.id
-                    , title     = metaTitle
-                    , body      = docA.body
-                    , format    = docA.format
-                    , folder    = docA.folder
-                    , tags      = docA.tags
-                    , isPinned  = docA.isPinned
-                    , revision  = docA.revision
-                    , createdAt = docA.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docAMetaOnly = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = metaTitle
+                        , lifecycle = DocActive docA.isPinned
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    docA
 
                 docATrashed :: Document
                 docATrashed = withDocDeletedAt (Just sampleLaterUtcTime) docA
@@ -2500,7 +2463,7 @@ spec = do
                     }
                 remoteRespV2 :: Prefs.UserPreferencesResponse
                 remoteRespV2 = Prefs.UserPreferencesResponse
-                    { Prefs.version     = 2
+                    { Prefs.version     = clampNonNegativeInt 2
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = remotePayloadV2
                     }
@@ -2514,7 +2477,7 @@ spec = do
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
-                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    { Prefs.version     = clampNonNegativeInt (maybe 1 (+ 1) putReq.baseVersion)
                                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                                     , Prefs.preferences = putReq.preferences
                                     }
@@ -2554,7 +2517,7 @@ spec = do
             -- B. Brand-new v0 user with default settings does NOT trigger unnecessary PUT; pre-M54 v0 user with customizations DOES migrate to v1
             writeIORef reqRef []
             let v0Resp :: Prefs.UserPreferencesResponse
-                v0Resp = Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload
+                v0Resp = Prefs.UserPreferencesResponse zeroNonNegativeInt Nothing Prefs.emptyUserPreferencesPayload
             (stFreshV0, _) <- runActionQueue env
                 [ UserExtensionPrefsLoaded 1 authBase.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing)
                 , ServerUserPreferencesLoaded 1 uidAlice (Right v0Resp)
@@ -2614,7 +2577,7 @@ spec = do
 
             let remoteEditedV2 :: Prefs.UserPreferencesResponse
                 remoteEditedV2 = Prefs.UserPreferencesResponse
-                    { Prefs.version     = 2
+                    { Prefs.version     = clampNonNegativeInt 2
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
                         { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
@@ -2654,7 +2617,7 @@ spec = do
                             else case req.body >>= Aeson.decodeStrict' of
                                 Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                     pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
-                                        { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                        { Prefs.version     = clampNonNegativeInt (maybe 1 (+ 1) putReq.baseVersion)
                                         , Prefs.updatedAt   = Just sampleLaterUtcTime
                                         , Prefs.preferences = putReq.preferences
                                         }
@@ -2721,13 +2684,13 @@ spec = do
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
-                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    { Prefs.version     = clampNonNegativeInt (maybe 1 (+ 1) putReq.baseVersion)
                                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                                     , Prefs.preferences = putReq.preferences
                                     }
                             Nothing -> pure (Right (mkHttpResponse 400 "{}"))
                     (MethodPut, "/api/auth/preferences/cursors") ->
-                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.BatchUpsertCursorsResponse 1 0
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.BatchUpsertCursorsResponse (clampNonNegativeInt 1) zeroNonNegativeInt
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
                 )
                 (pure (Right []))
@@ -2792,7 +2755,7 @@ spec = do
                     { displaySettings = stSettled.displaySettings { syncDisplaySettings = False, theme = ThemeLight }
                     }
             (stOptOutPulled, _) <- runActionQueue env
-                [ ServerUserPreferencesLoaded 1 uidAlice (Right (Prefs.UserPreferencesResponse 4 (Just sampleLaterUtcTime)
+                [ ServerUserPreferencesLoaded 1 uidAlice (Right (Prefs.UserPreferencesResponse (clampNonNegativeInt 4) (Just sampleLaterUtcTime)
                     Prefs.emptyUserPreferencesPayload { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark }) }))
                 ]
                 stOptOut
@@ -2923,7 +2886,7 @@ spec = do
             failCursorPutRef <- newIORef False
             let defaultServerPrefsV5 :: Prefs.UserPreferencesResponse
                 defaultServerPrefsV5 = Prefs.UserPreferencesResponse
-                    { Prefs.version     = 5
+                    { Prefs.version     = clampNonNegativeInt 5
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
                         { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
@@ -2947,7 +2910,7 @@ spec = do
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
-                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    { Prefs.version     = clampNonNegativeInt (maybe 1 (+ 1) putReq.baseVersion)
                                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                                     , Prefs.preferences = putReq.preferences
                                     }
@@ -2961,7 +2924,7 @@ spec = do
                         shouldFail <- readIORef failCursorPutRef
                         if shouldFail
                             then pure (Right (mkHttpResponse 500 "{}"))
-                            else pure (Right (mkHttpResponse 200 (encodeStrict (Prefs.BatchUpsertCursorsResponse 1 0))))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict (Prefs.BatchUpsertCursorsResponse (clampNonNegativeInt 1) zeroNonNegativeInt))))
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
                 )
                 (pure (Right []))
@@ -3025,7 +2988,7 @@ spec = do
                     , prefsSync = (mkAuthenticatedStateFor sessionBob).prefsSync { prefsLocalLoaded     = True }
                     }
             (stUserBV0, _) <- runActionQueue env
-                [ ServerUserPreferencesLoaded 1 uidBob (Right (Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload)) ]
+                [ ServerUserPreferencesLoaded 1 uidBob (Right (Prefs.UserPreferencesResponse zeroNonNegativeInt Nothing Prefs.emptyUserPreferencesPayload)) ]
                 stUserBFromGuest
             stUserBV0.prefsSync.prefsVersion `shouldBe` 0
             stUserBV0.prefsSync.prefsDirty `shouldBe` False
@@ -3034,7 +2997,7 @@ spec = do
 
             -- 4. Boot AuthSessionChecked with different user (User A cached -> brand-new v0 User B session) scrubs User A display and NEVER uploads User A's display to User B
             writeIORef cachedProfileRef (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing))
-            writeIORef serverPrefsRespRef (Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload)
+            writeIORef serverPrefsRespRef (Prefs.UserPreferencesResponse zeroNonNegativeInt Nothing Prefs.emptyUserPreferencesPayload)
             writeIORef reqRef []
             (stBootSwap, _) <- runActionQueue env
                 [ AuthSessionChecked 1 (Right sessionBob) ]
@@ -3139,7 +3102,7 @@ spec = do
                 stPreSrv
             let srvV5Resp :: Prefs.UserPreferencesResponse
                 srvV5Resp = Prefs.UserPreferencesResponse
-                    { Prefs.version     = 5
+                    { Prefs.version     = clampNonNegativeInt 5
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
                         { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
@@ -3246,7 +3209,7 @@ spec = do
             -- Deliver PUT #1 completion -> launches coalesced PUT #2 (preserving server Dark display!), then deferred GET pull adopts Dark/Serif!
             (stOptInDone, _) <- runActionQueue env
                 [ ServerUserPreferencesSaved 1 sentMutSeq1 uidAlice
-                    (Right (Prefs.UserPreferencesResponse 5 (Just sampleLaterUtcTime) defaultServerPrefsV5.preferences))
+                    (Right (Prefs.UserPreferencesResponse (clampNonNegativeInt 5) (Just sampleLaterUtcTime) defaultServerPrefsV5.preferences))
                 ]
                 stOptInCoalesced
             stOptInDone.prefsSync.prefsNeedPullAfterPush `shouldBe` False
@@ -3663,7 +3626,7 @@ spec = do
             savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
             pickResultRef <- newIORef FilePickCancelled
             let prefsPutResp :: Prefs.UserPreferencesResponse
-                prefsPutResp = Prefs.UserPreferencesResponse 2 (Just sampleLaterUtcTime) Prefs.emptyUserPreferencesPayload
+                prefsPutResp = Prefs.UserPreferencesResponse (clampNonNegativeInt 2) (Just sampleLaterUtcTime) Prefs.emptyUserPreferencesPayload
 
                 handler :: HttpRequest -> IO (Either Text HttpResponse)
                 handler req
@@ -4119,7 +4082,7 @@ spec = do
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabResolve
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -4145,17 +4108,17 @@ spec = do
 
             (stStep1, _) <- runActionQueue env [DraftCenterMergeAct (JumpToMergeConflictStep 1)] stMerge0
             case stStep1.conflictMerge of
-                Just (MergeReady ms1) -> ms1.activeConflictIdx `shouldBe` Just 1
+                Just (MergeReady ms1) -> ms1.activeConflictIdx `shouldBe` Just (nextConflictIndex zeroConflictIndex)
                 _                     -> expectationFailure "expected MergeReady"
             (stStepWrap, _) <- runActionQueue env [DraftCenterMergeAct (JumpToMergeConflictStep 1)] stStep1
             case stStepWrap.conflictMerge of
-                Just (MergeReady msW) -> msW.activeConflictIdx `shouldBe` Just 0
+                Just (MergeReady msW) -> msW.activeConflictIdx `shouldBe` Just zeroConflictIndex
                 _                     -> expectationFailure "expected MergeReady"
 
             (stBaseCmp, _) <- runActionQueue env
                 [ DraftCenterMergeAct (SetMergeCompareBaseline MergeCompareFromBase)
-                , DraftCenterMergeAct (InsertConflictCustomTemplate 0 ChooseBothOursFirst)
-                , DraftCenterMergeAct (SelectMergeChoice 1 ChooseTheirs)
+                , DraftCenterMergeAct (InsertConflictCustomTemplate zeroConflictIndex ChooseBothOursFirst)
+                , DraftCenterMergeAct (SelectMergeChoice (nextConflictIndex zeroConflictIndex) ChooseTheirs)
                 ]
                 stStepWrap
             let baseCmpHtml :: Text
@@ -4269,25 +4232,14 @@ spec = do
                 docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docTrashed0
             revId1 <- expectRight (mkRevisionId "rev-bk-1")
             hashVal <- expectRight (mkContentHash (Txt.replicate 64 "a"))
-            let revDet1 :: RevisionDetail
+            let revSum1 :: RevisionSummary
+                revSum1 = RevisionSummary revId1 docActive.id initialRevisionNumber Nothing docActive.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing (clampNonNegativeInt 2) zeroNonNegativeInt
+                revDet1 :: RevisionDetail
                 revDet1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = docActive.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = docActive.title
-                    , body             = docActive.body
-                    , format           = FormatMarkdown
-                    , diff             = emptyUnifiedDiff
-                    , contentHash      = hashVal
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 2
-                    , removedLines     = 0
+                    { summary = revSum1
+                    , body    = docActive.body
+                    , diff    = emptyUnifiedDiff
                     }
-                revSum1 :: RevisionSummary
-                revSum1 = RevisionSummary revId1 docActive.id initialRevisionNumber Nothing docActive.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 2 0
 
             let fullJson :: Text
                 fullJson =
@@ -4308,7 +4260,7 @@ spec = do
                             let docs = if Txt.isInfixOf "status=all" req.url
                                     then [toDocumentSummary docActive, toDocumentSummary docTrashed]
                                     else [toDocumentSummary docActive]
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docs (length docs) Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docs (clampNonNegativeInt (length docs)) Map.empty))))
                     else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-active" req.url
                         then pure (Right (mkHttpResponse 200 (encodeStrict docActive)))
                     else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-trashed" req.url
@@ -4316,9 +4268,9 @@ spec = do
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions/1" req.url
                         then pure (Right (mkHttpResponse 200 (encodeStrict revDet1)))
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions" req.url
-                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [revSum1] 1))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [revSum1] (clampNonNegativeInt 1)))))
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-trashed/revisions" req.url
-                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt))))
                     else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                 )
                 (pure (Right []))
@@ -4384,13 +4336,13 @@ spec = do
                     , localSave             = localPs
                     , baseBody              = DocumentBody "共通\n元行\n"
                     , mergeOutcome          = outcome
-                    , choices               = Map.singleton 0 ChooseOurs
+                    , choices               = Map.singleton zeroConflictIndex ChooseOurs
                     , metadataChoices       = Map.empty
                     , isSavingMerge         = False
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabResolve
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -4402,20 +4354,22 @@ spec = do
             hashConf1 <- expectRight (mkContentHash (Txt.replicate 64 "e"))
             let baseRevDet :: RevisionDetail
                 baseRevDet = RevisionDetail
-                    { id               = revIdConf1
-                    , documentId       = docConflict.id
-                    , revision         = rev1
-                    , parentRevisionId = Nothing
-                    , title            = docConflict.title
-                    , body             = DocumentBody "共通\n元行\n"
-                    , format           = FormatMarkdown
-                    , diff             = emptyUnifiedDiff
-                    , contentHash      = hashConf1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 2
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revIdConf1
+                        , documentId       = docConflict.id
+                        , revision         = rev1
+                        , parentRevisionId = Nothing
+                        , title            = docConflict.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hashConf1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = clampNonNegativeInt 2
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "共通\n元行\n"
+                    , diff = emptyUnifiedDiff
                     }
             (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
@@ -4472,7 +4426,7 @@ spec = do
             stUnresErr.lastError `shouldBe` Just jaMessages.errMergeUnresolved
             let stBusyNew :: ClientState
                 stBusyNew = authBase { conflictMerge = Just (MergeReady (msResolved { isSavingAsNew = True })) }
-            (stStillBusy, _) <- runActionQueue baseEnv [DraftCenterMergeAct CloseConflictMerge, DraftCenterMergeAct (SelectMergeChoice 0 ChooseTheirs)] stBusyNew
+            (stStillBusy, _) <- runActionQueue baseEnv [DraftCenterMergeAct CloseConflictMerge, DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex ChooseTheirs)] stBusyNew
             stStillBusy.conflictMerge `shouldBe` stBusyNew.conflictMerge
             (stHttpErr, _) <- runActionQueue baseEnv [DraftCenterMergeAct (MergedSavedAsNew authBase.authSessionSeq docConflict.id (Left (ClientHttpError 500 "server error")))] stBusyNew
             case stHttpErr.conflictMerge of

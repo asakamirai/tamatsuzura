@@ -628,12 +628,12 @@ buildRegisterRequest ::
     -> RegisterRequest
     -> Either ValidationError HttpRequest
 buildRegisterRequest base req = do
-    validated <- validateRegisterRequest req
+    _ <- validateRegisterRequest req
     Right HttpRequest
         { method  = MethodPost
         , url     = endpointUrl base "/api/auth/register"
         , headers = jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
+        , body    = Just (encodeJsonBody req)
         }
 
 -- | @POST /api/auth/login@ のリクエストを構築する。
@@ -679,12 +679,12 @@ buildChangePasswordRequest ::
     -> ChangePasswordRequest
     -> Either ValidationError HttpRequest
 buildChangePasswordRequest base csrf req = do
-    validated <- validateChangePasswordRequest req
+    _ <- validateChangePasswordRequest req
     Right HttpRequest
         { method  = MethodPut
         , url     = endpointUrl base "/api/auth/password"
         , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
+        , body    = Just (encodeJsonBody req)
         }
 
 -- | @GET /api/auth/sessions@ のリクエストを構築する。
@@ -748,12 +748,12 @@ buildUpdateTrashRetentionRequest ::
     -> UpdateTrashRetentionRequest
     -> Either ValidationError HttpRequest
 buildUpdateTrashRetentionRequest base csrf req = do
-    validated <- validateUpdateTrashRetentionRequest req
+    _ <- validateUpdateTrashRetentionRequest req
     Right HttpRequest
         { method  = MethodPut
         , url     = endpointUrl base "/api/auth/trash-retention"
         , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
+        , body    = Just (encodeJsonBody req)
         }
 
 -- | @GET /api/auth/preferences@ のリクエストを構築する。

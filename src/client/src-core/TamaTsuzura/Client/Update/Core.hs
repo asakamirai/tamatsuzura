@@ -207,6 +207,7 @@ import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , FolderPath
     , RevisionNumber
@@ -215,12 +216,12 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity     (nonNegativeIntValue, positiveIntValue)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo(..)
-    , SearchTerm(..)
     , computeSearchMatchInfo
-    , normalizeSearchText
+    , mkSearchTerm
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate
@@ -413,17 +414,18 @@ createLocalOfflineDocumentFromRequest env initialReq = do
                     Right localId ->
                         let localDoc :: Document
                             localDoc = Document
-                                { id        = localId
-                                , title     = initialReq.title
-                                , body      = initialReq.body
-                                , format    = initialReq.format
-                                , folder    = initialReq.folder
-                                , tags      = initialReq.tags
-                                , isPinned  = False
-                                , revision  = initialRevisionNumber
-                                , createdAt = now
-                                , updatedAt = now
-                                , deletedAt = Nothing
+                                { summary = DocumentSummary
+                                    { id        = localId
+                                    , title     = initialReq.title
+                                    , format    = initialReq.format
+                                    , folder    = initialReq.folder
+                                    , tags      = initialReq.tags
+                                    , lifecycle = DocActive False
+                                    , revision  = initialRevisionNumber
+                                    , createdAt = now
+                                    , updatedAt = now
+                                    }
+                                , body = initialReq.body
                                 }
 
                             pendingItem :: PendingSyncSave
@@ -674,17 +676,18 @@ createLocalDuplicateFromDoc env uid sourceDoc = do
                     Right localId ->
                         let localDoc :: Document
                             localDoc = Document
-                                { id        = localId
-                                , title     = createReq.title
-                                , body      = createReq.body
-                                , format    = createReq.format
-                                , folder    = createReq.folder
-                                , tags      = createReq.tags
-                                , isPinned  = False
-                                , revision  = initialRevisionNumber
-                                , createdAt = now
-                                , updatedAt = now
-                                , deletedAt = Nothing
+                                { summary = DocumentSummary
+                                    { id        = localId
+                                    , title     = createReq.title
+                                    , format    = createReq.format
+                                    , folder    = createReq.folder
+                                    , tags      = createReq.tags
+                                    , lifecycle = DocActive False
+                                    , revision  = initialRevisionNumber
+                                    , createdAt = now
+                                    , updatedAt = now
+                                    }
+                                , body = createReq.body
                                 }
 
                             pendingItem :: PendingSyncSave
@@ -1208,7 +1211,7 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                     modify (const stAfterHooks)
                     syncLocalDraftForCurrentState env
                     syncEditorFromCurrentState env False
-                    when hadStaleDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                    when hadStaleDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                 case validateEditorDraft stAfterHooks.draft of
                     Left vErr -> do
                         abortPendingNavHandle env (fmap snd stAfterHooks.pendingNavAfterSave)
@@ -1449,17 +1452,18 @@ queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft mNote m
                         -- ローカル表示とオフラインキャッシュを更新しつつ、サーバ確定リビジョン番号は維持する
                         localDoc :: Document
                         localDoc = Document
-                            { id        = doc.id
-                            , title     = validReq.title
-                            , body      = validReq.body
-                            , format    = validReq.format
-                            , folder    = validReq.folder
-                            , tags      = validReq.tags
-                            , isPinned  = doc.isPinned
-                            , revision  = doc.revision
-                            , createdAt = doc.createdAt
-                            , updatedAt = doc.updatedAt
-                            , deletedAt = doc.deletedAt
+                            { summary = DocumentSummary
+                                { id        = doc.id
+                                , title     = validReq.title
+                                , format    = validReq.format
+                                , folder    = validReq.folder
+                                , tags      = validReq.tags
+                                , lifecycle = doc.lifecycle
+                                , revision  = doc.revision
+                                , createdAt = doc.createdAt
+                                , updatedAt = doc.updatedAt
+                                }
+                            , body = validReq.body
                             }
 
                         isSameSelected :: Bool
@@ -1803,13 +1807,15 @@ applyPendingSearchJumpIfMatched env = do
             let resolvedLine :: Maybe Int
                 resolvedLine = case psj.psjTargetLine of
                     Just ln | ln >= 1 -> Just ln
-                    _ ->
+                    _ -> do
+                        term <- mkSearchTerm psj.psjSearchTerm
                         let pq :: ParsedSearchQuery
                             pq = ParsedSearchQuery
-                                { includeTerms = [SearchTerm psj.psjSearchTerm (normalizeSearchText psj.psjSearchTerm)]
+                                { includeTerms = [term]
                                 , excludeTerms = []
                                 }
-                        in  computeSearchMatchInfo pq (toText doc.title) (toText st.draft.body) doc.folder doc.tags >>= (.firstHitLine)
+                        hitLine <- computeSearchMatchInfo pq (toText doc.title) (toText st.draft.body) doc.folder doc.tags >>= (.firstHitLine)
+                        pure (positiveIntValue hitLine)
             modify $ \ s ->
                 let withSearch :: ClientState
                     withSearch = s
@@ -1963,7 +1969,7 @@ requestDocumentBacklinks env doc = do
                         { backlinksDocId     = Just doc.id
                         , backlinksLoading   = False
                         , backlinksItems     = resp.backlinks
-                        , backlinksTotal     = resp.total
+                        , backlinksTotal     = nonNegativeIntValue resp.total
                         , backlinksFromCache = True
                         , backlinksSeq       = nextBlSeq
                         }

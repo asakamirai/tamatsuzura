@@ -86,13 +86,16 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.InlineDiff
     ( DiffDisplayMode(..)
     , DiffSideCell(..)
+    , InlineLineContent(..)
     , InlineSegment(..)
     , InlineSegmentKind(..)
+    , SideBySideChangePair(..)
     , SideBySideDisplayRow(..)
     , SideBySideHunkView(..)
     , UnifiedDisplayRow(..)
     , UnifiedHunkView(..)
     )
+import           TamaTsuzura.Common.Quantity    (nonNegativeIntValue)
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
@@ -287,7 +290,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                             then H.span_ [ HP.class_ "tt-rev-current-badge" ]
                                 [ text (ms msgs.historyCurrentBadge) ]
                             else H.div_ [ HP.class_ "tt-slot-empty" ] []
-                        , viewLineStatsPills summary.addedLines summary.removedLines
+                        , viewLineStatsPills (nonNegativeIntValue summary.addedLines) (nonNegativeIntValue summary.removedLines)
                         , H.span_ [ HP.class_ "tt-rev-time" ]
                             [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.createdAt)) ]
                         ]
@@ -334,7 +337,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                     [ text (ms ("r" <> toText detail.revision)) ]
                                 , H.span_ [ HP.class_ "tt-doc-format" ]
                                     [ text (ms (formatDocumentFormat msgs detail.format)) ]
-                                , viewLineStatsPills detail.addedLines detail.removedLines
+                                , viewLineStatsPills (nonNegativeIntValue detail.addedLines) (nonNegativeIntValue detail.removedLines)
                                 , H.span_ [ HP.class_ "tt-rev-time" ]
                                     [ text (ms (formatLocalTimestamp state.tzOffsetMinutes detail.createdAt)) ]
                                 ]
@@ -894,10 +897,9 @@ viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case render
             <> formatRange hunk.newStart hunk.newCount
             <> " @@"
 
-    renderInlineText :: Text -> Bool -> [InlineSegment] -> Text -> [View () () ClientState ClientAction]
-    renderInlineText markClass hasInl segs rawContent
-        | not hasInl = [ text (ms rawContent) ]
-        | otherwise  = map renderSeg segs
+    renderLineContent :: Text -> InlineLineContent -> [View () () ClientState ClientAction]
+    renderLineContent _         (PlainLineContent rawContent)  = [ text (ms rawContent) ]
+    renderLineContent markClass (HighlightedLineContent segs)  = map renderSeg segs
       where
         renderSeg :: InlineSegment -> View () () ClientState ClientAction
         renderSeg seg = case seg.kind of
@@ -924,6 +926,12 @@ viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case render
             newGutterTxt :: Text
             newGutterTxt = maybe "" (Txt.pack . show) row.newLineNo
 
+            lineNodes :: [View () () ClientState ClientAction]
+            lineNodes = case row of
+                UnifiedContextRow _ _ txt _ -> [ text (ms txt) ]
+                UnifiedRemovedRow _ lc _    -> renderLineContent markClass lc
+                UnifiedAddedRow _ lc _      -> renderLineContent markClass lc
+
             baseRow :: View () () ClientState ClientAction
             baseRow =
                 H.div_ [ HP.class_ lineClass ]
@@ -932,8 +940,7 @@ viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case render
                     , H.span_ [ HP.class_ "tt-diff-gutter tt-diff-gutter-new", HP.aria_ "hidden" "true" ]
                         [ text (ms newGutterTxt) ]
                     , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text prefix ]
-                    , H.span_ [ HP.class_ "tt-diff-text" ]
-                        (renderInlineText markClass row.hasInline row.segments row.content)
+                    , H.span_ [ HP.class_ "tt-diff-text" ] lineNodes
                     ]
         in  if row.hasNewline
                 then [baseRow]
@@ -972,8 +979,13 @@ viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case render
             in  if hasNl
                     then [mainRow]
                     else [mainRow, viewSbsMetaRow True True]
-        SbsChangeRow mLeft mRight ->
-            let mainRow :: View () () ClientState ClientAction
+        SbsChangeRow pair ->
+            let (mLeft, mRight) = case pair of
+                    SbsRemovedOnly leftCell            -> (Just leftCell, Nothing)
+                    SbsAddedOnly rightCell             -> (Nothing, Just rightCell)
+                    SbsModifiedPair leftCell rightCell -> (Just leftCell, Just rightCell)
+
+                mainRow :: View () () ClientState ClientAction
                 mainRow =
                     H.div_ [ HP.class_ "tt-diff-sbs-row" ]
                         [ viewSbsCell "tt-diff-del" "-" "tt-diff-inline-del" mLeft
@@ -998,7 +1010,7 @@ viewDiffRenderedContent msgs state onExpand mExtraControl rendered = case render
                 [ text (ms (Txt.pack (show cell.lineNumber))) ]
             , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text prefix ]
             , H.span_ [ HP.class_ "tt-diff-text" ]
-                (renderInlineText markClass cell.hasInline cell.segments cell.content)
+                (renderLineContent markClass cell.content)
             ]
 
     viewSbsMetaRow :: Bool -> Bool -> View () () ClientState ClientAction

@@ -61,14 +61,18 @@ import           Data.Word               (Word32)
 import           TamaTsuzura.Common.Auth
     ( CsrfToken
     , Password
+    , ValidatedNewPassword
     , mkCsrfToken
     , unsafePasswordText
+    , validatedNewPassword
     )
 import           TamaTsuzura.Common.Share
     ( SharePasscode
     , ShareToken
+    , ValidatedSharePasscode
     , mkShareToken
     , unsafeSharePasscodeText
+    , validatedSharePasscode
     )
 import           TamaTsuzura.Common.Text (ToText(..))
 import           Text.Read               (readMaybe)
@@ -248,11 +252,11 @@ parsePasswordHash raw = do
     _ <- parsePhcDetails raw
     Right (PasswordHash raw)
 
--- | 暗号論的安全な乱数ソルトを生成してパスワードを Argon2id ハッシュ化する。
-hashPassword :: PasswordHashParams -> Password -> IO (Either AuthCryptoError PasswordHash)
+-- | 暗号論的安全な乱数ソルトを生成して新規ポリシー検証済みパスワードを Argon2id ハッシュ化する。
+hashPassword :: PasswordHashParams -> ValidatedNewPassword -> IO (Either AuthCryptoError PasswordHash)
 hashPassword params pw = do
     saltBytes <- Random.getRandomBytes params.saltLength
-    pure (hashPasswordWithSalt params saltBytes pw)
+    pure (hashPasswordWithSalt params saltBytes (validatedNewPassword pw))
 
 -- | 明示的に指定したソルトを用いてパスワードを純粋に Argon2id ハッシュ化する。
 -- 決定的な単体テストおよび PHC エンコード検証に使用する。
@@ -270,11 +274,11 @@ hashPasswordWithSalt params saltBytes pw =
 verifyPassword :: Password -> PasswordHash -> Bool
 verifyPassword pw = verifySecretText (unsafePasswordText pw)
 
--- | 暗号論的安全な乱数ソルトを生成して公開共有リンク用パスコードを Argon2id ハッシュ化する。
-hashSharePasscode :: PasswordHashParams -> SharePasscode -> IO (Either AuthCryptoError PasswordHash)
+-- | 暗号論的安全な乱数ソルトを生成して新規ポリシー検証済み公開共有パスコードを Argon2id ハッシュ化する。
+hashSharePasscode :: PasswordHashParams -> ValidatedSharePasscode -> IO (Either AuthCryptoError PasswordHash)
 hashSharePasscode params pc = do
     saltBytes <- Random.getRandomBytes params.saltLength
-    pure (hashSharePasscodeWithSalt params saltBytes pc)
+    pure (hashSharePasscodeWithSalt params saltBytes (validatedSharePasscode pc))
 
 -- | 明示的に指定したソルトを用いて公開共有パスコードを純粋に Argon2id ハッシュ化する。
 -- 決定的な単体テストおよび未存在トークン時のタイミング均一化ダミー計算に使用する。

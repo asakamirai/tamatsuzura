@@ -168,8 +168,7 @@ import           TamaTsuzura.Client.Shortcuts
     , sanitizeCustomShortcuts
     )
 import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentFormat(..)
+    ( DocumentFormat(..)
     , DocumentId
     , isTrashed
     )

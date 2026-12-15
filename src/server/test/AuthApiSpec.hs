@@ -72,6 +72,14 @@ import           TamaTsuzura.Common.Macro
     , MacroStep(..)
     , MacroStore(..)
     )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , nonNegativeInt64Value
+    , nonNegativeIntValue
+    , positiveInt64Value
+    , positiveIntValue
+    , trashRetentionDaysValue
+    )
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
@@ -827,7 +835,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                 Nothing
             assertStatusCode 200 resRevokeAll
             revokedBody <- decodeBody resRevokeAll :: IO RevokeSessionsResponse
-            revokedBody.revokedCount `shouldBe` 2
+            nonNegativeIntValue revokedBody.revokedCount `shouldBe` 2
             clearAllHdr <- extractSetCookieHeader resRevokeAll
             clearAllHdr `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
             length (filter (\ (k, _) -> k == Http.hSetCookie) (WaiTest.simpleHeaders resRevokeAll)) `shouldBe` 1
@@ -1288,7 +1296,7 @@ csrfAndIsolationSpec = describe "CSRF enforcement, Origin check, and multi-user 
             resBobList <- sendRequest app Http.methodGet "/api/documents?status=all" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resBobList
             bobList <- decodeBody resBobList :: IO DocumentListResponse
-            bobList.total `shouldBe` 1
+            nonNegativeIntValue bobList.total `shouldBe` 1
             map (\ s -> s.id) bobList.documents `shouldBe` [bobDoc.id]
 
             resBobTags <- sendRequest app Http.methodGet "/api/tags" [(Http.hCookie, bob.cookieHeader)] Nothing
@@ -1444,7 +1452,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resGet0)
                 `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
             pref0 <- decodeBody resGet0 :: IO UserPreferencesResponse
-            pref0.version `shouldBe` 0
+            nonNegativeIntValue pref0.version `shouldBe` 0
             pref0.updatedAt `shouldBe` Nothing
 
             -- PUT without CSRF returns 403
@@ -1489,7 +1497,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resPut1)
                 `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
             pref1 <- decodeBody resPut1 :: IO UserPreferencesResponse
-            pref1.version `shouldBe` 1
+            nonNegativeIntValue pref1.version `shouldBe` 1
             pref1.preferences.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools"]
             pref1.preferences.savedSearches `shouldBe` [sampleSavedSearch]
 
@@ -1526,7 +1534,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                 (Just (Aeson.encode mediumPayload))
             assertStatusCode 200 resMedium
             prefMed <- decodeBody resMedium :: IO UserPreferencesResponse
-            prefMed.version `shouldBe` 2
+            nonNegativeIntValue prefMed.version `shouldBe` 2
 
             -- Oversized payload (> 256 KiB canonical, still below 512 KiB HTTP cap) returns 413 with field=preferences
             let bigPayload :: UpdateUserPreferencesRequest
@@ -1576,19 +1584,19 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             resCgiPref <- sendRequest cgiPrefApp Http.methodGet "/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resCgiPref
             cgiPrefBody <- decodeBody resCgiPref :: IO UserPreferencesResponse
-            cgiPrefBody.version `shouldBe` 2
+            nonNegativeIntValue cgiPrefBody.version `shouldBe` 2
             resCgiPut <- sendRequest cgiPrefApp Http.methodPut "/auth/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode (UpdateUserPreferencesRequest (Just 2) mediumPayload.preferences)))
             assertStatusCode 200 resCgiPut
             cgiPutBody <- decodeBody resCgiPut :: IO UserPreferencesResponse
-            cgiPutBody.version `shouldBe` 3
+            nonNegativeIntValue cgiPutBody.version `shouldBe` 3
 
             -- Owner isolation: Bob still sees version=0
             resBobGet <- sendRequest app Http.methodGet "/api/auth/preferences" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resBobGet
             bobPref <- decodeBody resBobGet :: IO UserPreferencesResponse
-            bobPref.version `shouldBe` 0
+            nonNegativeIntValue bobPref.version `shouldBe` 0
 
             -- Create docs for Alice and Bob to test cursor sync, isolation, CSRF, and permanent delete cascade
             resAliceDoc <- sendRequest app Http.methodPost "/api/documents"
@@ -1624,7 +1632,10 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resCurPut)
                 `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
             curPutBody <- decodeBody resCurPut :: IO BatchUpsertCursorsResponse
-            curPutBody `shouldBe` BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 1 }
+            curPutBody `shouldBe` BatchUpsertCursorsResponse
+                { appliedCount = clampNonNegativeInt 1
+                , skippedCount = clampNonNegativeInt 1
+                }
 
             -- GET cursors returns Alice's doc only
             resCurGet <- sendRequest app Http.methodGet "/api/auth/preferences/cursors"
@@ -1681,22 +1692,22 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             assertStatusCode 200 resUsageAlice
             assertNoStoreHeader resUsageAlice
             usageAlice <- decodeBody resUsageAlice :: IO StorageUsageResponse
-            usageAlice.activeDocuments `shouldBe` 1
-            usageAlice.trashedDocuments `shouldBe` 1
-            usageAlice.activeBytes `shouldSatisfy` (> 0)
-            usageAlice.trashedBytes `shouldSatisfy` (> 0)
-            usageAlice.totalBytes `shouldBe` (usageAlice.activeBytes + usageAlice.trashedBytes + usageAlice.preferencesBytes)
-            usageAlice.maxDocumentsPerUser `shouldSatisfy` (> 0)
-            usageAlice.maxTotalStorageBytesPerUser `shouldSatisfy` (> 0)
-            usageAlice.maxRevisionsPerDocument `shouldSatisfy` (> 0)
+            nonNegativeIntValue usageAlice.activeDocuments `shouldBe` 1
+            nonNegativeIntValue usageAlice.trashedDocuments `shouldBe` 1
+            nonNegativeInt64Value usageAlice.activeBytes `shouldSatisfy` (> 0)
+            nonNegativeInt64Value usageAlice.trashedBytes `shouldSatisfy` (> 0)
+            nonNegativeInt64Value usageAlice.totalBytes `shouldBe` (nonNegativeInt64Value usageAlice.activeBytes + nonNegativeInt64Value usageAlice.trashedBytes + nonNegativeInt64Value usageAlice.preferencesBytes)
+            positiveIntValue usageAlice.maxDocumentsPerUser `shouldSatisfy` (> 0)
+            positiveInt64Value usageAlice.maxTotalStorageBytesPerUser `shouldSatisfy` (> 0)
+            positiveIntValue usageAlice.maxRevisionsPerDocument `shouldSatisfy` (> 0)
             usageAlice.trashRetentionDays `shouldBe` Nothing
 
             resUsageBob <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resUsageBob
             usageBob <- decodeBody resUsageBob :: IO StorageUsageResponse
-            usageBob.activeDocuments `shouldBe` 0
-            usageBob.trashedDocuments `shouldBe` 0
-            usageBob.totalBytes `shouldBe` 0
+            nonNegativeIntValue usageBob.activeDocuments `shouldBe` 0
+            nonNegativeIntValue usageBob.trashedDocuments `shouldBe` 0
+            nonNegativeInt64Value usageBob.totalBytes `shouldBe` 0
 
             -- 4. PUT /api/auth/trash-retention requires CSRF and validates bounds
             resNoCsrf <- sendRequest app Http.methodPut "/api/auth/trash-retention"
@@ -1724,9 +1735,9 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             assertStatusCode 200 resEnable
             assertNoStoreHeader resEnable
             usageEnabled <- decodeBody resEnable :: IO StorageUsageResponse
-            usageEnabled.trashRetentionDays `shouldBe` Just 30
-            usageEnabled.activeDocuments `shouldBe` 1
-            usageEnabled.trashedDocuments `shouldBe` 1
+            fmap trashRetentionDaysValue usageEnabled.trashRetentionDays `shouldBe` Just 30
+            nonNegativeIntValue usageEnabled.activeDocuments `shouldBe` 1
+            nonNegativeIntValue usageEnabled.trashedDocuments `shouldBe` 1
 
             -- Bob remains unaffected (Nothing)
             resUsageBob2 <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
@@ -1856,7 +1867,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resRevokeOthers)
                 `shouldBe` Just (TxtEnc.encodeUtf8 (toText regBody.user.id))
             revokedBody <- decodeBody resRevokeOthers :: IO RevokeSessionsResponse
-            revokedBody.revokedCount `shouldBe` 1
+            nonNegativeIntValue revokedBody.revokedCount `shouldBe` 1
 
             resDev3After <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev3Cookie)] Nothing
             assertStatusCode 401 resDev3After
@@ -2038,7 +2049,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             resInitStatus <- sendRequest app Http.methodGet sharePath [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resInitStatus
             initStatus <- decodeBody resInitStatus :: IO DocumentShareStatusResponse
-            initStatus `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+            initStatus `shouldBe` ShareNotShared
 
             -- CSRF is required on POST /share
             resNoCsrf <- sendRequest app Http.methodPost sharePath

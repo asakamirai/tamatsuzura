@@ -112,6 +112,8 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
+    , DocumentSummary(..)
     , RevisionNumber
     , Tag
     , TagSet
@@ -120,6 +122,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentId
     , mkDocumentTitle
     , mkTagSet
+    , withDocumentSummary
     )
 import           Test.Hspec                           (expectationFailure)
 
@@ -150,17 +153,18 @@ mkSampleDocument rawId rawTitle = do
     docId    <- expectRight (mkDocumentId rawId)
     docTitle <- expectRight (mkDocumentTitle rawTitle)
     pure Document
-        { id        = docId
-        , title     = docTitle
-        , body      = DocumentBody "# 見出し\n本文"
-        , format    = FormatMarkdown
-        , folder    = Nothing
-        , tags      = emptyTagSet
-        , isPinned  = False
-        , revision  = initialRevisionNumber
-        , createdAt = sampleUtcTime
-        , updatedAt = sampleUtcTime
-        , deletedAt = Nothing
+        { summary = DocumentSummary
+            { id        = docId
+            , title     = docTitle
+            , format    = FormatMarkdown
+            , folder    = Nothing
+            , tags      = emptyTagSet
+            , lifecycle = DocActive False
+            , revision  = initialRevisionNumber
+            , createdAt = sampleUtcTime
+            , updatedAt = sampleUtcTime
+            }
+        , body = DocumentBody "# 見出し\n本文"
         }
 
 -- | 'Right' 値を取り出し、'Left' の場合はテストを失敗させる。
@@ -178,66 +182,26 @@ isLeftEither (Right _) = False
 -- | 'Document' の本文のみを差し替えたコピーを返す。
 withDocBody :: DocumentBody -> Document -> Document
 withDocBody nextBody doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = nextBody
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = doc.deletedAt
+    { summary = doc.summary
+    , body    = nextBody
     }
 
 -- | 'Document' の論理削除日時のみを差し替えたコピーを返す。
 withDocDeletedAt :: Maybe UTCTime -> Document -> Document
-withDocDeletedAt mDel doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = mDel
-    }
+withDocDeletedAt mDel =
+    withDocumentSummary $ \ sm -> sm
+        { lifecycle = case mDel of
+            Just ts -> DocTrashed ts
+            Nothing -> DocActive False
+        }
 
 -- | 'Document' の更新日時のみを差し替えたコピーを返す。
 withDocUpdatedAt :: UTCTime -> Document -> Document
-withDocUpdatedAt ts doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = ts
-    , deletedAt = doc.deletedAt
-    }
+withDocUpdatedAt ts = withDocumentSummary (\ sm -> sm { updatedAt = ts })
 
 -- | 'Document' のリビジョン番号のみを差し替えたコピーを返す。
 withDocRevision :: RevisionNumber -> Document -> Document
-withDocRevision rev doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = rev
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = doc.deletedAt
-    }
+withDocRevision rev = withDocumentSummary (\ sm -> sm { revision = rev })
 
 -- | 単一 'Tag' から 'TagSet' を純粋に構築する（テスト補助用）。
 expectPureTagSet :: Tag -> TagSet

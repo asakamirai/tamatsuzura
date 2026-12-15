@@ -77,6 +77,7 @@ import           TamaTsuzura.Common.InlineDiff
     , UnifiedHunkView
     )
 import           TamaTsuzura.Common.Merge         (ConflictChoice)
+import           TamaTsuzura.Common.Quantity      (ConflictIndex)
 import           TamaTsuzura.Common.Share         (ShareToken)
 
 -- | UTC タイムスタンプを指定タイムゾーンオフセット (分、JST は +540、有効範囲 -840〜+840) の
@@ -148,7 +149,7 @@ data MergePreviewCache = MergePreviewCache
       -- ^ サーバ側最新リビジョン番号
     , mpcVsBase         :: !Bool
       -- ^ 比較基準が共通祖先 (Base) か (@False@ はサーバ最新版)
-    , mpcChoices        :: !(Map Int ConflictChoice)
+    , mpcChoices        :: !(Map ConflictIndex ConflictChoice)
       -- ^ 競合ブロックごとの選択方針
     , mpcOursLabel      :: !Text
       -- ^ 未解決マーカー用ローカル側ラベル
@@ -221,7 +222,7 @@ data DiffRenderKey
       -- ^ @(docId, selectedRev, ctxCode, addedCnt, removedCnt, draftBodySeq, effMode, lineLimit)@
     | DiffKeySaveDiff !(Maybe DocumentId) !(Maybe RevisionNumber) !Int !Int !Int !Int !DiffDisplayMode !Int
       -- ^ @(docId, docRev, ctxCode, addedCnt, removedCnt, draftBodySeq, effMode, lineLimit)@
-    | DiffKeyMergePreview !DocumentId !RevisionNumber !RevisionNumber !Bool !(Map Int ConflictChoice) !Text !Text !DiffDisplayMode !Int
+    | DiffKeyMergePreview !DocumentId !RevisionNumber !RevisionNumber !Bool !(Map ConflictIndex ConflictChoice) !Text !Text !DiffDisplayMode !Int
       -- ^ @(docId, baseRev, serverRev, isVsBase, choices, oursLabel, theirsLabel, effMode, lineLimit)@
     deriving (Eq)
 

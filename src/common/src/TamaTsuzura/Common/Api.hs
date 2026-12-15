@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NoFieldSelectors           #-}
@@ -58,6 +59,7 @@ module TamaTsuzura.Common.Api
     , DocumentBatchRequest(..)
     , validateDocumentBatchRequest
     , DocumentBatchResponse(..)
+    , batchAffectedCount
     , RenameFolderRequest(..)
     , validateRenameFolderRequest
     , isDescendantFolderPath
@@ -88,6 +90,7 @@ import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
+import           GHC.Records                   (HasField(..))
 import           TamaTsuzura.Common.Document
     ( DocumentBody
     , DocumentFormat
@@ -107,6 +110,11 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Quantity
+    ( NonNegativeInt
+    , clampNonNegativeInt
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Revision
     ( RevisionNote
     , SnapshotLabel
@@ -114,7 +122,11 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Search     (SearchMatchInfo)
 import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( DocumentValidationError(..)
+    , PreferencesValidationError(..)
+    , QueryValidationError(..)
+    , TemplateValidationError(..)
+    , ValidationError(..)
     , defaultListLimit
     , maxBatchDocumentIds
     , maxListLimit
@@ -241,7 +253,7 @@ parseDocumentStatusFilter :: Text -> Either ValidationError DocumentStatusFilter
 parseDocumentStatusFilter "active"  = Right StatusActive
 parseDocumentStatusFilter "trashed" = Right StatusTrashed
 parseDocumentStatusFilter "all"     = Right StatusAll
-parseDocumentStatusFilter raw       = Left (InvalidDocumentStatusFilter raw)
+parseDocumentStatusFilter raw       = Left (QueryValError (InvalidDocumentStatusFilter raw))
 
 -- | 文書の @deletedAt@ が指定されたステータスフィルタに一致するか判定する。
 matchesDocumentStatus :: DocumentStatusFilter -> Maybe UTCTime -> Bool
@@ -305,7 +317,7 @@ parseDocumentSortOrder "title_asc"    = Right SortTitleAsc
 parseDocumentSortOrder "title_desc"   = Right SortTitleDesc
 parseDocumentSortOrder "deleted_desc" = Right SortDeletedDesc
 parseDocumentSortOrder "deleted_asc"  = Right SortDeletedAsc
-parseDocumentSortOrder raw            = Left (InvalidDocumentSortOrder raw)
+parseDocumentSortOrder raw            = Left (QueryValError (InvalidDocumentSortOrder raw))
 
 -- | 文書一覧検索クエリ (@q@ パラメータ)。
 -- 空白除去後に空でなく、制御文字を含まない 1〜'maxSearchQueryLength' 文字であることを保証する。
@@ -330,9 +342,9 @@ instance FromJSON SearchQuery where
 -- 空白のみの入力は「検索フィルタなし」として @Right Nothing@ を返す。
 mkSearchQuery :: Text -> Either ValidationError (Maybe SearchQuery)
 mkSearchQuery raw
-    | Txt.any Char.isControl raw = Left SearchQueryContainsControlChar
+    | Txt.any Char.isControl raw = Left (QueryValError SearchQueryContainsControlChar)
     | Txt.null trimmed           = Right Nothing
-    | len > maxSearchQueryLength = Left (SearchQueryTooLong len maxSearchQueryLength)
+    | len > maxSearchQueryLength = Left (QueryValError (SearchQueryTooLong len maxSearchQueryLength))
     | otherwise                  = Right (Just (SearchQuery trimmed))
   where
     trimmed :: Text
@@ -365,7 +377,7 @@ instance FromJSON ListLimit where
 -- | 許容範囲内であることを検証して 'ListLimit' を構築する。
 mkListLimit :: Int -> Either ValidationError ListLimit
 mkListLimit n
-    | n < minListLimit || n > maxListLimit = Left (ListLimitOutOfRange n minListLimit maxListLimit)
+    | n < minListLimit || n > maxListLimit = Left (QueryValError (ListLimitOutOfRange n minListLimit maxListLimit))
     | otherwise                            = Right (ListLimit n)
 
 -- | 一覧取得件数上限の既定値 ('defaultListLimit')。
@@ -400,7 +412,7 @@ instance FromJSON ListOffset where
 -- | 0 以上であることを検証して 'ListOffset' を構築する。
 mkListOffset :: Int -> Either ValidationError ListOffset
 mkListOffset n
-    | n < 0     = Left (NegativeListOffset n)
+    | n < 0     = Left (QueryValError (NegativeListOffset n))
     | otherwise = Right (ListOffset n)
 
 -- | 一覧取得オフセットの既定値 (0)。
@@ -454,7 +466,7 @@ instance FromJSON TagFilterMode where
 parseTagFilterMode :: Text -> Either ValidationError TagFilterMode
 parseTagFilterMode "and" = Right TagModeAnd
 parseTagFilterMode "or"  = Right TagModeOr
-parseTagFilterMode raw   = Left (InvalidTagFilterMode raw)
+parseTagFilterMode raw   = Left (QueryValError (InvalidTagFilterMode raw))
 
 -- | 文書一覧 API (@GET /api/documents@) およびオフライン検索共通のタグ絞り込み条件。
 -- 特定タグ指定とタグなし (@untagged=true@) の矛盾状態を型で排除する。
@@ -731,7 +743,7 @@ instance FromJSON UpdateDocumentPinRequest where
 data DocumentListResponse = DocumentListResponse
     { documents     :: ![DocumentSummary]
       -- ^ 条件に一致した文書サマリ一覧 (更新日時降順)
-    , total         :: !Int
+    , total         :: !NonNegativeInt
       -- ^ @limit@ / @offset@ 適用前の総一致件数 (0 以上)
     , searchMatches :: !(Map DocumentId SearchMatchInfo)
       -- ^ 検索クエリ (@q@) 指定時の文書別本文一致スニペット・一致件数・先頭ヒット行 (非検索時は空マップ)
@@ -741,7 +753,7 @@ data DocumentListResponse = DocumentListResponse
 mkDocumentListResponse :: [DocumentSummary] -> Int -> DocumentListResponse
 mkDocumentListResponse docs tot = DocumentListResponse
     { documents     = docs
-    , total         = tot
+    , total         = clampNonNegativeInt tot
     , searchMatches = Map.empty
     }
 
@@ -750,7 +762,7 @@ instance ToText DocumentListResponse where
         "DocumentListResponse(count="
             <> Txt.pack (show (length res.documents))
             <> ", total="
-            <> Txt.pack (show res.total)
+            <> toText res.total
             <> ")"
 
 instance ToJSON DocumentListResponse where
@@ -768,23 +780,17 @@ instance ToJSON DocumentListResponse where
         )
 
 instance FromJSON DocumentListResponse where
-    parseJSON = Aeson.withObject "DocumentListResponse" $ \ obj -> do
-        docs    <- obj Aeson..:  "documents"
-        tot     <- obj Aeson..:  "total"
-        matches <- obj Aeson..:! "search_matches" Aeson..!= Map.empty
-        if tot < 0
-            then fail "total must be non-negative"
-            else pure DocumentListResponse
-                { documents     = docs
-                , total         = tot
-                , searchMatches = matches
-                }
+    parseJSON = Aeson.withObject "DocumentListResponse" $ \ obj ->
+        DocumentListResponse
+            <$> obj Aeson..:  "documents"
+            <*> obj Aeson..:  "total"
+            <*> obj Aeson..:! "search_matches" Aeson..!= Map.empty
 
 -- | タグごとの所属文書件数エントリ (M66)。
 data TagCountEntry = TagCountEntry
     { tag   :: !Tag
       -- ^ 正規化済みタグ名
-    , count :: !Int
+    , count :: !NonNegativeInt
       -- ^ 対象ステータスで当該タグが付与されている文書件数 (0 以上、サーバ応答では 1 以上)
     } deriving (Eq, Show)
 
@@ -800,15 +806,10 @@ instance ToJSON TagCountEntry where
         )
 
 instance FromJSON TagCountEntry where
-    parseJSON = Aeson.withObject "TagCountEntry" $ \ obj -> do
-        tg  <- obj Aeson..: "tag"
-        cnt <- obj Aeson..: "count"
-        if cnt < 0
-            then fail "tag count must be non-negative"
-            else pure TagCountEntry
-                { tag   = tg
-                , count = cnt
-                }
+    parseJSON = Aeson.withObject "TagCountEntry" $ \ obj ->
+        TagCountEntry
+            <$> obj Aeson..: "tag"
+            <*> obj Aeson..: "count"
 
 -- | タグ一覧 API (@GET /api/tags@) のレスポンス DTO。
 -- 既存クライアント互換の @tags@ 配列を維持しつつ、タグ管理 UI 向けの文書件数配列 (@tag_counts@) を併載する。
@@ -861,7 +862,7 @@ instance FromJSON TagListResponse where
 data FolderCountEntry = FolderCountEntry
     { folder :: !FolderPath
       -- ^ 正規化済みフォルダパス
-    , count  :: !Int
+    , count  :: !NonNegativeInt
       -- ^ 当該フォルダ直下に属する文書件数 (0 以上、サーバ応答では 1 以上)
     } deriving (Eq, Show)
 
@@ -877,15 +878,10 @@ instance ToJSON FolderCountEntry where
         )
 
 instance FromJSON FolderCountEntry where
-    parseJSON = Aeson.withObject "FolderCountEntry" $ \ obj -> do
-        fp  <- obj Aeson..: "folder"
-        cnt <- obj Aeson..: "count"
-        if cnt < 0
-            then fail "folder count must be non-negative"
-            else pure FolderCountEntry
-                { folder = fp
-                , count  = cnt
-                }
+    parseJSON = Aeson.withObject "FolderCountEntry" $ \ obj ->
+        FolderCountEntry
+            <$> obj Aeson..: "folder"
+            <*> obj Aeson..: "count"
 
 -- | フォルダ一覧 API (@GET /api/folders@) のレスポンス DTO。
 -- 既存クライアント互換の @folders@ 配列を維持しつつ、フォルダ階層ツリー表示および
@@ -895,9 +891,9 @@ data FolderListResponse = FolderListResponse
       -- ^ 対象ステータスで使用されている重複なし・昇順ソート済みフォルダパス一覧
     , folderCounts :: ![FolderCountEntry]
       -- ^ 各フォルダ直下に属する文書件数一覧 (昇順)
-    , rootCount    :: !Int
+    , rootCount    :: !NonNegativeInt
       -- ^ ルート直下 (未分類: @folder IS NULL@) の文書件数 (0 以上)
-    , totalCount   :: !Int
+    , totalCount   :: !NonNegativeInt
       -- ^ 対象ステータス全体の総文書件数 (0 以上)
     } deriving (Eq)
 
@@ -906,8 +902,8 @@ emptyFolderListResponse :: FolderListResponse
 emptyFolderListResponse = FolderListResponse
     { folders      = []
     , folderCounts = []
-    , rootCount    = 0
-    , totalCount   = 0
+    , rootCount    = zeroNonNegativeInt
+    , totalCount   = zeroNonNegativeInt
     }
 
 -- | フォルダパス一覧のみから件数未指定の 'FolderListResponse' を構築する (主にテスト・互換用途)。
@@ -915,8 +911,8 @@ mkSimpleFolderListResponse :: [FolderPath] -> FolderListResponse
 mkSimpleFolderListResponse fps = FolderListResponse
     { folders      = fps
     , folderCounts = []
-    , rootCount    = 0
-    , totalCount   = 0
+    , rootCount    = zeroNonNegativeInt
+    , totalCount   = zeroNonNegativeInt
     }
 
 instance ToText FolderListResponse where
@@ -941,19 +937,12 @@ instance ToJSON FolderListResponse where
         )
 
 instance FromJSON FolderListResponse where
-    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj -> do
-        fps  <- obj Aeson..:  "folders"
-        cnts <- obj Aeson..:! "folder_counts" Aeson..!= []
-        rCnt <- obj Aeson..:! "root_count"    Aeson..!= 0
-        tCnt <- obj Aeson..:! "total_count"   Aeson..!= 0
-        if rCnt < 0 || tCnt < 0
-            then fail "folder response counts must be non-negative"
-            else pure FolderListResponse
-                { folders      = fps
-                , folderCounts = cnts
-                , rootCount    = rCnt
-                , totalCount   = tCnt
-                }
+    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj ->
+        FolderListResponse
+            <$> obj Aeson..:  "folders"
+            <*> obj Aeson..:! "folder_counts" Aeson..!= []
+            <*> obj Aeson..:! "root_count"    Aeson..!= zeroNonNegativeInt
+            <*> obj Aeson..:! "total_count"   Aeson..!= zeroNonNegativeInt
 
 -- | 文書一括操作 API (@POST /api/documents/batch@) で実行するアクション種別 (M66)。
 data DocumentBatchAction
@@ -1063,13 +1052,13 @@ instance FromJSON DocumentBatchRequest where
 validateDocumentBatchRequest :: DocumentBatchRequest -> Either ValidationError DocumentBatchRequest
 validateDocumentBatchRequest req
     | rawCount == 0 =
-        Left EmptyBatchDocuments
+        Left (QueryValError EmptyBatchDocuments)
     | rawCount > maxBatchDocumentIds =
-        Left (TooManyBatchDocuments rawCount maxBatchDocumentIds)
+        Left (QueryValError (TooManyBatchDocuments rawCount maxBatchDocumentIds))
     | otherwise = do
         case req.action of
-            BatchAddTags ts    | tagSetSize ts == 0 -> Left EmptyBatchTags
-            BatchRemoveTags ts | tagSetSize ts == 0 -> Left EmptyBatchTags
+            BatchAddTags ts    | tagSetSize ts == 0 -> Left (QueryValError EmptyBatchTags)
+            BatchRemoveTags ts | tagSetSize ts == 0 -> Left (QueryValError EmptyBatchTags)
             _                                       -> Right ()
         Right DocumentBatchRequest
             { documentIds = dedupPreservingOrder Set.empty req.documentIds
@@ -1086,14 +1075,20 @@ validateDocumentBatchRequest req
         | otherwise         = d : dedupPreservingOrder (Set.insert d seen) rest
 
 -- | 文書一括操作 API (@POST /api/documents/batch@) のレスポンス DTO (M66)。
+-- @affected_count@ は 'affectedIds' の件数から一意に導出され、配列長との不整合を型で排除する。
 data DocumentBatchResponse = DocumentBatchResponse
-    { affectedCount :: !Int
-      -- ^ 実際に更新・削除された文書件数
-    , affectedIds   :: ![DocumentId]
+    { affectedIds :: ![DocumentId]
       -- ^ 実際に更新・削除された文書 ID 一覧
-    , skippedIds    :: ![DocumentId]
+    , skippedIds  :: ![DocumentId]
       -- ^ 未存在・他ユーザー所有・対象外ステータスによりスキップされた文書 ID 一覧
     } deriving (Eq, Show)
+
+-- | 一括操作で実際に更新・削除された文書件数 (@length affectedIds@) を導出する。
+batchAffectedCount :: DocumentBatchResponse -> Int
+batchAffectedCount res = length res.affectedIds
+
+instance HasField "affectedCount" DocumentBatchResponse Int where
+    getField = batchAffectedCount
 
 instance ToJSON DocumentBatchResponse where
     toJSON res = Aeson.object
@@ -1110,15 +1105,15 @@ instance ToJSON DocumentBatchResponse where
 
 instance FromJSON DocumentBatchResponse where
     parseJSON = Aeson.withObject "DocumentBatchResponse" $ \ obj -> do
-        cnt <- obj Aeson..: "affected_count"
-        aff <- obj Aeson..: "affected_ids"
-        skp <- obj Aeson..: "skipped_ids"
-        if cnt < 0
-            then fail "affected_count must be non-negative"
-            else pure DocumentBatchResponse
-                { affectedCount = cnt
-                , affectedIds   = aff
-                , skippedIds    = skp
+        mCnt <- obj Aeson..:! "affected_count"
+        aff  <- obj Aeson..:  "affected_ids"
+        skp  <- obj Aeson..:  "skipped_ids"
+        case mCnt of
+            Just cnt | cnt /= length aff ->
+                fail "affected_count must equal length of affected_ids"
+            _ -> pure DocumentBatchResponse
+                { affectedIds = aff
+                , skippedIds  = skp
                 }
 
 -- | フォルダ一括リネーム API (@POST /api/folders/rename@) のリクエスト DTO (M66)。
@@ -1155,9 +1150,9 @@ isDescendantFolderPath parent child =
 validateRenameFolderRequest :: RenameFolderRequest -> Either ValidationError RenameFolderRequest
 validateRenameFolderRequest req
     | req.fromFolder == req.toFolder =
-        Left (FolderRenameSamePath (toText req.fromFolder))
+        Left (QueryValError (FolderRenameSamePath (toText req.fromFolder)))
     | isDescendantFolderPath req.fromFolder req.toFolder =
-        Left (FolderRenameIntoDescendant (toText req.fromFolder) (toText req.toFolder))
+        Left (QueryValError (FolderRenameIntoDescendant (toText req.fromFolder) (toText req.toFolder)))
     | otherwise =
         Right req
 
@@ -1219,7 +1214,7 @@ instance FromJSON DeleteFolderRequest where
 
 -- | フォルダ管理更新 API (@POST /api/folders/rename@, @POST /api/folders/delete@) のレスポンス DTO (M66)。
 newtype FolderMutationResponse = FolderMutationResponse
-    { affectedCount :: Int
+    { affectedCount :: NonNegativeInt
       -- ^ 変更された文書件数
     } deriving (Eq, Show)
 
@@ -1232,11 +1227,8 @@ instance ToJSON FolderMutationResponse where
         ("affected_count" Aeson..= res.affectedCount)
 
 instance FromJSON FolderMutationResponse where
-    parseJSON = Aeson.withObject "FolderMutationResponse" $ \ obj -> do
-        cnt <- obj Aeson..: "affected_count"
-        if cnt < 0
-            then fail "affected_count must be non-negative"
-            else pure FolderMutationResponse { affectedCount = cnt }
+    parseJSON = Aeson.withObject "FolderMutationResponse" $ \ obj ->
+        FolderMutationResponse <$> obj Aeson..: "affected_count"
 
 -- | タグ一括リネーム／統合 API (@POST /api/tags/rename@) のリクエスト DTO (M66)。
 data RenameTagRequest = RenameTagRequest
@@ -1266,12 +1258,12 @@ instance FromJSON RenameTagRequest where
 -- | 'RenameTagRequest' が同一タグ名でないことを検証する。
 validateRenameTagRequest :: RenameTagRequest -> Either ValidationError RenameTagRequest
 validateRenameTagRequest req
-    | req.fromTag == req.toTag = Left (TagRenameSameName (toText req.fromTag))
+    | req.fromTag == req.toTag = Left (QueryValError (TagRenameSameName (toText req.fromTag)))
     | otherwise                = Right req
 
 -- | タグ管理更新 API (@POST /api/tags/rename@, @DELETE /api/tags/{tag}@) のレスポンス DTO (M66)。
 newtype TagMutationResponse = TagMutationResponse
-    { affectedCount :: Int
+    { affectedCount :: NonNegativeInt
       -- ^ 変更された文書件数
     } deriving (Eq, Show)
 
@@ -1284,11 +1276,8 @@ instance ToJSON TagMutationResponse where
         ("affected_count" Aeson..= res.affectedCount)
 
 instance FromJSON TagMutationResponse where
-    parseJSON = Aeson.withObject "TagMutationResponse" $ \ obj -> do
-        cnt <- obj Aeson..: "affected_count"
-        if cnt < 0
-            then fail "affected_count must be non-negative"
-            else pure TagMutationResponse { affectedCount = cnt }
+    parseJSON = Aeson.withObject "TagMutationResponse" $ \ obj ->
+        TagMutationResponse <$> obj Aeson..: "affected_count"
 
 -- | REST API 全体で統一使用する機械判読可能なエラーコード。
 data ApiErrorCode
@@ -1401,12 +1390,17 @@ instance FromJSON ApiError where
 -- @field@ には 'validationErrorField' の結果を既定設定するため、単数形クエリパラメータ
 -- (@tag@ 等) のエラーでは必要に応じて呼び出し側で @field@ を上書きする。
 validationErrorToApiError :: ValidationError -> ApiError
-validationErrorToApiError err@BodyTooLarge{} = ApiError
+validationErrorToApiError err@(DocumentValError BodyTooLarge{}) = ApiError
     { code    = ErrPayloadTooLarge
     , message = toText err
     , field   = Just (validationErrorField err)
     }
-validationErrorToApiError err@TemplateBodyTooLarge{} = ApiError
+validationErrorToApiError err@(TemplateValError TemplateBodyTooLarge{}) = ApiError
+    { code    = ErrPayloadTooLarge
+    , message = toText err
+    , field   = Just (validationErrorField err)
+    }
+validationErrorToApiError err@(PreferencesValError PreferencesPayloadTooLarge{}) = ApiError
     { code    = ErrPayloadTooLarge
     , message = toText err
     , field   = Just (validationErrorField err)

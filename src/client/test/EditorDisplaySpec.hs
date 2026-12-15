@@ -19,6 +19,8 @@ import           Data.IORef
     , readIORef
     , writeIORef
     )
+import           Data.List.NonEmpty                   (NonEmpty(..))
+import qualified Data.List.NonEmpty                   as NE
 import qualified Data.Map.Strict                      as Map
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
@@ -152,6 +154,7 @@ import           TamaTsuzura.Client.I18n
     , formatLintFixAllNotice
     , formatMacroExtStepLabel
     , formatMacroRecordStoppedNotice
+    , formatExtensionSummary
     , formatMacroReplayNotice
     , formatManuscriptPages
     , formatMergeCleanFolded
@@ -165,10 +168,7 @@ import           TamaTsuzura.Client.I18n
     , isEnglishMessages
     , jaMessages
     , localeCode
-    , localizeCommandLabel
-    , localizeExtensionName
-    , localizeExtensionSummary
-    , localizeParamPlaceholder
+    , localizeText
     , parseBrowserLocale
     )
 import           TamaTsuzura.Client.I18n.En           (enMessages, resolveUiMessages)
@@ -295,6 +295,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , DocumentTitle
     , emptyTagSet
@@ -304,24 +305,34 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
     )
-import           TamaTsuzura.Common.Revision          (RevisionDetail(..), mkContentHash, mkRevisionId, toRevisionSummary)
+import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt, zeroNonNegativeInt)
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionSummary(..)
+    , mkContentHash
+    , mkRevisionId
+    , toRevisionSummary
+    )
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
+    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
+    , ExtensionParamSpec(..)
+    , ExtensionParamType(..)
     , ExtensionResult(..)
     , TextSelection(..)
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
-    , toExtensionCommandInfo
+    , jaEnText
     )
 import           Test.Hspec
     ( Spec
@@ -856,7 +867,7 @@ spec = do
             (sAfterPurgeA, _) <- runActionQueue env [DocumentPermanentlyDeleted 1 docA.id (Right ())] sWithMany
             Map.member docA.id sAfterPurgeA.cursorPositions `shouldBe` False
             (sAfterBulkB, _) <- runActionQueue env
-                [ BulkTrashStepCompleted 1 3 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docB.id] [])) ]
+                [ BulkTrashStepCompleted 1 3 True 1 1 [] [] 0 (Right (DocumentBatchResponse [docB.id] [])) ]
                 sAfterPurgeA
             Map.member docB.id sAfterBulkB.cursorPositions `shouldBe` False
             dels <- readIORef deletesRef
@@ -1432,22 +1443,21 @@ spec = do
                 mkMockExt eid cid fn = Extension
                     { metadata = ExtensionMetadata
                         { extensionId    = eid
-                        , name           = ExtensionName "mock"
+                        , name           = "mock"
                         , description    = "mock"
                         , version        = defaultExtensionVersion
                         , category       = CategoryTextTransform
                         , defaultEnabled = True
                         }
                     , commands =
-                        [ defaultExtensionCommand
+                        defaultExtensionCommand
                             cid
-                            (CommandName "mock")
                             "mock"
-                            False
+                            "mock"
+                            AnyFormat
                             []
                             (\ ctx -> Right (fn ctx.body))
-                        ]
-                    , transformBuffer = id
+                        :| []
                     }
                 extChangeBody :: Extension
                 extChangeBody = mkMockExt (ExtensionId "mock-ext") (CommandId "select-emoji") $
@@ -1634,19 +1644,7 @@ spec = do
             -- 3. App state updates, persistence, editor command dispatch, and format/mode guards
             mdDoc <- mkSampleDocument "doc-m47-p1-md" "折りたたみ文書"
             let plainDoc :: Document
-                plainDoc = Document
-                    { id        = mdDoc.id
-                    , title     = mdDoc.title
-                    , body      = mdDoc.body
-                    , format    = FormatPlainText
-                    , folder    = mdDoc.folder
-                    , tags      = mdDoc.tags
-                    , isPinned  = mdDoc.isPinned
-                    , revision  = mdDoc.revision
-                    , createdAt = mdDoc.createdAt
-                    , updatedAt = mdDoc.updatedAt
-                    , deletedAt = mdDoc.deletedAt
-                    }
+                plainDoc = withDocumentSummary (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle }) mdDoc
             authBase <- mkAuthenticatedState
             savedDsRef <- newIORef ([] :: [DisplaySettings])
             (baseEnv, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
@@ -1903,19 +1901,9 @@ spec = do
                 mdDoc :: Document
                 mdDoc = withDocBody (DocumentBody mdBody) docBase
                 plainDoc :: Document
-                plainDoc = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = DocumentBody "# Not markdown"
-                    , format    = FormatPlainText
-                    , folder    = docBase.folder
-                    , tags      = docBase.tags
-                    , isPinned  = docBase.isPinned
-                    , revision  = docBase.revision
-                    , createdAt = docBase.createdAt
-                    , updatedAt = docBase.updatedAt
-                    , deletedAt = docBase.deletedAt
-                    }
+                plainDoc = withDocumentSummary
+                    (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
+                    (withDocBody (DocumentBody "# Not markdown") docBase)
                 stMd :: ClientState
                 stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
                     { toolbarMenuOpen = True
@@ -2115,19 +2103,9 @@ spec = do
             authBase <- mkAuthenticatedState
             mdDoc <- mkSampleDocument "doc-m48-p1" "Zen執筆テスト"
             let plainDoc :: Document
-                plainDoc = Document
-                    { id        = mdDoc.id
-                    , title     = mdDoc.title
-                    , body      = DocumentBody "プレーンテキスト本文"
-                    , format    = FormatPlainText
-                    , folder    = mdDoc.folder
-                    , tags      = mdDoc.tags
-                    , isPinned  = mdDoc.isPinned
-                    , revision  = mdDoc.revision
-                    , createdAt = mdDoc.createdAt
-                    , updatedAt = mdDoc.updatedAt
-                    , deletedAt = mdDoc.deletedAt
-                    }
+                plainDoc = withDocumentSummary
+                    (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
+                    (withDocBody (DocumentBody "プレーンテキスト本文") mdDoc)
                 stMd :: ClientState
                 stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
                     { displaySettingsOpen = True
@@ -2462,19 +2440,9 @@ spec = do
             docB <- mkSampleDocument "doc-m62-b" "文書B"
             docPBase <- mkSampleDocument "doc-m62-p" "プレーン文書"
             let docP :: Document
-                docP = Document
-                    { id        = docPBase.id
-                    , title     = docPBase.title
-                    , body      = DocumentBody "plain text body"
-                    , format    = FormatPlainText
-                    , folder    = docPBase.folder
-                    , tags      = docPBase.tags
-                    , isPinned  = docPBase.isPinned
-                    , revision  = docPBase.revision
-                    , createdAt = docPBase.createdAt
-                    , updatedAt = docPBase.updatedAt
-                    , deletedAt = docPBase.deletedAt
-                    }
+                docP = withDocumentSummary
+                    (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
+                    (withDocBody (DocumentBody "plain text body") docPBase)
             savedVmRef <- newIORef ([] :: [DocumentViewMode])
             tabEvRef   <- newIORef ([] :: [TabSyncEvent])
             (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
@@ -2726,17 +2694,18 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) trashedDocBase
                 localDoc :: Document
                 localDoc = Document
-                    { id        = localId
-                    , title     = promotedDoc.title
-                    , body      = promotedDoc.body
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = localId
+                        , title     = promotedDoc.title
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = promotedDoc.body
                     }
             renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
             deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
@@ -2809,17 +2778,18 @@ spec = do
             localDiscardId <- expectRight (mkDocumentId "local-m62-discard")
             let mkLocalDoc :: DocumentId -> Document
                 mkLocalDoc did = Document
-                    { id        = did
-                    , title     = promotedDoc.title
-                    , body      = promotedDoc.body
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = did
+                        , title     = promotedDoc.title
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = promotedDoc.body
                     }
                 localDoc :: Document
                 localDoc = mkLocalDoc localId
@@ -3001,7 +2971,7 @@ spec = do
                     , cachedDocSummaries  = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
                     }
             (stAfterBulk, _) <- runActionQueue env
-                [ BulkTrashStepCompleted 1 5 True 1 1 [] [] 0 (Right (DocumentBatchResponse 1 [docA.id] [])) ]
+                [ BulkTrashStepCompleted 1 5 True 1 1 [] [] 0 (Right (DocumentBatchResponse [docA.id] [])) ]
                 stCleanupBase
             Map.lookup docA.id stAfterBulk.docViewModes `shouldBe` Nothing
 
@@ -3183,18 +3153,9 @@ spec = do
             sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
             docBase <- mkSampleDocument "doc-m63-plain" "プレーン文書"
             let docPlain :: Document
-                docPlain = Document
-                    docBase.id
-                    docBase.title
-                    (DocumentBody "一行目")
-                    FormatPlainText
-                    docBase.folder
-                    docBase.tags
-                    docBase.isPinned
-                    docBase.revision
-                    docBase.createdAt
-                    docBase.updatedAt
-                    docBase.deletedAt
+                docPlain = withDocumentSummary
+                    (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
+                    (withDocBody (DocumentBody "一行目") docBase)
                 stPlain :: ClientState
                 stPlain = (mkAuthenticatedStateFor sessionAlice)
                     { selectedDocument = Just docPlain
@@ -3311,13 +3272,15 @@ spec = do
             sBackActive.filterState.sortOrder `shouldBe` SortUpdatedDesc
             sBackActive.availableTags `shouldBe` [tagActive]
 
-        it "prefers dynamic ExtensionResult.summary in localizeExtensionSummary and falls back when Nothing or blank" $ do
-            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "動的サマリ: 3 件")
+        it "prefers dynamic ExtensionResult.summary in formatExtensionSummary and falls back when Nothing or blank" $ do
+            formatExtensionSummary jaMessages (Just (jaEnText "動的サマリ: 3 件" "Dynamic summary: 3 items"))
                 `shouldBe` "動的サマリ: 3 件"
-            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "   ")
-                `shouldBe` jaMessages.extTransformCmdAlnumSummary
-            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty Nothing
-                `shouldBe` jaMessages.extTransformCmdAlnumSummary
+            formatExtensionSummary enMessages (Just (jaEnText "動的サマリ: 3 件" "Dynamic summary: 3 items"))
+                `shouldBe` "Dynamic summary: 3 items"
+            formatExtensionSummary jaMessages (Just "   ")
+                `shouldBe` jaMessages.noticeExtensionApplied
+            formatExtensionSummary jaMessages Nothing
+                `shouldBe` jaMessages.noticeExtensionApplied
 
         it "recovers from transient ClientNetworkError when navigator.onLine is true and retries 5xx/429 sync failures with exponential backoff" $ do
             maxSyncRetryAttempts `shouldBe` 5
@@ -3326,19 +3289,13 @@ spec = do
             authBase <- mkAuthenticatedState
             doc <- mkSampleDocument "doc-m63-sync" "自動復旧文書"
             let docRev2 :: Document
-                docRev2 = Document
-                    { id        = doc.id
-                    , title     = doc.title
-                    , body      = DocumentBody "復旧後本文"
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = False
-                    , revision  = nextRevisionNumber doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docRev2 = withDocumentSummary
+                    (\ sm -> sm
+                        { lifecycle = DocActive False
+                        , revision  = nextRevisionNumber doc.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "復旧後本文") doc)
 
             -- 1. Transient network error on SaveCurrentDocument while browser online:
             --    1st PUT fails with network error, 1st health probe fails, 2nd health probe succeeds -> online + PUT succeeds!
@@ -3452,19 +3409,13 @@ spec = do
             --    even after item 1 consumed maxSyncRetryAttempts retries, and empty-queue SyncReconnectProbed resets retry count
             docTwo <- mkSampleDocument "doc-m63-sync-2" "自動復旧文書2"
             let docTwoRev2 :: Document
-                docTwoRev2 = Document
-                    { id        = docTwo.id
-                    , title     = docTwo.title
-                    , body      = DocumentBody "復旧後本文2"
-                    , format    = docTwo.format
-                    , folder    = docTwo.folder
-                    , tags      = docTwo.tags
-                    , isPinned  = False
-                    , revision  = nextRevisionNumber docTwo.revision
-                    , createdAt = docTwo.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docTwoRev2 = withDocumentSummary
+                    (\ sm -> sm
+                        { lifecycle = DocActive False
+                        , revision  = nextRevisionNumber docTwo.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "復旧後本文2") docTwo)
                 pendingDocTwo :: PendingSyncSave
                 pendingDocTwo = pending429
                     { docId    = docTwo.id
@@ -3598,29 +3549,31 @@ spec = do
                 folderResp = FolderListResponse
                     { folders      = [fpWork, fpSub]
                     , folderCounts =
-                        [ FolderCountEntry fpWork 1
-                        , FolderCountEntry fpSub 1
+                        [ FolderCountEntry fpWork (clampNonNegativeInt 1)
+                        , FolderCountEntry fpSub (clampNonNegativeInt 1)
                         ]
-                    , totalCount   = 2
-                    , rootCount    = 0
+                    , totalCount   = clampNonNegativeInt 2
+                    , rootCount    = zeroNonNegativeInt
                     }
 
                 revDetail :: RevisionDetail
                 revDetail = RevisionDetail
-                    { id               = revId
-                    , documentId       = doc.id
-                    , revision         = doc.revision
-                    , parentRevisionId = Nothing
-                    , title            = doc.title
-                    , body             = doc.body
-                    , format           = doc.format
-                    , diff             = emptyUnifiedDiff
-                    , contentHash      = revHash
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId
+                        , documentId       = doc.id
+                        , revision         = doc.revision
+                        , parentRevisionId = Nothing
+                        , title            = doc.title
+                        , format           = doc.format
+                        , contentHash      = revHash
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = doc.body
+                    , diff = emptyUnifiedDiff
                     }
 
                 -- Revision panel open -> revision detail tablist
@@ -3890,19 +3843,7 @@ spec = do
         it "structures editor overflow menu with category headings, renders mobile advanced sheet header/backdrop, and exposes keyboard accessory Preview/Search" $ do
             docMd <- mkSampleDocument "doc-m70p1-md" "Markdown 文書"
             let docPlain :: Document
-                docPlain = Document
-                    { id        = docMd.id
-                    , title     = docMd.title
-                    , body      = docMd.body
-                    , format    = FormatPlainText
-                    , folder    = docMd.folder
-                    , tags      = docMd.tags
-                    , isPinned  = docMd.isPinned
-                    , revision  = docMd.revision
-                    , createdAt = docMd.createdAt
-                    , updatedAt = docMd.updatedAt
-                    , deletedAt = docMd.deletedAt
-                    }
+                docPlain = withDocumentSummary (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle }) docMd
                 docTrashed :: Document
                 docTrashed = withDocDeletedAt (Just sampleUtcTime) docMd
             authBase <- mkAuthenticatedState
@@ -4259,17 +4200,27 @@ spec = do
             formatMacroStepLocalized True (MacroInsertText "hello") `shouldBe` "Type \"hello\""
             formatMacroStepLocalized True (MacroEditorCmd "moveLineUp") `shouldBe` "Move line up"
 
-            -- 2. All 8 bundled extensions have English names, commands, and parameter placeholders
+            -- 2. All 8 bundled extensions provide English & Japanese names, commands, and parameter placeholders via LocalizedText
             forM_ bundledExtensions $ \ ext -> do
                 let enName :: Text
-                    enName = localizeExtensionName enMessages ext.metadata
+                    enName = localizeText enMessages ext.metadata.name
                 Txt.null enName `shouldBe` False
                 forM_ ext.commands $ \ cmd -> do
                     let enCmdLbl :: Text
-                        enCmdLbl = localizeCommandLabel enMessages ext.metadata.extensionId (toExtensionCommandInfo cmd)
+                        enCmdLbl = localizeText enMessages cmd.label
                     Txt.null enCmdLbl `shouldBe` False
-            localizeParamPlaceholder enMessages (ExtensionId "japanese-prose-lint") (CommandId "lint-japanese-prose") "custom_ng_words" (Just "例: foo")
-                `shouldBe` Just "e.g. very,extremely"
+            let ngPlaceholders :: [Text]
+                ngPlaceholders =
+                    [ localizeText enMessages ph
+                    | ext <- bundledExtensions
+                    , ext.metadata.extensionId == ExtensionId "japanese-prose-lint"
+                    , cmd <- NE.toList ext.commands
+                    , cmd.commandId == CommandId "lint-japanese-prose"
+                    , pSpec <- cmd.paramSpecs
+                    , pSpec.paramKey == "custom_ng_words"
+                    , ParamText _ _ (Just ph) <- [pSpec.paramType]
+                    ]
+            ngPlaceholders `shouldBe` ["e.g. very,extremely"]
 
             -- 3. English View rendering: display bar Language selector + Markdown Preview TOC/Footnotes/WikiLink
             docBase <- mkSampleDocument "doc-en-view" "English Preview Doc"

@@ -15,6 +15,7 @@ module TamaTsuzura.Extensions.MarkdownFormatter
     , insertOrUpdateTocWithDepth
     ) where
 
+import           Data.List.NonEmpty               (NonEmpty(..))
 import qualified Data.Map.Strict                  as Map
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
@@ -28,28 +29,29 @@ import           TamaTsuzura.Common.Markdown.Slug
     )
 import           TamaTsuzura.Common.ToText        (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandExecutionProfile(..)
+    , CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionError(..)
+    , ExtensionErrorCode(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , jaEnText
     , mkSelectParam
+    , withExecutionProfile
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState(..)
     , hasLeadingHorizontalSpace
     , isClosingFence
-    , isEnglishLocale
     , isHorizontalSpace
     , isThematicBreak
     , mapLinesPreservingEnd
@@ -64,60 +66,66 @@ markdownFormatterExtension :: Extension
 markdownFormatterExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "markdown-formatter"
-        , name           = ExtensionName "Markdown 整形"
-        , description    = "見出し・箇条書きの書式統一と目次 (TOC) の自動生成を行います。"
+        , name           = jaEnText "Markdown 整形" "Markdown Formatter"
+        , description    = jaEnText
+            "見出し・箇条書きの書式統一と目次 (TOC) の自動生成を行います。"
+            "Standardizes heading/list formatting and generates or updates a Table of Contents (TOC)."
         , version        = defaultExtensionVersion
         , category       = CategoryMarkdown
         , defaultEnabled = True
         }
     , commands =
-        [ (defaultExtensionCommand
-            (CommandId "format-markdown")
-            (CommandName "Markdown 書式整形")
-            "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
-            True
-            [ mkSelectParam
-                "list_marker"
-                "箇条書き記号"
-                "-"
-                [ ExtensionParamOption "-" "- (ハイフン)"
-                , ExtensionParamOption "*" "* (アスタリスク)"
+        withExecutionProfile (TransformCommand True)
+            (defaultExtensionCommand
+                (CommandId "format-markdown")
+                (jaEnText "Markdown 書式整形" "Format Markdown")
+                (jaEnText
+                    "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
+                    "Normalizes heading spacing, bullet markers, and trailing spaces (code blocks protected).")
+                MarkdownOnly
+                [ mkSelectParam
+                    "list_marker"
+                    (jaEnText "箇条書き記号" "Bullet marker")
+                    "-"
+                    ( ExtensionParamOption "-" (jaEnText "- (ハイフン)" "- (Hyphen)")
+                    :| [ ExtensionParamOption "*" (jaEnText "* (アスタリスク)" "* (Asterisk)") ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let marker :: Text
-                    marker = case Map.lookup "list_marker" ctx.params of
-                        Just "*" -> "*"
-                        _        -> "-"
-                in  Right (defaultExtensionResult (formatMarkdownBodyWithMarker marker ctx.body))
-                        { summary = Just (if isEnglishLocale ctx.locale then "Formatted Markdown." else "Markdown の書式を整形しました。") }))
-            { supportsSaveHook = True }
-        , defaultExtensionCommand
-            (CommandId "insert-toc")
-            (CommandName "目次 (TOC) を生成・更新")
-            "文書内の見出しからリンク付き目次ブロックを先頭へ挿入または更新します。"
-            True
-            [ mkSelectParam
-                "max_depth"
-                "対象見出しレベル"
-                "3"
-                [ ExtensionParamOption "2" "#〜## (H2 まで)"
-                , ExtensionParamOption "3" "#〜### (H3 まで)"
-                , ExtensionParamOption "4" "#〜#### (H4 まで)"
+                (\ ctx ->
+                    let marker :: Text
+                        marker = case Map.lookup "list_marker" ctx.params of
+                            Just "*" -> "*"
+                            _        -> "-"
+                    in  Right (defaultExtensionResult (formatMarkdownBodyWithMarker marker ctx.body))
+                            { summary = Just (jaEnText "Markdown の書式を整形しました。" "Formatted Markdown.") }))
+        :| [ defaultExtensionCommand
+                (CommandId "insert-toc")
+                (jaEnText "目次 (TOC) を生成・更新" "Generate / update TOC")
+                (jaEnText
+                    "文書内の見出しからリンク付き目次ブロックを生成または元の位置で更新します。"
+                    "Generates or updates a linked Table of Contents block from document headings.")
+                MarkdownOnly
+                [ mkSelectParam
+                    "max_depth"
+                    (jaEnText "対象見出しレベル" "Max heading depth")
+                    "3"
+                    ( ExtensionParamOption "2" (jaEnText "#〜## (H2 まで)" "#-## (up to H2)")
+                    :| [ ExtensionParamOption "3" (jaEnText "#〜### (H3 まで)" "#-### (up to H3)")
+                       , ExtensionParamOption "4" (jaEnText "#〜#### (H4 まで)" "#-#### (up to H4)")
+                       ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let maxDepth :: Int
-                    maxDepth = case Map.lookup "max_depth" ctx.params of
-                        Just "2" -> 2
-                        Just "4" -> 4
-                        _        -> 3
-                in  case insertOrUpdateTocWithDepth maxDepth ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
-                        Right next  -> Right (defaultExtensionResult next)
-                            { summary = Just (if isEnglishLocale ctx.locale then "Generated/updated Table of Contents (TOC)." else "目次 (TOC) を生成・更新しました。") })
-        ]
-    , transformBuffer = formatMarkdownBody
+                (\ ctx ->
+                    let maxDepth :: Int
+                        maxDepth = case Map.lookup "max_depth" ctx.params of
+                            Just "2" -> 2
+                            Just "4" -> 4
+                            _        -> 3
+                    in  case insertOrUpdateTocWithDepth maxDepth ctx.body of
+                            Left err   -> Left err
+                            Right next -> Right (defaultExtensionResult next)
+                                { summary = Just (jaEnText "目次 (TOC) を生成・更新しました。" "Generated/updated Table of Contents (TOC).") })
+           ]
     }
 
 -- | Markdown 本文の書式を純粋に整形する (既定マーカー @-@、CRLF は LF へ正規化する)。
@@ -199,13 +207,13 @@ tocEndMarker :: Text
 tocEndMarker = "<!-- /TOC -->"
 
 -- | 文書内の見出し (@#@ 〜 @###@、コードブロック内を除く) からリンク付き TOC ブロックを生成・更新する。
-insertOrUpdateToc :: DocumentBody -> Either Text DocumentBody
+insertOrUpdateToc :: DocumentBody -> Either ExtensionError DocumentBody
 insertOrUpdateToc = insertOrUpdateTocWithDepth 3
 
 -- | 指定した最大見出しレベル (1〜6) までの見出しからアンカーリンク付き TOC ブロックを生成・更新する。
 -- 既存の閉じた TOC ブロックが存在する場合は元の挿入位置を保ったままインプレース更新し、
 -- 新規挿入時は先頭に YAML Frontmatter (@--- ... ---@) があればその直後へ、無ければ文書先頭へ挿入する。
-insertOrUpdateTocWithDepth :: Int -> DocumentBody -> Either Text DocumentBody
+insertOrUpdateTocWithDepth :: Int -> DocumentBody -> Either ExtensionError DocumentBody
 insertOrUpdateTocWithDepth maxDepth body =
     let clampedMax :: Int
         clampedMax = max 1 (min 6 maxDepth)
@@ -227,7 +235,12 @@ insertOrUpdateTocWithDepth maxDepth body =
         headings :: [(Int, Text, Text)]
         headings = filter (\ (lvl, ttl, _) -> lvl <= clampedMax && not (Txt.null ttl)) allHeadings
     in  if null headings
-            then Left "no_headings"
+            then Left
+                (ExtensionExecutionError
+                    ExtErrNoTargetFound
+                    (jaEnText
+                        "見出しが見つからないため目次を生成できません。"
+                        "No headings found to generate Table of Contents."))
             else
                 let tocLines :: [Text]
                     tocLines =

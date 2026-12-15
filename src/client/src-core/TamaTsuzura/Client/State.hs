@@ -183,6 +183,7 @@ module TamaTsuzura.Client.State
     ) where
 
 import qualified Data.Char                       as Char
+import qualified Data.List.NonEmpty              as NE
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe, isJust)
@@ -399,6 +400,7 @@ import           TamaTsuzura.Common.Merge
     ( ConflictChoice(..)
     , MergeOutcome(..)
     )
+import           TamaTsuzura.Common.Quantity     (ConflictIndex)
 import           TamaTsuzura.Common.Preferences
     ( CursorPositionsResponse(..)
     , SavedSearch(..)
@@ -1579,7 +1581,7 @@ data MergeSession = MergeSession
       -- ^ 共通祖先リビジョンの再構成済み本文
     , mergeOutcome          :: !MergeOutcome
       -- ^ 純粋 3-way マージ ('mergeThreeWay') の構造化結果
-    , choices               :: !(Map Int ConflictChoice)
+    , choices               :: !(Map ConflictIndex ConflictChoice)
       -- ^ 競合ブロックインデックスごとの選択済み解決方針
     , metadataChoices       :: !(Map MetadataField MetadataChoice)
       -- ^ メタデータ項目ごとの採用方針 (未選択項目は既定でローカル側を採用)
@@ -1589,9 +1591,9 @@ data MergeSession = MergeSession
       -- ^ 解決結果の別文書保存 (@POST@) 実行中フラグ (M68 Phase 2)
     , expandedCleanRegions  :: !(Set Int)
       -- ^ 展開表示している無競合 ('MergeClean') 領域のインデックス集合
-    , lastJumpedConflictIdx :: !(Maybe Int)
+    , lastJumpedConflictIdx :: !(Maybe ConflictIndex)
       -- ^ 「次の未解決競合へ」で直近ジャンプした競合ブロック番号
-    , activeConflictIdx     :: !(Maybe Int)
+    , activeConflictIdx     :: !(Maybe ConflictIndex)
       -- ^ キーボード操作および強調表示の対象となっている競合ブロック番号 (M68 Phase 2)
     , mergeViewTab          :: !MergeViewTab
       -- ^ 現在選択中のマージモーダルタブ (解決 / 結果プレビュー; M68 Phase 2)
@@ -2447,7 +2449,7 @@ initialClientStateWithBase initBasePath exts =
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
     toCatalogEntry ext = ExtensionCatalogEntry
         { metadata = ext.metadata
-        , commands = map toExtensionCommandInfo ext.commands
+        , commands = map toExtensionCommandInfo (NE.toList ext.commands)
         }
 
 -- | 複数選択一括操作バー内で展開するインライン入力パネル種別 (M66)。

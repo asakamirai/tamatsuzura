@@ -278,6 +278,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , FolderPath
     , Tag
@@ -293,9 +294,23 @@ import           TamaTsuzura.Common.Document
     , mkTagSetFromTexts
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.Merge             (ConflictChoice(..), MergeOutcome(..), MergeRegion(..))
-import           TamaTsuzura.Common.Revision          (RevisionDetail(..), mkContentHash, mkRevisionId)
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , mkPositiveInt
+    , nonNegativeIntValue
+    , onePositiveInt
+    , positiveIntValue
+    , zeroNonNegativeInt
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionSummary(..)
+    , mkContentHash
+    , mkRevisionId
+    )
 import           TamaTsuzura.Common.Search            (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -308,7 +323,9 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( DocumentValidationError(..)
+    , QueryValidationError(..)
+    , ValidationError(..)
     , maxBatchDocumentIds
     , maxDocumentBodyBytes
     , maxDocumentTitleLength
@@ -407,12 +424,12 @@ spec = do
 
             let invalidTitleDraft :: EditorDraft
                 invalidTitleDraft = withDraftTitle "bad\ntitle" validDraft
-            validateEditorDraft invalidTitleDraft `shouldBe` Left TitleContainsControlChar
+            validateEditorDraft invalidTitleDraft `shouldBe` Left (DocumentValError TitleContainsControlChar)
 
             let oversizedDraft :: EditorDraft
                 oversizedDraft = withDraftBody (DocumentBody (Txt.replicate (maxDocumentBodyBytes + 1) "a")) validDraft
             validateEditorDraft oversizedDraft
-                `shouldBe` Left (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                `shouldBe` Left (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
 
         it "detects unsaved dirty state accurately for active and trashed documents" $ do
             doc <- mkSampleDocument "doc-dirty" "元のタイトル"
@@ -453,7 +470,7 @@ spec = do
             q.folderFilter `shouldBe` FolderFilterPath folderA True
             fmap toText q.search `shouldBe` Just "検索語"
             buildListQueryFromFilter (flt { searchInput = "bad\nquery" })
-                `shouldBe` Left SearchQueryContainsControlChar
+                `shouldBe` Left (QueryValError SearchQueryContainsControlChar)
 
         it "transitions document loading with stale-response guard, save, soft-delete, restore, and permanent delete" $ do
             docA <- mkSampleDocument "doc-a" "文書A"
@@ -539,19 +556,12 @@ spec = do
 
             savedTitle <- expectRight (mkDocumentTitle "送信タイトル")
             let serverDoc :: Document
-                serverDoc = Document
-                    { id        = doc.id
-                    , title     = savedTitle
-                    , body      = sentDraft.body
-                    , format    = doc.format
-                    , folder    = doc.folder
-                    , tags      = doc.tags
-                    , isPinned  = doc.isPinned
-                    , revision  = doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = doc.updatedAt
-                    , deletedAt = Nothing
-                    }
+                serverDoc = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = savedTitle
+                        , lifecycle = DocActive doc.isPinned
+                        })
+                    (withDocBody sentDraft.body doc)
 
                 afterSave :: ClientState
                 afterSave = applyDocumentSaved jaMessages doc.id (Right serverDoc) inFlightState
@@ -661,7 +671,7 @@ spec = do
                 listRes :: DocumentListResponse
                 listRes = DocumentListResponse
                     { documents     = []
-                    , total         = 0
+                    , total         = zeroNonNegativeInt
                     , searchMatches = Map.empty
                     }
 
@@ -918,7 +928,7 @@ spec = do
 
             docEmoji <- do
                 d <- mkSampleDocument "doc-p2-emoji" "絵文字"
-                pure (Document d.id d.title (DocumentBody emojiBody) d.format d.folder d.tags d.isPinned d.revision d.createdAt d.updatedAt d.deletedAt)
+                pure (withDocBody (DocumentBody emojiBody) d)
             let trimExtId :: ExtensionId
                 trimExtId = ExtensionId "trim-trailing-spaces"
                 sAtCursor :: ClientState
@@ -953,7 +963,7 @@ spec = do
             -- Changing body with emoji keeps UTF-16 selection offset without truncating to codepoint count (6)
             docEmojiTrail <- do
                 d <- mkSampleDocument "doc-p2-emoji-2" "絵文字2"
-                pure (Document d.id d.title (DocumentBody "🎉🎉\nabc   ") d.format d.folder d.tags d.isPinned d.revision d.createdAt d.updatedAt d.deletedAt)
+                pure (withDocBody (DocumentBody "🎉🎉\nabc   ") d)
             let sEmojiTrail :: ClientState
                 sEmojiTrail = (applyDocumentCreated jaMessages (Right docEmojiTrail) authBase)
                     { extRuntime = (applyDocumentCreated jaMessages (Right docEmojiTrail) authBase).extRuntime { enabledExtensions = Set.singleton trimExtId }
@@ -1414,13 +1424,13 @@ spec = do
                 resp = FolderListResponse
                     { folders      = [fpC, fpA, fpB, fpD]
                     , folderCounts =
-                        [ FolderCountEntry fpC 1
-                        , FolderCountEntry fpA 2
-                        , FolderCountEntry fpB 3
-                        , FolderCountEntry fpD 4
+                        [ FolderCountEntry fpC (clampNonNegativeInt 1)
+                        , FolderCountEntry fpA (clampNonNegativeInt 2)
+                        , FolderCountEntry fpB (clampNonNegativeInt 3)
+                        , FolderCountEntry fpD (clampNonNegativeInt 4)
                         ]
-                    , rootCount    = 5
-                    , totalCount   = 15
+                    , rootCount    = clampNonNegativeInt 5
+                    , totalCount   = clampNonNegativeInt 15
                     }
                 roots :: [FolderTreeNode]
                 roots = buildFolderTree resp
@@ -1457,8 +1467,8 @@ spec = do
             docNovel <- mkSampleDocument "doc-m51-novel" "小説文書"
             docTrash <- mkSampleDocument "doc-m51-trash" "ゴミ箱文書"
             docBob <- mkSampleDocument "doc-m51-bob" "他ユーザー文書"
-            let docNovelInFolder = Document docNovel.id docNovel.title docNovel.body docNovel.format (Just fpA) docNovel.tags False docNovel.revision docNovel.createdAt docNovel.updatedAt Nothing
-                docTrashInFolder = Document docTrash.id docTrash.title docTrash.body docTrash.format (Just fpD) docTrash.tags False docTrash.revision docTrash.createdAt docTrash.updatedAt (Just sampleLaterUtcTime)
+            let docNovelInFolder = withDocumentSummary (\ sm -> sm { folder = Just fpA, lifecycle = DocActive False }) docNovel
+                docTrashInFolder = withDocumentSummary (\ sm -> sm { folder = Just fpD, lifecycle = DocTrashed sampleLaterUtcTime }) docTrash
                 summaryMap :: Map.Map DocumentId CachedDocumentSummary
                 summaryMap = Map.fromList
                     [ (docRoot.id, CachedDocumentSummary uidAlice (toDocumentSummary docRoot) sampleUtcTime)
@@ -1472,13 +1482,13 @@ spec = do
                 trashedFolders = collectFolderListFromSummaries uidAlice StatusTrashed summaryMap
                 allFoldersRes :: FolderListResponse
                 allFoldersRes = collectFolderListFromSummaries uidAlice StatusAll summaryMap
-            activeFolders.rootCount `shouldBe` 1
-            activeFolders.totalCount `shouldBe` 2
-            activeFolders.folderCounts `shouldBe` [FolderCountEntry fpA 1]
-            trashedFolders.rootCount `shouldBe` 0
-            trashedFolders.totalCount `shouldBe` 1
-            trashedFolders.folderCounts `shouldBe` [FolderCountEntry fpD 1]
-            allFoldersRes.totalCount `shouldBe` 3
+            nonNegativeIntValue activeFolders.rootCount `shouldBe` 1
+            nonNegativeIntValue activeFolders.totalCount `shouldBe` 2
+            activeFolders.folderCounts `shouldBe` [FolderCountEntry fpA (clampNonNegativeInt 1)]
+            nonNegativeIntValue trashedFolders.rootCount `shouldBe` 0
+            nonNegativeIntValue trashedFolders.totalCount `shouldBe` 1
+            trashedFolders.folderCounts `shouldBe` [FolderCountEntry fpD (clampNonNegativeInt 1)]
+            nonNegativeIntValue allFoldersRes.totalCount `shouldBe` 3
 
         it "preserves folder tree subtree count invariants across arbitrary folder entries (QuickCheck)" $
             property $
@@ -1492,13 +1502,13 @@ spec = do
                             Map.empty
                             rawPaths
                         entriesList :: [FolderCountEntry]
-                        entriesList = [FolderCountEntry fp cnt | (fp, cnt) <- Map.toAscList grouped]
+                        entriesList = [FolderCountEntry fp (clampNonNegativeInt cnt) | (fp, cnt) <- Map.toAscList grouped]
                         rootCnt :: Int
                         rootCnt = 2
                         totalCnt :: Int
-                        totalCnt = rootCnt + sum (map (.count) entriesList)
+                        totalCnt = rootCnt + sum (map (nonNegativeIntValue . (.count)) entriesList)
                         resp :: FolderListResponse
-                        resp = FolderListResponse (map (.folder) entriesList) entriesList rootCnt totalCnt
+                        resp = FolderListResponse (map (.folder) entriesList) entriesList (clampNonNegativeInt rootCnt) (clampNonNegativeInt totalCnt)
                         roots :: [FolderTreeNode]
                         roots = buildFolderTree resp
                         checkNode :: FolderTreeNode -> Bool
@@ -1522,7 +1532,14 @@ spec = do
             tagA <- expectRight (mkTag "草稿")
             docSrc <- mkSampleDocument "doc-dup-src" "元文書"
             let pinnedSrc :: Document
-                pinnedSrc = Document docSrc.id docSrc.title (DocumentBody "# 元本文") FormatPlainText (Just fp) (expectPureTagSet tagA) True docSrc.revision docSrc.createdAt docSrc.updatedAt Nothing
+                pinnedSrc = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatPlainText
+                        , folder    = Just fp
+                        , tags      = expectPureTagSet tagA
+                        , lifecycle = DocActive True
+                        })
+                    (withDocBody (DocumentBody "# 元本文") docSrc)
             dupReq <- expectRight (buildDuplicateDocumentRequest untitled suffix pinnedSrc)
             toText dupReq.title `shouldBe` ("元文書" <> suffix)
             dupReq.body `shouldBe` DocumentBody "# 元本文"
@@ -1557,7 +1574,7 @@ spec = do
             let sUnpinned :: DocumentSummary
                 sUnpinned = toDocumentSummary doc1
                 sPinned :: DocumentSummary
-                sPinned = DocumentSummary doc2.id doc2.title doc2.format doc2.folder doc2.tags True doc2.revision doc2.createdAt doc2.updatedAt Nothing
+                sPinned = (toDocumentSummary doc2) { lifecycle = DocActive True }
             pinRef <- newIORef Nothing
             let pinClient :: ApiClient
                 pinClient = ApiClient
@@ -1582,7 +1599,7 @@ spec = do
             uid <- mkSampleUserId "user-alice"
             fpWork <- expectRight (mkFolderPath "work")
             let docInFolder :: Document
-                docInFolder = Document doc2.id doc2.title doc2.body doc2.format (Just fpWork) doc2.tags False doc2.revision doc2.createdAt doc2.updatedAt Nothing
+                docInFolder = withDocumentSummary (\ sm -> sm { folder = Just fpWork, lifecycle = DocActive False }) doc2
                 cachedDocs :: [CachedDocument]
                 cachedDocs = [CachedDocument uid doc1 sampleUtcTime, CachedDocument uid docInFolder sampleUtcTime]
                 cachedSums :: [CachedDocumentSummary]
@@ -1630,9 +1647,9 @@ spec = do
             docB <- mkSampleDocument "doc-m51-b" "文書B"
             dupServerDoc <- mkSampleDocument "doc-m51-dup" "文書A (コピー)"
             let docBUpdated :: Document
-                docBUpdated = Document docB.id docB.title docB.body docB.format (Just fpWork) docB.tags False docB.revision docB.createdAt sampleLaterUtcTime Nothing
+                docBUpdated = withDocumentSummary (\ sm -> sm { folder = Just fpWork, lifecycle = DocActive False, updatedAt = sampleLaterUtcTime }) docB
                 pinnedSummaryA :: DocumentSummary
-                pinnedSummaryA = DocumentSummary docA.id docA.title docA.format docA.folder docA.tags True docA.revision docA.createdAt docA.updatedAt Nothing
+                pinnedSummaryA = (toDocumentSummary docA) { lifecycle = DocActive True }
             broadcastRef <- newIORef ([] :: [TabSyncEvent])
             (envBase, reqRef, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
@@ -1646,7 +1663,7 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url)
                         | "/api/folders" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)))))
                         | "/api/documents" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA] 1))))
                         | otherwise ->
@@ -1675,7 +1692,7 @@ spec = do
                         [ (docA.id, toCachedDocumentSummary (CachedDocument uid docA sampleUtcTime))
                         , (docBUpdated.id, toCachedDocumentSummary (CachedDocument uid docBUpdated sampleLaterUtcTime))
                         ]
-                    , folderCountsResponse = FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2
+                    , folderCountsResponse = FolderListResponse [fpWork] [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)
                     , availableFolders     = [fpWork]
                     }
 
@@ -1760,11 +1777,11 @@ spec = do
             -- Quick Switcher pinned tie-breaker: pinned beats newer unpinned, while MRU still beats non-MRU pinned
             docMru <- mkSampleDocument "doc-m51-mru" "文書C"
             let sOldPinned :: DocumentSummary
-                sOldPinned = DocumentSummary docA.id docA.title docA.format Nothing emptyTagSet True docA.revision docA.createdAt sampleUtcTime Nothing
+                sOldPinned = (toDocumentSummary docA) { folder = Nothing, tags = emptyTagSet, lifecycle = DocActive True, updatedAt = sampleUtcTime }
                 sNewUnpinned :: DocumentSummary
-                sNewUnpinned = DocumentSummary docBUpdated.id docBUpdated.title docBUpdated.format Nothing emptyTagSet False docBUpdated.revision docBUpdated.createdAt sampleLaterUtcTime Nothing
+                sNewUnpinned = (toDocumentSummary docBUpdated) { folder = Nothing, tags = emptyTagSet, lifecycle = DocActive False, updatedAt = sampleLaterUtcTime }
                 sMruUnpinned :: DocumentSummary
-                sMruUnpinned = DocumentSummary docMru.id docMru.title docMru.format Nothing emptyTagSet False docMru.revision docMru.createdAt sampleUtcTime Nothing
+                sMruUnpinned = (toDocumentSummary docMru) { folder = Nothing, tags = emptyTagSet, lifecycle = DocActive False, updatedAt = sampleUtcTime }
                 rankedNoMru :: [QuickDocCandidate]
                 rankedNoMru = rankQuickDocCandidates "" jaMessages.untitledDocument [] Nothing Set.empty [sNewUnpinned, sOldPinned]
                 rankedWithMru :: [QuickDocCandidate]
@@ -1774,7 +1791,7 @@ spec = do
 
             -- FoldersLoaded stale-status guard ignores responses for non-active status tabs
             let wrongStatusResp :: FolderListResponse
-                wrongStatusResp = FolderListResponse [] [] 99 99
+                wrongStatusResp = FolderListResponse [] [] (clampNonNegativeInt 99) (clampNonNegativeInt 99)
             (stAfterStaleFolders, _) <- runActionQueue env [FoldersLoaded stCleanA.authSessionSeq StatusTrashed (Right wrongStatusResp)] stCleanA
             stAfterStaleFolders.folderCountsResponse `shouldBe` stCleanA.folderCountsResponse
 
@@ -1782,7 +1799,10 @@ spec = do
             revId1 <- expectRight (mkRevisionId "rev-m51-merge")
             hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
             let baseDet :: RevisionDetail
-                baseDet = RevisionDetail revId1 docA.id initialRevisionNumber Nothing docA.title docA.body FormatMarkdown (UnifiedDiff "") hash1 sampleUtcTime Nothing Nothing 0 0
+                baseDet = RevisionDetail
+                    (RevisionSummary revId1 docA.id initialRevisionNumber Nothing docA.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt)
+                    docA.body
+                    (UnifiedDiff "")
                 localPinPs :: PendingSyncSave
                 localPinPs = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime Nothing Nothing
                 localPinNoBaseMeta :: PendingSyncSave
@@ -1790,7 +1810,7 @@ spec = do
                 localPinLegacyBaseMeta :: PendingSyncSave
                 localPinLegacyBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet Nothing)) False sampleUtcTime Nothing Nothing
                 srvUnpinned :: Document
-                srvUnpinned = Document docA.id docA.title docA.body FormatMarkdown Nothing emptyTagSet False (nextRevisionNumber initialRevisionNumber) docA.createdAt sampleLaterUtcTime Nothing
+                srvUnpinned = withDocumentSummary (\ sm -> sm { format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, lifecycle = DocActive False, revision = nextRevisionNumber initialRevisionNumber, updatedAt = sampleLaterUtcTime }) docA
                 pinAutoChoices :: Map.Map MetadataField MetadataChoice
                 pinAutoChoices = initialMergeMetadataChoices baseDet localPinPs srvUnpinned
             Map.lookup MetaFieldPinned pinAutoChoices `shouldBe` Just MetaChooseOurs
@@ -1810,7 +1830,7 @@ spec = do
                     , serverDocument        = srvUnpinned
                     , localSave             = localPinPs
                     , baseBody              = docA.body
-                    , mergeOutcome          = MergeOutcome [MergeClean ["ok\n"]] 0 False
+                    , mergeOutcome          = MergeOutcome [MergeClean ["ok\n"]]
                     , choices               = Map.empty
                     , metadataChoices       = pinAutoChoices
                     , isSavingMerge         = False
@@ -1842,7 +1862,7 @@ spec = do
 
             -- ConflictMergeSaved 409 retry preserves resolved isPinned on reload
             let srvRev3 :: Document
-                srvRev3 = Document docA.id docA.title docA.body FormatMarkdown Nothing emptyTagSet False (nextRevisionNumber srvUnpinned.revision) docA.createdAt sampleLaterUtcTime Nothing
+                srvRev3 = withDocumentSummary (\ sm -> sm { format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, lifecycle = DocActive False, revision = nextRevisionNumber srvUnpinned.revision, updatedAt = sampleLaterUtcTime }) docA
             (envRetry409, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
                     (MethodGet, "/api/documents/doc-m51-a") ->
@@ -1933,9 +1953,9 @@ spec = do
             -- (C2) ConfirmSaveAndNavigate with NavDuplicateDocument on dirty local-* promotes ID and duplicates without GET /api/documents/local-*
             localDirtyId <- expectRight (mkLocalDocumentId sampleUtcTime 77)
             let localDirtyDoc :: Document
-                localDirtyDoc = Document localDirtyId docA.title (DocumentBody "ローカル初稿") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                localDirtyDoc = Document (DocumentSummary localDirtyId docA.title FormatMarkdown Nothing emptyTagSet (DocActive False) initialRevisionNumber sampleUtcTime sampleUtcTime) (DocumentBody "ローカル初稿")
                 promotedServerDoc :: Document
-                promotedServerDoc = Document docA.id docA.title (DocumentBody "ローカル保存済み本文") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleLaterUtcTime Nothing
+                promotedServerDoc = Document (DocumentSummary docA.id docA.title FormatMarkdown Nothing emptyTagSet (DocActive False) initialRevisionNumber sampleUtcTime sampleLaterUtcTime) (DocumentBody "ローカル保存済み本文")
             postCountRef <- newIORef (0 :: Int)
             (envC2, c2ReqRef, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
@@ -1989,19 +2009,7 @@ spec = do
             docPinnedBase <- mkSampleDocument "doc-m60-pinned" "ピン留め文書"
             docUnpinned   <- mkSampleDocument "doc-m60-plain"  "通常文書"
             let docPinned :: Document
-                docPinned = Document
-                    { id        = docPinnedBase.id
-                    , title     = docPinnedBase.title
-                    , body      = docPinnedBase.body
-                    , format    = docPinnedBase.format
-                    , folder    = docPinnedBase.folder
-                    , tags      = docPinnedBase.tags
-                    , isPinned  = True
-                    , revision  = docPinnedBase.revision
-                    , createdAt = docPinnedBase.createdAt
-                    , updatedAt = docPinnedBase.updatedAt
-                    , deletedAt = docPinnedBase.deletedAt
-                    }
+                docPinned = withDocumentSummary (\ sm -> sm { lifecycle = DocActive True }) docPinnedBase
                 stOnlyUnpinned :: ClientState
                 stOnlyUnpinned = stAuth
                     { documentSummaries = [toDocumentSummary docUnpinned]
@@ -2063,18 +2071,7 @@ spec = do
                 case (req.method, req.url) of
                     (MethodPut, "/api/documents/doc-m60-3/pin") ->
                         let pinned3 :: DocumentSummary
-                            pinned3 = DocumentSummary
-                                { id        = doc3.id
-                                , title     = doc3.title
-                                , format    = doc3.format
-                                , folder    = doc3.folder
-                                , tags      = doc3.tags
-                                , isPinned  = True
-                                , revision  = doc3.revision
-                                , createdAt = doc3.createdAt
-                                , updatedAt = doc3.updatedAt
-                                , deletedAt = doc3.deletedAt
-                                }
+                            pinned3 = (toDocumentSummary doc3) { lifecycle = DocActive True }
                         in  pure (Right (mkHttpResponse 200 (encodeStrict pinned3)))
                     (MethodPost, "/api/documents") ->
                         pure (Right (mkHttpResponse 201 (encodeStrict doc4)))
@@ -2508,19 +2505,13 @@ spec = do
             d2Base <- mkSampleDocument "off-2" "Alpha 下書き"
             d3Base <- mkSampleDocument "off-3" "Beta 本文除外対象"
             let mkOfflineDoc :: Document -> Text -> DocumentFormat -> TagSet -> Bool -> Document
-                mkOfflineDoc base rawBody fmt ts pinned = Document
-                    { id        = base.id
-                    , title     = base.title
-                    , body      = DocumentBody rawBody
-                    , format    = fmt
-                    , folder    = base.folder
-                    , tags      = ts
-                    , isPinned  = pinned
-                    , revision  = base.revision
-                    , createdAt = base.createdAt
-                    , updatedAt = base.updatedAt
-                    , deletedAt = base.deletedAt
-                    }
+                mkOfflineDoc base rawBody fmt ts pinned = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = fmt
+                        , tags      = ts
+                        , lifecycle = maybe (DocActive pinned) DocTrashed base.deletedAt
+                        })
+                    (withDocBody (DocumentBody rawBody) base)
                 d1 :: Document
                 d1 = mkOfflineDoc d1Base "scene one 本文" FormatMarkdown tsAB True
                 d2 :: Document
@@ -2633,18 +2624,20 @@ spec = do
         it "renders highlighted search snippets, match count/line badges, and jumps via RequestOpenSearchResult (Edit & Preview)" $ do
             authBase <- mkAuthenticatedState
             docBase <- mkSampleDocument "doc-m65p2-jump" "探索対象ノート"
+            mc2 <- expectRight (mkPositiveInt 2)
+            hl3 <- expectRight (mkPositiveInt 3)
             let doc :: Document
                 doc = withDocBody (DocumentBody "# 見出し\n二行目\n三行目に探索語がある\n四行目の探索語") docBase
                 matchInfo :: SearchMatchInfo
                 matchInfo = SearchMatchInfo
                     { snippet      = "…三行目に探索語がある…"
-                    , matchCount   = 2
-                    , firstHitLine = Just 3
+                    , matchCount   = mc2
+                    , firstHitLine = Just hl3
                     }
                 listResp :: DocumentListResponse
                 listResp = DocumentListResponse
                     { documents     = [toDocumentSummary doc]
-                    , total         = 1
+                    , total         = clampNonNegativeInt 1
                     , searchMatches = Map.singleton doc.id matchInfo
                     }
             (env, _, cmdRef) <- mkMockClientEnv $ \ req ->
@@ -2707,8 +2700,8 @@ spec = do
                 Left err -> expectationFailure ("Expected valid OfflineBodySearchResult JSON, got: " <> Txt.unpack err)
                 Right parsedRes -> do
                     parsedRes.obsDocIds `shouldBe` [d1Base.id, d2Base.id]
-                    fmap (.firstHitLine) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just (Just 7)
-                    fmap (.matchCount) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just 4
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just (Just 7)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just 4
 
                     authBase <- mkAuthenticatedState
                     uid <- mkSampleUserId "user-alice"
@@ -2731,10 +2724,10 @@ spec = do
                     (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
                     (sAfter, _) <- runUpdateStep env (OfflineBodySearchFinished sOff.authSessionSeq 9 (Right parsedRes)) sOff
                     -- d1Fresh uses fresh in-memory match (line 2, count 2), while evicted d2Base uses IDB snippet (line 7, count 4)
-                    fmap (.firstHitLine) (Map.lookup d1Fresh.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 2)
-                    fmap (.matchCount) (Map.lookup d1Fresh.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just 2
-                    fmap (.firstHitLine) (Map.lookup d2Base.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 7)
-                    fmap (.matchCount) (Map.lookup d2Base.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just 4
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d1Fresh.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 2)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d1Fresh.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just 2
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 7)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id sAfter.savedSearch.listSearchMatches) `shouldBe` Just 4
 
         it "manages Saved Searches CRUD, enforces 32-item limit, renders chips without inflating empty collapsed sidebar, and roundtrips IDB/M54 prefs" $ do
             authBase <- mkAuthenticatedState
@@ -2973,7 +2966,7 @@ spec = do
                 docQ = withDocBody (DocumentBody "line1\nline2\n-draft phrase here\nhello world target") docQBase
                 stWithStaleMatch :: ClientState
                 stWithStaleMatch = authBase
-                    { savedSearch = authBase.savedSearch { listSearchMatches = Map.singleton docQ.id (SearchMatchInfo "old" 1 (Just 1)) }
+                    { savedSearch = authBase.savedSearch { listSearchMatches = Map.singleton docQ.id (SearchMatchInfo "old" onePositiveInt (Just onePositiveInt)) }
                     }
             (stAfterInput, _) <- runUpdateStep envMock (UpdateListSearchInput "new") stWithStaleMatch
             stAfterInput.savedSearch.listSearchMatches `shouldBe` Map.empty
@@ -3470,12 +3463,12 @@ spec = do
 
             (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPost, "/api/documents/batch") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentBatchResponse 2 [doc1.id, doc2.id] []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentBatchResponse [doc1.id, doc2.id] []))))
                 (MethodGet, url)
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1, sum2] 2))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew] [TagCountEntry tagNew 2]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew] [TagCountEntry tagNew (clampNonNegativeInt 2)]))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpDest]))))
                 _ -> pure (Left "unexpected")
@@ -3524,7 +3517,7 @@ spec = do
                 , BulkOrganizeAct BulkActSubmitAddTags
                 ]
                 stBulk
-            stEmptyTagErr.lastError `shouldBe` Just (formatValidationError jaMessages EmptyBatchTags)
+            stEmptyTagErr.lastError `shouldBe` Just (formatValidationError jaMessages (QueryValError EmptyBatchTags))
 
             -- 4. Batch soft delete hits POST /api/documents/batch, clears selected doc/cache/MRU & selection
             writeIORef reqRef []
@@ -3589,19 +3582,7 @@ spec = do
 
             docBase <- mkSampleDocument "doc-m66-ft-1" "章メモ"
             let docInFolder :: Document
-                docInFolder = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = docBase.body
-                    , format    = docBase.format
-                    , folder    = Just fpSub
-                    , tags      = tagSetOld
-                    , isPinned  = docBase.isPinned
-                    , revision  = docBase.revision
-                    , createdAt = docBase.createdAt
-                    , updatedAt = docBase.updatedAt
-                    , deletedAt = docBase.deletedAt
-                    }
+                docInFolder = withDocumentSummary (\ sm -> sm { folder = Just fpSub, tags = tagSetOld, lifecycle = sm.lifecycle }) docBase
                 sumInFolder :: DocumentSummary
                 sumInFolder = toDocumentSummary docInFolder
 
@@ -3615,21 +3596,21 @@ spec = do
                 (MethodPost, "/api/documents") ->
                     pure (Right (mkHttpResponse 201 (encodeStrict docInFolder)))
                 (MethodPost, "/api/folders/rename") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse 1))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse (clampNonNegativeInt 1)))))
                 (MethodPost, "/api/folders/delete") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse 1))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse (clampNonNegativeInt 1)))))
                 (MethodPost, "/api/tags/rename") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse 1))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse (clampNonNegativeInt 1)))))
                 (MethodDelete, url)
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse (clampNonNegativeInt 1)))))
                 (MethodGet, url)
                     | "/api/documents/" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docInFolder)))
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumInFolder] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew, tagOther] [TagCountEntry tagNew 3, TagCountEntry tagOther 1]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew, tagOther] [TagCountEntry tagNew (clampNonNegativeInt 3), TagCountEntry tagOther (clampNonNegativeInt 1)]))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpNew]))))
                 _ -> pure (Left ("unexpected: " <> req.url))
@@ -3689,7 +3670,7 @@ spec = do
             -- 4. Tag counts display & tag rename/merge remaps selectedTags deduplicated + slash-tag delete URL
             let stTagBase :: ClientState
                 stTagBase = applyTagsResult
-                    (Right (TagListResponse [tagOld, tagNew] [TagCountEntry tagOld 2, TagCountEntry tagNew 3]))
+                    (Right (TagListResponse [tagOld, tagNew] [TagCountEntry tagOld (clampNonNegativeInt 2), TagCountEntry tagNew (clampNonNegativeInt 3)]))
                     baseSt
                         { filterState                 = baseSt.filterState { selectedTags = [tagOld, tagNew] }
                         , listFiltersExpandedOverride = Just True
@@ -3729,19 +3710,9 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleUtcTime) docInFolder
 
                 trashedOtherDoc :: Document
-                trashedOtherDoc = withDocDeletedAt (Just sampleUtcTime) Document
-                    { id        = trashedOtherBase.id
-                    , title     = trashedOtherBase.title
-                    , body      = trashedOtherBase.body
-                    , format    = trashedOtherBase.format
-                    , folder    = Just fpSub
-                    , tags      = tagSetOld
-                    , isPinned  = False
-                    , revision  = trashedOtherBase.revision
-                    , createdAt = trashedOtherBase.createdAt
-                    , updatedAt = trashedOtherBase.updatedAt
-                    , deletedAt = Nothing
-                    }
+                trashedOtherDoc = withDocumentSummary
+                    (\ sm -> sm { folder = Just fpSub, tags = tagSetOld, lifecycle = DocTrashed sampleUtcTime })
+                    trashedOtherBase
 
                 stTrashedCached :: ClientState
                 stTrashedCached = baseSt
@@ -3758,7 +3729,7 @@ spec = do
                     }
             writeIORef reqRef []
             (stAfterTrashFolderRen, _) <- runActionQueue env
-                [ FolderMutationFinished baseSt.authSessionSeq (Just (fpOld, fpNew)) Nothing False (Right (FolderMutationResponse 1)) ]
+                [ FolderMutationFinished baseSt.authSessionSeq (Just (fpOld, fpNew)) Nothing False (Right (FolderMutationResponse (clampNonNegativeInt 1))) ]
                 stTrashedCached
             Map.member trashedOtherDoc.id stAfterTrashFolderRen.cachedDocSummaries `shouldBe` False
             reqsTrashRen <- readIORef reqRef
@@ -3766,7 +3737,7 @@ spec = do
 
             writeIORef reqRef []
             (stAfterTrashTagRen, _) <- runActionQueue env
-                [ TagMutationFinished baseSt.authSessionSeq tagOld (Just tagNew) (Right (TagMutationResponse 1)) ]
+                [ TagMutationFinished baseSt.authSessionSeq tagOld (Just tagNew) (Right (TagMutationResponse (clampNonNegativeInt 1))) ]
                 stTrashedCached
             Map.member trashedOtherDoc.id stAfterTrashTagRen.cachedDocSummaries `shouldBe` False
             reqsTrashTag <- readIORef reqRef
@@ -3825,7 +3796,7 @@ spec = do
             stAfterSingleSoft.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
 
             (stAfterUncachedFolderTrash, _) <- runActionQueue env
-                [ FolderMutationFinished baseSt.authSessionSeq Nothing (Just fpOld) True (Right (FolderMutationResponse 1)) ]
+                [ FolderMutationFinished baseSt.authSessionSeq Nothing (Just fpOld) True (Right (FolderMutationResponse (clampNonNegativeInt 1))) ]
                 stSinglePrune
             Set.null stAfterUncachedFolderTrash.bulkOrganize.selectedDocIds `shouldBe` True
             stAfterUncachedFolderTrash.bulkOrganize.confirmBulkPermanentDelete `shouldBe` False
@@ -3895,19 +3866,9 @@ spec = do
             curFolder <- expectRight (mkFolderPath "work/meetings")
             curTags <- expectRight (mkTagSetFromTexts ["meeting"])
             let docWithMeta :: Document
-                docWithMeta = Document
-                    { id        = docCur.id
-                    , title     = docCur.title
-                    , body      = DocumentBody "# {{title}}\n- 日付: {{date}}"
-                    , format    = docCur.format
-                    , folder    = Just curFolder
-                    , tags      = curTags
-                    , isPinned  = docCur.isPinned
-                    , revision  = docCur.revision
-                    , createdAt = docCur.createdAt
-                    , updatedAt = docCur.updatedAt
-                    , deletedAt = docCur.deletedAt
-                    }
+                docWithMeta = withDocumentSummary
+                    (\ sm -> sm { folder = Just curFolder, tags = curTags, lifecycle = sm.lifecycle })
+                    (withDocBody (DocumentBody "# {{title}}\n- 日付: {{date}}") docCur)
                 st0 :: ClientState
                 st0 = authBase
                     { selectedDocument = Just docWithMeta

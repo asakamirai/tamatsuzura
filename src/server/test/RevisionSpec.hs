@@ -73,6 +73,7 @@ import           TamaTsuzura.Common.Document
     , mkTagSetFromTexts
     , revisionNumberValue
     )
+import           TamaTsuzura.Common.Quantity        (nonNegativeIntValue)
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
@@ -297,7 +298,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- リビジョン一覧 (降順: r3, r2, r1) とページネーション
             allRevs <- mustRight =<< listDocumentRevisions storage ownerId docId defaultListLimitValue defaultListOffsetValue
-            allRevs.total `shouldBe` 3
+            nonNegativeIntValue allRevs.total `shouldBe` 3
             map (\ s -> s.revision) allRevs.revisions `shouldBe` [r3, r2, initialRevisionNumber]
             case allRevs.revisions of
                 [s3, s2, s1] -> do
@@ -312,7 +313,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             lim1 <- mustRight (mkListLimit 1)
             off1 <- mustRight (mkListOffset 1)
             pagedRevs <- mustRight =<< listDocumentRevisions storage ownerId docId lim1 off1
-            pagedRevs.total `shouldBe` 3
+            nonNegativeIntValue pagedRevs.total `shouldBe` 3
             map (\ s -> s.revision) pagedRevs.revisions `shouldBe` [r2]
 
             -- 全リビジョンの再構成と diff / contentHash 検証
@@ -422,7 +423,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             -- ゴミ箱内文書の履歴閲覧は可能、復元は DocumentInTrash
             _ <- mustRight =<< softDeleteDocumentAt storage ownerId docId ts4
             revListTrashed <- mustRight =<< listDocumentRevisions storage ownerId docId defaultListLimitValue defaultListOffsetValue
-            revListTrashed.total `shouldBe` 3
+            nonNegativeIntValue revListTrashed.total `shouldBe` 3
             eRestoreTrashed <- restoreDocumentRevisionAt storage ownerId docId r2 ts4 defaultRestoreRevisionRequest
             eRestoreTrashed `shouldBe` Left (DocumentInTrash docId)
 
@@ -702,7 +703,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             putMVar releaseSignal ()
             takeMVar lockDone
 
-            fmap (\ res -> res.total) eListDuringLock `shouldBe` Right 3
+            fmap (nonNegativeIntValue . (.total)) eListDuringLock `shouldBe` Right 3
             fmap (\ det -> det.body) eDetailDuringLock `shouldBe` Right (DocumentBody "v1\n")
 
             -- 中間リビジョン行 (r2) が欠損している破損 DB では CorruptedData を返す
@@ -1051,7 +1052,7 @@ revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do
                     resList <- sendJsonRequest Http.methodGet (revsPath <> "?limit=10&offset=0") aliceRead Nothing
                     WaiTest.assertStatus 200 resList
                     revList <- liftDecode resList :: WaiTest.Session RevisionListResponse
-                    liftEq revList.total 2
+                    liftEq (nonNegativeIntValue revList.total) 2
                     liftEq (map (\ s -> revisionNumberValue s.revision) revList.revisions) [2, 1]
 
                     -- 8. Get historical revision detail (GET /api/documents/{id}/revisions/1)
@@ -1457,7 +1458,7 @@ m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, 
 
             -- Verify line counts, notes, snapshot labels
             allRevs <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice docId defaultListLimitValue defaultListOffsetValue)
-            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines, fmap toText s.note, fmap toText s.snapshotLabel)) allRevs.revisions
+            map (\ s -> (revisionNumberValue s.revision, nonNegativeIntValue s.addedLines, nonNegativeIntValue s.removedLines, fmap toText s.note, fmap toText s.snapshotLabel)) allRevs.revisions
                 `shouldBe`
                     [ (3, 1, 3, Nothing, Nothing)
                     , (2, 2, 1, Just "中盤の描写を加筆", Just "初稿完了")
@@ -1467,7 +1468,7 @@ m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, 
             -- named_only filter returns only r2 and r1
             namedRevs <- mustRight =<< withStorage cfg (\ h ->
                 listDocumentRevisionsFiltered h alice docId (RevisionListFilter True Nothing) defaultListLimitValue defaultListOffsetValue)
-            namedRevs.total `shouldBe` 2
+            nonNegativeIntValue namedRevs.total `shouldBe` 2
             map (revisionNumberValue . (.revision)) namedRevs.revisions `shouldBe` [2, 1]
 
             -- Keyword search across note, snapshot_label, title, and rN (with -exclude)

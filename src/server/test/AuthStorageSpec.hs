@@ -61,13 +61,14 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
-import           TamaTsuzura.Common.Document       (Document(..))
+import           TamaTsuzura.Common.Quantity       (mkTrashRetentionDays)
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
     , PublicSharedDocument(..)
     , mkSharePasscode
     , mkShareToken
+    , validateNewSharePasscode
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.Admin
@@ -856,7 +857,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             -- M71 Phase 1: purge-trash --user-retention respects per-user trash_retention_days
             oldForRetDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h u17.profile.id defaultCreateDocumentRequest)
             _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h u17.profile.id oldForRetDoc.id tOld)
-            _ <- mustRight =<< withStorage cfg (\ h -> updateUserTrashRetentionAt h u17.profile.id (Just 7) tOld)
+            ret7 <- mustRight (mkTrashRetentionDays 7)
+            _ <- mustRight =<< withStorage cfg (\ h -> updateUserTrashRetentionAt h u17.profile.id (Just ret7) tOld)
             purgedUserRetMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminPurgeTrashByUserRetention
             purgedUserRetMsg `shouldBe` "Purged 1 trashed document(s) (mode=user-retention)"
 
@@ -1435,7 +1437,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             -- Initially not shared; Bob gets DocumentNotFound
             st0 <- mustRight =<< withStorage cfg (\ h -> getDocumentShareStatusAt h aliceU.profile.id doc.id t0)
-            st0 `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+            st0 `shouldBe` ShareNotShared
             eBobGet <- withStorage cfg (\ h -> getDocumentShareStatusAt h bobU.profile.id doc.id t0)
             eBobGet `shouldBe` Left (DocumentNotFound doc.id)
 
@@ -1459,7 +1461,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             -- Set passcode + rotate token -> old token stops working, new token requires passcode
             pc <- mustRight (mkSharePasscode "open-sesame")
-            pcHash <- mustRight =<< hashSharePasscode fastTestPasswordHashParams pc
+            valPc <- mustRight (validateNewSharePasscode pc)
+            pcHash <- mustRight =<< hashSharePasscode fastTestPasswordHashParams valPc
             st2 <- mustRight =<< withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok2 Nothing (SetPasscode pcHash) True t0)
             st2.shared `shouldBe` True
             fmap (.token) st2.share `shouldBe` Just tok2
@@ -1479,7 +1482,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             -- Explicit deleteDocumentShare removes active share cleanly and is idempotent
             () <- mustRight =<< withStorage cfg (\ h -> deleteDocumentShare h aliceU.profile.id doc.id)
             stAfterDel <- mustRight =<< withStorage cfg (\ h -> getDocumentShareStatusAt h aliceU.profile.id doc.id t0)
-            stAfterDel `shouldBe` DocumentShareStatusResponse { shared = False, share = Nothing }
+            stAfterDel `shouldBe` ShareNotShared
             () <- mustRight =<< withStorage cfg (\ h -> deleteDocumentShare h aliceU.profile.id doc.id)
 
             -- Recreate share, then soft deleting document revokes share immediately and rejects upsert with DocumentInTrash

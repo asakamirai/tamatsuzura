@@ -45,6 +45,7 @@ import           TamaTsuzura.Common.Document
     , DocumentSummary(..)
     , revisionNumberValue
     )
+import           TamaTsuzura.Common.Quantity        (nonNegativeIntValue)
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     , RevisionListResponse(..)
@@ -163,7 +164,7 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 resBobList <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/documents?status=all") bobRead Nothing
                 Http.statusCode (HttpClient.responseStatus resBobList) `shouldBe` 200
                 bobList <- decodeJson (HttpClient.responseBody resBobList) :: IO DocumentListResponse
-                bobList.total `shouldBe` 0
+                nonNegativeIntValue bobList.total `shouldBe` 0
                 resBobTags <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/tags") bobRead Nothing
                 bobTags <- decodeJson (HttpClient.responseBody resBobTags) :: IO TagListResponse
                 bobTags.tags `shouldBe` []
@@ -194,7 +195,7 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 resList <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/documents?folder=warp&include_subfolders=true&tag=updated") aliceRead Nothing
                 Http.statusCode (HttpClient.responseStatus resList) `shouldBe` 200
                 listed <- decodeJson (HttpClient.responseBody resList) :: IO DocumentListResponse
-                listed.total `shouldBe` 1
+                nonNegativeIntValue listed.total `shouldBe` 1
                 map (\ s -> s.id) listed.documents `shouldBe` [created.id]
 
                 resTags <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/tags") aliceRead Nothing
@@ -212,7 +213,7 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 resRevs <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions") aliceRead Nothing
                 Http.statusCode (HttpClient.responseStatus resRevs) `shouldBe` 200
                 revList <- decodeJson (HttpClient.responseBody resRevs) :: IO RevisionListResponse
-                revList.total `shouldBe` 2
+                nonNegativeIntValue revList.total `shouldBe` 2
                 map (\ s -> revisionNumberValue s.revision) revList.revisions `shouldBe` [2, 1]
 
                 resRev1 <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions/1") aliceRead Nothing
@@ -404,7 +405,7 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
             resBobList <- invokeCgi dbPathStr "/api" "GET" "/documents" "status=all" bobReadEnv Nothing
             resBobList.statusCode `shouldBe` 200
             bobList <- decodeJson resBobList.body :: IO DocumentListResponse
-            bobList.total `shouldBe` 0
+            nonNegativeIntValue bobList.total `shouldBe` 0
 
             resBobTags <- invokeCgi dbPathStr "/api" "GET" "/tags" "" bobReadEnv Nothing
             bobTags <- decodeJson resBobTags.body :: IO TagListResponse
@@ -435,7 +436,7 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
             resList <- invokeCgi dbPathStr "/api" "GET" "/documents" "tag=cgi&folder=cgi&include_subfolders=true&q=CGI" aliceReadEnv Nothing
             resList.statusCode `shouldBe` 200
             listed <- decodeJson resList.body :: IO DocumentListResponse
-            listed.total `shouldBe` 1
+            nonNegativeIntValue listed.total `shouldBe` 1
             map (\ s -> s.id) listed.documents `shouldBe` [created.id]
 
             -- 7b. Revision history inspection, owner isolation, base_revision conflict, and rollback via CGI
@@ -445,7 +446,7 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
             resCgiRevs <- invokeCgi dbPathStr "/api" "GET" ("/documents/" <> idSegment <> "/revisions") "" aliceReadEnv Nothing
             resCgiRevs.statusCode `shouldBe` 200
             cgiRevList <- decodeJson resCgiRevs.body :: IO RevisionListResponse
-            cgiRevList.total `shouldBe` 2
+            nonNegativeIntValue cgiRevList.total `shouldBe` 2
             map (\ s -> revisionNumberValue s.revision) cgiRevList.revisions `shouldBe` [2, 1]
 
             resCgiRev1 <- invokeCgi dbPathStr "/cgi-bin/tamatsuzura.cgi" "GET" ("/api/documents/" <> idSegment <> "/revisions/1") "" aliceReadEnv Nothing

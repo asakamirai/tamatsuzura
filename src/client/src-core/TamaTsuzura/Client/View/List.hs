@@ -101,8 +101,7 @@ import           TamaTsuzura.Common.Api
     , parseDocumentSortOrder
     )
 import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentFormat(..)
+    ( DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
@@ -113,6 +112,7 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     )
 import           TamaTsuzura.Common.Preferences (SavedSearch(..))
+import           TamaTsuzura.Common.Quantity    (nonNegativeIntValue, positiveIntValue)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo(..)
@@ -802,8 +802,8 @@ viewListFilters msgs state =
                     , HP.role_ "tree"
                     , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
                     ]
-                    ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
-                    : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
+                    ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel (nonNegativeIntValue state.folderCountsResponse.totalCount)
+                    : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered (nonNegativeIntValue state.folderCountsResponse.rootCount)
                     : map renderFolderRow rows
                     )
                 , viewFolderManagePanel
@@ -1622,30 +1622,23 @@ viewDocumentRow msgs state rowIdx totalRows summary =
         | not hasPositiveSearch = H.div_ [ HP.class_ "tt-slot-empty" ] []
         | otherwise = case Map.lookup summary.id state.savedSearch.listSearchMatches of
             Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            Just matchInfo
-                | matchInfo.matchCount <= 0 && Txt.null matchInfo.snippet ->
-                    H.div_ [ HP.class_ "tt-slot-empty" ] []
-                | otherwise ->
-                    let oUi :: OrganizeUiMessages
-                        oUi = msgs.organizeUi
-                    in  H.div_ [ HP.class_ "tt-doc-search-hit" ]
-                            ( [ H.div_ [ HP.class_ "tt-doc-search-badges" ]
-                                    ( [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-count" ]
-                                            [ text (ms (formatSearchHitCount msgs matchInfo.matchCount)) ]
-                                      | matchInfo.matchCount > 0
-                                      ]
-                                        <> [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-line" ]
-                                                [ text (ms (oUi.searchHitLinePrefix <> Txt.pack (show hitLine))) ]
-                                           | Just hitLine <- [matchInfo.firstHitLine]
-                                           ]
-                                    )
-                              | matchInfo.matchCount > 0 || isJust matchInfo.firstHitLine
+            Just matchInfo ->
+                let oUi :: OrganizeUiMessages
+                    oUi = msgs.organizeUi
+                in  H.div_ [ HP.class_ "tt-doc-search-hit" ]
+                        ( H.div_ [ HP.class_ "tt-doc-search-badges" ]
+                            ( H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-count" ]
+                                [ text (ms (formatSearchHitCount msgs (positiveIntValue matchInfo.matchCount))) ]
+                            : [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-line" ]
+                                    [ text (ms (oUi.searchHitLinePrefix <> toText hitLine)) ]
+                              | Just hitLine <- [matchInfo.firstHitLine]
                               ]
-                                <> [ H.p_ [ HP.class_ "tt-doc-search-snippet" ]
-                                        (viewHighlightedText matchInfo.snippet)
-                                   | not (Txt.null matchInfo.snippet)
-                                   ]
                             )
+                        : [ H.p_ [ HP.class_ "tt-doc-search-snippet" ]
+                                (viewHighlightedText matchInfo.snippet)
+                          | not (Txt.null matchInfo.snippet)
+                          ]
+                        )
 
     docRowTimestampText :: Text
     docRowTimestampText = resolveDocRowTimestamp msgs state summary

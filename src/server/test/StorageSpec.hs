@@ -105,6 +105,16 @@ import           TamaTsuzura.Common.Preferences
     , emptyUserPreferencesPayload
     , maxStoredUserCursors
     )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , mkTrashRetentionDays
+    , nonNegativeInt64Value
+    , nonNegativeIntValue
+    , positiveInt64Value
+    , positiveIntValue
+    , trashRetentionDaysValue
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Revision
     ( RevisionListResponse(..)
     , RevisionSummary(..)
@@ -124,7 +134,9 @@ import           TamaTsuzura.Common.Template
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( DocumentValidationError(..)
+    , QueryValidationError(..)
+    , ValidationError(..)
     , maxDocumentBodyBytes
     , maxTagsPerDocument
     , maxTemplateBodyBytes
@@ -306,7 +318,7 @@ configAndUtilSpec = describe "Storage config and utilities" $ do
         (storageErrorToApiError (UserIdAlreadyExists uid)).code `shouldBe` ErrConflict
         (storageErrorToApiError (UserNotFound uid)).code `shouldBe` ErrNotFound
         (storageErrorToApiError SessionNotFound).code `shouldBe` ErrUnauthorized
-        (storageErrorToApiError (StorageValidationError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))).code
+        (storageErrorToApiError (StorageValidationError (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)))).code
             `shouldBe` ErrPayloadTooLarge
         let internalErr :: ApiError
             internalErr = storageErrorToApiError (SqliteOperationError "secret path /var/private.db")
@@ -680,17 +692,17 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 toText fetchedV8.title `shouldBe` "V8ピン文書"
                 -- Newly migrated v9 tables accept preferences & cursors cleanly
                 initPrefs <- mustRight =<< withStorage (defaultStorageConfig v8Path) (`getUserPreferences` v8Owner)
-                initPrefs.version `shouldBe` 0
+                nonNegativeIntValue initPrefs.version `shouldBe` 0
                 savedPrefs <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
                     upsertUserPreferencesAt h v8Owner (utcAt 2026 12 8 10 0 0 0)
                         (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload
                             { display = Just defaultSyncedDisplaySettings { theme = ThemeDark }
                             }))
-                savedPrefs.version `shouldBe` 1
+                nonNegativeIntValue savedPrefs.version `shouldBe` 1
                 batchRes <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
                     upsertUserCursorPositionsAt h v8Owner (utcAt 2026 12 8 10 0 0 0)
                         (BatchUpsertCursorsRequest [SyncedCursorPosition v8DocId 4 12 (utcAt 2026 12 8 10 0 0 0)]))
-                batchRes `shouldBe` BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 0 }
+                batchRes `shouldBe` BatchUpsertCursorsResponse { appliedCount = clampNonNegativeInt 1, skippedCount = zeroNonNegativeInt }
                 -- Verify both user_cursor_positions indexes (user_updated and document_id CASCADE index) exist after v8 -> v9 migration
                 v9IdxRows <- SQLite.withConnection v8Str $ \ conn ->
                     SQLite.query_
@@ -775,7 +787,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
             takeMVar lockDone2
 
             readDuringLock `shouldBe` Right seeded
-            fmap (\ res -> res.total) listDuringLock `shouldBe` Right 2
+            fmap (nonNegativeIntValue . (.total)) listDuringLock `shouldBe` Right 2
             writeDuringLock `shouldSatisfy` isSqliteOperationError
 
 transactionRollbackSpec :: Spec
@@ -897,7 +909,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     }
             eCreate <- createDocument storage ownerId badCreate
             eCreate `shouldBe`
-                Left (StorageValidationError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
+                Left (StorageValidationError (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)))
 
             created <- mustRight =<< createDocument storage ownerId defaultCreateDocumentRequest
             let badUpdate :: UpdateDocumentRequest
@@ -915,7 +927,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     }
             eUpdate <- updateDocumentAt storage ownerId created.id (utcAt 2026 11 20 9 0 0 0) badUpdate
             eUpdate `shouldBe`
-                Left (StorageValidationError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
+                Left (StorageValidationError (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)))
             stillOriginal <- mustRight =<< getDocument storage ownerId created.id
             stillOriginal `shouldBe` created
 
@@ -1125,7 +1137,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
         withInMemory $ \ storage -> do
             ownerId <- seedUser storage "user-1" "alice"
             emptyList <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-            emptyList `shouldBe` DocumentListResponse { documents = [], total = 0, searchMatches = Map.empty }
+            emptyList `shouldBe` DocumentListResponse { documents = [], total = zeroNonNegativeInt, searchMatches = Map.empty }
             emptyTags <- mustRight =<< listTags storage ownerId
             emptyTags `shouldBe` emptyTagListResponse
             emptyFolders <- mustRight =<< listFolders storage ownerId StatusActive
@@ -1146,7 +1158,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
 
             -- デフォルト一覧: 稼働中のみ、updated_at DESC、同一時刻は id ASC (doc-b < doc-c)
             activeRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-            activeRes.total `shouldBe` 7
+            nonNegativeIntValue activeRes.total `shouldBe` 7
             map (\ s -> s.id) activeRes.documents `shouldBe`
                 [d8.id, d2.id, d3.id, d5.id, d4.id, d1.id, d6.id]
             activeRes.documents `shouldBe`
@@ -1154,11 +1166,11 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
 
             -- status = trashed / all
             trashedRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { status = StatusTrashed }
-            trashedRes.total `shouldBe` 1
+            nonNegativeIntValue trashedRes.total `shouldBe` 1
             trashedRes.documents `shouldBe` [toDocumentSummary d7Trashed]
 
             allRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { status = StatusAll }
-            allRes.total `shouldBe` 8
+            nonNegativeIntValue allRes.total `shouldBe` 8
             map (\ s -> s.id) allRes.documents `shouldBe`
                 [d7Trashed.id, d8.id, d2.id, d3.id, d5.id, d4.id, d1.id, d6.id]
 
@@ -1168,7 +1180,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             tagRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { tagFilter = TagFilterTags tagSetHaskell TagModeAnd
                 }
-            tagRes.total `shouldBe` 2
+            nonNegativeIntValue tagRes.total `shouldBe` 2
             map (\ s -> s.id) tagRes.documents `shouldBe` [d2.id, d1.id]
 
             -- folder 完全一致 (includeSubfolders = False)
@@ -1176,25 +1188,25 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             exactFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { folderFilter = FolderFilterPath folderWork False
                 }
-            exactFolderRes.total `shouldBe` 1
+            nonNegativeIntValue exactFolderRes.total `shouldBe` 1
             map (\ s -> s.id) exactFolderRes.documents `shouldBe` [d1.id]
 
             -- folder 配下含む (includeSubfolders = True): work-2, work0, Work/notes を誤一致させない
             subFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { folderFilter = FolderFilterPath folderWork True
                 }
-            subFolderRes.total `shouldBe` 3
+            nonNegativeIntValue subFolderRes.total `shouldBe` 3
             map (\ s -> s.id) subFolderRes.documents `shouldBe` [d2.id, d3.id, d1.id]
 
             -- FolderFilterAll は全件対象、FolderFilterRoot は folder IS NULL のみ対象
             allFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { folderFilter = FolderFilterAll
                 }
-            allFolderRes.total `shouldBe` 7
+            nonNegativeIntValue allFolderRes.total `shouldBe` 7
             rootFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { folderFilter = FolderFilterRoot
                 }
-            rootFolderRes.total `shouldBe` 1
+            nonNegativeIntValue rootFolderRes.total `shouldBe` 1
             map (\ s -> s.id) rootFolderRes.documents `shouldBe` [d8.id]
 
             -- 検索: ASCII case-insensitive (タイトル・本文)
@@ -1236,7 +1248,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , folderFilter = FolderFilterPath folderWork True
                 , search       = Just qGuide
                 }
-            combinedRes.total `shouldBe` 1
+            nonNegativeIntValue combinedRes.total `shouldBe` 1
             map (\ s -> s.id) combinedRes.documents `shouldBe` [d2.id]
 
             -- ページネーション (limit / offset と total の分離、offset >= total の境界)
@@ -1246,7 +1258,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 { limit  = lim2
                 , offset = off2
                 }
-            pageRes.total `shouldBe` 7
+            nonNegativeIntValue pageRes.total `shouldBe` 7
             map (\ s -> s.id) pageRes.documents `shouldBe` [d3.id, d5.id]
 
             offPastEnd <- mustRight (mkListOffset 100)
@@ -1254,7 +1266,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 { limit  = lim2
                 , offset = offPastEnd
                 }
-            pastEndRes.total `shouldBe` 7
+            nonNegativeIntValue pastEndRes.total `shouldBe` 7
             pastEndRes.documents `shouldBe` []
 
             -- ソート順切替 (updated_asc / created_desc / created_asc / title_asc / title_desc)
@@ -1276,8 +1288,8 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             folderList <- mustRight =<< listFolders storage ownerId StatusActive
             map toText folderList.folders `shouldBe`
                 ["Work/notes", "work", "work-2/sub", "work/notes", "work/notes/deep", "work0/sub"]
-            folderList.rootCount `shouldBe` 1
-            folderList.totalCount `shouldBe` 7
+            nonNegativeIntValue folderList.rootCount `shouldBe` 1
+            nonNegativeIntValue folderList.totalCount `shouldBe` 7
 
             -- ゴミ箱から復元するとゴミ箱専用だったタグ・フォルダが再び現れる
             _ <- mustRight =<< restoreDocument storage ownerId d7.id
@@ -1286,8 +1298,8 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             folderListAfterRestore <- mustRight =<< listFolders storage ownerId StatusActive
             map toText folderListAfterRestore.folders `shouldBe`
                 ["Work/notes", "archive", "work", "work-2/sub", "work/notes", "work/notes/deep", "work0/sub"]
-            folderListAfterRestore.rootCount `shouldBe` 1
-            folderListAfterRestore.totalCount `shouldBe` 8
+            nonNegativeIntValue folderListAfterRestore.rootCount `shouldBe` 1
+            nonNegativeIntValue folderListAfterRestore.totalCount `shouldBe` 8
 
     it "sorts deterministically across all 6 DocumentSortOrder values with distinct created_at/updated_at and pagination" $
         withInMemory $ \ storage -> do
@@ -1342,7 +1354,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , limit  = lim2
                 , offset = off1
                 }
-            pagedTitle.total `shouldBe` 3
+            nonNegativeIntValue pagedTitle.total `shouldBe` 3
             map (.id) pagedTitle.documents `shouldBe` [c3.id, c1.id]
 
 m51PinAndFoldersSpec :: Spec
@@ -1506,41 +1518,41 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
             activeFolders `shouldBe` FolderListResponse
                 { folders      = [fpNovel, fpNovelCh1]
                 , folderCounts =
-                    [ FolderCountEntry { folder = fpNovel, count = 1 }
-                    , FolderCountEntry { folder = fpNovelCh1, count = 2 }
+                    [ FolderCountEntry { folder = fpNovel, count = clampNonNegativeInt 1 }
+                    , FolderCountEntry { folder = fpNovelCh1, count = clampNonNegativeInt 2 }
                     ]
-                , rootCount    = 2
-                , totalCount   = 5
+                , rootCount    = clampNonNegativeInt 2
+                , totalCount   = clampNonNegativeInt 5
                 }
 
             trashedFolders <- mustRight =<< listFolders storage aliceId StatusTrashed
             trashedFolders `shouldBe` FolderListResponse
                 { folders      = [fpArchiveOld]
-                , folderCounts = [FolderCountEntry { folder = fpArchiveOld, count = 1 }]
-                , rootCount    = 1
-                , totalCount   = 2
+                , folderCounts = [FolderCountEntry { folder = fpArchiveOld, count = clampNonNegativeInt 1 }]
+                , rootCount    = clampNonNegativeInt 1
+                , totalCount   = clampNonNegativeInt 2
                 }
 
             allFolders <- mustRight =<< listFolders storage aliceId StatusAll
             allFolders `shouldBe` FolderListResponse
                 { folders      = [fpArchiveOld, fpNovel, fpNovelCh1]
                 , folderCounts =
-                    [ FolderCountEntry { folder = fpArchiveOld, count = 1 }
-                    , FolderCountEntry { folder = fpNovel, count = 1 }
-                    , FolderCountEntry { folder = fpNovelCh1, count = 2 }
+                    [ FolderCountEntry { folder = fpArchiveOld, count = clampNonNegativeInt 1 }
+                    , FolderCountEntry { folder = fpNovel, count = clampNonNegativeInt 1 }
+                    , FolderCountEntry { folder = fpNovelCh1, count = clampNonNegativeInt 2 }
                     ]
-                , rootCount    = 3
-                , totalCount   = 7
+                , rootCount    = clampNonNegativeInt 3
+                , totalCount   = clampNonNegativeInt 7
                 }
 
             -- Root filter matches exactly Alice's 2 active root docs and 1 trashed root doc
             rootActive <- mustRight =<< listDocuments storage aliceId defaultDocumentListQuery { folderFilter = FolderFilterRoot }
-            rootActive.total `shouldBe` 2
+            nonNegativeIntValue rootActive.total `shouldBe` 2
             rootTrashed <- mustRight =<< listDocuments storage aliceId defaultDocumentListQuery
                 { status       = StatusTrashed
                 , folderFilter = FolderFilterRoot
                 }
-            rootTrashed.total `shouldBe` 1
+            nonNegativeIntValue rootTrashed.total `shouldBe` 1
             map (.id) rootTrashed.documents `shouldBe` [tRoot.id]
 
 ownerIsolationSpec :: Spec
@@ -1564,11 +1576,11 @@ ownerIsolationSpec = describe "Multi-user document and metadata owner isolation"
 
             -- 一覧・タグ・フォルダは所有者ごとに完全分離される
             aliceList <- mustRight =<< withStorage cfg (\ h -> listDocuments h aliceId defaultDocumentListQuery { status = StatusAll })
-            aliceList.total `shouldBe` 2
+            nonNegativeIntValue aliceList.total `shouldBe` 2
             map (\ s -> s.id) aliceList.documents `shouldBe` [aliceTrashed.id, aliceActive.id]
 
             bobList <- mustRight =<< withStorage cfg (\ h -> listDocuments h bobId defaultDocumentListQuery { status = StatusAll })
-            bobList.total `shouldBe` 1
+            nonNegativeIntValue bobList.total `shouldBe` 1
             map (\ s -> s.id) bobList.documents `shouldBe` [bobDoc.id]
 
             aliceTags <- mustRight =<< withStorage cfg (`listTags` aliceId)
@@ -1678,7 +1690,7 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
                 { documentIds = [d2.id, d1.id]
                 , action      = BatchAddTags overflowTags
                 }
-            eOverflow `shouldBe` Left (StorageValidationError (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument))
+            eOverflow `shouldBe` Left (StorageValidationError (DocumentValError (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument)))
             (mustRight =<< getDocument storage alice d2.id) >>= \ doc ->
                 map toText (tagSetToList doc.tags) `shouldBe` ["batch-new", "keep", "oldtag"]
 
@@ -1745,7 +1757,7 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
             fpFrom <- mustRight (mkFolderPath "a/sub")
             fpTo   <- mustRight (mkFolderPath "a")
             rRen <- mustRight =<< renameFolder storage alice RenameFolderRequest { fromFolder = fpFrom, toFolder = fpTo }
-            rRen.affectedCount `shouldBe` 2
+            nonNegativeIntValue rRen.affectedCount `shouldBe` 2
             (mustRight =<< getDocument storage alice dParent.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a"
             (mustRight =<< getDocument storage alice dNested.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a/sub"
             (mustRight =<< getDocument storage alice dSibling.id) >>= \ d -> fmap toText d.folder `shouldBe` Just "a/sub-2"
@@ -1754,7 +1766,7 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
             -- Reject renaming into descendant & depth overflow (>10 segments) atomically
             fpDesc <- mustRight (mkFolderPath "a/child")
             renameFolder storage alice RenameFolderRequest { fromFolder = fpTo, toFolder = fpDesc }
-                `shouldReturnEq` Left (StorageValidationError (FolderRenameIntoDescendant "a" "a/child"))
+                `shouldReturnEq` Left (StorageValidationError (QueryValError (FolderRenameIntoDescendant "a" "a/child")))
             fpDeepTarget <- mustRight (mkFolderPath "x1/x2/x3/x4/x5/x6/x7/x8/x9/x10")
             eDepth <- renameFolder storage alice RenameFolderRequest { fromFolder = fpTo, toFolder = fpDeepTarget }
             eDepth `shouldSatisfy` isLeft
@@ -1767,7 +1779,7 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
                 { folder = fpA
                 , mode   = FolderDeleteMoveToRoot
                 }
-            rRoot.affectedCount `shouldBe` 3
+            nonNegativeIntValue rRoot.affectedCount `shouldBe` 3
             (mustRight =<< getDocument storage alice dParent.id) >>= \ d -> d.folder `shouldBe` Nothing
             (mustRight =<< getDocument storage alice dNested.id) >>= \ d -> d.folder `shouldBe` Nothing
             (mustRight =<< getDocument storage alice dSibling.id) >>= \ d -> d.folder `shouldBe` Nothing
@@ -1778,7 +1790,7 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
                 { folder = fpDel
                 , mode   = FolderDeleteTrashDocuments
                 }
-            rTrash.affectedCount `shouldBe` 1
+            nonNegativeIntValue rTrash.affectedCount `shouldBe` 1
             (mustRight =<< getDocument storage alice dTrashTarget.id) >>= \ d -> isJust d.deletedAt `shouldBe` True
             recalc <- mustRight =<< recalculateStorageUsage storage
             recalc.driftedUserCount `shouldBe` 0
@@ -1793,23 +1805,23 @@ m66BatchAndFolderTagSpec = describe "M66 Phase 1: Batch document operations, fol
             dBob <- seedDoc storage bob "doc-t-bob" (utcAt 2026 12 1 12 2 0 0) "TB" "bb" Nothing ["alpha"]
 
             tagList1 <- mustRight =<< listTags storage alice
-            map (\ e -> (toText e.tag, e.count)) tagList1.tagCounts `shouldBe` [("alpha", 2), ("beta", 1)]
+            map (\ e -> (toText e.tag, nonNegativeIntValue e.count)) tagList1.tagCounts `shouldBe` [("alpha", 2), ("beta", 1)]
 
             -- Rename alpha -> beta merges cleanly on d1 (which already has beta) without duplicate errors!
             tAlpha <- mustRight (mkTag "alpha")
             tBeta  <- mustRight (mkTag "beta")
             rRen <- mustRight =<< renameTag storage alice RenameTagRequest { fromTag = tAlpha, toTag = tBeta }
-            rRen.affectedCount `shouldBe` 2
+            nonNegativeIntValue rRen.affectedCount `shouldBe` 2
             (mustRight =<< getDocument storage alice d1.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["beta"]
             (mustRight =<< getDocument storage alice d2.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["beta"]
             (mustRight =<< getDocument storage bob dBob.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["alpha"]
 
             tagList2 <- mustRight =<< listTags storage alice
-            map (\ e -> (toText e.tag, e.count)) tagList2.tagCounts `shouldBe` [("beta", 2)]
+            map (\ e -> (toText e.tag, nonNegativeIntValue e.count)) tagList2.tagCounts `shouldBe` [("beta", 2)]
 
             -- Delete beta removes it from alice's docs only
             rDel <- mustRight =<< deleteTag storage alice tBeta
-            rDel.affectedCount `shouldBe` 2
+            nonNegativeIntValue rDel.affectedCount `shouldBe` 2
             (mustRight =<< listTags storage alice) `shouldReturnEq` emptyTagListResponse
             (mustRight =<< getDocument storage bob dBob.id) >>= \ d -> map toText (tagSetToList d.tags) `shouldBe` ["alpha"]
 
@@ -2092,7 +2104,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
 
             -- 1. Preferences default version=0, upsert increments version, stale base_version returns PreferencesVersionConflict
             p0 <- mustRight =<< withStorage baseCfg (`getUserPreferences` alice)
-            p0.version `shouldBe` 0
+            nonNegativeIntValue p0.version `shouldBe` 0
             p0.updatedAt `shouldBe` Nothing
             p0.preferences `shouldBe` emptyUserPreferencesPayload
 
@@ -2105,7 +2117,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             p1 <- mustRight =<< withStorage baseCfg (\ h ->
                 upsertUserPreferencesAt h alice (utcAt 2026 12 8 10 0 0 0)
                     (UpdateUserPreferencesRequest (Just 0) payload1))
-            p1.version `shouldBe` 1
+            nonNegativeIntValue p1.version `shouldBe` 1
             eConflict <- withStorage baseCfg (\ h ->
                 upsertUserPreferencesAt h alice (utcAt 2026 12 8 10 0 1 0)
                     (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload))
@@ -2147,14 +2159,14 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                     , SyncedCursorPosition aliceDoc2.id 15 30 tNow
                     , SyncedCursorPosition bobDoc.id 999 999 tNow
                     ])
-            b1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+            b1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = clampNonNegativeInt 2, skippedCount = clampNonNegativeInt 1 }
 
             -- Older timestamp must be skipped (LWW), future timestamp was clamped to now + 300s
             b2 <- mustRight =<< withStorage baseCfg (\ h ->
                 upsertUserCursorPositionsAt h alice tNow $ BatchUpsertCursorsRequest
                     [ SyncedCursorPosition aliceDoc1.id 1 1 tOlder
                     ])
-            b2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 0, skippedCount = 1 }
+            b2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = zeroNonNegativeInt, skippedCount = clampNonNegativeInt 1 }
 
             cList <- mustRight =<< withStorage baseCfg (`listUserCursorPositions` alice)
             cList.cursors `shouldBe`
@@ -2781,15 +2793,15 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 mi
             case Map.lookup dBody.id resPos.searchMatches of
                 Nothing -> fail "Expected searchMatches entry for body hit"
                 Just info -> do
-                    info.firstHitLine `shouldBe` Just 3
-                    info.matchCount `shouldBe` 2
+                    fmap positiveIntValue info.firstHitLine `shouldBe` Just 3
+                    positiveIntValue info.matchCount `shouldBe` 2
                     info.snippet `shouldSatisfy` Txt.isInfixOf "探索語"
             case Map.lookup dMeta.id resPos.searchMatches of
                 Nothing -> fail "Expected searchMatches entry for title-only hit"
                 Just info -> do
                     info.firstHitLine `shouldBe` Nothing
                     info.snippet `shouldBe` ""
-                    info.matchCount `shouldBe` 1
+                    positiveIntValue info.matchCount `shouldBe` 1
 
 m66TemplatesSpec :: Spec
 m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolation, quota, and v11->v12 migration" $ do
@@ -3018,7 +3030,7 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
             tgtId <- mustRight (mkDocumentId "doc-v12-tgt")
             srcId <- mustRight (mkDocumentId "doc-v12-src")
             bl <- mustRight =<< withStorage cfg (\ h -> listDocumentBacklinks h alice tgtId)
-            bl.total `shouldBe` 1
+            nonNegativeIntValue bl.total `shouldBe` 1
             map (.id) bl.backlinks `shouldBe` [srcId]
             map (.snippet) bl.backlinks `shouldSatisfy` all (Txt.isInfixOf "世界観設定")
 
@@ -3062,7 +3074,7 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index, v12->v13 migrati
 
             -- Initial backlinks: srcUrl (t3, newer) then srcWiki (t2); excludes self, plain_text, and Bob
             bl1 <- mustRight =<< listDocumentBacklinks storage alice tgt.id
-            bl1.total `shouldBe` 2
+            nonNegativeIntValue bl1.total `shouldBe` 2
             map (.id) bl1.backlinks `shouldBe` [srcUrl.id, srcWiki.id]
 
             -- Bob requesting Alice's target document gets DocumentNotFound
@@ -3198,16 +3210,16 @@ m68RevisionMigrationSpec = describe "M68 Phase 1: v13->v14 schema migration and 
             lim <- mustRight (mkListLimit 50)
             off <- mustRight (mkListOffset 0)
             rList1 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc1Id lim off)
-            map (\ s -> (s.addedLines, s.removedLines, s.note, s.snapshotLabel)) rList1.revisions
+            map (\ s -> (nonNegativeIntValue s.addedLines, nonNegativeIntValue s.removedLines, s.note, s.snapshotLabel)) rList1.revisions
                 `shouldBe` [(3, 0, Nothing, Nothing)]
             rList2 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc2Id lim off)
-            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList2.revisions
+            map (\ s -> (revisionNumberValue s.revision, nonNegativeIntValue s.addedLines, nonNegativeIntValue s.removedLines)) rList2.revisions
                 `shouldBe` [(3, 0, 2), (2, 2, 1), (1, 3, 0)]
             rList3 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc3Id lim off)
-            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList3.revisions
+            map (\ s -> (revisionNumberValue s.revision, nonNegativeIntValue s.addedLines, nonNegativeIntValue s.removedLines)) rList3.revisions
                 `shouldBe` [(2, 2, 0), (1, 0, 0)]
             rList4 <- mustRight =<< withStorage cfg (\ h -> listDocumentRevisions h alice doc4Id lim off)
-            map (\ s -> (revisionNumberValue s.revision, s.addedLines, s.removedLines)) rList4.revisions
+            map (\ s -> (revisionNumberValue s.revision, nonNegativeIntValue s.addedLines, nonNegativeIntValue s.removedLines)) rList4.revisions
                 `shouldBe` [(2, 1, 0), (1, 2, 0)]
 
 m71StorageUsageAndTrashRetentionSpec :: Spec
@@ -3266,10 +3278,10 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
             alice <- mustRight (mkUserId "user-v14-a")
             summary <- mustRight =<< withStorage cfg (\ h -> getUserStorageUsageSummaryAt h alice (utcAt 2026 12 14 12 0 0 0))
             summary.trashRetentionDays `shouldBe` Nothing
-            summary.activeBytes `shouldBe` 120
-            summary.trashedBytes `shouldBe` 40
-            summary.preferencesBytes `shouldBe` 16
-            summary.totalBytes `shouldBe` 176
+            nonNegativeInt64Value summary.activeBytes `shouldBe` 120
+            nonNegativeInt64Value summary.trashedBytes `shouldBe` 40
+            nonNegativeInt64Value summary.preferencesBytes `shouldBe` 16
+            nonNegativeInt64Value summary.totalBytes `shouldBe` 176
 
     it "reports accurate usage summary, lazily purges expired trash on trash list / creation / update quota, and supports per-user admin purge" $
         withTempDbPath "m71-trash-retention.sqlite3" $ \ dbPath -> do
@@ -3312,30 +3324,29 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
                     let tNow :: UTCTime
                         tNow = utcAt 2026 12 1 0 0 0 0
                     sumBefore <- mustRight =<< getUserStorageUsageSummaryAt h a tNow
-                    sumBefore.activeDocuments `shouldBe` 1
-                    sumBefore.trashedDocuments `shouldBe` 1
-                    sumBefore.maxDocumentsPerUser `shouldBe` 2
-                    sumBefore.maxRevisionsPerDocument `shouldBe` 10
-                    sumBefore.maxTotalStorageBytesPerUser `shouldBe` 4096
+                    nonNegativeIntValue sumBefore.activeDocuments `shouldBe` 1
+                    nonNegativeIntValue sumBefore.trashedDocuments `shouldBe` 1
+                    positiveIntValue sumBefore.maxDocumentsPerUser `shouldBe` 2
+                    positiveIntValue sumBefore.maxRevisionsPerDocument `shouldBe` 10
+                    positiveInt64Value sumBefore.maxTotalStorageBytesPerUser `shouldBe` 4096
                     sumBefore.trashRetentionDays `shouldBe` Nothing
-                    sumBefore.preferencesBytes `shouldSatisfy` (> 0)
-                    sumBefore.trashedBytes `shouldSatisfy` (> 0)
-                    sumBefore.totalBytes `shouldBe` (sumBefore.activeBytes + sumBefore.trashedBytes + sumBefore.preferencesBytes)
+                    nonNegativeInt64Value sumBefore.preferencesBytes `shouldSatisfy` (> 0)
+                    nonNegativeInt64Value sumBefore.trashedBytes `shouldSatisfy` (> 0)
+                    nonNegativeInt64Value sumBefore.totalBytes `shouldBe` (nonNegativeInt64Value sumBefore.activeBytes + nonNegativeInt64Value sumBefore.trashedBytes + nonNegativeInt64Value sumBefore.preferencesBytes)
 
-                    -- Invalid retention values rejected
-                    eBadZero <- updateUserTrashRetentionAt h a (Just 0) tNow
-                    eBadZero `shouldSatisfy` isLeft
-                    eBadHuge <- updateUserTrashRetentionAt h a (Just 3651) tNow
-                    eBadHuge `shouldSatisfy` isLeft
+                    -- Invalid retention values rejected at smart constructor boundary
+                    mkTrashRetentionDays 0 `shouldSatisfy` isLeft
+                    mkTrashRetentionDays 3651 `shouldSatisfy` isLeft
 
                     -- Enable 7-day retention for Alice: immediately purges 21-day-old dOld!
-                    sumAfterEnable <- mustRight =<< updateUserTrashRetentionAt h a (Just 7) tNow
-                    sumAfterEnable.trashRetentionDays `shouldBe` Just 7
-                    sumAfterEnable.activeDocuments `shouldBe` 1
-                    sumAfterEnable.trashedDocuments `shouldBe` 0
-                    sumAfterEnable.trashedBytes `shouldBe` 0
+                    ret7 <- mustRight (mkTrashRetentionDays 7)
+                    sumAfterEnable <- mustRight =<< updateUserTrashRetentionAt h a (Just ret7) tNow
+                    fmap trashRetentionDaysValue sumAfterEnable.trashRetentionDays `shouldBe` Just 7
+                    nonNegativeIntValue sumAfterEnable.activeDocuments `shouldBe` 1
+                    nonNegativeIntValue sumAfterEnable.trashedDocuments `shouldBe` 0
+                    nonNegativeInt64Value sumAfterEnable.trashedBytes `shouldBe` 0
                     exactAlice <- userStorageBytesInTx h.connection a
-                    exactAlice `shouldBe` sumAfterEnable.totalBytes
+                    exactAlice `shouldBe` nonNegativeInt64Value sumAfterEnable.totalBytes
 
                     -- Create a recent trashed doc (deleted Nov 28); at Dec 1 (3 days old) it is NOT expired
                     dRec <- seedDoc h a "m71-doc-rec" tRecentTrash "RecentTrash" "Keep for 7 days" Nothing []
@@ -3375,7 +3386,7 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
                             }
                     _ <- mustRight =<< withStorage byteCfg (\ hb -> do
                         u <- seedUser hb "m71-byte-u" "m71byteu"
-                        _ <- mustRight =<< updateUserTrashRetentionAt hb u (Just 7) t0
+                        _ <- mustRight =<< updateUserTrashRetentionAt hb u (Just ret7) t0
                         dKeep <- seedDoc hb u "m71-byte-keep" t0 "Keep" "base" Nothing []
                         dTrash <- seedDoc hb u "m71-byte-trash" t0 "Trash" (Txt.replicate 1000 "x") Nothing []
                         _ <- mustRight =<< softDeleteDocumentAt hb u dTrash.id t0
@@ -3409,7 +3420,8 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
                         )
 
                     -- Configure Bob = 30 days (not yet expired at Nov 25, expired at Dec 15), Charlie = Nothing (disabled)
-                    _ <- mustRight =<< updateUserTrashRetentionAt h b (Just 30) (utcAt 2026 11 25 0 0 0 0)
+                    ret30 <- mustRight (mkTrashRetentionDays 30)
+                    _ <- mustRight =<< updateUserTrashRetentionAt h b (Just ret30) (utcAt 2026 11 25 0 0 0 0)
                     purgedNov25 <- mustRight =<< purgeTrashedDocumentsByUserRetentionAt h (utcAt 2026 11 25 0 0 0 0)
                     purgedNov25 `shouldBe` 0
                     purgedDec15 <- mustRight =<< purgeTrashedDocumentsByUserRetentionAt h (utcAt 2026 12 15 0 0 0 0)
@@ -3417,10 +3429,10 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
 
                     -- Bob's trashed doc was purged and trashed_bytes became 0; Charlie's (disabled) survived!
                     bobSummary <- mustRight =<< getUserStorageUsageSummaryAt h b (utcAt 2026 12 15 0 0 0 0)
-                    bobSummary.trashedDocuments `shouldBe` 0
-                    bobSummary.trashedBytes `shouldBe` 0
+                    nonNegativeIntValue bobSummary.trashedDocuments `shouldBe` 0
+                    nonNegativeInt64Value bobSummary.trashedBytes `shouldBe` 0
                     charlieSummary <- mustRight =<< getUserStorageUsageSummaryAt h c (utcAt 2026 12 15 0 0 0 0)
-                    charlieSummary.trashedDocuments `shouldBe` 1
+                    nonNegativeIntValue charlieSummary.trashedDocuments `shouldBe` 1
 
                     pure (Right (a, b, c, dAct.id, dOld.id, dRec.id, bOld.id, cOld.id))
                 )
@@ -3680,7 +3692,7 @@ m75MigrationAndSetBasedSqlSpec = describe "M75 Phase 1: declarative migrations, 
                             , SyncedCursorPosition { documentId = bobDoc.id, cursorOffset = 50, scrollTop = 60, updatedAt = t0 }
                             ]
                         }
-                    r1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+                    r1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = clampNonNegativeInt 2, skippedCount = clampNonNegativeInt 1 }
 
                     r2 <- mustRight =<< upsertUserCursorPositionsAt storage alice t1 BatchUpsertCursorsRequest
                         { cursors =
@@ -3689,7 +3701,7 @@ m75MigrationAndSetBasedSqlSpec = describe "M75 Phase 1: declarative migrations, 
                             , SyncedCursorPosition { documentId = d3, cursorOffset = 12, scrollTop = 34, updatedAt = t1 }
                             ]
                         }
-                    r2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+                    r2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = clampNonNegativeInt 2, skippedCount = clampNonNegativeInt 1 }
 
                     listed <- mustRight =<< listUserCursorPositions storage alice
                     let byId :: Map.Map DocumentId SyncedCursorPosition

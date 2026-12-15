@@ -29,8 +29,9 @@ module TamaTsuzura.Common.Display
     , resolveUiLocale
     ) where
 
-import           Data.Aeson                (FromJSON(..), ToJSON(..))
+import           Data.Aeson                (FromJSON(..), FromJSONKey(..), ToJSON(..), ToJSONKey(..))
 import qualified Data.Aeson                as Aeson
+import qualified Data.Aeson.Types          as AesonTypes
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
 import           TamaTsuzura.Common.ToText (ToText(..))
@@ -283,6 +284,13 @@ instance ToJSON ResolvedLocale where
 instance FromJSON ResolvedLocale where
     parseJSON = Aeson.withText "ResolvedLocale" $ \ raw ->
         maybe (fail ("Invalid resolved locale: " <> Txt.unpack raw)) pure (parseResolvedLocale raw)
+
+instance ToJSONKey ResolvedLocale where
+    toJSONKey = AesonTypes.toJSONKeyText toText
+
+instance FromJSONKey ResolvedLocale where
+    fromJSONKey = AesonTypes.FromJSONKeyTextParser $ \ raw ->
+        maybe (fail ("Invalid resolved locale key: " <> Txt.unpack raw)) pure (parseResolvedLocale raw)
 
 -- | 'ResolvedLocale' に対応する BCP-47 言語コードを返す (@"ja"@ / @"en"@)。
 localeCode :: ResolvedLocale -> Text

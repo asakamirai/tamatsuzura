@@ -147,11 +147,11 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , WritingStatsMessages(..)
     , formatExtensionError
+    , formatExtensionSummary
     , formatFileImportError
     , formatLintFixAllNotice
     , formatMacroRecordStoppedNotice
     , isEnglishMessages
-    , localizeExtensionSummary
     )
 import           TamaTsuzura.Client.Macro
     ( MacroPlayMode(..)
@@ -280,10 +280,13 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionDiagnostic(..)
     , ExtensionId
     , ExtensionMetadata(..)
-    , ExtensionParamKind(..)
     , ExtensionParamSpec(..)
+    , ExtensionParamType(..)
     , TextSelection(..)
+    , isMarkdownOnlyScope
+    , paramDefaultValueText
     , parseIntParam
+    , profilePromptsOnRun
     )
 
 import           TamaTsuzura.Client.Action
@@ -626,7 +629,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                                     && any
                                         (\ cmd ->
                                             cmd.commandId == cmdId
-                                                && (not cmd.markdownOnly || st.draft.format == FormatMarkdown)
+                                                && (not (isMarkdownOnlyScope cmd.formatScope) || st.draft.format == FormatMarkdown)
                                         )
                                         entry.commands
                             )
@@ -852,7 +855,7 @@ handleEditorEventReceived dispatch env evt = case evt of
             EvtBodyChanged bodyTxt _ _ _ -> do
                 nowEmpty <- null . (.extRuntime.lintDiagnostics) <$> get
                 when (hadDiags && nowEmpty) $
-                    io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                    io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
                 syncLocalDraftForCurrentState env
                 stAfterBody <- get
                 when (not stAfterBody.workspaceLoad.listDataRequested && Txt.isInfixOf "[[" bodyTxt) $
@@ -883,7 +886,7 @@ handlePendingBodySynced dispatch env nextAction mPending = do
             modify (\ s -> s { hasPendingEditorBody = False })
             nowEmpty <- null . (.extRuntime.lintDiagnostics) <$> get
             when (hadDiags && nowEmpty) $
-                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
             syncLocalDraftForCurrentState env
         Nothing ->
             modify (\ s -> s { hasPendingEditorBody = False })
@@ -1748,7 +1751,7 @@ buildInitialPromptValues extId cmdId cmdInfo st =
     let stored :: Map Text Text
         stored = Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams
     in  Map.fromList
-            [ (spec.paramKey, Map.findWithDefault spec.defaultValue spec.paramKey stored)
+            [ (spec.paramKey, Map.findWithDefault (paramDefaultValueText spec.paramType) spec.paramKey stored)
             | spec <- cmdInfo.paramSpecs
             ]
 
@@ -1769,7 +1772,7 @@ handleOpenExtensionParamPrompt env extId cmdId = do
                         }
                     else case lookupCatalogCommandInfo extId cmdId st of
                         Just cmdInfo | not (null cmdInfo.paramSpecs) ->
-                            if cmdInfo.markdownOnly && st.draft.format /= FormatMarkdown
+                            if isMarkdownOnlyScope cmdInfo.formatScope && st.draft.format /= FormatMarkdown
                                 then modify $ \ s -> s
                                     { lastError    = Just env.messages.errExtensionUnsupportedFmt
                                     , statusNotice = Nothing
@@ -1797,11 +1800,11 @@ sanitizeExtensionParamValue mSpec clampInt rawVal =
     let stripped :: Text
         stripped = Txt.take maxExtensionParamValueLength (Txt.filter (/= '\0') rawVal)
     in  case (clampInt, mSpec) of
-            (True, Just spec) -> case spec.paramKind of
-                ParamKindInt mMin mMax ->
-                    let defInt :: Int
-                        defInt = parseIntParam mMin mMax 0 spec.defaultValue
-                    in  Txt.pack (show (parseIntParam mMin mMax defInt stripped))
+            (True, Just spec) -> case spec.paramType of
+                ParamInt mMin mMax defInt ->
+                    Txt.pack (show (parseIntParam mMin mMax defInt stripped))
+                ParamText _ maxLen _ ->
+                    Txt.take (min maxExtensionParamValueLength maxLen) stripped
                 _ -> stripped
             _ -> stripped
 
@@ -1870,7 +1873,7 @@ handleClearLintDiagnostics env = do
             , lintPanelOpen   = False
             }
         }
-    io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+    io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
 
 -- | 'JumpToDiagnostic' アクションを処理する: 指定インデックスの診断箇所へエディタ選択範囲を移動する (M69 Phase 2)。
 handleJumpToDiagnostic :: ClientEnv -> Int -> Effect () () ClientState ClientAction
@@ -1973,13 +1976,13 @@ refreshDiagnosticsAfterQuickFix env = do
                 case applyExtensionCommandFull env.extensions extId cmdId Nothing stNow of
                     Right res -> do
                         modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = res.diagnostics, lintPanelOpen = True } })
-                        io_ (env.sendEditorCmd (CmdSetDiagnostics res.diagnostics))
+                        io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale res.diagnostics))
                     Left _ -> do
                         modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = [] } })
-                        io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                        io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
         _ -> do
             modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = [] } })
-            io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+            io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
 
 -- | 'UserExtensionPrefsLoaded' アクションを処理する: IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
 handleUserExtensionPrefsLoaded ::
@@ -2203,7 +2206,7 @@ handleRunExtensionCommand env extId cmdId = do
                         , statusNotice = Nothing
                         }
                     else case lookupCatalogCommandInfo extId cmdId st of
-                        Just cmdInfo | cmdInfo.promptOnRun && not (null cmdInfo.paramSpecs) ->
+                        Just cmdInfo | profilePromptsOnRun cmdInfo.executionProfile && not (null cmdInfo.paramSpecs) ->
                             handleOpenExtensionParamPrompt env extId cmdId
                         _ ->
                             executeExtensionCommandNow env extId cmdId Nothing
@@ -2239,11 +2242,8 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                                 , statusNotice        = Nothing
                                 }
                         Right res -> do
-                            let cmdParams :: Map Text Text
-                                cmdParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams) mOverrideParams
-
-                                noticeMsg :: Text
-                                noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams res.summary
+                            let noticeMsg :: Text
+                                noticeMsg = formatExtensionSummary env.messages res.summary
 
                                 bodyChanged :: Bool
                                 bodyChanged = res.nextState.draft.body /= st.draft.body
@@ -2276,9 +2276,9 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                             when (bodyChanged || isJust res.nextSelection) $
                                 syncEditorWithSelection env False (fmap (\ sel -> (sel.anchor, sel.headPos)) res.nextSelection)
                             when isDiagResult $
-                                io_ (env.sendEditorCmd (CmdSetDiagnostics res.diagnostics))
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale res.diagnostics))
                             when shouldClearStaleDiags $
-                                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
                             when (st.macroUiState.macroRecording && isNothing st.macroUiState.macroActiveReplayId && not isDiagResult) $
                                 let effectiveParams :: Map Text Text
                                     effectiveParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams) mOverrideParams
@@ -2330,7 +2330,7 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                             , extRuntime = s.extRuntime { lintDiagnostics    = [] }
                             , lastError          = Nothing
                             }
-                        when hadDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                        when hadDiags (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                         syncLocalDraftForCurrentState env
                         syncEditorFromCurrentState env False
         _ -> pure ()

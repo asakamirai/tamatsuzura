@@ -13,31 +13,32 @@ module TamaTsuzura.Extensions.TrimTrailingSpaces
     , normalizeBlankLinesPreservingTrailing
     ) where
 
+import           Data.List.NonEmpty              (NonEmpty(..))
 import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandExecutionProfile(..)
+    , CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , jaEnText
     , mkSelectParam
+    , withExecutionProfile
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , isClosingFence
-    , isEnglishLocale
     , isHorizontalSpace
     , mapLinesPreservingEnd
     , parseOpeningFence
@@ -50,57 +51,62 @@ trimTrailingSpacesExtension :: Extension
 trimTrailingSpacesExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "trim-trailing-spaces"
-        , name           = ExtensionName "空白・改行の整形"
-        , description    = "各行末の不要な空白や過剰な連続空行を整理します。"
+        , name           = jaEnText "空白・改行の整形" "Whitespace & Blank Lines"
+        , description    = jaEnText
+            "各行末の不要な空白や過剰な連続空行を整理します。"
+            "Removes trailing whitespace and normalizes excessive consecutive blank lines."
         , version        = defaultExtensionVersion
         , category       = CategoryFormatting
         , defaultEnabled = True
         }
     , commands =
-        [ (defaultExtensionCommand
-            (CommandId "trim")
-            (CommandName "行末空白の除去")
-            "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
-            False
-            []
-            (\ ctx ->
-                let (next, nextSel) = transformSelectedRange ctx.selection trimTrailingSpaces ctx.body
-                in  Right (defaultExtensionResult next)
-                        { summary       = Just (if isEnglishLocale ctx.locale then "Removed trailing whitespace." else "行末の不要な空白を除去しました。")
-                        , nextSelection = nextSel
-                        }))
-            { supportsSaveHook = True }
-        , (defaultExtensionCommand
-            (CommandId "normalize-blank-lines")
-            (CommandName "連続空行の整理")
-            "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します。"
-            False
-            [ mkSelectParam
-                "max_blank_lines"
-                "許容する連続空行数"
-                "1"
-                [ ExtensionParamOption "1" "1 行まで"
-                , ExtensionParamOption "2" "2 行まで"
-                ]
-            ]
-            (\ ctx ->
-                let maxBlanks :: Int
-                    maxBlanks = case Map.lookup "max_blank_lines" ctx.params of
-                        Just "2" -> 2
-                        _        -> 1
-                    (next, nextSel) =
-                        transformSelectedRangeWith
-                            ctx.selection
-                            (normalizeBlankLinesWithMax maxBlanks)
-                            (normalizeBlankLinesPreservingTrailing maxBlanks)
-                            ctx.body
-                in  Right (defaultExtensionResult next)
-                        { summary       = Just (if isEnglishLocale ctx.locale then "Normalized consecutive blank lines." else "連続する空行を整理しました。")
-                        , nextSelection = nextSel
-                        }))
-            { supportsSaveHook = True }
-        ]
-    , transformBuffer = trimTrailingSpaces
+        withExecutionProfile (TransformCommand True)
+            (defaultExtensionCommand
+                (CommandId "trim")
+                (jaEnText "行末空白の除去" "Trim trailing spaces")
+                (jaEnText
+                    "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
+                    "Removes trailing spaces and tabs from each line (selection-aware).")
+                AnyFormat
+                []
+                (\ ctx ->
+                    let (next, nextSel) = transformSelectedRange ctx.selection trimTrailingSpaces ctx.body
+                    in  Right (defaultExtensionResult next)
+                            { summary       = Just (jaEnText "行末の不要な空白を除去しました。" "Removed trailing whitespace.")
+                            , nextSelection = nextSel
+                            }))
+        :| [ withExecutionProfile (TransformCommand True)
+                (defaultExtensionCommand
+                    (CommandId "normalize-blank-lines")
+                    (jaEnText "連続空行の整理" "Normalize blank lines")
+                    (jaEnText
+                        "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します（コードブロック内は保護）。"
+                        "Compresses consecutive blank lines to the allowed maximum and trims trailing blank lines (code blocks protected).")
+                    AnyFormat
+                    [ mkSelectParam
+                        "max_blank_lines"
+                        (jaEnText "許容する連続空行数" "Max consecutive blank lines")
+                        "1"
+                        ( ExtensionParamOption "1" (jaEnText "1 行まで" "Up to 1 line")
+                        :| [ ExtensionParamOption "2" (jaEnText "2 行まで" "Up to 2 lines") ]
+                        )
+                    ]
+                    (\ ctx ->
+                        let maxBlanks :: Int
+                            maxBlanks = case Map.lookup "max_blank_lines" ctx.params of
+                                Just "2" -> 2
+                                _        -> 1
+                            (next, nextSel) =
+                                transformSelectedRangeWith
+                                    ctx.selection
+                                    (normalizeBlankLinesWithMax maxBlanks)
+                                    (normalizeBlankLinesPreservingTrailing maxBlanks)
+                                    ctx.body
+                        in  Right (defaultExtensionResult next)
+                                { summary       = Just (jaEnText "連続する空行を整理しました。" "Normalized consecutive blank lines.")
+                                , nextSelection = nextSel
+                                }))
+           ]
     }
 
 -- | 本文各行の末尾から水平空白を除去する純粋関数 (CRLF は LF へ正規化する)。

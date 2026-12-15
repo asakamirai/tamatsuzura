@@ -19,9 +19,10 @@ module TamaTsuzura.Extensions.MarkdownStructureTools
 import qualified Data.Char                              as Char
 import           Data.IntMap.Strict                     (IntMap)
 import qualified Data.IntMap.Strict                     as IntMap
+import           Data.List.NonEmpty                     (NonEmpty(..))
 import           Data.Map.Strict                        (Map)
 import qualified Data.Map.Strict                        as Map
-import           Data.Maybe                             (fromMaybe, isJust)
+import           Data.Maybe                             (fromMaybe)
 import           Data.Set                               (Set)
 import qualified Data.Set                               as Set
 import           Data.Text                              (Text)
@@ -42,27 +43,33 @@ import           TamaTsuzura.Common.Markdown.Inline     (computeBalancedMatches)
 import           TamaTsuzura.Common.Ruby                (stripRubyText)
 import           TamaTsuzura.Common.ToText              (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
     , ExtensionContext(..)
     , ExtensionDocumentMeta(..)
     , ExtensionError(..)
+    , ExtensionErrorCode(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
     , ExtensionMetadataPatch(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
+    , LocalizedText
+    , PatchField(..)
+    , ResolvedLocale(..)
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
     , emptyExtensionMetadataPatch
     , hasMetadataPatchChanges
+    , isSetField
+    , jaEnText
     , mkBoolParam
     , mkSelectParam
     , parseBoolParam
+    , resolveLocalizedText
     )
 import           TamaTsuzura.Extensions.Internal
     ( BacktickRuns
@@ -74,7 +81,6 @@ import           TamaTsuzura.Extensions.Internal
     , formatCountEn
     , hasLeadingHorizontalSpace
     , isClosingFence
-    , isEnglishLocale
     , isHorizontalSpace
     , isThematicBreak
     , joinLinesPreservingEnd
@@ -93,25 +99,29 @@ markdownStructureToolsExtension :: Extension
 markdownStructureToolsExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "markdown-structure-tools"
-        , name           = ExtensionName "Markdown 構造ツール"
-        , description    = "見出しレベルの一括昇降、参照リンク一括変換、Markdown 記法除去、YAML Frontmatter ⇔ 文書メタデータ双方向同期を行います。"
+        , name           = jaEnText "Markdown 構造ツール" "Markdown Structure Tools"
+        , description    = jaEnText
+            "見出しレベルの一括昇降、参照リンク一括変換、Markdown 記法除去、YAML Frontmatter ⇔ 文書メタデータ双方向同期を行います。"
+            "Shifts heading levels, converts inline links to reference links, strips Markdown syntax, and syncs YAML Frontmatter with document metadata."
         , version        = defaultExtensionVersion
         , category       = CategoryMarkdown
         , defaultEnabled = False
         }
     , commands =
-        [ defaultExtensionCommand
+        defaultExtensionCommand
             (CommandId "shift-headings")
-            (CommandName "見出しレベルを一括昇降")
-            "本文または選択範囲内の見出しレベルを一括で 1 段下げる・上げる（H1〜H6 の範囲で安全クランプ）。"
-            True
+            (jaEnText "見出しレベルを一括昇降" "Shift heading levels")
+            (jaEnText
+                "本文または選択範囲内の見出しレベルを一括で 1 段下げる・上げる（H1〜H6 の範囲で安全クランプ）。"
+                "Demotes or promotes all ATX headings by one level (clamped to H1-H6).")
+            MarkdownOnly
             [ mkSelectParam
                 "direction"
-                "昇降方向"
+                (jaEnText "昇降方向" "Shift direction")
                 "demote"
-                [ ExtensionParamOption "demote" "1 段下げる（# → ##）"
-                , ExtensionParamOption "promote" "1 段上げる（## → #）"
-                ]
+                ( ExtensionParamOption "demote" (jaEnText "1 段下げる（# → ##）" "Demote 1 level (# -> ##)")
+                :| [ ExtensionParamOption "promote" (jaEnText "1 段上げる（## → #）" "Promote 1 level (## -> #)") ]
+                )
             ]
             (\ ctx ->
                 let delta :: Int
@@ -124,160 +134,144 @@ markdownStructureToolsExtension = Extension
                             (shiftMarkdownHeadingsWithCtx delta)
                             ctx.body
 
-                    summaryTxt :: Text
+                    summaryTxt :: LocalizedText
                     summaryTxt
-                        | isEnglishLocale ctx.locale && changed > 0 =
-                            "Shifted heading levels (" <> formatCountEn changed "heading" "headings" <> ")."
-                        | isEnglishLocale ctx.locale =
-                            "No headings to shift."
-                        | changed > 0 =
-                            "見出しレベルを変更しました（" <> Txt.pack (show changed) <> " 件）。"
-                        | otherwise =
+                        | changed > 0 = jaEnText
+                            ("見出しレベルを変更しました（" <> Txt.pack (show changed) <> " 件）。")
+                            ("Shifted heading levels (" <> formatCountEn changed "heading" "headings" <> ").")
+                        | otherwise = jaEnText
                             "変更対象の見出しはありませんでした。"
+                            "No headings to shift."
                 in  Right (defaultExtensionResult nextBody)
                         { summary       = Just summaryTxt
                         , nextSelection = nextSel
                         })
-        , defaultExtensionCommand
-            (CommandId "inline-to-ref-links")
-            (CommandName "参照リンクへ一括変換")
-            "インラインリンク [text](url) を [text][1] と末尾定義へ変換します（重複 URL は同一番号を共有・コード保護）。"
-            True
-            [ mkSelectParam
-                "include_images"
-                "画像リンク"
-                "false"
-                [ ExtensionParamOption "false" "通常リンクのみ変換"
-                , ExtensionParamOption "true" "画像 ![alt](url) も変換"
+        :| [ defaultExtensionCommand
+                (CommandId "inline-to-ref-links")
+                (jaEnText "参照リンクへ一括変換" "Convert to reference links")
+                (jaEnText
+                    "インラインリンク [text](url) を [text][1] と末尾定義へ変換します（重複 URL は同一番号を共有・コード保護）。"
+                    "Converts inline [text](url) links into numbered reference links and bottom definitions.")
+                MarkdownOnly
+                [ mkSelectParam
+                    "include_images"
+                    (jaEnText "画像リンク" "Image links")
+                    "false"
+                    ( ExtensionParamOption "false" (jaEnText "通常リンクのみ変換" "Regular links only")
+                    :| [ ExtensionParamOption "true" (jaEnText "画像 ![alt](url) も変換" "Include ![alt](url) images") ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let includeImages :: Bool
-                    includeImages = Map.lookup "include_images" ctx.params == Just "true"
+                (\ ctx ->
+                    let includeImages :: Bool
+                        includeImages = Map.lookup "include_images" ctx.params == Just "true"
 
-                    (nextBody, linkCount, defCount) =
-                        convertInlineLinksToRefsBody includeImages ctx.body
+                        (nextBody, linkCount, defCount) =
+                            convertInlineLinksToRefsBody includeImages ctx.body
 
-                    summaryTxt :: Text
-                    summaryTxt
-                        | isEnglishLocale ctx.locale && linkCount > 0 =
-                            "Converted inline links to reference links ("
-                                <> formatCountEn linkCount "link" "links"
-                                <> ", "
-                                <> formatCountEn defCount "definition" "definitions"
-                                <> ")."
-                        | isEnglishLocale ctx.locale =
-                            "No inline links found to convert."
-                        | linkCount > 0 =
-                            "参照リンクへ変換しました（"
-                                <> Txt.pack (show linkCount)
-                                <> " 箇所・"
-                                <> Txt.pack (show defCount)
-                                <> " 件の定義）。"
-                        | otherwise =
-                            "変換対象のインラインリンクはありませんでした。"
-                in  Right (defaultExtensionResult nextBody)
-                        { summary = Just summaryTxt })
-        , defaultExtensionCommand
-            (CommandId "strip-markdown")
-            (CommandName "Markdown 記法を除去")
-            "見出し・装飾・リンク・リスト記号等の Markdown 記法を除去してプレーンテキスト化します（選択範囲対応）。"
-            False
-            [ mkSelectParam
-                "keep_ruby"
-                "ルビ・傍点"
-                "true"
-                [ ExtensionParamOption "true" "ルビ・傍点記法を保持"
-                , ExtensionParamOption "false" "ルビ・傍点も除去"
-                ]
-            ]
-            (\ ctx ->
-                let keepRuby :: Bool
-                    keepRuby = Map.lookup "keep_ruby" ctx.params /= Just "false"
-
-                    (nextBody, nextSel, ()) =
-                        transformSelectionWithContext
-                            ctx.selection
-                            True
-                            (\ initFence startsAtBol allowFm b -> (stripMarkdownWithCtx initFence startsAtBol allowFm keepRuby b, ()))
-                            ctx.body
-                in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (if isEnglishLocale ctx.locale then "Stripped Markdown syntax." else "Markdown 記法を除去しました。")
-                        , nextSelection = nextSel
-                        })
-        , defaultExtensionCommand
-            (CommandId "sync-frontmatter-to-meta")
-            (CommandName "Frontmatter → メタデータへ反映")
-            "先頭 YAML Frontmatter の title / folder / tags を文書メタデータ（タイトル・フォルダ・タグ）へ反映します。"
-            True
-            [ mkBoolParam "remove_frontmatter" "反映後に Frontmatter を本文から除去" False
-            ]
-            (\ ctx ->
-                let removeFm :: Bool
-                    removeFm = parseBoolParam False (fromMaybe "false" (Map.lookup "remove_frontmatter" ctx.params))
-                in  case syncFrontmatterToMetadataBody removeFm ctx.body of
-                        Left errMsg -> Left (ExtensionCommandFailed (localizeStructureError (isEnglishLocale ctx.locale) errMsg))
-                        Right (nextBody, mPatch, syncedFields) ->
-                            let isEn :: Bool
-                                isEn = isEnglishLocale ctx.locale
-
-                                localizedFields :: [Text]
-                                localizedFields = map (localizeFieldName isEn) syncedFields
-
-                                summaryTxt :: Text
-                                summaryTxt
-                                    | null syncedFields && isEn =
-                                        "No syncable keys (title / folder / tags) found in Frontmatter."
-                                    | null syncedFields =
-                                        "Frontmatter に同期対象キー (title / folder / tags) が見つかりませんでした。"
-                                    | isEn =
-                                        "Applied Frontmatter to document metadata (" <> Txt.intercalate ", " localizedFields <> ")."
-                                    | otherwise =
-                                        "Frontmatter からメタデータへ反映しました（" <> Txt.intercalate "・" syncedFields <> "）。"
-                            in  Right (defaultExtensionResult nextBody)
-                                    { summary   = Just summaryTxt
-                                    , metaPatch = mPatch
-                                    })
-        , defaultExtensionCommand
-            (CommandId "sync-meta-to-frontmatter")
-            (CommandName "メタデータ → Frontmatter へ書き出し")
-            "現在の文書メタデータ（タイトル・フォルダ・タグ）を先頭 YAML Frontmatter へ挿入または更新します（独自キーは保持）。"
-            True
-            [ mkBoolParam "include_empty_fields" "未設定の folder / tags も出力する" False
-            ]
-            (\ ctx -> case ctx.docMeta of
-                Nothing ->
-                    Left (ExtensionCommandFailed
-                        (if isEnglishLocale ctx.locale
-                            then "Cannot write Frontmatter because document metadata is unavailable."
-                            else "文書メタデータが取得できないため Frontmatter を書き出せません。"))
-                Just meta ->
-                    let includeEmpty :: Bool
-                        includeEmpty = parseBoolParam False (fromMaybe "false" (Map.lookup "include_empty_fields" ctx.params))
-                        nextBody :: DocumentBody
-                        nextBody = syncMetadataToFrontmatterBody includeEmpty meta ctx.body
+                        summaryTxt :: LocalizedText
+                        summaryTxt
+                            | linkCount > 0 = jaEnText
+                                ( "参照リンクへ変換しました（"
+                                    <> Txt.pack (show linkCount)
+                                    <> " 箇所・"
+                                    <> Txt.pack (show defCount)
+                                    <> " 件の定義）。"
+                                )
+                                ( "Converted inline links to reference links ("
+                                    <> formatCountEn linkCount "link" "links"
+                                    <> ", "
+                                    <> formatCountEn defCount "definition" "definitions"
+                                    <> ")."
+                                )
+                            | otherwise = jaEnText
+                                "変換対象のインラインリンクはありませんでした。"
+                                "No inline links found to convert."
                     in  Right (defaultExtensionResult nextBody)
-                            { summary = Just (if isEnglishLocale ctx.locale then "Updated leading YAML Frontmatter from document metadata." else "文書メタデータを先頭 YAML Frontmatter へ反映しました。") })
-        ]
-    , transformBuffer = shiftMarkdownHeadingsBody 1
-    }
-  where
-    localizeFieldName :: Bool -> Text -> Text
-    localizeFieldName False f = f
-    localizeFieldName True  f = case f of
-        "タイトル" -> "title"
-        "フォルダ" -> "folder"
-        "タグ"     -> "tags"
-        other      -> other
+                            { summary = Just summaryTxt })
+           , defaultExtensionCommand
+                (CommandId "strip-markdown")
+                (jaEnText "Markdown 記法を除去" "Strip Markdown syntax")
+                (jaEnText
+                    "見出し・装飾・リンク・リスト記号等の Markdown 記法を除去してプレーンテキスト化します（選択範囲対応）。"
+                    "Removes Markdown formatting (headings, emphasis, links, list markers) into plain text.")
+                AnyFormat
+                [ mkSelectParam
+                    "keep_ruby"
+                    (jaEnText "ルビ・傍点" "Ruby & emphasis dots")
+                    "true"
+                    ( ExtensionParamOption "true" (jaEnText "ルビ・傍点記法を保持" "Keep ruby & emphasis dots")
+                    :| [ ExtensionParamOption "false" (jaEnText "ルビ・傍点も除去" "Strip ruby & emphasis dots too") ]
+                    )
+                ]
+                (\ ctx ->
+                    let keepRuby :: Bool
+                        keepRuby = Map.lookup "keep_ruby" ctx.params /= Just "false"
 
-    localizeStructureError :: Bool -> Text -> Text
-    localizeStructureError False msg = msg
-    localizeStructureError True  msg = case msg of
-        "先頭に有効な YAML Frontmatter（--- で囲まれたヘッダ）が見つかりません。" ->
-            "No valid leading YAML Frontmatter (--- header) found."
-        "先頭のブロックは有効な YAML Frontmatter ではありません。" ->
-            "The leading block is not valid YAML Frontmatter."
-        other -> other
+                        (nextBody, nextSel, ()) =
+                            transformSelectionWithContext
+                                ctx.selection
+                                True
+                                (\ initFence startsAtBol allowFm b -> (stripMarkdownWithCtx initFence startsAtBol allowFm keepRuby b, ()))
+                                ctx.body
+                    in  Right (defaultExtensionResult nextBody)
+                            { summary       = Just (jaEnText "Markdown 記法を除去しました。" "Stripped Markdown syntax.")
+                            , nextSelection = nextSel
+                            })
+           , defaultExtensionCommand
+                (CommandId "sync-frontmatter-to-meta")
+                (jaEnText "Frontmatter → メタデータへ反映" "Frontmatter -> Document metadata")
+                (jaEnText
+                    "先頭 YAML Frontmatter の title / folder / tags を文書メタデータ（タイトル・フォルダ・タグ）へ反映します。"
+                    "Applies leading YAML Frontmatter title / folder / tags to document metadata.")
+                MarkdownOnly
+                [ mkBoolParam "remove_frontmatter" (jaEnText "反映後に Frontmatter を本文から除去" "Remove Frontmatter after applying") False
+                ]
+                (\ ctx ->
+                    let removeFm :: Bool
+                        removeFm = parseBoolParam False (fromMaybe "false" (Map.lookup "remove_frontmatter" ctx.params))
+                    in  case syncFrontmatterToMetadataBody removeFm ctx.body of
+                            Left err -> Left err
+                            Right (nextBody, mPatch, syncedFields) ->
+                                let summaryTxt :: LocalizedText
+                                    summaryTxt
+                                        | null syncedFields = jaEnText
+                                            "Frontmatter に同期対象キー (title / folder / tags) が見つかりませんでした。"
+                                            "No syncable keys (title / folder / tags) found in Frontmatter."
+                                        | otherwise = jaEnText
+                                            ("Frontmatter からメタデータへ反映しました（" <> Txt.intercalate "・" (map (resolveLocalizedText ResolvedLocaleJa) syncedFields) <> "）。")
+                                            ("Applied Frontmatter to document metadata (" <> Txt.intercalate ", " (map (resolveLocalizedText ResolvedLocaleEn) syncedFields) <> ").")
+                                in  Right (defaultExtensionResult nextBody)
+                                        { summary   = Just summaryTxt
+                                        , metaPatch = mPatch
+                                        })
+           , defaultExtensionCommand
+                (CommandId "sync-meta-to-frontmatter")
+                (jaEnText "メタデータ → Frontmatter へ書き出し" "Document metadata -> Frontmatter")
+                (jaEnText
+                    "現在の文書メタデータ（タイトル・フォルダ・タグ）を先頭 YAML Frontmatter へ挿入または更新します（独自キーは保持）。"
+                    "Inserts or updates leading YAML Frontmatter from document metadata while preserving custom keys.")
+                MarkdownOnly
+                [ mkBoolParam "include_empty_fields" (jaEnText "未設定の folder / tags も出力する" "Include empty folder / tags") False
+                ]
+                (\ ctx -> case ctx.docMeta of
+                    Nothing ->
+                        Left
+                            (ExtensionExecutionError ExtErrNoTargetFound
+                                (jaEnText
+                                    "文書メタデータが取得できないため Frontmatter を書き出せません。"
+                                    "Cannot write Frontmatter because document metadata is unavailable."))
+                    Just meta ->
+                        let includeEmpty :: Bool
+                            includeEmpty = parseBoolParam False (fromMaybe "false" (Map.lookup "include_empty_fields" ctx.params))
+                            nextBody :: DocumentBody
+                            nextBody = syncMetadataToFrontmatterBody includeEmpty meta ctx.body
+                        in  Right (defaultExtensionResult nextBody)
+                                { summary = Just (jaEnText
+                                    "文書メタデータを先頭 YAML Frontmatter へ反映しました。"
+                                    "Updated leading YAML Frontmatter from document metadata.")
+                                })
+           ]
+    }
 
 -- | 文書内の ATX 見出しレベルを一括で @delta@ 段変更する (1〜6 の範囲で安全クランプ、コード・Frontmatter 保護)。
 shiftMarkdownHeadingsBody :: Int -> DocumentBody -> DocumentBody
@@ -911,7 +905,7 @@ stripInlineMarkdownWith allowLinks allowImages fullLine =
 syncFrontmatterToMetadataBody ::
        Bool
     -> DocumentBody
-    -> Either Text (DocumentBody, Maybe ExtensionMetadataPatch, [Text])
+    -> Either ExtensionError (DocumentBody, Maybe ExtensionMetadataPatch, [LocalizedText])
 syncFrontmatterToMetadataBody removeFrontmatter body =
     let normalized :: Text
         normalized = normalizeLineEndings (toText body)
@@ -920,17 +914,25 @@ syncFrontmatterToMetadataBody removeFrontmatter body =
         withoutBom = fromMaybe normalized (Txt.stripPrefix "\xFEFF" normalized)
     in  case splitFrontmatterRaw withoutBom of
             Nothing ->
-                Left "先頭に有効な YAML Frontmatter（--- で囲まれたヘッダ）が見つかりません。"
+                Left
+                    (ExtensionExecutionError ExtErrNoTargetFound
+                        (jaEnText
+                            "先頭に有効な YAML Frontmatter（--- で囲まれたヘッダ）が見つかりません。"
+                            "No valid leading YAML Frontmatter (--- header) found."))
             Just (fmLines, restBody) ->
                 case parseFrontmatterPatch fmLines of
                     Nothing ->
-                        Left "先頭のブロックは有効な YAML Frontmatter ではありません。"
+                        Left
+                            (ExtensionExecutionError ExtErrInvalidInput
+                                (jaEnText
+                                    "先頭のブロックは有効な YAML Frontmatter ではありません。"
+                                    "The leading block is not valid YAML Frontmatter."))
                     Just patch ->
-                        let fields :: [Text]
+                        let fields :: [LocalizedText]
                             fields =
-                                [ "タイトル" | isJust patch.patchTitle ]
-                                    <> [ "フォルダ" | isJust patch.patchFolder ]
-                                    <> [ "タグ" | isJust patch.patchTags ]
+                                [ jaEnText "タイトル" "title" | isSetField patch.patchTitle ]
+                                    <> [ jaEnText "フォルダ" "folder" | isSetField patch.patchFolder ]
+                                    <> [ jaEnText "タグ" "tags" | isSetField patch.patchTags ]
                             hasAny :: Bool
                             hasAny = hasMetadataPatchChanges patch
                             nextBody :: DocumentBody
@@ -1089,30 +1091,30 @@ parseFrontmatterPatch = go emptyExtensionMetadataPatch 0
             case normKey of
                 "title" ->
                     let (_, afterCont) = spanYamlBlockContinuation rest
-                        nextTitle :: Maybe Text
+                        nextTitle :: PatchField Text
                         nextTitle = case parseYamlScalar trimmedVal of
-                            Just (Just s) -> Just s
+                            Just (Just s) -> SetField s
                             _             -> acc.patchTitle
                     in  go (acc { patchTitle = nextTitle }) (keyCount + 1) afterCont
                 "folder" ->
                     let (_, afterCont) = spanYamlBlockContinuation rest
-                        nextFolder :: Maybe (Maybe Text)
+                        nextFolder :: PatchField (Maybe Text)
                         nextFolder = case parseYamlScalar trimmedVal of
-                            Just Nothing -> Just Nothing
+                            Just Nothing -> SetField Nothing
                             Just (Just s)
-                                | Txt.null (Txt.strip s) -> Just Nothing
-                                | otherwise              -> Just (Just (Txt.strip s))
+                                | Txt.null (Txt.strip s) -> SetField Nothing
+                                | otherwise              -> SetField (Just (Txt.strip s))
                             Nothing -> acc.patchFolder
                     in  go (acc { patchFolder = nextFolder }) (keyCount + 1) afterCont
                 "tags"
                     | Txt.null trimmedVal ->
                         let (blockItems, afterBlock) = collectYamlBlockSequence rest
-                        in  go (acc { patchTags = Just blockItems }) (keyCount + 1) afterBlock
+                        in  go (acc { patchTags = SetField blockItems }) (keyCount + 1) afterBlock
                     | otherwise ->
                         let (_, afterCont) = spanYamlBlockContinuation rest
                         in  case parseYamlInlineTags trimmedVal of
                                 Nothing -> go acc (keyCount + 1) afterCont
-                                Just ts -> go (acc { patchTags = Just ts }) (keyCount + 1) afterCont
+                                Just ts -> go (acc { patchTags = SetField ts }) (keyCount + 1) afterCont
                 _ ->
                     let (_, afterCont) = spanYamlBlockContinuation rest
                     in  go acc (keyCount + 1) afterCont

@@ -34,6 +34,7 @@ import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
     , PublicSharedDocument(..)
+    , SharePasscodeUpdate(..)
     , ShareToken
     , mkShareToken
     )
@@ -53,17 +54,6 @@ import           TamaTsuzura.Server.Storage.Schema
     , truncateToMicros
     )
 import           TamaTsuzura.Server.Storage.Types (StorageError(..))
-
--- | 共有設定更新時のパスコード変更指示。
--- 平文パスコードの Argon2id ハッシュ化は必ずトランザクション外で済ませてから渡す。
-data SharePasscodeUpdate
-    = KeepPasscode
-      -- ^ 既存のパスコード保護状態をそのまま維持する (新規作成時はパスコードなし)
-    | SetPasscode !PasswordHash
-      -- ^ 指定した Argon2id ハッシュでパスコード保護を設定または置換する
-    | ClearPasscode
-      -- ^ 既存のパスコード保護を解除する
-    deriving (Eq, Show)
 
 -- | 未認証公開閲覧エンドポイント向けに DB から解決した共有文書スナップショット。
 -- 機密情報である 'passcodeHash' はサーバ内部の照合のみに使用し、クライアントへは絶対に返却しない。
@@ -106,10 +96,7 @@ getDocumentShareStatusAt handle ownerId docId now =
                 [] ->
                     pure (Left (DocumentNotFound docId))
                 [Only (Just _)] ->
-                    pure $ Right DocumentShareStatusResponse
-                        { shared = False
-                        , share  = Nothing
-                        }
+                    pure (Right ShareNotShared)
                 [Only Nothing] -> do
                     shareRows <- SQLite.query
                         handle.connection
@@ -119,16 +106,10 @@ getDocumentShareStatusAt handle ownerId docId now =
                         (toText docId, toText ownerId)
                         :: IO [(Text, Maybe Text, Maybe Text, Text, Text)]
                     pure $ case shareRows of
-                        [] -> Right DocumentShareStatusResponse
-                            { shared = False
-                            , share  = Nothing
-                            }
+                        [] -> Right ShareNotShared
                         [row] -> do
                             info <- decodeShareInfo nowTrunc row
-                            Right DocumentShareStatusResponse
-                                { shared = not info.isExpired
-                                , share  = Just info
-                                }
+                            Right (shareStatusFromInfo info)
                         _ -> Left (CorruptedData ("Duplicate document_shares primary key for document: " <> toText docId))
                 _ ->
                     pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
@@ -141,7 +122,7 @@ upsertDocumentShare ::
     -> DocumentId
     -> ShareToken
     -> Maybe UTCTime
-    -> SharePasscodeUpdate
+    -> SharePasscodeUpdate PasswordHash
     -> Bool
     -> IO (Either StorageError DocumentShareStatusResponse)
 upsertDocumentShare handle ownerId docId freshToken mExpiresAt passcodeUpdate rotateToken = do
@@ -156,7 +137,7 @@ upsertDocumentShareAt ::
     -> DocumentId
     -> ShareToken
     -> Maybe UTCTime
-    -> SharePasscodeUpdate
+    -> SharePasscodeUpdate PasswordHash
     -> Bool
     -> UTCTime
     -> IO (Either StorageError DocumentShareStatusResponse)
@@ -219,10 +200,7 @@ upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate 
                                     , createdAt   = nowTrunc
                                     , updatedAt   = nowTrunc
                                     }
-                            pure $ Right DocumentShareStatusResponse
-                                { shared = not isExp
-                                , share  = Just info
-                                }
+                            pure (Right (shareStatusFromInfo info))
                         [(rawOldToken, mOldPassHash, rawCreatedAt)] ->
                             case (mapValidationToCorrupted "document_shares.token" (mkShareToken rawOldToken), parseSqliteUtcTime rawCreatedAt) of
                                 (Left err, _) -> pure (Left err)
@@ -263,10 +241,7 @@ upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate 
                                             , createdAt   = createdAtVal
                                             , updatedAt   = nowTrunc
                                             }
-                                    pure $ Right DocumentShareStatusResponse
-                                        { shared = not isExp
-                                        , share  = Just info
-                                        }
+                                    pure (Right (shareStatusFromInfo info))
                         _ ->
                             pure (Left (CorruptedData ("Duplicate document_shares primary key for document: " <> toText docId)))
                 _ ->
@@ -372,3 +347,8 @@ decodeShareInfo nowTrunc (rawToken, mRawExpires, mRawPassHash, rawCreated, rawUp
         , createdAt   = createdAt
         , updatedAt   = updatedAt
         }
+
+shareStatusFromInfo :: DocumentShareInfo -> DocumentShareStatusResponse
+shareStatusFromInfo info
+    | info.isExpired = ShareExpired info
+    | otherwise      = ShareActive info

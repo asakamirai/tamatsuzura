@@ -233,16 +233,18 @@ import           TamaTsuzura.Common.Preferences
     , maxSavedSearchesCount
     , maxSavedSearchNameLength
     )
+import           TamaTsuzura.Common.Quantity     (nonNegativeIntValue, positiveIntValue)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo(..)
-    , SearchTerm(..)
     , parseSearchQueryText
+    , searchTermRaw
     )
 import           TamaTsuzura.Common.DocLink      (BacklinksResponse(..), normalizeDocLinkTitle)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( QueryValidationError(..)
+    , ValidationError(..)
     , maxBatchDocumentIds
     , maxListLimit
     , maxTagsPerDocument
@@ -1069,10 +1071,10 @@ handleRequestOpenSearchResult env docId = do
             [] -> Nothing
             (firstTerm : _) ->
                 let mHitLine :: Maybe Int
-                    mHitLine = Map.lookup docId st.savedSearch.listSearchMatches >>= (.firstHitLine)
+                    mHitLine = fmap positiveIntValue (Map.lookup docId st.savedSearch.listSearchMatches >>= (.firstHitLine))
                 in  Just PendingSearchJump
                         { psjDocId      = docId
-                        , psjSearchTerm = firstTerm.rawText
+                        , psjSearchTerm = searchTermRaw firstTerm
                         , psjTargetLine = mHitLine
                         }
     requestOpenDocumentWithJump env mJump docId
@@ -1182,7 +1184,7 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                             { backlinksDocId     = Just targetId
                             , backlinksLoading   = False
                             , backlinksItems     = resp.backlinks
-                            , backlinksTotal     = resp.total
+                            , backlinksTotal     = nonNegativeIntValue resp.total
                             , backlinksFromCache = False
                             }
                         }
@@ -1195,7 +1197,7 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                                     { backlinksDocId     = Just targetId
                                     , backlinksLoading   = False
                                     , backlinksItems     = fallback.backlinks
-                                    , backlinksTotal     = fallback.total
+                                    , backlinksTotal     = nonNegativeIntValue fallback.total
                                     , backlinksFromCache = True
                                     }
                                 }
@@ -3006,7 +3008,7 @@ handleBulkOrganizeAction env op = do
                         modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                     Right tagSet
                         | null (tagSetToList tagSet) ->
-                            modify (\ s -> s { lastError = Just (formatValidationError env.messages EmptyBatchTags) })
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages (QueryValError EmptyBatchTags)) })
                         | otherwise ->
                             submitBatchAction env (BatchAddTags tagSet)
         BulkActSubmitRemoveTags ->
@@ -3016,7 +3018,7 @@ handleBulkOrganizeAction env op = do
                         modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                     Right tagSet
                         | null (tagSetToList tagSet) ->
-                            modify (\ s -> s { lastError = Just (formatValidationError env.messages EmptyBatchTags) })
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages (QueryValError EmptyBatchTags)) })
                         | otherwise ->
                             submitBatchAction env (BatchRemoveTags tagSet)
         BulkActSubmitSetPinned pinned ->
@@ -3731,6 +3733,6 @@ collectAllFilteredDocumentIds client baseQuery = go 0 Set.empty []
 
                             nextOffset :: Int
                             nextOffset = offset + length page.documents
-                        in  if null page.documents || nextOffset >= page.total
+                        in  if null page.documents || nextOffset >= nonNegativeIntValue page.total
                                 then pure (Right (reverse nextAcc))
                                 else go nextOffset nextSeen nextAcc

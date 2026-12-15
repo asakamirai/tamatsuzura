@@ -108,6 +108,7 @@ import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Merge
     ( ConflictChoice(..)
     )
+import           TamaTsuzura.Common.Quantity     (ConflictIndex)
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
@@ -511,7 +512,7 @@ data DraftCenterMergeAction
       -- ^ 競合退避レコードに対して 3-way マージ解決モーダルを開く
     | ConflictMergeLoaded !Int !Int !DocumentId !(Either ApiClientError Document) !(Either ApiClientError RevisionDetail)
       -- ^ 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
-    | SelectMergeChoice !Int !ConflictChoice
+    | SelectMergeChoice !ConflictIndex !ConflictChoice
       -- ^ 3-way マージ内の特定競合ブロックの解決方針を選択する
     | SelectMergeMetadataChoice !MetadataField !MetadataChoice
       -- ^ 3-way マージ内の特定メタデータ項目 (タイトル・形式・フォルダ・タグ) の採用方針を選択する
@@ -563,11 +564,11 @@ data DraftCenterMergeAction
       -- ^ 3-way マージ結果プレビューの差分比較基準（サーバ最新版 / Base）を切り替える
     | ExpandMergePreviewDiff !Bool
       -- ^ 3-way マージ結果プレビュー差分の表示行数上限を拡張する ('True' で全表示)
-    | FocusMergeConflict !Int
+    | FocusMergeConflict !ConflictIndex
       -- ^ 3-way マージ内の指定競合ブロックをキーボード操作対象としてアクティブ化する
     | JumpToMergeConflictStep !Int
       -- ^ 3-way マージ内で次 (+1) または前 (-1) の競合ブロックへ移動しスクロールする
-    | InsertConflictCustomTemplate !Int !ConflictChoice
+    | InsertConflictCustomTemplate !ConflictIndex !ConflictChoice
       -- ^ 3-way マージのカスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける
     | SaveMergedAsNewDocument
       -- ^ 解決済み 3-way マージ結果を別名の新規文書として保存 (@POST /api/documents@) する

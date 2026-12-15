@@ -94,10 +94,7 @@ import           TamaTsuzura.Common.Auth
     , UserId
     , UserProfile(..)
     )
-import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentId
-    )
+import           TamaTsuzura.Common.Document     (DocumentId)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
@@ -110,6 +107,7 @@ import           TamaTsuzura.Common.Preferences
     , maxCursorSyncBatchSize
     , mergeUserPreferencesPayload
     )
+import           TamaTsuzura.Common.Quantity     (nonNegativeIntValue)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -435,7 +433,10 @@ reconcileServerUserPreferences env uid srvResp = do
     st <- get
     let localPayload :: UserPreferencesPayload
         localPayload = userExtensionPrefsToServerPayload (currentUserExtensionPrefs st)
-    if srvResp.version <= 0
+
+        srvVer :: Int
+        srvVer = nonNegativeIntValue srvResp.version
+    if srvVer <= 0
         then if hasLocalPrefCustomizations st
             then do
                 let hasCustomDisplay :: Bool
@@ -470,14 +471,14 @@ reconcileServerUserPreferences env uid srvResp = do
                     prevDisplay = st.displaySettings
                 modify $ \ s ->
                     (applyServerPayloadToState
-                        srvResp.version
+                        srvVer
                         srvResp.updatedAt
                         False
                         (Just srvResp.preferences)
                         srvResp.preferences
                         s)
                         { prefsSync = (applyServerPayloadToState
-                        srvResp.version
+                        srvVer
                         srvResp.updatedAt
                         False
                         (Just srvResp.preferences)
@@ -526,14 +527,14 @@ reconcileServerUserPreferences env uid srvResp = do
                     prevDisplay = st.displaySettings
                 modify $ \ s ->
                     (applyServerPayloadToState
-                        srvResp.version
+                        srvVer
                         srvResp.updatedAt
                         (not alreadyMatchesServer)
                         (Just srvResp.preferences)
                         mergedPayload
                         s)
                         { prefsSync = (applyServerPayloadToState
-                        srvResp.version
+                        srvVer
                         srvResp.updatedAt
                         (not alreadyMatchesServer)
                         (Just srvResp.preferences)
@@ -788,9 +789,12 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
 
                         needDeferredPull :: Bool
                         needDeferredPull = stBefore.prefsSync.prefsNeedPullAfterPush && not hasNewerLocalMutation
+
+                        srvVer :: Int
+                        srvVer = nonNegativeIntValue srvResp.version
                     modify $ \ s -> s
                         { prefsSync = s.prefsSync
-                            { prefsVersion           = srvResp.version
+                            { prefsVersion           = srvVer
                             , prefsDirty             = hasNewerLocalMutation
                             , prefsLastSyncedPayload = Just srvResp.preferences
                             , prefsServerLoaded      = True
@@ -799,7 +803,7 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
                             , prefsSyncStatus        =
                             if hasNewerLocalMutation
                                 then PrefsSyncPending
-                                else PrefsSyncSynced srvResp.version srvResp.updatedAt
+                                else PrefsSyncSynced srvVer srvResp.updatedAt
                             }
                         }
                     stAfter <- get

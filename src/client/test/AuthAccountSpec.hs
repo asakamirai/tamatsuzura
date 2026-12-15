@@ -230,6 +230,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , emptyTagSet
     , initialRevisionNumber
@@ -241,21 +242,38 @@ import           TamaTsuzura.Common.Document
     , mkTagSetFromTexts
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
+    )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , clampNonNegativeInt64
+    , mkPositiveInt
+    , mkPositiveInt64
+    , mkTrashRetentionDays
+    , zeroConflictIndex
+    , zeroNonNegativeInt
+    , zeroNonNegativeInt64
     )
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
     , PublicSharedDocument(..)
     , PublicSharedDocumentResponse(..)
+    , SharePasscodeUpdate(..)
     , UnlockSharedDocumentRequest(..)
     , UpsertDocumentShareRequest(..)
     , mkSharePasscode
     , mkShareToken
     )
-import           TamaTsuzura.Common.Merge             (ConflictChoice(..), MergeOutcome(..))
-import           TamaTsuzura.Common.Revision          (RevisionDetail(..), mkContentHash, mkRevisionId)
+import           TamaTsuzura.Common.Merge             (ConflictChoice(..))
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionSummary(..)
+    , mkContentHash
+    , mkRevisionId
+    )
 import           TamaTsuzura.Common.Text              (ToText(..))
-import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation        (AuthValidationError(..), ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionId(..))
 import           Test.Hspec
     ( Spec
@@ -275,6 +293,7 @@ import           TestHelpers
     , isLeftEither
     , withDocBody
     , withDocDeletedAt
+    , withDocRevision
     , withDocUpdatedAt
     , expectPureTagSet
     , withDraftBody
@@ -299,7 +318,7 @@ spec = do
             parseDisplayNameInput "   " `shouldBe` Right Nothing
             dn <- expectRight (mkDisplayName "アリス")
             parseDisplayNameInput " アリス " `shouldBe` Right (Just dn)
-            parseDisplayNameInput "bad\nname" `shouldBe` Left DisplayNameContainsControlChar
+            parseDisplayNameInput "bad\nname" `shouldBe` Left (AuthValError DisplayNameContainsControlChar)
 
             let validLogin :: AuthFormState
                 validLogin = emptyAuthFormState
@@ -764,7 +783,7 @@ spec = do
                             _ ->
                                 pure (Right (mkHttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
                     (MethodPost, "/api/auth/sessions/revoke-all") ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse (clampNonNegativeInt 2)))))
                     _ -> pure (Left ("unexpected: " <> req.url))
 
             -- 1. Open modal and verify HTML renders account settings dialog
@@ -813,17 +832,20 @@ spec = do
 
         it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
             authBase <- mkAuthenticatedState
+            qMaxDocs2000 <- expectRight (mkPositiveInt 2000)
+            qMaxStorage100M <- expectRight (mkPositiveInt64 104857600)
+            qMaxRevs1000 <- expectRight (mkPositiveInt 1000)
             let mockStorage200 :: StorageUsageResponse
                 mockStorage200 = StorageUsageResponse
-                    { activeDocuments             = 0
-                    , trashedDocuments            = 0
-                    , maxDocumentsPerUser         = 2000
-                    , activeBytes                 = 0
-                    , trashedBytes                = 0
-                    , preferencesBytes            = 0
-                    , totalBytes                  = 0
-                    , maxTotalStorageBytesPerUser = 104857600
-                    , maxRevisionsPerDocument     = 1000
+                    { activeDocuments             = zeroNonNegativeInt
+                    , trashedDocuments            = zeroNonNegativeInt
+                    , maxDocumentsPerUser         = qMaxDocs2000
+                    , activeBytes                 = zeroNonNegativeInt64
+                    , trashedBytes                = zeroNonNegativeInt64
+                    , preferencesBytes            = zeroNonNegativeInt64
+                    , totalBytes                  = zeroNonNegativeInt64
+                    , maxTotalStorageBytesPerUser = qMaxStorage100M
+                    , maxRevisionsPerDocument     = qMaxRevs1000
                     , trashRetentionDays          = Nothing
                     }
             (env, _, _) <- mkMockClientEnv $ \ req ->
@@ -1279,17 +1301,18 @@ spec = do
             localId <- expectRight (mkLocalDocumentId sampleUtcTime 1)
             let localDoc :: Document
                 localDoc = Document
-                    { id        = localId
-                    , title     = doc.title
-                    , body      = DocumentBody "オフライン作成本文"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = localId
+                        , title     = doc.title
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "オフライン作成本文"
                     }
                 localPending :: PendingSyncSave
                 localPending = PendingSyncSave
@@ -1322,19 +1345,7 @@ spec = do
                     , savedAt       = sampleLaterUtcTime
                     }
                 promotedDoc :: Document
-                promotedDoc = Document
-                    { id        = doc.id
-                    , title     = localDoc.title
-                    , body      = localDoc.body
-                    , format    = localDoc.format
-                    , folder    = localDoc.folder
-                    , tags      = localDoc.tags
-                    , isPinned  = localDoc.isPinned
-                    , revision  = localDoc.revision
-                    , createdAt = localDoc.createdAt
-                    , updatedAt = localDoc.updatedAt
-                    , deletedAt = localDoc.deletedAt
-                    }
+                promotedDoc = withDocumentSummary (\ sm -> sm { id = doc.id, lifecycle = sm.lifecycle }) localDoc
             (envPromoBase, _, cmdRefPromo) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
                 (MethodGet, url)
@@ -1548,20 +1559,22 @@ spec = do
             -- 1. initialMergeMetadataChoices preserves server-only metadata changes across title/format/folder/tags
             let baseDetail :: RevisionDetail
                 baseDetail = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc.id
-                    , revision         = doc.revision
-                    , parentRevisionId = Nothing
-                    , title            = doc.title
-                    , body             = doc.body
-                    , format           = FormatMarkdown
-                    , diff             = UnifiedDiff ""
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = doc.id
+                        , revision         = doc.revision
+                        , parentRevisionId = Nothing
+                        , title            = doc.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = doc.body
+                    , diff = UnifiedDiff ""
                     }
                 localUnchangedMeta :: PendingSyncSave
                 localUnchangedMeta = PendingSyncSave
@@ -1582,19 +1595,17 @@ spec = do
                     , snapshotLabel = Nothing
                     }
                 serverChangedMeta :: Document
-                serverChangedMeta = Document
-                    { id        = doc.id
-                    , title     = titleServer
-                    , body      = DocumentBody "サーバ本文"
-                    , format    = FormatPlainText
-                    , folder    = Just folderServer
-                    , tags      = tagsServer
-                    , isPinned  = False
-                    , revision  = nextRevisionNumber doc.revision
-                    , createdAt = doc.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                serverChangedMeta = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = titleServer
+                        , format    = FormatPlainText
+                        , folder    = Just folderServer
+                        , tags      = tagsServer
+                        , lifecycle = DocActive False
+                        , revision  = nextRevisionNumber doc.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "サーバ本文") doc)
                 autoChoices :: Map.Map MetadataField MetadataChoice
                 autoChoices = initialMergeMetadataChoices baseDetail localUnchangedMeta serverChangedMeta
             Map.lookup MetaFieldTitle autoChoices `shouldBe` Just MetaChooseTheirs
@@ -1738,7 +1749,7 @@ spec = do
 
             -- 7. Cross-tab local-* promotion while dirty promotes selectedDocument.id without losing dirty edits
             let localDocDirty :: Document
-                localDocDirty = Document localId doc.title (DocumentBody "v1") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                localDocDirty = Document (DocumentSummary localId doc.title FormatMarkdown Nothing emptyTagSet (DocActive False) initialRevisionNumber sampleUtcTime sampleUtcTime) (DocumentBody "v1")
                 dirtyLocalState :: ClientState
                 dirtyLocalState = (applyDocumentCreated jaMessages (Right localDocDirty) authBase)
                     { draft          = withDraftBody (DocumentBody "v2-dirty-in-tab-b") (draftFromDocument localDocDirty)
@@ -2312,19 +2323,13 @@ spec = do
             tagA <- expectRight (mkTag "work")
             folderA <- expectRight (mkFolderPath "notes/dev")
             let doc1Tagged :: Document
-                doc1Tagged = Document
-                    { id        = doc1.id
-                    , title     = doc1.title
-                    , body      = DocumentBody "秘密の本文キーワード"
-                    , format    = doc1.format
-                    , folder    = Just folderA
-                    , tags      = expectPureTagSet tagA
-                    , isPinned  = doc1.isPinned
-                    , revision  = doc1.revision
-                    , createdAt = doc1.createdAt
-                    , updatedAt = doc1.updatedAt
-                    , deletedAt = Nothing
-                    }
+                doc1Tagged = withDocumentSummary
+                    (\ sm -> sm
+                        { folder    = Just folderA
+                        , tags      = expectPureTagSet tagA
+                        , lifecycle = DocActive doc1.isPinned
+                        })
+                    (withDocBody (DocumentBody "秘密の本文キーワード") doc1)
             -- 1. AuthAuthenticated + NetworkOffline: online-only actions blocked, offline import creates local-* doc
             (env0, reqRef, _, _, _, _) <-
                 mkFullMockClientEnv
@@ -2405,7 +2410,7 @@ spec = do
             localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 42)
             localTitle <- expectRight (mkDocumentTitle "未同期ローカル文書")
             let localDoc :: Document
-                localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
+                localDoc = Document (DocumentSummary localId localTitle FormatMarkdown Nothing emptyTagSet (DocActive False) initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime) (DocumentBody "local")
                 localPs :: PendingSyncSave
                 localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime Nothing Nothing
                 sWithLocalPending :: ClientState
@@ -2549,49 +2554,41 @@ spec = do
             srvTitle <- expectRight (mkDocumentTitle "サーバ変更タイトル")
             let baseRevDetail :: RevisionDetail
                 baseRevDetail = RevisionDetail
-                    { id               = revId1
-                    , documentId       = docBase.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = docBase.title
-                    , body             = DocumentBody "header\noriginal\nfooter\n"
-                    , format           = FormatMarkdown
-                    , diff             = UnifiedDiff ""
-                    , contentHash      = revHash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = docBase.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = docBase.title
+                        , format           = FormatMarkdown
+                        , contentHash      = revHash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "header\noriginal\nfooter\n"
+                    , diff = UnifiedDiff ""
                     }
                 serverDoc1 :: Document
                 serverDoc1 = Document
-                    { id        = docBase.id
-                    , title     = srvTitle
-                    , body      = DocumentBody "header\nserver-v2\nfooter\n"
-                    , format    = FormatMarkdown
-                    , folder    = Just folderSrv
-                    , tags      = expectPureTagSet tagSrv
-                    , isPinned  = False
-                    , revision  = nextRevisionNumber initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docBase.id
+                        , title     = srvTitle
+                        , format    = FormatMarkdown
+                        , folder    = Just folderSrv
+                        , tags      = expectPureTagSet tagSrv
+                        , lifecycle = DocActive False
+                        , revision  = nextRevisionNumber initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleLaterUtcTime
+                        }
+                    , body = DocumentBody "header\nserver-v2\nfooter\n"
                     }
                 serverDoc2 :: Document
-                serverDoc2 = Document
-                    { id        = docBase.id
-                    , title     = srvTitle
-                    , body      = DocumentBody "header\nserver-v2\nfooter\nserver-v3-tail\n"
-                    , format    = FormatMarkdown
-                    , folder    = Just folderSrv
-                    , tags      = expectPureTagSet tagSrv
-                    , isPinned  = False
-                    , revision  = nextRevisionNumber serverDoc1.revision
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                serverDoc2 = withDocRevision (nextRevisionNumber serverDoc1.revision)
+                    (withDocBody (DocumentBody "header\nserver-v2\nfooter\nserver-v3-tail\n") serverDoc1)
                 localPs :: PendingSyncSave
                 localPs = PendingSyncSave
                     { docId         = docBase.id
@@ -2696,7 +2693,7 @@ spec = do
                 other -> expectationFailure ("Expected MergeReady, got: " <> show other)
             -- Edit conflict with ChooseCustom (without trailing newline!) and save -> hits 409 -> reloads serverDoc2 with BASE=serverDoc1 (r2),
             -- resulting in 0 conflicts (auto-merged with server-v3-tail!) and allowing immediate SaveResolvedMerge to succeed!
-            (sCustomChosen, _) <- runActionQueue envM [DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "hand-edited-line"))] sAllOurs
+            (sCustomChosen, _) <- runActionQueue envM [DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex (ChooseCustom "hand-edited-line"))] sAllOurs
             (sAfter409Reload, _) <- runActionQueue envM [DraftCenterMergeAct SaveResolvedMerge] sCustomChosen
             sAfter409Reload.lastError `shouldBe` Nothing
             statusNoticeMessage sAfter409Reload `shouldBe` Just jaMessages.noticeMergeReloaded
@@ -3670,34 +3667,27 @@ spec = do
             authBase <- mkAuthenticatedState
             docActive <- mkSampleDocument "doc-m71-act" "Active Doc"
             docTrashed <- withDocDeletedAt (Just sampleUtcTime) <$> mkSampleDocument "doc-m71-trash" "Trashed Doc"
+            qMaxDocs100 <- expectRight (mkPositiveInt 100)
+            qMaxStorage1M <- expectRight (mkPositiveInt64 1000000)
+            qMaxRevs1000 <- expectRight (mkPositiveInt 1000)
+            qRet7 <- expectRight (mkTrashRetentionDays 7)
             let nowTwoDaysLater :: UTCTime
                 nowTwoDaysLater = addUTCTime (5 * 86400) sampleUtcTime
                 usage85 :: StorageUsageResponse
                 usage85 = StorageUsageResponse
-                    { activeDocuments             = 80
-                    , trashedDocuments            = 5
-                    , maxDocumentsPerUser         = 100
-                    , activeBytes                 = 800000
-                    , trashedBytes                = 50000
-                    , preferencesBytes            = 2000
-                    , totalBytes                  = 852000
-                    , maxTotalStorageBytesPerUser = 1000000
-                    , maxRevisionsPerDocument     = 1000
+                    { activeDocuments             = clampNonNegativeInt 80
+                    , trashedDocuments            = clampNonNegativeInt 5
+                    , maxDocumentsPerUser         = qMaxDocs100
+                    , activeBytes                 = clampNonNegativeInt64 800000
+                    , trashedBytes                = clampNonNegativeInt64 50000
+                    , preferencesBytes            = clampNonNegativeInt64 2000
+                    , totalBytes                  = clampNonNegativeInt64 852000
+                    , maxTotalStorageBytesPerUser = qMaxStorage1M
+                    , maxRevisionsPerDocument     = qMaxRevs1000
                     , trashRetentionDays          = Nothing
                     }
                 usageSaved7 :: StorageUsageResponse
-                usageSaved7 = StorageUsageResponse
-                    { activeDocuments             = usage85.activeDocuments
-                    , trashedDocuments            = usage85.trashedDocuments
-                    , maxDocumentsPerUser         = usage85.maxDocumentsPerUser
-                    , activeBytes                 = usage85.activeBytes
-                    , trashedBytes                = usage85.trashedBytes
-                    , preferencesBytes            = usage85.preferencesBytes
-                    , totalBytes                  = usage85.totalBytes
-                    , maxTotalStorageBytesPerUser = usage85.maxTotalStorageBytesPerUser
-                    , maxRevisionsPerDocument     = usage85.maxRevisionsPerDocument
-                    , trashRetentionDays          = Just 7
-                    }
+                usageSaved7 = usage85 { activeDocuments = usage85.activeDocuments, trashRetentionDays = Just qRet7 }
                 mockLocalUsage :: LocalCacheUsage
                 mockLocalUsage = LocalCacheUsage
                     { cachedDocCount    = 3
@@ -3838,6 +3828,9 @@ spec = do
             (reqRevokeOthers.method, reqRevokeOthers.url) `shouldBe` (MethodPost, "/api/auth/sessions/revoke-others")
             (reqDelAccount.method, reqDelAccount.url) `shouldBe` (MethodDelete, "/api/auth/account")
 
+            qMaxDocs2000 <- expectRight (mkPositiveInt 2000)
+            qMaxStorage100M <- expectRight (mkPositiveInt64 104857600)
+            qMaxRevs1000 <- expectRight (mkPositiveInt 1000)
             let sessCur :: ActiveSessionInfo
                 sessCur = ActiveSessionInfo
                     { sessionId        = sidCur
@@ -3873,15 +3866,15 @@ spec = do
                     }
                 usageOk :: StorageUsageResponse
                 usageOk = StorageUsageResponse
-                    { activeDocuments             = 2
-                    , trashedDocuments            = 0
-                    , maxDocumentsPerUser         = 2000
-                    , activeBytes                 = 1024
-                    , trashedBytes                = 0
-                    , preferencesBytes            = 64
-                    , totalBytes                  = 1088
-                    , maxTotalStorageBytesPerUser = 104857600
-                    , maxRevisionsPerDocument     = 1000
+                    { activeDocuments             = clampNonNegativeInt 2
+                    , trashedDocuments            = zeroNonNegativeInt
+                    , maxDocumentsPerUser         = qMaxDocs2000
+                    , activeBytes                 = clampNonNegativeInt64 1024
+                    , trashedBytes                = zeroNonNegativeInt64
+                    , preferencesBytes            = clampNonNegativeInt64 64
+                    , totalBytes                  = clampNonNegativeInt64 1088
+                    , maxTotalStorageBytesPerUser = qMaxStorage100M
+                    , maxRevisionsPerDocument     = qMaxRevs1000
                     , trashRetentionDays          = Nothing
                     }
 
@@ -3895,7 +3888,7 @@ spec = do
                     (MethodDelete, "/api/auth/sessions/sess-phone-2") ->
                         pure (Right (mkHttpResponse 204 ""))
                     (MethodPost, "/api/auth/sessions/revoke-others") ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse (clampNonNegativeInt 1)))))
                     (MethodDelete, "/api/auth/account") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-delete-pw" b ->
@@ -4054,10 +4047,9 @@ spec = do
                 rUpsert :: HttpRequest
                 rUpsert = buildUpsertDocumentShareRequest defaultApiBaseUrl csrf docId
                     UpsertDocumentShareRequest
-                        { expiresAt     = Just sampleLaterUtcTime
-                        , passcode      = Just pc
-                        , clearPasscode = False
-                        , rotateToken   = True
+                        { expiresAt      = Just sampleLaterUtcTime
+                        , passcodeUpdate = SetPasscode pc
+                        , rotateToken    = True
                         }
                 rDel :: HttpRequest
                 rDel = buildDeleteDocumentShareRequest defaultApiBaseUrl csrf docId
@@ -4095,11 +4087,11 @@ spec = do
                 share2 :: DocumentShareInfo
                 share2 = share1 { token = tok2 }
                 statusNone :: DocumentShareStatusResponse
-                statusNone = DocumentShareStatusResponse { shared = False, share = Nothing }
+                statusNone = ShareNotShared
                 status1 :: DocumentShareStatusResponse
-                status1 = DocumentShareStatusResponse { shared = True, share = Just share1 }
+                status1 = ShareActive share1
                 status2 :: DocumentShareStatusResponse
-                status2 = DocumentShareStatusResponse { shared = True, share = Just share2 }
+                status2 = ShareActive share2
 
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
@@ -4209,9 +4201,9 @@ spec = do
                     , expiresAt = Nothing
                     }
                 lockedResp :: PublicSharedDocumentResponse
-                lockedResp = PublicSharedDocumentResponse { passcodeRequired = True, expiresAt = Nothing, document = Nothing }
+                lockedResp = ShareLocked Nothing
                 unlockedResp :: PublicSharedDocumentResponse
-                unlockedResp = PublicSharedDocumentResponse { passcodeRequired = False, expiresAt = Nothing, document = Just pubDoc }
+                unlockedResp = ShareUnlocked pubDoc
 
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of

@@ -45,8 +45,11 @@ module TamaTsuzura.Common.Preferences
     , maxScrollTopValue
       -- * 純粋バリデーション・正規化・3-way マージ
     , encodeUserPreferencesCanonicalText
+    , validateUserPreferencesPayloadV
     , validateUserPreferencesPayload
+    , validateUpdateUserPreferencesRequestV
     , validateUpdateUserPreferencesRequest
+    , validateBatchUpsertCursorsRequestV
     , validateBatchUpsertCursorsRequest
     , mergeSyncedDisplaySettings
     , mergeUserPreferencesPayload
@@ -81,7 +84,6 @@ import qualified Data.Text.Lazy                  as TxtLazy
 import           Data.Time.Clock                 (UTCTime)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
-    , ApiErrorCode(..)
     , DocumentSortOrder
     , FolderFilter(..)
     , SearchQuery
@@ -89,6 +91,7 @@ import           TamaTsuzura.Common.Api
     , TagFilterMode(..)
     , defaultTagFilterMode
     , mkSearchQuery
+    , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Display
     ( EditorContentWidth(..)
@@ -124,7 +127,16 @@ import           TamaTsuzura.Common.Macro
     , mergeMacroStore
     , validateMacroStore
     )
+import           TamaTsuzura.Common.Quantity
+    ( NonNegativeInt
+    , maxWritingGoalChars
+    , minWritingGoalChars
+    )
 import           TamaTsuzura.Common.ToText       (ToText(..))
+import           TamaTsuzura.Common.Validation
+    ( PreferencesValidationError(..)
+    , ValidationError(..)
+    )
 
 -- | マルチ端末間で共有する端末共通の表示設定 (12 項目)。
 -- スマートフォン／PC 間で誤波及してはならない端末固有レイアウト項目
@@ -424,7 +436,7 @@ instance FromJSON UserPreferencesPayload where
 -- | @GET /api/auth/preferences@ および @PUT /api/auth/preferences@ のレスポンス DTO。
 -- 未保存ユーザーでは @version = 0@ かつ @updatedAt = Nothing@ を返す。
 data UserPreferencesResponse = UserPreferencesResponse
-    { version     :: !Int
+    { version     :: !NonNegativeInt
       -- ^ 楽観ロック用の単調増加バージョン番号 (0 はサーバ未保存)
     , updatedAt   :: !(Maybe UTCTime)
       -- ^ 最終更新日時 (UTC、未保存時は 'Nothing')
@@ -446,13 +458,11 @@ instance ToJSON UserPreferencesResponse where
         )
 
 instance FromJSON UserPreferencesResponse where
-    parseJSON = Aeson.withObject "UserPreferencesResponse" $ \ obj -> do
-        ver <- obj Aeson..: "version"
-        if ver < 0
-            then fail "version must be non-negative"
-            else UserPreferencesResponse ver
-                <$> obj Aeson..:? "updated_at"
-                <*> obj Aeson..:  "preferences"
+    parseJSON = Aeson.withObject "UserPreferencesResponse" $ \ obj ->
+        UserPreferencesResponse
+            <$> obj Aeson..:  "version"
+            <*> obj Aeson..:? "updated_at"
+            <*> obj Aeson..:  "preferences"
 
 -- | @PUT /api/auth/preferences@ のリクエスト DTO。
 data UpdateUserPreferencesRequest = UpdateUserPreferencesRequest
@@ -551,9 +561,9 @@ instance FromJSON BatchUpsertCursorsRequest where
 
 -- | @PUT /api/auth/preferences/cursors@ のレスポンス DTO。
 data BatchUpsertCursorsResponse = BatchUpsertCursorsResponse
-    { appliedCount :: !Int
+    { appliedCount :: !NonNegativeInt
       -- ^ 実際に新規登録または LWW 更新された件数
-    , skippedCount :: !Int
+    , skippedCount :: !NonNegativeInt
       -- ^ 既存より古いタイムスタンプ・削除済み／非所有文書等でスキップされた件数
     } deriving (Eq, Show)
 
@@ -630,11 +640,11 @@ maxSaveHookCommandsCount = 16
 
 -- | 文書別目標文字数の最小値。
 minWritingGoalValue :: Int
-minWritingGoalValue = 1
+minWritingGoalValue = minWritingGoalChars
 
 -- | 文書別目標文字数の最大値。
 maxWritingGoalValue :: Int
-maxWritingGoalValue = 10000000
+maxWritingGoalValue = maxWritingGoalChars
 
 -- | 1 回のカーソル位置バッチ同期リクエストで受け付ける最大件数。
 maxCursorSyncBatchSize :: Int
@@ -657,13 +667,12 @@ encodeUserPreferencesCanonicalText :: UserPreferencesPayload -> Text
 encodeUserPreferencesCanonicalText =
     TxtLazy.toStrict . AesonText.encodeToLazyText
 
--- | 'UserPreferencesPayload' の構造・件数・文字数・UTF-8 バイト長上限を検証し、
+-- | 'UserPreferencesPayload' の構造・件数・文字数・UTF-8 バイト長上限を 'ValidationError' で検証し、
 -- 正規化済みペイロード・正規 JSON テキスト・UTF-8 バイト長を返す。
--- 上限サイズ超過時は HTTP 413 相当の 'ErrPayloadTooLarge' を返す。
-validateUserPreferencesPayload ::
+validateUserPreferencesPayloadV ::
        UserPreferencesPayload
-    -> Either ApiError (UserPreferencesPayload, Text, Int)
-validateUserPreferencesPayload raw = do
+    -> Either ValidationError (UserPreferencesPayload, Text, Int)
+validateUserPreferencesPayloadV raw = do
     validExts   <- validateEnabledExtensions raw.enabledExtensions
     validParams <- validateExtensionParams raw.extensionParams
     validShorts <- validateCustomShortcuts raw.customShortcuts
@@ -691,124 +700,116 @@ validateUserPreferencesPayload raw = do
         byteLen :: Int
         byteLen = TxtForeign.lengthWord8 canonicalText
     if byteLen > maxUserPreferencesBytes
-        then Left ApiError
-            { code    = ErrPayloadTooLarge
-            , message = "User preferences payload size "
-                <> showInt byteLen
-                <> " bytes exceeds maximum "
-                <> showInt maxUserPreferencesBytes
-                <> " bytes"
-            , field   = Just "preferences"
-            }
+        then Left (PreferencesValError (PreferencesPayloadTooLarge byteLen maxUserPreferencesBytes))
         else Right (normalized, canonicalText, byteLen)
   where
-    validateEnabledExtensions :: [Text] -> Either ApiError [Text]
+    validateEnabledExtensions :: [Text] -> Either ValidationError [Text]
     validateEnabledExtensions exts
         | length exts > maxEnabledExtensionsCount =
-            Left (validationErr "enabled_extensions" ("Too many enabled extensions (max " <> showInt maxEnabledExtensionsCount <> ")"))
+            Left (prefValidationErr "enabled_extensions" ("Too many enabled extensions (max " <> showInt maxEnabledExtensionsCount <> ")"))
         | otherwise = do
             validated <- traverse validateExtId exts
             Right (Set.toAscList (Set.fromList validated))
 
-    validateExtId :: Text -> Either ApiError Text
+    validateExtId :: Text -> Either ValidationError Text
     validateExtId eid =
-        either (Left . validationErr "enabled_extensions") (Right . toText) (mkExtensionId eid)
+        either (Left . prefValidationErr "enabled_extensions") (Right . toText) (mkExtensionId eid)
 
-    validateCommandKeyText :: Text -> Text -> Either ApiError Text
+    validateCommandKeyText :: Text -> Text -> Either ValidationError Text
     validateCommandKeyText fieldName rawKey =
-        either (Left . validationErr fieldName) (Right . toText) (parseExtensionCommandKey rawKey)
+        either (Left . prefValidationErr fieldName) (Right . toText) (parseExtensionCommandKey rawKey)
 
-    validateQuickBarCommands :: Maybe [Text] -> Either ApiError (Maybe [Text])
+    validateQuickBarCommands :: Maybe [Text] -> Either ValidationError (Maybe [Text])
     validateQuickBarCommands Nothing = Right Nothing
     validateQuickBarCommands (Just cmds)
         | length cmds > maxQuickBarCommandsCount =
-            Left (validationErr "quick_bar_commands" ("Too many quick bar commands (max " <> showInt maxQuickBarCommandsCount <> ")"))
+            Left (prefValidationErr "quick_bar_commands" ("Too many quick bar commands (max " <> showInt maxQuickBarCommandsCount <> ")"))
         | otherwise = do
             validated <- traverse (validateCommandKeyText "quick_bar_commands") cmds
             Right (Just (dedupPreserveOrder validated))
 
-    validateSaveHookCommands :: [Text] -> Either ApiError [Text]
+    validateSaveHookCommands :: [Text] -> Either ValidationError [Text]
     validateSaveHookCommands cmds
         | length cmds > maxSaveHookCommandsCount =
-            Left (validationErr "save_hook_commands" ("Too many save hook commands (max " <> showInt maxSaveHookCommandsCount <> ")"))
+            Left (prefValidationErr "save_hook_commands" ("Too many save hook commands (max " <> showInt maxSaveHookCommandsCount <> ")"))
         | otherwise =
             dedupPreserveOrder <$> traverse (validateCommandKeyText "save_hook_commands") cmds
 
-    validateExtensionParams :: Map Text (Map Text Text) -> Either ApiError (Map Text (Map Text Text))
+    validateExtensionParams :: Map Text (Map Text Text) -> Either ValidationError (Map Text (Map Text Text))
     validateExtensionParams paramsMap
         | Map.size paramsMap > maxExtensionParamCommands =
-            Left (validationErr "extension_params" ("Too many extension command parameter entries (max " <> showInt maxExtensionParamCommands <> ")"))
+            Left (prefValidationErr "extension_params" ("Too many extension command parameter entries (max " <> showInt maxExtensionParamCommands <> ")"))
         | otherwise = do
             entries <- traverse validateCommandEntry (Map.toList paramsMap)
             Right (Map.fromList (filter (\ (_, m) -> not (Map.null m)) entries))
 
-    validateCommandEntry :: (Text, Map Text Text) -> Either ApiError (Text, Map Text Text)
+    validateCommandEntry :: (Text, Map Text Text) -> Either ValidationError (Text, Map Text Text)
     validateCommandEntry (cmdKey, innerMap) = do
         validKey <- validateCommandKeyText "extension_params" cmdKey
         when (Map.size innerMap > maxExtensionParamsPerCommand) $
-            Left (validationErr "extension_params" ("Too many parameters for one extension command (max " <> showInt maxExtensionParamsPerCommand <> ")"))
+            Left (prefValidationErr "extension_params" ("Too many parameters for one extension command (max " <> showInt maxExtensionParamsPerCommand <> ")"))
         innerEntries <- traverse validateParamPair (Map.toList innerMap)
         Right (validKey, Map.fromList innerEntries)
 
-    validateParamPair :: (Text, Text) -> Either ApiError (Text, Text)
+    validateParamPair :: (Text, Text) -> Either ValidationError (Text, Text)
     validateParamPair (k, v)
         | Txt.null (Txt.strip k) || Txt.length k > maxExtensionParamKeyLength || Txt.any Char.isControl k =
-            Left (validationErr "extension_params" "Invalid extension parameter key")
+            Left (prefValidationErr "extension_params" "Invalid extension parameter key")
         | Txt.length v > maxExtensionParamValueLength || Txt.any (== '\0') v =
-            Left (validationErr "extension_params" "Invalid extension parameter value")
+            Left (prefValidationErr "extension_params" "Invalid extension parameter value")
         | otherwise = Right (k, v)
 
-    validateCustomShortcuts :: Map Text (Maybe Text) -> Either ApiError (Map Text (Maybe Text))
+    validateCustomShortcuts :: Map Text (Maybe Text) -> Either ValidationError (Map Text (Maybe Text))
     validateCustomShortcuts shortMap
         | Map.size shortMap > maxCustomShortcutsCount =
-            Left (validationErr "custom_shortcuts" ("Too many custom shortcuts (max " <> showInt maxCustomShortcutsCount <> ")"))
+            Left (prefValidationErr "custom_shortcuts" ("Too many custom shortcuts (max " <> showInt maxCustomShortcutsCount <> ")"))
         | otherwise = do
             entries <- traverse validateShortcutEntry (Map.toList shortMap)
             Right (Map.fromList entries)
 
-    validateShortcutEntry :: (Text, Maybe Text) -> Either ApiError (Text, Maybe Text)
+    validateShortcutEntry :: (Text, Maybe Text) -> Either ValidationError (Text, Maybe Text)
     validateShortcutEntry (target, mChord)
         | Txt.null (Txt.strip target) || Txt.length target > maxShortcutTargetLength || Txt.any Char.isControl target =
-            Left (validationErr "custom_shortcuts" "Invalid shortcut target identifier")
+            Left (prefValidationErr "custom_shortcuts" "Invalid shortcut target identifier")
         | otherwise = case mChord of
             Nothing -> Right (target, Nothing)
             Just chord
                 | Txt.null (Txt.strip chord) || Txt.length chord > maxShortcutChordLength || Txt.any Char.isControl chord ->
-                    Left (validationErr "custom_shortcuts" "Invalid shortcut chord string")
+                    Left (prefValidationErr "custom_shortcuts" "Invalid shortcut chord string")
                 | otherwise -> Right (target, Just (Txt.strip chord))
 
-    validateKeyboardMacros :: Maybe MacroStore -> Either ApiError (Maybe MacroStore)
+    validateKeyboardMacros :: Maybe MacroStore -> Either ValidationError (Maybe MacroStore)
     validateKeyboardMacros Nothing = Right Nothing
     validateKeyboardMacros (Just store) =
-        either (Left . validationErr "keyboard_macros") (Right . Just) (validateMacroStore store)
+        either (Left . prefValidationErr "keyboard_macros") (Right . Just) (validateMacroStore store)
 
-    validateWritingGoals :: Map DocumentId Int -> Either ApiError (Map DocumentId Int)
+    validateWritingGoals :: Map DocumentId Int -> Either ValidationError (Map DocumentId Int)
     validateWritingGoals goalsMap
         | Map.size goalsMap > maxWritingGoalsCount =
-            Left (validationErr "writing_goals" ("Too many writing goals (max " <> showInt maxWritingGoalsCount <> ")"))
+            Left (prefValidationErr "writing_goals" ("Too many writing goals (max " <> showInt maxWritingGoalsCount <> ")"))
         | otherwise = do
             entries <- traverse validateGoalEntry (Map.toList goalsMap)
             Right (Map.fromList entries)
 
-    validateGoalEntry :: (DocumentId, Int) -> Either ApiError (DocumentId, Int)
+    validateGoalEntry :: (DocumentId, Int) -> Either ValidationError (DocumentId, Int)
     validateGoalEntry (did, g)
         | g < minWritingGoalValue || g > maxWritingGoalValue =
-            Left (validationErr "writing_goals" ("Writing goal must be between " <> showInt minWritingGoalValue <> " and " <> showInt maxWritingGoalValue))
+            Left (prefValidationErr "writing_goals" ("Writing goal must be between " <> showInt minWritingGoalValue <> " and " <> showInt maxWritingGoalValue))
         | otherwise = Right (did, g)
 
-    validateSavedSearches :: [SavedSearch] -> Either ApiError [SavedSearch]
+    validateSavedSearches :: [SavedSearch] -> Either ValidationError [SavedSearch]
     validateSavedSearches items
         | length items > maxSavedSearchesCount =
-            Left (validationErr "saved_searches" ("Too many saved searches (max " <> showInt maxSavedSearchesCount <> ")"))
+            Left (prefValidationErr "saved_searches" ("Too many saved searches (max " <> showInt maxSavedSearchesCount <> ")"))
         | otherwise = do
             validated <- traverse validateSavedSearchEntry items
             let ids :: [Text]
                 ids = map (.ssId) validated
             if Set.size (Set.fromList ids) /= length ids
-                then Left (validationErr "saved_searches" "saved_searches contains duplicate id values")
+                then Left (prefValidationErr "saved_searches" "saved_searches contains duplicate id values")
                 else Right validated
 
-    validateSavedSearchEntry :: SavedSearch -> Either ApiError SavedSearch
+    validateSavedSearchEntry :: SavedSearch -> Either ValidationError SavedSearch
     validateSavedSearchEntry ss = do
         let cleanId :: Text
             cleanId = Txt.strip ss.ssId
@@ -819,9 +820,9 @@ validateUserPreferencesPayload raw = do
                 TagFilterTags ts _ | tagSetSize ts == 0 -> TagFilterAll
                 other                                   -> other
         when (Txt.null cleanId || cleanId /= ss.ssId || Txt.length cleanId > maxSavedSearchIdLength || Txt.any Char.isControl cleanId) $
-            Left (validationErr "saved_searches" "Saved search id must be 1..64 non-control characters")
+            Left (prefValidationErr "saved_searches" "Saved search id must be 1..64 non-control characters")
         when (Txt.null cleanName || Txt.length cleanName > maxSavedSearchNameLength || Txt.any Char.isControl ss.ssName) $
-            Left (validationErr "saved_searches" "Saved search name must be 1..64 non-control characters")
+            Left (prefValidationErr "saved_searches" "Saved search name must be 1..64 non-control characters")
         Right SavedSearch
             { ssId           = cleanId
             , ssName         = cleanName
@@ -833,6 +834,13 @@ validateUserPreferencesPayload raw = do
             , ssSort         = ss.ssSort
             }
 
+-- | 'UserPreferencesPayload' を検証し、失敗時は統一経路 ('validationErrorToApiError') で 'ApiError' を返す。
+validateUserPreferencesPayload ::
+       UserPreferencesPayload
+    -> Either ApiError (UserPreferencesPayload, Text, Int)
+validateUserPreferencesPayload =
+    either (Left . validationErrorToApiError) Right . validateUserPreferencesPayloadV
+
 dedupPreserveOrder :: Ord a => [a] -> [a]
 dedupPreserveOrder = go Set.empty
   where
@@ -842,17 +850,17 @@ dedupPreserveOrder = go Set.empty
         | Set.member x seen = go seen xs
         | otherwise         = x : go (Set.insert x seen) xs
 
--- | @PUT /api/auth/preferences@ リクエスト全体を検証し、
+-- | @PUT /api/auth/preferences@ リクエスト全体を 'ValidationError' で検証し、
 -- 正規化済みリクエスト・正規 JSON テキスト・UTF-8 バイト長を返す。
-validateUpdateUserPreferencesRequest ::
+validateUpdateUserPreferencesRequestV ::
        UpdateUserPreferencesRequest
-    -> Either ApiError (UpdateUserPreferencesRequest, Text, Int)
-validateUpdateUserPreferencesRequest req = do
+    -> Either ValidationError (UpdateUserPreferencesRequest, Text, Int)
+validateUpdateUserPreferencesRequestV req = do
     case req.baseVersion of
         Just bv | bv < 0 ->
-            Left (validationErr "base_version" "base_version must be non-negative")
+            Left (prefValidationErr "base_version" "base_version must be non-negative")
         _ -> Right ()
-    (validPayload, canonicalText, byteLen) <- validateUserPreferencesPayload req.preferences
+    (validPayload, canonicalText, byteLen) <- validateUserPreferencesPayloadV req.preferences
     Right
         ( UpdateUserPreferencesRequest
             { baseVersion = req.baseVersion
@@ -862,14 +870,21 @@ validateUpdateUserPreferencesRequest req = do
         , byteLen
         )
 
--- | @PUT /api/auth/preferences/cursors@ バッチリクエストを検証・重複集約する。
+-- | @PUT /api/auth/preferences@ リクエスト全体を検証し、失敗時は統一経路で 'ApiError' を返す。
+validateUpdateUserPreferencesRequest ::
+       UpdateUserPreferencesRequest
+    -> Either ApiError (UpdateUserPreferencesRequest, Text, Int)
+validateUpdateUserPreferencesRequest =
+    either (Left . validationErrorToApiError) Right . validateUpdateUserPreferencesRequestV
+
+-- | @PUT /api/auth/preferences/cursors@ バッチリクエストを 'ValidationError' で検証・重複集約する。
 -- 同一 @document_id@ がバッチ内に複数含まれる場合は最も新しい @updated_at@ のエントリを採用する。
-validateBatchUpsertCursorsRequest ::
+validateBatchUpsertCursorsRequestV ::
        BatchUpsertCursorsRequest
-    -> Either ApiError BatchUpsertCursorsRequest
-validateBatchUpsertCursorsRequest req
+    -> Either ValidationError BatchUpsertCursorsRequest
+validateBatchUpsertCursorsRequestV req
     | length req.cursors > maxCursorSyncBatchSize =
-        Left (validationErr "cursors" ("Too many cursor entries in batch (max " <> showInt maxCursorSyncBatchSize <> ")"))
+        Left (prefValidationErr "cursors" ("Too many cursor entries in batch (max " <> showInt maxCursorSyncBatchSize <> ")"))
     | otherwise = do
         validated <- traverse validateCursorEntry req.cursors
         let deduped :: Map DocumentId SyncedCursorPosition
@@ -878,12 +893,12 @@ validateBatchUpsertCursorsRequest req
             { cursors = Map.elems deduped
             }
   where
-    validateCursorEntry :: SyncedCursorPosition -> Either ApiError SyncedCursorPosition
+    validateCursorEntry :: SyncedCursorPosition -> Either ValidationError SyncedCursorPosition
     validateCursorEntry pos
         | pos.cursorOffset < 0 || pos.cursorOffset > maxCursorOffsetValue =
-            Left (validationErr "cursor_offset" ("cursor_offset must be between 0 and " <> showInt maxCursorOffsetValue))
+            Left (prefValidationErr "cursor_offset" ("cursor_offset must be between 0 and " <> showInt maxCursorOffsetValue))
         | pos.scrollTop < 0 || pos.scrollTop > maxScrollTopValue =
-            Left (validationErr "scroll_top" ("scroll_top must be between 0 and " <> showInt maxScrollTopValue))
+            Left (prefValidationErr "scroll_top" ("scroll_top must be between 0 and " <> showInt maxScrollTopValue))
         | otherwise = Right pos
 
     insertLatest ::
@@ -897,6 +912,13 @@ validateBatchUpsertCursorsRequest req
     pickNewer incoming existing
         | incoming.updatedAt >= existing.updatedAt = incoming
         | otherwise                                = existing
+
+-- | @PUT /api/auth/preferences/cursors@ バッチリクエストを検証し、失敗時は統一経路で 'ApiError' を返す。
+validateBatchUpsertCursorsRequest ::
+       BatchUpsertCursorsRequest
+    -> Either ApiError BatchUpsertCursorsRequest
+validateBatchUpsertCursorsRequest =
+    either (Left . validationErrorToApiError) Right . validateBatchUpsertCursorsRequestV
 
 -- | 共通祖先 ('mBase') を参照して端末共通表示設定の 12 項目をフィールド単位で 3-way マージする。
 -- ローカルのみ変更した項目はローカル値を、サーバのみ変更した項目はサーバ値を採用し、
@@ -1129,12 +1151,9 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
             orderedIds = dedupPreserveOrder (map (.ssId) loc <> map (.ssId) srv)
         in  take maxSavedSearchesCount (mapMaybe (\ sid -> Map.lookup sid locMap <|> Map.lookup sid srvMap) orderedIds)
 
-validationErr :: Text -> Text -> ApiError
-validationErr fieldName msg = ApiError
-    { code    = ErrValidation
-    , message = msg
-    , field   = Just fieldName
-    }
+prefValidationErr :: Text -> Text -> ValidationError
+prefValidationErr fieldName msg =
+    PreferencesValError (PreferencesFieldInvalid fieldName msg)
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

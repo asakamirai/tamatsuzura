@@ -30,7 +30,7 @@ M0〜M75（全 76 件）完了済み。次は **M76（全体リファクタリ�
 **M76: 全体リファクタリング Phase B（共通層・拡張機構の型安全化と基盤統一）**
 
 - [x] **Phase 1**: 差分共通化・設定型昇格・JSON 最適化（`RF-CMN-03` 多相 `Common.Myers` 抽出＆`Lazy.Builder` 省メモリ化、`RF-CMN-04` `Common.Macro`/`Common.Display` 昇格＆`keyboardMacros` 型安全化、`RF-API-07` 全共通 DTO `toEncoding`・`DocumentId` キー化・`null`/省略統一）
-- [ ] **Phase 2**: ドメイン／DTO 不正状態排除と `ExtensionApi` v3 刷新（`RF-CMN-05` 正数 newtype・直和型化・メタデータ合成、`RF-CMN-06` `ExtensionApi` v3 多言語メタデータ＆全境界 JSON 化・`Client/I18n.hs` 拡張 270 行ハードコード撤去）
+- [x] **Phase 2**: ドメイン／DTO 不正状態排除と `ExtensionApi` v3 刷新（`RF-CMN-05` 正数 newtype・直和型化・メタデータ合成、`RF-CMN-06` `ExtensionApi` v3 多言語メタデータ＆全境界 JSON 化・`Client/I18n.hs` 拡張 270 行ハードコード撤去）
 - [ ] **Phase 3**: 巨大モジュール／テスト分割・検証・完了アーカイブ（`RF-CMN-07` `Common`/`Extensions` 責務別分割、`RF-CMN-08` `common`/`extensions` テスト分割、`scripts/check.sh`・E2E・ドキュメント同期・M76 アーカイブ）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

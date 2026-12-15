@@ -18,33 +18,35 @@ module TamaTsuzura.Extensions.JapaneseManuscriptFormatter
     ) where
 
 import qualified Data.Char                       as Char
+import           Data.List.NonEmpty              (NonEmpty(..))
 import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..), DocumentFormat(..))
 import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandExecutionProfile(..)
+    , CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
+    , LocalizedText
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , jaEnText
     , mkSelectParam
+    , withExecutionProfile
     )
 import           TamaTsuzura.Extensions.Internal
     ( FenceState
     , formatCountEn
     , hasLeadingHorizontalSpace
-    , isEnglishLocale
     , isThematicBreak
     , joinLinesPreservingEnd
     , mapOutsideFencesFrom
@@ -69,25 +71,29 @@ japaneseManuscriptFormatterExtension :: Extension
 japaneseManuscriptFormatterExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "japanese-manuscript-formatter"
-        , name           = ExtensionName "日本語原稿整形"
-        , description    = "行頭一字下げ付与／解除、三点リーダー・ダッシュ偶数化、！？後全角アキ、句読点統一を行います（選択範囲対応・コード保護）。"
+        , name           = jaEnText "日本語原稿整形" "Japanese Manuscript Formatter"
+        , description    = jaEnText
+            "行頭一字下げ付与／解除、三点リーダー・ダッシュ偶数化、！？後全角アキ、句読点統一を行います（選択範囲対応・コード保護）。"
+            "Adds/removes paragraph fullwidth indentation, normalizes ellipsis/dashes and !/? spacing, and unifies Japanese punctuation (selection-aware, code-safe)."
         , version        = defaultExtensionVersion
         , category       = CategoryFormatting
         , defaultEnabled = False
         }
     , commands =
-        [ defaultExtensionCommand
+        defaultExtensionCommand
             (CommandId "add-paragraph-indent")
-            (CommandName "行頭一字下げを付与")
-            "地の文の段落先頭に全角スペース（　）を付与します（会話文や見出し・コードブロックは保護）。"
-            False
+            (jaEnText "行頭一字下げを付与" "Add paragraph indent")
+            (jaEnText
+                "地の文の段落先頭に全角スペース（　）を付与します（会話文や見出し・コードブロックは保護）。"
+                "Prepends a fullwidth space to prose paragraphs while protecting dialogue, headings, and code blocks.")
+            AnyFormat
             [ mkSelectParam
                 "skip_dialogue"
-                "会話文・括弧行"
+                (jaEnText "会話文・括弧行" "Dialogue / bracket lines")
                 "true"
-                [ ExtensionParamOption "true" "一字下げしない（標準原稿）"
-                , ExtensionParamOption "false" "会話文も一字下げする"
-                ]
+                ( ExtensionParamOption "true" (jaEnText "一字下げしない（標準原稿）" "Skip dialogue (standard manuscript)")
+                :| [ ExtensionParamOption "false" (jaEnText "会話文も一字下げする" "Indent dialogue too") ]
+                )
             ]
             (\ ctx ->
                 let isMd :: Bool
@@ -103,117 +109,123 @@ japaneseManuscriptFormatterExtension = Extension
                             (addParagraphIndentWithCtx isMd skipDialogue)
                             ctx.body
                 in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatLineChangeSummary (isEnglishLocale ctx.locale) "行頭一字下げを付与しました" "Added paragraph indentation" changed)
+                        { summary       = Just (formatLineChangeSummary "行頭一字下げを付与しました" "Added paragraph indentation" changed)
                         , nextSelection = nextSel
                         })
-        , defaultExtensionCommand
-            (CommandId "remove-paragraph-indent")
-            (CommandName "行頭一字下げを解除")
-            "各段落先頭の全角スペース（　）を解除します（コードブロック・Frontmatter は保護）。"
-            False
-            [ mkSelectParam
-                "mode"
-                "解除範囲"
-                "single"
-                [ ExtensionParamOption "single" "先頭 1 文字のみ解除"
-                , ExtensionParamOption "all" "先頭の連続全角空白をすべて解除"
+        :| [ defaultExtensionCommand
+                (CommandId "remove-paragraph-indent")
+                (jaEnText "行頭一字下げを解除" "Remove paragraph indent")
+                (jaEnText
+                    "各段落先頭の全角スペース（　）を解除します（コードブロック・Frontmatter は保護）。"
+                    "Removes leading fullwidth spaces from paragraphs while protecting code blocks and Frontmatter.")
+                AnyFormat
+                [ mkSelectParam
+                    "mode"
+                    (jaEnText "解除範囲" "Removal scope")
+                    "single"
+                    ( ExtensionParamOption "single" (jaEnText "先頭 1 文字のみ解除" "Remove 1 leading space")
+                    :| [ ExtensionParamOption "all" (jaEnText "先頭の連続全角空白をすべて解除" "Remove all leading fullwidth spaces") ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let isMd :: Bool
-                    isMd = ctx.format == FormatMarkdown
+                (\ ctx ->
+                    let isMd :: Bool
+                        isMd = ctx.format == FormatMarkdown
 
-                    removeAll :: Bool
-                    removeAll = Map.lookup "mode" ctx.params == Just "all"
+                        removeAll :: Bool
+                        removeAll = Map.lookup "mode" ctx.params == Just "all"
 
-                    (nextBody, nextSel, changed) =
-                        transformSelectionWithContext
-                            ctx.selection
-                            isMd
-                            (removeParagraphIndentWithCtx isMd removeAll)
-                            ctx.body
-                in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatLineChangeSummary (isEnglishLocale ctx.locale) "行頭一字下げを解除しました" "Removed paragraph indentation" changed)
-                        , nextSelection = nextSel
-                        })
-        , (defaultExtensionCommand
-            (CommandId "normalize-novel-symbols")
-            (CommandName "三点リーダー・ダッシュ・！？後アキ整形")
-            "三点リーダー（……）とダッシュ（――）の偶数化、および「！」「？」直後の全角アキ挿入を行います。"
-            False
-            [ mkSelectParam
-                "convert_ascii_ellipsis"
-                "... / ・・・ 変換"
-                "true"
-                [ ExtensionParamOption "true" "…… へ変換して偶数化"
-                , ExtensionParamOption "false" "… のみ偶数化"
-                ]
-            , mkSelectParam
-                "dash_char"
-                "ダッシュ文字"
-                "horizontal_bar"
-                [ ExtensionParamOption "horizontal_bar" "―（ホリゾンタルバー）"
-                , ExtensionParamOption "em_dash" "—（エムダッシュ）"
-                ]
-            ]
-            (\ ctx ->
-                let isMd :: Bool
-                    isMd = ctx.format == FormatMarkdown
+                        (nextBody, nextSel, changed) =
+                            transformSelectionWithContext
+                                ctx.selection
+                                isMd
+                                (removeParagraphIndentWithCtx isMd removeAll)
+                                ctx.body
+                    in  Right (defaultExtensionResult nextBody)
+                            { summary       = Just (formatLineChangeSummary "行頭一字下げを解除しました" "Removed paragraph indentation" changed)
+                            , nextSelection = nextSel
+                            })
+           , withExecutionProfile (TransformCommand True)
+                (defaultExtensionCommand
+                    (CommandId "normalize-novel-symbols")
+                    (jaEnText "三点リーダー・ダッシュ・！？後アキ整形" "Normalize ellipsis, dashes & !/? spacing")
+                    (jaEnText
+                        "三点リーダー（……）とダッシュ（――）の偶数化、および「！」「？」直後の全角アキ挿入を行います。"
+                        "Pairs ellipses and dashes evenly and inserts fullwidth space after ! and ?.")
+                    AnyFormat
+                    [ mkSelectParam
+                        "convert_ascii_ellipsis"
+                        (jaEnText "... / ・・・ 変換" "... / ・・・ conversion")
+                        "true"
+                        ( ExtensionParamOption "true" (jaEnText "…… へ変換して偶数化" "Convert to …… and pair evenly")
+                        :| [ ExtensionParamOption "false" (jaEnText "… のみ偶数化" "Pair … only") ]
+                        )
+                    , mkSelectParam
+                        "dash_char"
+                        (jaEnText "ダッシュ文字" "Dash character")
+                        "horizontal_bar"
+                        ( ExtensionParamOption "horizontal_bar" (jaEnText "―（ホリゾンタルバー）" "― (Horizontal bar)")
+                        :| [ ExtensionParamOption "em_dash" (jaEnText "—（エムダッシュ）" "— (Em dash)") ]
+                        )
+                    ]
+                    (\ ctx ->
+                        let isMd :: Bool
+                            isMd = ctx.format == FormatMarkdown
 
-                    convAscii :: Bool
-                    convAscii = Map.lookup "convert_ascii_ellipsis" ctx.params /= Just "false"
+                            convAscii :: Bool
+                            convAscii = Map.lookup "convert_ascii_ellipsis" ctx.params /= Just "false"
 
-                    dashUnit :: Text
-                    dashUnit = if Map.lookup "dash_char" ctx.params == Just "em_dash" then "—" else "―"
+                            dashUnit :: Text
+                            dashUnit = if Map.lookup "dash_char" ctx.params == Just "em_dash" then "—" else "―"
 
-                    (nextBody, nextSel, changed) =
-                        transformSelectionWithContext
-                            ctx.selection
-                            isMd
-                            (normalizeNovelSymbolsWithCtx isMd convAscii dashUnit)
-                            ctx.body
-                in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatPlaceChangeSummary (isEnglishLocale ctx.locale) "三点リーダー・ダッシュ・！？後アキを整形しました" "Formatted ellipsis, dashes, and !/? spacing" changed)
-                        , nextSelection = nextSel
-                        }))
-            { supportsSaveHook = True }
-        , (defaultExtensionCommand
-            (CommandId "unify-punctuation")
-            (CommandName "句読点を統一")
-            "本文内の全角句読点（、。 / ，． / ，。）を指定スタイルへ統一します（コード・URL は保護）。"
-            False
-            [ mkSelectParam
-                "style"
-                "句読点スタイル"
-                "touten_kuten"
-                [ ExtensionParamOption "touten_kuten" "「、」「。」（標準和文）"
-                , ExtensionParamOption "comma_period" "「，」「．」（論文・技術文書）"
-                , ExtensionParamOption "comma_kuten" "「，」「。」（横書き折衷）"
-                ]
-            ]
-            (\ ctx ->
-                let isMd :: Bool
-                    isMd = ctx.format == FormatMarkdown
+                            (nextBody, nextSel, changed) =
+                                transformSelectionWithContext
+                                    ctx.selection
+                                    isMd
+                                    (normalizeNovelSymbolsWithCtx isMd convAscii dashUnit)
+                                    ctx.body
+                        in  Right (defaultExtensionResult nextBody)
+                                { summary       = Just (formatPlaceChangeSummary "三点リーダー・ダッシュ・！？後アキを整形しました" "Formatted ellipsis, dashes, and !/? spacing" changed)
+                                , nextSelection = nextSel
+                                }))
+           , withExecutionProfile (TransformCommand True)
+                (defaultExtensionCommand
+                    (CommandId "unify-punctuation")
+                    (jaEnText "句読点を統一" "Unify Japanese punctuation")
+                    (jaEnText
+                        "本文内の全角句読点（、。 / ，． / ，。）を指定スタイルへ統一します（コード・URL は保護）。"
+                        "Unifies Japanese punctuation styles across prose while protecting code and URLs.")
+                    AnyFormat
+                    [ mkSelectParam
+                        "style"
+                        (jaEnText "句読点スタイル" "Punctuation style")
+                        "touten_kuten"
+                        ( ExtensionParamOption "touten_kuten" (jaEnText "「、」「。」（標準和文）" "「、」「。」 (Standard Japanese)")
+                        :| [ ExtensionParamOption "comma_period" (jaEnText "「，」「．」（論文・技術文書）" "「，」「．」 (Academic / Technical)")
+                           , ExtensionParamOption "comma_kuten" (jaEnText "「，」「。」（横書き折衷）" "「，」「。」 (Horizontal hybrid)")
+                           ]
+                        )
+                    ]
+                    (\ ctx ->
+                        let isMd :: Bool
+                            isMd = ctx.format == FormatMarkdown
 
-                    style :: PunctuationStyle
-                    style = case Map.lookup "style" ctx.params of
-                        Just "comma_period" -> PunctCommaPeriod
-                        Just "comma_kuten"  -> PunctCommaKuten
-                        _                   -> PunctToutenKuten
+                            style :: PunctuationStyle
+                            style = case Map.lookup "style" ctx.params of
+                                Just "comma_period" -> PunctCommaPeriod
+                                Just "comma_kuten"  -> PunctCommaKuten
+                                _                   -> PunctToutenKuten
 
-                    (nextBody, nextSel, changed) =
-                        transformSelectionWithContext
-                            ctx.selection
-                            isMd
-                            (unifyPunctuationWithCtx isMd style)
-                            ctx.body
-                in  Right (defaultExtensionResult nextBody)
-                        { summary       = Just (formatCharChangeSummary (isEnglishLocale ctx.locale) "句読点を統一しました" "Unified punctuation" changed)
-                        , nextSelection = nextSel
-                        }))
-            { supportsSaveHook = True }
-        ]
-    , transformBuffer = fst . normalizeNovelSymbolsBody True True "―"
+                            (nextBody, nextSel, changed) =
+                                transformSelectionWithContext
+                                    ctx.selection
+                                    isMd
+                                    (unifyPunctuationWithCtx isMd style)
+                                    ctx.body
+                        in  Right (defaultExtensionResult nextBody)
+                                { summary       = Just (formatCharChangeSummary "句読点を統一しました" "Unified punctuation" changed)
+                                , nextSelection = nextSel
+                                }))
+           ]
     }
 
 -- | 地の文の段落先頭に全角スペース（　）を付与し、変更行数を返す。
@@ -524,23 +536,29 @@ isMarkdownBlockPrefix line =
                         Nothing         -> False
         Nothing -> False
 
-formatLineChangeSummary :: Bool -> Text -> Text -> Int -> Text
-formatLineChangeSummary isEn jaPrefix enPrefix changed
-    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "line" "lines" <> " updated)."
-    | isEn                = enPrefix <> " (no changes)."
-    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 行変更）。"
-    | otherwise           = jaPrefix <> "（変更対象なし）。"
+formatLineChangeSummary :: Text -> Text -> Int -> LocalizedText
+formatLineChangeSummary jaPrefix enPrefix changed
+    | changed > 0 = jaEnText
+        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 行変更）。")
+        (enPrefix <> " (" <> formatCountEn changed "line" "lines" <> " updated).")
+    | otherwise = jaEnText
+        (jaPrefix <> "（変更対象なし）。")
+        (enPrefix <> " (no changes).")
 
-formatPlaceChangeSummary :: Bool -> Text -> Text -> Int -> Text
-formatPlaceChangeSummary isEn jaPrefix enPrefix changed
-    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "place" "places" <> " updated)."
-    | isEn                = enPrefix <> " (no changes)."
-    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 箇所変更）。"
-    | otherwise           = jaPrefix <> "（変更対象なし）。"
+formatPlaceChangeSummary :: Text -> Text -> Int -> LocalizedText
+formatPlaceChangeSummary jaPrefix enPrefix changed
+    | changed > 0 = jaEnText
+        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 箇所変更）。")
+        (enPrefix <> " (" <> formatCountEn changed "place" "places" <> " updated).")
+    | otherwise = jaEnText
+        (jaPrefix <> "（変更対象なし）。")
+        (enPrefix <> " (no changes).")
 
-formatCharChangeSummary :: Bool -> Text -> Text -> Int -> Text
-formatCharChangeSummary isEn jaPrefix enPrefix changed
-    | isEn && changed > 0 = enPrefix <> " (" <> formatCountEn changed "character" "characters" <> " converted)."
-    | isEn                = enPrefix <> " (no changes)."
-    | changed > 0         = jaPrefix <> "（" <> Txt.pack (show changed) <> " 文字変換）。"
-    | otherwise           = jaPrefix <> "（変換対象なし）。"
+formatCharChangeSummary :: Text -> Text -> Int -> LocalizedText
+formatCharChangeSummary jaPrefix enPrefix changed
+    | changed > 0 = jaEnText
+        (jaPrefix <> "（" <> Txt.pack (show changed) <> " 文字変換）。")
+        (enPrefix <> " (" <> formatCountEn changed "character" "characters" <> " converted).")
+    | otherwise = jaEnText
+        (jaPrefix <> "（変換対象なし）。")
+        (enPrefix <> " (no changes).")

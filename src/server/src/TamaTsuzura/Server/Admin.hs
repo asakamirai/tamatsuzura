@@ -25,9 +25,9 @@ import qualified System.Directory.OsPath          as DirOS
 import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Auth
     ( DisplayName
-    , Password
     , UserProfile(..)
     , Username
+    , ValidatedNewPassword
     , mkDisplayName
     , mkPassword
     , mkUsername
@@ -623,7 +623,7 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
     stripTrailingLineBreaks :: Text -> Text
     stripTrailingLineBreaks = Txt.dropWhileEnd (\ ch -> ch == '\n' || ch == '\r')
 
-    validateCreateInputs :: Text -> Maybe Text -> Text -> Either Text (Username, Maybe DisplayName, Password)
+    validateCreateInputs :: Text -> Maybe Text -> Text -> Either Text (Username, Maybe DisplayName, ValidatedNewPassword)
     validateCreateInputs rawU mRawD rawP = do
         u <- mapVal (mkUsername rawU)
         d <- case mRawD of
@@ -634,7 +634,7 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
         p <- mapVal (mkPassword rawP >>= validateNewPassword)
         Right (u, d, p)
 
-    validateResetInputs :: Text -> Text -> Either Text (Username, Password)
+    validateResetInputs :: Text -> Text -> Either Text (Username, ValidatedNewPassword)
     validateResetInputs rawU rawP = do
         u <- mapVal (mkUsername rawU)
         p <- mapVal (mkPassword rawP >>= validateNewPassword)

@@ -55,6 +55,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentTitle
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Quantity    (clampNonNegativeInt, nonNegativeIntValue)
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError, maxDocumentTitleLength)
 
@@ -132,7 +133,7 @@ buildFolderTreeWithSelected mSelected res =
 
         countsMap :: Map FolderPath Int
         countsMap = foldl'
-            (\ acc entry -> Map.insert entry.folder (max 0 entry.count) acc)
+            (\ acc entry -> Map.insert entry.folder (nonNegativeIntValue entry.count) acc)
             baseZeroMap
             res.folderCounts
 
@@ -243,15 +244,15 @@ collectFolderListFromSummaries uid statusFilter summariesMap =
         sortedEntries :: [FolderCountEntry]
         sortedEntries =
             sortOn (toText . (.folder))
-                [ FolderCountEntry { folder = fp, count = cnt }
+                [ FolderCountEntry { folder = fp, count = clampNonNegativeInt cnt }
                 | (fp, cnt) <- Map.toList countsMap
                 , cnt > 0
                 ]
     in  FolderListResponse
             { folders      = map (.folder) sortedEntries
             , folderCounts = sortedEntries
-            , rootCount    = rootCnt
-            , totalCount   = totalCnt
+            , rootCount    = clampNonNegativeInt rootCnt
+            , totalCount   = clampNonNegativeInt totalCnt
             }
   where
     step :: FolderCountAcc -> CachedDocumentSummary -> FolderCountAcc

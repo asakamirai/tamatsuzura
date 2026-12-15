@@ -82,7 +82,6 @@ import           TamaTsuzura.Client.I18n
     , formatLoginApiError
     , formatMacroReplayNotice
     , formatRegisterApiError
-    , localeCode
     )
 import           TamaTsuzura.Client.Macro
     ( MacroReplayExtResult(..)
@@ -131,12 +130,15 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , RevisionNumber
     , Tag
     , isTrashed
     , toDocumentSummary
+    , withDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity     (nonNegativeIntValue)
 import           TamaTsuzura.Common.Markdown.Syntax
     ( splitAtUtf16Advance
     , utf16Length
@@ -163,9 +165,14 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , ExtensionMetadataPatch(..)
     , ExtensionResult(..)
+    , LocalizedText
+    , PatchField(..)
     , TextSelection(..)
     , findExtensionCommand
     , hasMetadataPatchChanges
+    , isMarkdownOnlyScope
+    , profileProducesDiagnostics
+    , profileSupportsSaveHook
     , runExtensionCommand
     )
 
@@ -326,8 +333,8 @@ applySessionExpired msgs state = case state.authState of
 data ExtensionApplyResult = ExtensionApplyResult
     { nextState           :: !ClientState
       -- ^ 本文・メタデータ・選択範囲・ダーティフラグを更新した次状態
-    , summary             :: !(Maybe Text)
-      -- ^ コマンドが返した任意の実行サマリ
+    , summary             :: !(Maybe LocalizedText)
+      -- ^ コマンドが返した任意の多言語実行サマリ
     , nextSelection       :: !(Maybe TextSelection)
       -- ^ コマンドが返した任意の適用後選択範囲
     , metaChanged         :: !Bool
@@ -368,7 +375,7 @@ applyExtensionCommand ::
     -> ExtensionId
     -> CommandId
     -> ClientState
-    -> Either ExtensionError (ClientState, Maybe Text, Maybe TextSelection)
+    -> Either ExtensionError (ClientState, Maybe LocalizedText, Maybe TextSelection)
 applyExtensionCommand exts targetExtId targetCmdId state =
     case applyExtensionCommandFull exts targetExtId targetCmdId Nothing state of
         Left err  -> Left err
@@ -397,7 +404,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                 cmdParams = fromMaybe (Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extRuntime.extensionParams) mOverrideParams
 
                 isDiagCmd :: Bool
-                isDiagCmd = maybe False (.producesDiagnostics) (findExtensionCommand ext targetCmdId)
+                isDiagCmd = maybe False (profileProducesDiagnostics . (.executionProfile)) (findExtensionCommand ext targetCmdId)
 
                 ctx :: ExtensionContext
                 ctx = ExtensionContext
@@ -406,7 +413,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                     , selection = Just currentSel
                     , params    = cmdParams
                     , docMeta   = Just (buildExtensionDocumentMeta state.draft)
-                    , locale    = localeCode (resolveStateLocale state)
+                    , locale    = resolveStateLocale state
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
@@ -459,16 +466,18 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                                 Just patch | hasMetadataPatchChanges patch ->
                                     let patched :: EditorDraft
                                         patched = EditorDraft
-                                            { titleInput  = fromMaybe draftWithBody.titleInput patch.patchTitle
+                                            { titleInput  = case patch.patchTitle of
+                                                KeepField  -> draftWithBody.titleInput
+                                                SetField t -> t
                                             , body        = draftWithBody.body
                                             , format      = draftWithBody.format
                                             , folderInput = case patch.patchFolder of
-                                                Nothing       -> draftWithBody.folderInput
-                                                Just Nothing  -> ""
-                                                Just (Just f) -> f
+                                                KeepField          -> draftWithBody.folderInput
+                                                SetField Nothing   -> ""
+                                                SetField (Just f)  -> f
                                             , tagsInput   = case patch.patchTags of
-                                                Nothing -> draftWithBody.tagsInput
-                                                Just ts -> Txt.intercalate ", " (filter (not . Txt.null) (map Txt.strip ts))
+                                                KeepField   -> draftWithBody.tagsInput
+                                                SetField ts -> Txt.intercalate ", " (filter (not . Txt.null) (map Txt.strip ts))
                                             }
                                     in  (patched, patched /= draftWithBody)
                                 _ -> (draftWithBody, False)
@@ -509,8 +518,8 @@ runSaveHooksBeforeSave exts initState =
             Just ext -> case findExtensionCommand ext cmdId of
                 Nothing -> (st, changedCount)
                 Just cmd
-                    | not cmd.supportsSaveHook -> (st, changedCount)
-                    | cmd.markdownOnly && st.draft.format /= FormatMarkdown -> (st, changedCount)
+                    | not (profileSupportsSaveHook cmd.executionProfile) -> (st, changedCount)
+                    | isMarkdownOnlyScope cmd.formatScope && st.draft.format /= FormatMarkdown -> (st, changedCount)
                     | otherwise ->
                         let ctx :: ExtensionContext
                             ctx = ExtensionContext
@@ -519,7 +528,7 @@ runSaveHooksBeforeSave exts initState =
                                 , selection = Nothing
                                 , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams
                                 , docMeta   = Just (buildExtensionDocumentMeta st.draft)
-                                , locale    = localeCode (resolveStateLocale st)
+                                , locale    = resolveStateLocale st
                                 }
                         in  case runExtensionCommand ext cmdId ctx of
                                 Right res | res.nextBody /= st.draft.body ->
@@ -652,7 +661,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepPar
                     , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
                     , params    = effectiveParams
                     , docMeta   = Just (buildExtensionDocumentMeta state.draft)
-                    , locale    = localeCode msgs.uiLocale
+                    , locale    = msgs.uiLocale
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err ->
@@ -829,7 +838,7 @@ applyDocumentsResult msgs reqSeq result state
             in  state
                     { documentSummaries      = mergedSummaries
                     , savedSearch = state.savedSearch { listSearchMatches      = mergedMatches }
-                    , totalDocuments         = res.total + length localPendingSummaries
+                    , totalDocuments         = nonNegativeIntValue res.total + length localPendingSummaries
                     , serverListOffset       = length res.documents
                     , isLoadingDocuments     = False
                     , isLoadingMoreDocuments = False
@@ -867,7 +876,7 @@ applyDocumentsResult msgs reqSeq result state
                         , availableTags          = cachedTags
                         , availableTagCounts     = cachedTagCounts
                         , availableFolders       = if null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                        , folderCountsResponse   = if state.folderCountsResponse.totalCount == 0 && cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
+                        , folderCountsResponse   = if nonNegativeIntValue state.folderCountsResponse.totalCount == 0 && nonNegativeIntValue cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
                         , isLoadingDocuments     = False
                         , isLoadingMoreDocuments = False
                         , isServingOfflineCache  = True
@@ -909,12 +918,12 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state
                 nextServerOffset :: Int
                 nextServerOffset =
                     if null res.documents
-                        then res.total
+                        then nonNegativeIntValue res.total
                         else sentOffset + length res.documents
             in  state
                     { documentSummaries      = sortDocumentSummaries state.filterState.sortOrder (state.documentSummaries <> appended)
                     , savedSearch = state.savedSearch { listSearchMatches      = Map.union res.searchMatches state.savedSearch.listSearchMatches }
-                    , totalDocuments         = res.total + localCount
+                    , totalDocuments         = nonNegativeIntValue res.total + localCount
                     , serverListOffset       = nextServerOffset
                     , isLoadingMoreDocuments = False
                     , isServingOfflineCache  = False
@@ -932,7 +941,7 @@ applyTagsResult :: Either ApiClientError TagListResponse -> ClientState -> Clien
 applyTagsResult (Right res) state =
     state
         { availableTags      = res.tags
-        , availableTagCounts = Map.fromList [ (entry.tag, entry.count) | entry <- res.tagCounts ]
+        , availableTagCounts = Map.fromList [ (entry.tag, nonNegativeIntValue entry.count) | entry <- res.tagCounts ]
         }
 applyTagsResult (Left _) state = state
 
@@ -1060,7 +1069,7 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                 , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
                 , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
                 , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
+                , folderCountsResponse = if useCachedFacets || nonNegativeIntValue state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
                 , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
                 , syncConflicts        = Map.union state.syncConflicts loadedConflicts
                 }
@@ -1112,7 +1121,7 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
                 , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
                 , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
                 , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
+                , folderCountsResponse = if useCachedFacets || nonNegativeIntValue state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
                 , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
                 , syncConflicts        = Map.union state.syncConflicts loadedConflicts
                 }
@@ -1558,36 +1567,15 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                     }
     _ -> state
 
--- | ピン留め状態のみを置き換えた新しい 'Document' を返す。
+-- | ピン留め状態のみを置き換えた新しい 'Document' を返す (ゴミ箱内文書は変更しない)。
 setDocPinned :: Bool -> Document -> Document
-setDocPinned nextPinned doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = nextPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = doc.deletedAt
-    }
+setDocPinned nextPinned = withDocumentSummary (setSummaryPinned nextPinned)
 
--- | ピン留め状態のみを置き換えた新しい 'DocumentSummary' を返す。
+-- | ピン留め状態のみを置き換えた新しい 'DocumentSummary' を返す (ゴミ箱内文書は変更しない)。
 setSummaryPinned :: Bool -> DocumentSummary -> DocumentSummary
-setSummaryPinned nextPinned summary = DocumentSummary
-    { id        = summary.id
-    , title     = summary.title
-    , format    = summary.format
-    , folder    = summary.folder
-    , tags      = summary.tags
-    , isPinned  = nextPinned
-    , revision  = summary.revision
-    , createdAt = summary.createdAt
-    , updatedAt = summary.updatedAt
-    , deletedAt = summary.deletedAt
-    }
+setSummaryPinned nextPinned summary = case summary.lifecycle of
+    DocActive _  -> summary { lifecycle = DocActive nextPinned }
+    DocTrashed _ -> summary
 
 -- | 指定文書のピン留め状態を一覧・選択文書・キャッシュへ一貫反映し、現在のソート順（ピン優先）で再整列する。
 -- 編集中ドラフトやダーティ状態は一切変更しない。
@@ -1895,7 +1883,7 @@ applyRevisionListLoaded msgs reqSeq docId isAppend result state
                         { isLoadingList    = False
                         , isLoadingMore    = False
                         , revisions        = mergedRevisions
-                        , totalRevisions   = res.total
+                        , totalRevisions   = nonNegativeIntValue res.total
                         , selectedRevision = nextSelected
                         , revisionDetail   = nextDetail
                         }
@@ -1996,20 +1984,12 @@ applyRevisionMetaSaved msgs docId revNo result state
                     Just detail
                         | detail.documentId == docId && detail.revision == revNo ->
                             Just RevisionDetail
-                                { id               = detail.id
-                                , documentId       = detail.documentId
-                                , revision         = detail.revision
-                                , parentRevisionId = detail.parentRevisionId
-                                , title            = detail.title
-                                , body             = detail.body
-                                , format           = detail.format
-                                , diff             = detail.diff
-                                , contentHash      = detail.contentHash
-                                , createdAt        = detail.createdAt
-                                , note             = updatedSummary.note
-                                , snapshotLabel    = updatedSummary.snapshotLabel
-                                , addedLines       = detail.addedLines
-                                , removedLines     = detail.removedLines
+                                { summary = detail.summary
+                                    { note          = updatedSummary.note
+                                    , snapshotLabel = updatedSummary.snapshotLabel
+                                    }
+                                , body    = detail.body
+                                , diff    = detail.diff
                                 }
                     other -> other
             in  setAutoDismissNotice msgs.diffUi.noticeRevisionMetaSaved state

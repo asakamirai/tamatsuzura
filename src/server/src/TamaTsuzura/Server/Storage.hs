@@ -212,6 +212,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , DocumentTitle
     , RevisionNumber
@@ -219,6 +220,7 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , emptyTagSet
     , initialRevisionNumber
+    , lifecycleFromFlags
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
@@ -228,19 +230,32 @@ import           TamaTsuzura.Common.Document
     , parseDocumentFormat
     , revisionNumberValue
     , tagSetToList
+    , withDocumentSummary
+    )
+import           TamaTsuzura.Common.Quantity
+    ( TrashRetentionDays
+    , clampNonNegativeInt
+    , clampNonNegativeInt64
+    , mkNonNegativeInt
+    , mkPositiveInt
+    , mkPositiveInt64
+    , nonNegativeIntValue
+    , nonNegativeLength
+    , trashRetentionDaysValue
     )
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo
-    , SearchTerm(..)
+    , SearchTerm
     , canUseFts5Trigram
     , computeSearchMatchInfo
     , escapeFts5Phrase
     , parseSearchQueryText
+    , searchTermNormalized
     )
 import           TamaTsuzura.Common.Text             (ToText(..))
-import           TamaTsuzura.Common.Validation       (ValidationError(..), maxTagsPerDocument)
+import           TamaTsuzura.Common.Validation       (DocumentValidationError(..), ValidationError(..), maxTagsPerDocument)
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Pool
     ( PoolAcquireTimeoutMs
@@ -488,12 +503,12 @@ getUserStorageUsageSummaryAt handle ownerId now = do
         Left err -> pure (Left err)
         Right _  -> runReadTx handle (readStorageUsageSummaryInTx handle.connection handle.quotas ownerId)
 
--- | 指定ユーザーのゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で 1〜3650 日) を更新し、
+-- | 指定ユーザーのゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で検証済み 1〜3650 日) を更新し、
 -- 有効化時は現在時刻基準で既に保持期限を過ぎたゴミ箱文書を即時パージしたうえで最新の使用量サマリを返す。
 updateUserTrashRetention ::
        StorageHandle
     -> UserId
-    -> Maybe Int
+    -> Maybe TrashRetentionDays
     -> IO (Either StorageError StorageUsageResponse)
 updateUserTrashRetention handle ownerId mRetentionDays = do
     now <- getCurrentTime
@@ -503,28 +518,25 @@ updateUserTrashRetention handle ownerId mRetentionDays = do
 updateUserTrashRetentionAt ::
        StorageHandle
     -> UserId
-    -> Maybe Int
+    -> Maybe TrashRetentionDays
     -> UTCTime
     -> IO (Either StorageError StorageUsageResponse)
-updateUserTrashRetentionAt handle ownerId mRetentionDays now =
-    case validateTrashRetentionDays mRetentionDays of
-        Left vErr -> pure (Left (StorageValidationError vErr))
-        Right validRetention ->
-            runImmediateTx handle $ do
-                exists <- ownerExists handle.connection ownerId
-                if not exists
-                    then pure (Left (UserNotFound ownerId))
-                    else do
-                        SQLite.execute
-                            handle.connection
-                            "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
-                            ( validRetention
-                            , formatSqliteUtcTime (truncateToMicros now)
-                            , toText ownerId
-                            )
-                        forM_ validRetention $ \ days ->
-                            void (purgeExpiredTrashForUserWithDaysInTx handle.connection ownerId days now)
-                        readStorageUsageSummaryInTx handle.connection handle.quotas ownerId
+updateUserTrashRetentionAt handle ownerId validRetention now =
+    runImmediateTx handle $ do
+        exists <- ownerExists handle.connection ownerId
+        if not exists
+            then pure (Left (UserNotFound ownerId))
+            else do
+                SQLite.execute
+                    handle.connection
+                    "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
+                    ( fmap trashRetentionDaysValue validRetention
+                    , formatSqliteUtcTime (truncateToMicros now)
+                    , toText ownerId
+                    )
+                forM_ validRetention $ \ days ->
+                    void (purgeExpiredTrashForUserWithDaysInTx handle.connection ownerId days now)
+                readStorageUsageSummaryInTx handle.connection handle.quotas ownerId
 
 -- | 全文書および全ユーザーのストレージ使用バイトカウンタを実データから再集計して修復する (管理 CLI 向け)。
 recalculateStorageUsage :: StorageHandle -> IO (Either StorageError StorageRecalculateReport)
@@ -744,17 +756,18 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
 
                                                             newDoc :: Document
                                                             newDoc = Document
-                                                                { id        = docId
-                                                                , title     = validatedReq.title
-                                                                , body      = validatedReq.body
-                                                                , format    = validatedReq.format
-                                                                , folder    = validatedReq.folder
-                                                                , tags      = validatedReq.tags
-                                                                , isPinned  = validatedReq.isPinned
-                                                                , revision  = initialRevisionNumber
-                                                                , createdAt = timestamp
-                                                                , updatedAt = timestamp
-                                                                , deletedAt = Nothing
+                                                                { summary = DocumentSummary
+                                                                    { id        = docId
+                                                                    , title     = validatedReq.title
+                                                                    , format    = validatedReq.format
+                                                                    , folder    = validatedReq.folder
+                                                                    , tags      = validatedReq.tags
+                                                                    , lifecycle = DocActive validatedReq.isPinned
+                                                                    , revision  = initialRevisionNumber
+                                                                    , createdAt = timestamp
+                                                                    , updatedAt = timestamp
+                                                                    }
+                                                                , body = validatedReq.body
                                                                 }
                                                         SQLite.execute
                                                             handle.connection
@@ -909,7 +922,7 @@ listDocumentsReadOnly handle ownerId query =
                                         Right matchMap ->
                                             Right DocumentListResponse
                                                 { documents     = summaries
-                                                , total         = totalCount
+                                                , total         = clampNonNegativeInt totalCount
                                                 , searchMatches = matchMap
                                                 }
   where
@@ -933,11 +946,10 @@ listDocumentsReadOnly handle ownerId query =
         , format    = summary.format
         , folder    = summary.folder
         , tags      = fromMaybe emptyTagSet (Map.lookup summary.id tagMap)
-        , isPinned  = summary.isPinned
+        , lifecycle = summary.lifecycle
         , revision  = summary.revision
         , createdAt = summary.createdAt
         , updatedAt = summary.updatedAt
-        , deletedAt = summary.deletedAt
         }
 
 -- | 現在の UTC 時刻を用いて指定ユーザー所有の稼働中文書の内容・メタデータを全体置換する。
@@ -1148,17 +1160,18 @@ updateDocumentAt handle ownerId docId now req =
                     Right nextRev -> do
                         let updatedDoc :: Document
                             updatedDoc = Document
-                                { id        = docId
-                                , title     = validatedReq.title
-                                , body      = validatedReq.body
-                                , format    = validatedReq.format
-                                , folder    = validatedReq.folder
-                                , tags      = validatedReq.tags
-                                , isPinned  = nextPinned
-                                , revision  = nextRev
-                                , createdAt = createdAt
-                                , updatedAt = updatedAt
-                                , deletedAt = Nothing
+                                { summary = DocumentSummary
+                                    { id        = docId
+                                    , title     = validatedReq.title
+                                    , format    = validatedReq.format
+                                    , folder    = validatedReq.folder
+                                    , tags      = validatedReq.tags
+                                    , lifecycle = DocActive nextPinned
+                                    , revision  = nextRev
+                                    , createdAt = createdAt
+                                    , updatedAt = updatedAt
+                                    }
+                                , body = validatedReq.body
                                 }
                         SQLite.execute
                             handle.connection
@@ -1261,11 +1274,10 @@ setDocumentPinned handle ownerId docId targetPinned =
                                 , format    = baseSummary.format
                                 , folder    = baseSummary.folder
                                 , tags      = fromMaybe emptyTagSet (Map.lookup docId tagMap)
-                                , isPinned  = targetPinned
+                                , lifecycle = DocActive targetPinned
                                 , revision  = baseSummary.revision
                                 , createdAt = baseSummary.createdAt
                                 , updatedAt = baseSummary.updatedAt
-                                , deletedAt = Nothing
                                 }
             _ -> pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
 
@@ -1324,7 +1336,7 @@ restoreDocument handle ownerId docId =
                 "UPDATE documents SET deleted_at = NULL WHERE id = ? AND owner_id = ?"
                 (toText docId, toText ownerId)
             adjustUserStorageUsageInTx handle.connection ownerId docBytes (negate docBytes) 0
-            pure (Right (setDocumentDeletedAt Nothing doc))
+            pure (Right (setDocumentRestored doc))
 
 -- | 指定ユーザー所有のゴミ箱内文書をストレージから完全削除する。
 -- 他ユーザーの文書は 'DocumentNotFound' (HTTP 404)、本人所有かつ稼働中の文書は誤削除防止のため
@@ -1624,7 +1636,7 @@ listDocumentBacklinks handle ownerId targetDocId =
                     items <- traverse decodeBacklinkRow rows
                     Right BacklinksResponse
                         { backlinks = items
-                        , total     = length items
+                        , total     = nonNegativeLength items
                         }
             _ ->
                 pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText targetDocId)))
@@ -1705,18 +1717,16 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                         skipped = reverse skpRevIds
                     if null eligibleIds
                         then pure $ Right DocumentBatchResponse
-                            { affectedCount = 0
-                            , affectedIds   = []
-                            , skippedIds    = skipped
+                            { affectedIds = []
+                            , skippedIds  = skipped
                             }
                         else do
                             eExec <- executeBatchAction eligibleIds totalBytes req.action
                             pure $ case eExec of
                                 Left err -> Left err
                                 Right () -> Right DocumentBatchResponse
-                                    { affectedCount = length eligibleIds
-                                    , affectedIds   = eligibleIds
-                                    , skippedIds    = skipped
+                                    { affectedIds = eligibleIds
+                                    , skippedIds  = skipped
                                     }
   where
     maxBatchSqlChunk :: Int
@@ -1816,7 +1826,7 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                         mergedSize :: Int
                         mergedSize = Set.size (Set.union addTagTextSet existingSet)
                     in  if mergedSize > maxTagsPerDocument
-                            then Left (StorageValidationError (TooManyTags mergedSize maxTagsPerDocument))
+                            then Left (StorageValidationError (DocumentValError (TooManyTags mergedSize maxTagsPerDocument)))
                             else checkCapacity existingMap rest
 
             existingMap <- fetchExistingTagsByDoc
@@ -2006,7 +2016,7 @@ renameFolder handle ownerId rawReq =
                         \   AND (folder = ? OR (folder >= ? AND folder < ?))"
                         (fromTxt, toTxt, toTxt, suffixStart, toText ownerId, fromTxt, lowerBound, upperBound)
                     changed <- SQLite.changes handle.connection
-                    pure (Right FolderMutationResponse { affectedCount = changed })
+                    pure (Right FolderMutationResponse { affectedCount = clampNonNegativeInt changed })
 
 -- | 現在の UTC 時刻を用いて指定ユーザー所有のフォルダを削除 (ルート退避または配下文書ゴミ箱移動) する (M66)。
 deleteFolder ::
@@ -2044,7 +2054,7 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
                 \   AND (folder = ? OR (folder >= ? AND folder < ?))"
                 (toText ownerId, folderTxt, lowerBound, upperBound)
             changed <- SQLite.changes handle.connection
-            pure (Right FolderMutationResponse { affectedCount = changed })
+            pure (Right FolderMutationResponse { affectedCount = clampNonNegativeInt changed })
         FolderDeleteTrashDocuments -> do
             sumRows <- SQLite.query
                 handle.connection
@@ -2081,7 +2091,7 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
                     \   AND (folder = ? OR (folder >= ? AND folder < ?))"
                     (deletedAtTxt, toText ownerId, folderTxt, lowerBound, upperBound)
                 adjustUserStorageUsageInTx handle.connection ownerId (negate movedBytes) movedBytes 0
-            pure (Right FolderMutationResponse { affectedCount = targetCnt })
+            pure (Right FolderMutationResponse { affectedCount = clampNonNegativeInt targetCnt })
 
 -- | 指定ユーザー所有の全対象文書において、指定タグを別タグへ一括リネーム・統合する (M66)。
 -- 既に移行先タグを保有する文書では重複せず安全に統合され、タグ数上限を超過することはない。
@@ -2114,7 +2124,7 @@ renameTag handle ownerId rawReq =
                 \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
                 (fromTxt, toText ownerId)
             changed <- SQLite.changes handle.connection
-            pure (Right TagMutationResponse { affectedCount = changed })
+            pure (Right TagMutationResponse { affectedCount = clampNonNegativeInt changed })
 
 -- | 指定ユーザー所有の全文書から指定タグを一括削除する (M66)。
 deleteTag ::
@@ -2130,7 +2140,7 @@ deleteTag handle ownerId targetTag = runImmediateTx handle $ do
         \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
         (toText targetTag, toText ownerId)
     changed <- SQLite.changes handle.connection
-    pure (Right TagMutationResponse { affectedCount = changed })
+    pure (Right TagMutationResponse { affectedCount = clampNonNegativeInt changed })
 
 -- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧と件数を返す。
 listTags :: StorageHandle -> UserId -> IO (Either StorageError TagListResponse)
@@ -2172,9 +2182,13 @@ listTagsWithStatus handle ownerId statusFilter = catchSqliteErrors $ do
     decodeTagEntry :: (Text, Int) -> Either StorageError TagCountEntry
     decodeTagEntry (rawTag, cnt) = do
         tg <- mapValidationToCorrupted "tag" (mkTag rawTag)
+        cntNn <- either
+            (Left . CorruptedData)
+            Right
+            (mkNonNegativeInt cnt)
         Right TagCountEntry
             { tag   = tg
-            , count = cnt
+            , count = cntNn
             }
 
 -- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのフォルダパス一覧と、
@@ -2205,20 +2219,24 @@ listFolders handle ownerId statusFilter = catchSqliteErrors $ do
             rootCnt = foldl' (\ acc (mFp, cnt) -> case mFp of Nothing -> acc + cnt; Just _ -> acc) 0 rows
         entries <- traverse decodeEntry [(rawFp, cnt) | (Just rawFp, cnt) <- rows]
         let totalCnt :: Int
-            totalCnt = foldl' (\ acc entry -> acc + entry.count) rootCnt entries
+            totalCnt = foldl' (\ acc entry -> acc + nonNegativeIntValue entry.count) rootCnt entries
         Right FolderListResponse
             { folders      = map (.folder) entries
             , folderCounts = entries
-            , rootCount    = rootCnt
-            , totalCount   = totalCnt
+            , rootCount    = clampNonNegativeInt rootCnt
+            , totalCount   = clampNonNegativeInt totalCnt
             }
 
     decodeEntry :: (Text, Int) -> Either StorageError FolderCountEntry
     decodeEntry (rawFolder, cnt) = do
         fp <- mapValidationToCorrupted "folder" (mkFolderPath rawFolder)
+        cntNn <- either
+            (Left . CorruptedData)
+            Right
+            (mkNonNegativeInt cnt)
         Right FolderCountEntry
             { folder = fp
-            , count  = cnt
+            , count  = cntNn
             }
 
 ownerExists :: SQLite.Connection -> UserId -> IO Bool
@@ -2445,14 +2463,14 @@ buildListFilter ownerId query =
             likeParam = ":" <> prefix <> "Like" <> Txt.pack (show idx)
 
             likeVal :: Text
-            likeVal = escapeLikePattern term.normalizedText
+            likeVal = escapeLikePattern (searchTermNormalized term)
         in  if canUseFts5Trigram term
                 then
                     let ftsParam :: Text
                         ftsParam = ":" <> prefix <> "Fts" <> Txt.pack (show idx)
 
                         ftsVal :: Text
-                        ftsVal = escapeFts5Phrase term.normalizedText
+                        ftsVal = escapeFts5Phrase (searchTermNormalized term)
 
                         -- FTS5 転置索引 (title / body / folder) と軽量タグ索引 (document_tags) を
                         -- 非相関の LIST SUBQUERY (UNION) として 1 回評価し、本文 BLOB のフルスキャンを回避する。
@@ -2495,18 +2513,20 @@ decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawPinned, r
     createdAt <- parseSqliteUtcTime rawCreatedAt
     updatedAt <- parseSqliteUtcTime rawUpdatedAt
     mDeleted  <- traverse parseSqliteUtcTime mRawDeletedAt
+    lifecycle <- decodeDocumentLifecycle pinned mDeleted
     Right Document
-        { id        = docId
-        , title     = title
-        , body      = DocumentBody rawBody
-        , format    = format
-        , folder    = mFolder
-        , tags      = tags
-        , isPinned  = pinned
-        , revision  = rev
-        , createdAt = createdAt
-        , updatedAt = updatedAt
-        , deletedAt = mDeleted
+        { summary = DocumentSummary
+            { id        = docId
+            , title     = title
+            , format    = format
+            , folder    = mFolder
+            , tags      = tags
+            , lifecycle = lifecycle
+            , revision  = rev
+            , createdAt = createdAt
+            , updatedAt = updatedAt
+            }
+        , body = DocumentBody rawBody
         }
 
 decodeSummaryBase :: SummaryRow -> Either StorageError DocumentSummary
@@ -2520,18 +2540,23 @@ decodeSummaryBase (rawId, rawTitle, rawFormat, mRawFolder, rawPinned, rawRev, ra
     createdAt <- parseSqliteUtcTime rawCreatedAt
     updatedAt <- parseSqliteUtcTime rawUpdatedAt
     mDeleted  <- traverse parseSqliteUtcTime mRawDeletedAt
+    lifecycle <- decodeDocumentLifecycle pinned mDeleted
     Right DocumentSummary
         { id        = docId
         , title     = title
         , format    = format
         , folder    = mFolder
         , tags      = emptyTagSet
-        , isPinned  = pinned
+        , lifecycle = lifecycle
         , revision  = rev
         , createdAt = createdAt
         , updatedAt = updatedAt
-        , deletedAt = mDeleted
         }
+
+decodeDocumentLifecycle :: Bool -> Maybe UTCTime -> Either StorageError DocumentLifecycle
+decodeDocumentLifecycle pinned mDeleted = case lifecycleFromFlags pinned mDeleted of
+    Right lc -> Right lc
+    Left err -> Left (CorruptedData err)
 
 encodePinnedFlag :: Bool -> Int
 encodePinnedFlag True  = 1
@@ -2546,34 +2571,12 @@ decodeFormat :: Text -> Either StorageError DocumentFormat
 decodeFormat raw = mapValidationToCorrupted "format" (parseDocumentFormat raw)
 
 setDocumentTrashed :: UTCTime -> Document -> Document
-setDocumentTrashed deletedAt doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = False
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = Just deletedAt
-    }
+setDocumentTrashed deletedAt =
+    withDocumentSummary (\ sm -> sm { lifecycle = DocTrashed deletedAt })
 
-setDocumentDeletedAt :: Maybe UTCTime -> Document -> Document
-setDocumentDeletedAt mDeletedAt doc = Document
-    { id        = doc.id
-    , title     = doc.title
-    , body      = doc.body
-    , format    = doc.format
-    , folder    = doc.folder
-    , tags      = doc.tags
-    , isPinned  = doc.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = mDeletedAt
-    }
+setDocumentRestored :: Document -> Document
+setDocumentRestored =
+    withDocumentSummary (\ sm -> sm { lifecycle = DocActive False })
 
 utf8ByteLen :: Text -> Int64
 utf8ByteLen = fromIntegral . TxtForeign.lengthWord8
@@ -2682,7 +2685,7 @@ checkRevisionAndStorageQuotaInTx conn quotas ownerId currentRev addsRevision del
                 ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
             else pure (Right ())
 
-purgeExpiredTrashForUserWithDaysInTx :: SQLite.Connection -> UserId -> Int -> UTCTime -> IO Int
+purgeExpiredTrashForUserWithDaysInTx :: SQLite.Connection -> UserId -> TrashRetentionDays -> UTCTime -> IO Int
 purgeExpiredTrashForUserWithDaysInTx conn ownerId =
     purgeExpiredTrashForRawOwnerWithDaysInTx conn (toText ownerId)
 
@@ -2708,15 +2711,19 @@ readStorageUsageSummaryInTx conn quotas ownerId = do
                     [(a, t)] -> (a, t)
                     _        -> (0, 0)
             usage <- getUserStorageUsageInTx conn ownerId
-            pure $ Right StorageUsageResponse
-                { activeDocuments             = activeDocs
-                , trashedDocuments            = trashedDocs
-                , maxDocumentsPerUser         = quotas.maxDocumentsPerUser
-                , activeBytes                 = usage.activeBytes
-                , trashedBytes                = usage.trashedBytes
-                , preferencesBytes            = usage.preferencesBytes
-                , totalBytes                  = totalStorageBytes usage
-                , maxTotalStorageBytesPerUser = quotas.maxTotalStorageBytesPerUser
-                , maxRevisionsPerDocument     = quotas.maxRevisionsPerDocument
-                , trashRetentionDays          = validRetention
-                }
+            pure $ do
+                maxDocsPos  <- either (Left . CorruptedData) Right (mkPositiveInt quotas.maxDocumentsPerUser)
+                maxBytesPos <- either (Left . CorruptedData) Right (mkPositiveInt64 quotas.maxTotalStorageBytesPerUser)
+                maxRevsPos  <- either (Left . CorruptedData) Right (mkPositiveInt quotas.maxRevisionsPerDocument)
+                Right StorageUsageResponse
+                    { activeDocuments             = clampNonNegativeInt activeDocs
+                    , trashedDocuments            = clampNonNegativeInt trashedDocs
+                    , maxDocumentsPerUser         = maxDocsPos
+                    , activeBytes                 = clampNonNegativeInt64 usage.activeBytes
+                    , trashedBytes                = clampNonNegativeInt64 usage.trashedBytes
+                    , preferencesBytes            = clampNonNegativeInt64 usage.preferencesBytes
+                    , totalBytes                  = clampNonNegativeInt64 (totalStorageBytes usage)
+                    , maxTotalStorageBytesPerUser = maxBytesPos
+                    , maxRevisionsPerDocument     = maxRevsPos
+                    , trashRetentionDays          = validRetention
+                    }

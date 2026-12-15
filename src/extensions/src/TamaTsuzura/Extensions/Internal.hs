@@ -37,7 +37,6 @@ module TamaTsuzura.Extensions.Internal
     , decrementBacktickRuns
     , matchExactBacktickSpan
     , transformProtectingCodeAndUrls
-    , isEnglishLocale
     , formatCountEn
     ) where
 
@@ -73,13 +72,6 @@ import           TamaTsuzura.Common.Markdown.Syntax
     )
 import           TamaTsuzura.Common.ToText              (ToText(..))
 import           TamaTsuzura.ExtensionApi               (TextSelection(..), selectionRange)
-
--- | 'ExtensionContext.locale' が英語ロケール (@"en"@ / @"en-*"@) かを判定する (M70 Phase 3)。
-isEnglishLocale :: Text -> Bool
-isEnglishLocale raw =
-    let norm :: Text
-        norm = Txt.toLower (Txt.strip raw)
-    in  norm == "en" || Txt.isPrefixOf "en-" norm || Txt.isPrefixOf "en_" norm
 
 -- | 英語向けの単数形／複数形カウント文字列を生成する (例: @1 line@, @3 lines@)。
 formatCountEn :: Int -> Text -> Text -> Text
@@ -181,13 +173,13 @@ transformSelectionWithContext mSel protectFences fn body = case mSel of
         let (nextB, extra) = fn Nothing True True body
         in  (nextB, Nothing, extra)
 
--- | 'transformSelectionWithContext' の失敗可能 ('Either Text') 版。
+-- | 'transformSelectionWithContext' の失敗可能 ('Either e') 版。
 transformSelectionEitherWithContext ::
        Maybe TextSelection
     -> Bool
-    -> (Maybe FenceState -> Bool -> Bool -> DocumentBody -> Either Text DocumentBody)
+    -> (Maybe FenceState -> Bool -> Bool -> DocumentBody -> Either e DocumentBody)
     -> DocumentBody
-    -> Either Text (DocumentBody, Maybe TextSelection)
+    -> Either e (DocumentBody, Maybe TextSelection)
 transformSelectionEitherWithContext mSel protectFences fn body = case mSel of
     Just sel ->
         let raw :: Text

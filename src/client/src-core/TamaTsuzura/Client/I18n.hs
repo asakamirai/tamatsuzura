@@ -28,14 +28,8 @@ module TamaTsuzura.Client.I18n
     , formatDocumentFormat
     , formatExtensionCategory
     , formatExtensionError
-    , localizeExtensionName
-    , localizeExtensionDescription
-    , localizeCommandLabel
-    , localizeCommandDescription
-    , localizeParamLabel
-    , localizeParamOptionLabel
-    , localizeParamPlaceholder
-    , localizeExtensionSummary
+    , formatExtensionSummary
+    , localizeText
     , formatApiClientError
     , formatLoginApiError
     , formatRegisterApiError
@@ -77,8 +71,6 @@ module TamaTsuzura.Client.I18n
     ) where
 
 import           Data.Int                        (Int64)
-import           Data.Map.Strict                 (Map)
-import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
@@ -99,16 +91,21 @@ import           TamaTsuzura.Common.Display
     )
 import           TamaTsuzura.Common.Document     (DocumentFormat(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
-import           TamaTsuzura.Common.Validation   (ValidationError(..))
+import           TamaTsuzura.Common.Validation
+    ( AuthValidationError(..)
+    , DocumentValidationError(..)
+    , PreferencesValidationError(..)
+    , QueryValidationError(..)
+    , RevisionValidationError(..)
+    , ShareValidationError(..)
+    , TemplateValidationError(..)
+    , ValidationError(..)
+    )
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , ExtensionCategory(..)
-    , ExtensionCommandInfo(..)
+    ( ExtensionCategory(..)
     , ExtensionError(..)
-    , ExtensionId(..)
-    , ExtensionMetadata(..)
-    , ExtensionParamOption(..)
-    , ExtensionParamSpec(..)
+    , LocalizedText
+    , resolveLocalizedText
     )
 
 -- | 'UiMessages' が英語ロケールカタログかを判定する。
@@ -916,134 +913,6 @@ data UiMessages = UiMessages
       -- ^ 拡張コマンドが見つからないときのエラー
     , errExtensionFailedPrefix   :: !Text
       -- ^ 拡張コマンド実行失敗時の接頭辞
-    , errExtensionTocNoHeadings  :: !Text
-      -- ^ 目次 (TOC) 生成で見出しが見つからない際のエラー
-    , extTrimName                :: !Text
-      -- ^ 同梱拡張 trim-trailing-spaces の表示名
-    , extTrimDesc                :: !Text
-      -- ^ 同梱拡張 trim-trailing-spaces の説明
-    , extTrimCmdTrimLabel        :: !Text
-      -- ^ trim コマンドのラベル
-    , extTrimCmdTrimDesc         :: !Text
-      -- ^ trim コマンドの説明
-    , extTrimCmdTrimSummary      :: !Text
-      -- ^ trim コマンドの完了通知
-    , extTrimCmdBlankLabel       :: !Text
-      -- ^ normalize-blank-lines コマンドのラベル
-    , extTrimCmdBlankDesc        :: !Text
-      -- ^ normalize-blank-lines コマンドの説明
-    , extTrimCmdBlankSummary     :: !Text
-      -- ^ normalize-blank-lines コマンドの完了通知
-    , extTrimParamMaxBlanks      :: !Text
-      -- ^ max_blank_lines パラメータのラベル
-    , extTrimOptBlank1           :: !Text
-      -- ^ max_blank_lines=1 の選択肢ラベル
-    , extTrimOptBlank2           :: !Text
-      -- ^ max_blank_lines=2 の選択肢ラベル
-    , extMdName                  :: !Text
-      -- ^ 同梱拡張 markdown-formatter の表示名
-    , extMdDesc                  :: !Text
-      -- ^ 同梱拡張 markdown-formatter の説明
-    , extMdCmdFormatLabel        :: !Text
-      -- ^ format-markdown コマンドのラベル
-    , extMdCmdFormatDesc         :: !Text
-      -- ^ format-markdown コマンドの説明
-    , extMdCmdFormatSummary      :: !Text
-      -- ^ format-markdown コマンドの完了通知
-    , extMdParamMarker           :: !Text
-      -- ^ list_marker パラメータのラベル
-    , extMdOptHyphen             :: !Text
-      -- ^ list_marker=- の選択肢ラベル
-    , extMdOptAsterisk           :: !Text
-      -- ^ list_marker=* の選択肢ラベル
-    , extMdCmdTocLabel           :: !Text
-      -- ^ insert-toc コマンドのラベル
-    , extMdCmdTocDesc            :: !Text
-      -- ^ insert-toc コマンドの説明
-    , extMdCmdTocSummary         :: !Text
-      -- ^ insert-toc コマンドの完了通知
-    , extMdParamMaxDepth         :: !Text
-      -- ^ max_depth パラメータのラベル
-    , extMdOptDepth2             :: !Text
-      -- ^ max_depth=2 の選択肢ラベル
-    , extMdOptDepth3             :: !Text
-      -- ^ max_depth=3 の選択肢ラベル
-    , extMdOptDepth4             :: !Text
-      -- ^ max_depth=4 の選択肢ラベル
-    , extTransformName           :: !Text
-      -- ^ 同梱拡張 text-transform の表示名
-    , extTransformDesc           :: !Text
-      -- ^ 同梱拡張 text-transform の説明
-    , extTransformCmdSortLabel   :: !Text
-      -- ^ sort-lines コマンドのラベル
-    , extTransformCmdSortDesc    :: !Text
-      -- ^ sort-lines コマンドの説明
-    , extTransformCmdSortAscSummary :: !Text
-      -- ^ sort-lines (昇順) の完了通知
-    , extTransformCmdSortDescSummary :: !Text
-      -- ^ sort-lines (降順) の完了通知
-    , extTransformParamOrder     :: !Text
-      -- ^ order パラメータのラベル
-    , extTransformOptAsc         :: !Text
-      -- ^ order=asc の選択肢ラベル
-    , extTransformOptDesc        :: !Text
-      -- ^ order=desc の選択肢ラベル
-    , extTransformCmdDedupeLabel :: !Text
-      -- ^ dedupe-lines コマンドのラベル
-    , extTransformCmdDedupeDesc  :: !Text
-      -- ^ dedupe-lines コマンドの説明
-    , extTransformCmdDedupeSummary :: !Text
-      -- ^ dedupe-lines コマンドの完了通知
-    , extTransformCmdAlnumLabel  :: !Text
-      -- ^ normalize-fullwidth-alnum コマンドのラベル
-    , extTransformCmdAlnumDesc   :: !Text
-      -- ^ normalize-fullwidth-alnum コマンドの説明
-    , extTransformCmdAlnumSummary :: !Text
-      -- ^ normalize-fullwidth-alnum コマンドの完了通知
-    , extRubyName                 :: !Text
-      -- ^ ルビ・傍点変換拡張: 名称
-    , extRubyDesc                 :: !Text
-      -- ^ ルビ・傍点変換拡張: 説明
-    , extRubyCmdNormLabel         :: !Text
-      -- ^ ルビ・傍点変換拡張: 統一コマンド名
-    , extRubyCmdNormDesc          :: !Text
-      -- ^ ルビ・傍点変換拡張: 統一コマンド説明
-    , extRubyCmdNormSummary       :: !Text
-      -- ^ ルビ・傍点変換拡張: 統一コマンド完了サマリ
-    , extRubyParamStyle           :: !Text
-      -- ^ ルビ・傍点変換拡張: ルビ記法パラメータラベル
-    , extRubyOptAozoraAuto        :: !Text
-      -- ^ ルビ・傍点変換拡張: 青空標準選択肢
-    , extRubyOptAozoraExplicit    :: !Text
-      -- ^ ルビ・傍点変換拡張: 青空明示選択肢
-    , extRubyOptHalfPipe          :: !Text
-      -- ^ ルビ・傍点変換拡張: 半角パイプ選択肢
-    , extRubyOptBrace             :: !Text
-      -- ^ ルビ・傍点変換拡張: Markdown 拡張選択肢
-    , extRubyParamBouten          :: !Text
-      -- ^ ルビ・傍点変換拡張: 傍点変換パラメータラベル
-    , extRubyOptBoutenKeep        :: !Text
-      -- ^ ルビ・傍点変換拡張: カクヨム傍点維持選択肢
-    , extRubyOptBoutenDots        :: !Text
-      -- ^ ルビ・傍点変換拡張: 1 文字ルビ展開選択肢
-    , extRubyOptBoutenNote        :: !Text
-      -- ^ ルビ・傍点変換拡張: 青空傍点注記選択肢
-    , extRubyOptBoutenStrip       :: !Text
-      -- ^ ルビ・傍点変換拡張: 傍点除去選択肢
-    , extRubyCmdStripLabel        :: !Text
-      -- ^ ルビ・傍点変換拡張: 除去コマンド名
-    , extRubyCmdStripDesc         :: !Text
-      -- ^ ルビ・傍点変換拡張: 除去コマンド説明
-    , extRubyCmdStripRubySummary  :: !Text
-      -- ^ ルビ・傍点変換拡張: ルビのみ除去サマリ
-    , extRubyCmdStripAllSummary   :: !Text
-      -- ^ ルビ・傍点変換拡張: ルビ・傍点除去サマリ
-    , extRubyParamStripBouten     :: !Text
-      -- ^ ルビ・傍点変換拡張: 傍点除去パラメータラベル
-    , extRubyOptKeepBouten        :: !Text
-      -- ^ ルビ・傍点変換拡張: 傍点維持選択肢
-    , extRubyOptStripBouten       :: !Text
-      -- ^ ルビ・傍点変換拡張: 傍点も除去選択肢
     , noticeSaved                :: !Text
       -- ^ 保存完了通知
     , noticeMovedToTrash         :: !Text
@@ -1887,12 +1756,6 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ エディタツールバー／メニューの印刷ボタンラベル
     , noticePrintEditModeLongHint    :: !Text
       -- ^ 長文を編集モードのまま印刷する際のプレビュー推奨案内
-    , extTransformParamProtectContext :: !Text
-      -- ^ text-transform normalize-fullwidth-alnum の保護対象パラメータラベル
-    , extTransformOptProtectCodeUrl   :: !Text
-      -- ^ text-transform 保護対象: コード・URL・行頭字下げを保護
-    , extTransformOptProtectNone      :: !Text
-      -- ^ text-transform 保護対象: すべて変換（保護なし）
     , skipToMainContent               :: !Text
       -- ^ キーボード向けスキップリンク文言（本文へスキップ）
     , tablistAuthModeAria             :: !Text
@@ -3862,70 +3725,6 @@ jaMessages = UiMessages
     , errExtensionUnsupportedFmt = "このコマンドは Markdown 形式の文書でのみ実行できます。"
     , errExtensionNotFound       = "指定された拡張コマンドが見つかりませんでした。"
     , errExtensionFailedPrefix   = "拡張コマンドを実行できませんでした"
-    , errExtensionTocNoHeadings  = "見出しが見つからないため目次を生成できません。"
-    , extTrimName                = "空白・改行の整形"
-    , extTrimDesc                = "各行末の不要な空白や過剰な連続空行を整理します。"
-    , extTrimCmdTrimLabel        = "行末空白の除去"
-    , extTrimCmdTrimDesc         = "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
-    , extTrimCmdTrimSummary      = "行末の不要な空白を除去しました。"
-    , extTrimCmdBlankLabel       = "連続空行の整理"
-    , extTrimCmdBlankDesc        = "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します（コードブロック内は保護）。"
-    , extTrimCmdBlankSummary     = "連続する空行を整理しました。"
-    , extTrimParamMaxBlanks      = "許容する連続空行数"
-    , extTrimOptBlank1           = "1 行まで"
-    , extTrimOptBlank2           = "2 行まで"
-    , extMdName                  = "Markdown 整形"
-    , extMdDesc                  = "見出し・箇条書きの書式統一と目次 (TOC) の自動生成を行います。"
-    , extMdCmdFormatLabel        = "Markdown 書式整形"
-    , extMdCmdFormatDesc         = "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
-    , extMdCmdFormatSummary      = "Markdown の書式を整形しました。"
-    , extMdParamMarker           = "箇条書き記号"
-    , extMdOptHyphen             = "- (ハイフン)"
-    , extMdOptAsterisk           = "* (アスタリスク)"
-    , extMdCmdTocLabel           = "目次 (TOC) を生成・更新"
-    , extMdCmdTocDesc            = "文書内の見出しからリンク付き目次ブロックを生成または元の位置で更新します。"
-    , extMdCmdTocSummary         = "目次 (TOC) を生成・更新しました。"
-    , extMdParamMaxDepth         = "対象見出しレベル"
-    , extMdOptDepth2             = "#〜## (H2 まで)"
-    , extMdOptDepth3             = "#〜### (H3 まで)"
-    , extMdOptDepth4             = "#〜#### (H4 まで)"
-    , extTransformName           = "テキスト変換"
-    , extTransformDesc           = "行のソート・重複行の除去・全角英数の半角統一を行います（選択範囲がある場合は選択範囲のみ対象）。"
-    , extTransformCmdSortLabel   = "行をソート"
-    , extTransformCmdSortDesc    = "本文または選択範囲の行を辞書順（昇順／降順）に並び替えます。"
-    , extTransformCmdSortAscSummary  = "行を昇順ソートしました。"
-    , extTransformCmdSortDescSummary = "行を降順ソートしました。"
-    , extTransformParamOrder     = "並び順"
-    , extTransformOptAsc         = "昇順 (A → Z)"
-    , extTransformOptDesc        = "降順 (Z → A)"
-    , extTransformCmdDedupeLabel = "重複行を除去"
-    , extTransformCmdDedupeDesc  = "初出順を保ったまま重複する行を除去します（選択範囲がある場合は選択範囲のみ）。"
-    , extTransformCmdDedupeSummary = "重複する行を除去しました。"
-    , extTransformCmdAlnumLabel  = "全角英数を半角へ統一"
-    , extTransformCmdAlnumDesc   = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応）。"
-    , extTransformCmdAlnumSummary = "全角英数字を半角へ統一しました。"
-    , extRubyName                 = "ルビ・傍点変換"
-    , extRubyDesc                 = "ルビ・傍点記法の統一変換や一括除去を行います（コードブロック保護・選択範囲対応）。"
-    , extRubyCmdNormLabel         = "ルビ・傍点記法を統一"
-    , extRubyCmdNormDesc          = "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
-    , extRubyCmdNormSummary       = "ルビ・傍点記法を統一しました。"
-    , extRubyParamStyle           = "ルビ記法"
-    , extRubyOptAozoraAuto        = "青空標準（漢字省略）"
-    , extRubyOptAozoraExplicit    = "青空明示（常に｜）"
-    , extRubyOptHalfPipe          = "半角パイプ（|親《ルビ》）"
-    , extRubyOptBrace             = "Markdown 拡張（{親|ルビ}）"
-    , extRubyParamBouten          = "傍点の変換"
-    , extRubyOptBoutenKeep        = "カクヨム形式を維持（《《》》）"
-    , extRubyOptBoutenDots        = "1文字ずつルビ化（・）"
-    , extRubyOptBoutenNote        = "青空文庫注記へ変換"
-    , extRubyOptBoutenStrip       = "傍点を除去"
-    , extRubyCmdStripLabel        = "ルビを一括除去"
-    , extRubyCmdStripDesc         = "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
-    , extRubyCmdStripRubySummary  = "ルビを除去しました。"
-    , extRubyCmdStripAllSummary   = "ルビと傍点を除去しました。"
-    , extRubyParamStripBouten     = "傍点も除去"
-    , extRubyOptKeepBouten        = "傍点は維持する"
-    , extRubyOptStripBouten       = "傍点も除去する"
     , noticeSaved                = "文書を保存しました。"
     , noticeMovedToTrash         = "文書をゴミ箱へ移動しました。"
     , noticeRestored             = "文書をゴミ箱から復元しました。"
@@ -4339,9 +4138,6 @@ jaMessages = UiMessages
         , shortcutNoteQuickSwitcher      = "ブラウザ標準の印刷 (Ctrl+P / ⌘P) を維持しています。設定から任意のキーへ変更でき、ヘッダ・一覧からも開けます。"
         , actionPrintDocument            = "印刷"
         , noticePrintEditModeLongHint    = "長文を編集モードのまま印刷すると画面外の一部行が省略される場合があります。全文印刷にはプレビュー／分割表示または HTML 出力をお勧めします。"
-        , extTransformParamProtectContext = "保護対象"
-        , extTransformOptProtectCodeUrl   = "コード・URL・行頭字下げを保護"
-        , extTransformOptProtectNone      = "すべて変換（保護なし）"
         , skipToMainContent               = "本文へスキップ"
         , tablistAuthModeAria             = "認証モードの切替"
         , tablistStatusAria               = "文書一覧の切替"
@@ -5134,414 +4930,128 @@ formatExtensionCategory msgs CategoryMarkdown      = msgs.extensionsCatMarkdown
 formatExtensionCategory msgs CategoryTextTransform = msgs.extensionsCatTextTransform
 formatExtensionCategory msgs CategoryLint          = msgs.editorToolsUi.extCatLint
 
+-- | 拡張機能が提供する多言語テキスト ('LocalizedText') を現在の UI ロケールへ解決する。
+localizeText :: UiMessages -> LocalizedText -> Text
+localizeText msgs = resolveLocalizedText msgs.uiLocale
+
 -- | 拡張コマンド実行エラーをユーザー向けの表示文言へ整形する。
 formatExtensionError :: UiMessages -> ExtensionError -> Text
 formatExtensionError msgs err = case err of
     ExtensionUnsupportedFormat{} ->
         msgs.errExtensionUnsupportedFmt
-    ExtensionCommandFailed detail
-        | detail == "no_headings" ->
-            msgs.errExtensionFailedPrefix <> " (" <> msgs.errExtensionTocNoHeadings <> ")"
-        | otherwise ->
-            msgs.errExtensionFailedPrefix <> " (" <> detail <> ")"
     ExtensionCommandNotFound{} ->
         msgs.errExtensionNotFound
+    ExtensionExecutionError _ detail ->
+        msgs.errExtensionFailedPrefix <> " (" <> localizeText msgs detail <> ")"
 
--- | 同梱拡張の表示名を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
-localizeExtensionName :: UiMessages -> ExtensionMetadata -> Text
-localizeExtensionName msgs meta = case meta.extensionId of
-    ExtensionId "trim-trailing-spaces"          -> msgs.extTrimName
-    ExtensionId "markdown-formatter"            -> msgs.extMdName
-    ExtensionId "text-transform"                -> msgs.extTransformName
-    ExtensionId "ruby-tools"                    -> msgs.extRubyName
-    ExtensionId "japanese-manuscript-formatter"
-        | isEnglishMessages msgs                -> "Japanese Manuscript Formatter"
-    ExtensionId "markdown-table-tools"
-        | isEnglishMessages msgs                -> "Markdown Table Tools"
-    ExtensionId "markdown-structure-tools"
-        | isEnglishMessages msgs                -> "Markdown Structure Tools"
-    ExtensionId "japanese-prose-lint"
-        | isEnglishMessages msgs                -> "Japanese Prose Lint"
-    _                                           -> toText meta.name
-
--- | 同梱拡張の説明文を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
-localizeExtensionDescription :: UiMessages -> ExtensionMetadata -> Text
-localizeExtensionDescription msgs meta = case meta.extensionId of
-    ExtensionId "trim-trailing-spaces"          -> msgs.extTrimDesc
-    ExtensionId "markdown-formatter"            -> msgs.extMdDesc
-    ExtensionId "text-transform"                -> msgs.extTransformDesc
-    ExtensionId "ruby-tools"                    -> msgs.extRubyDesc
-    ExtensionId "japanese-manuscript-formatter"
-        | isEnglishMessages msgs                -> "Adds/removes paragraph fullwidth indentation, normalizes ellipsis/dashes and !/? spacing, and unifies Japanese punctuation (selection-aware, code-safe)."
-    ExtensionId "markdown-table-tools"
-        | isEnglishMessages msgs                -> "Aligns GFM tables with East Asian character width support and converts between CSV/TSV and Markdown tables."
-    ExtensionId "markdown-structure-tools"
-        | isEnglishMessages msgs                -> "Shifts heading levels, converts inline links to reference links, strips Markdown syntax, and syncs YAML Frontmatter with document metadata."
-    ExtensionId "japanese-prose-lint"
-        | isEnglishMessages msgs                -> "Detects unmatched brackets, ra-nuki verb forms, repeated sentence endings, long sentences, spelling variants, and custom watchwords with inline underlines and Quick Fixes."
-    _                                           -> meta.description
-
--- | 同梱拡張コマンドの表示ラベルを 'UiMessages' から解決する。
-localizeCommandLabel :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
-localizeCommandLabel msgs extId cmd = case (extId, cmd.commandId) of
-    (ExtensionId "trim-trailing-spaces",          CommandId "trim")                      -> msgs.extTrimCmdTrimLabel
-    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankLabel
-    (ExtensionId "markdown-formatter",            CommandId "format-markdown")           -> msgs.extMdCmdFormatLabel
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc")                -> msgs.extMdCmdTocLabel
-    (ExtensionId "text-transform",                CommandId "sort-lines")                -> msgs.extTransformCmdSortLabel
-    (ExtensionId "text-transform",                CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeLabel
-    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumLabel
-    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines")
-        | isEnglishMessages msgs                                                         -> "Add prefix/suffix to lines"
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby")            -> msgs.extRubyCmdNormLabel
-    (ExtensionId "ruby-tools",                    CommandId "strip-ruby")                -> msgs.extRubyCmdStripLabel
-    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent")
-        | isEnglishMessages msgs                                                         -> "Add paragraph indent"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent")
-        | isEnglishMessages msgs                                                         -> "Remove paragraph indent"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols")
-        | isEnglishMessages msgs                                                         -> "Normalize ellipsis, dashes & !/? spacing"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation")
-        | isEnglishMessages msgs                                                         -> "Unify Japanese punctuation"
-    (ExtensionId "markdown-table-tools",          CommandId "align-tables")
-        | isEnglishMessages msgs                                                         -> "Align GFM tables"
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table")
-        | isEnglishMessages msgs                                                         -> "CSV / TSV -> Markdown table"
-    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv")
-        | isEnglishMessages msgs                                                         -> "Markdown table -> CSV / TSV"
-    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings")
-        | isEnglishMessages msgs                                                         -> "Shift heading levels"
-    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links")
-        | isEnglishMessages msgs                                                         -> "Convert to reference links"
-    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown")
-        | isEnglishMessages msgs                                                         -> "Strip Markdown syntax"
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta")
-        | isEnglishMessages msgs                                                         -> "Frontmatter -> Document metadata"
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter")
-        | isEnglishMessages msgs                                                         -> "Document metadata -> Frontmatter"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose")
-        | isEnglishMessages msgs                                                         -> "Run Japanese prose lint"
-    _                                                                                    -> toText cmd.label
-
--- | 同梱拡張コマンドの説明文を 'UiMessages' から解決する。
-localizeCommandDescription :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
-localizeCommandDescription msgs extId cmd = case (extId, cmd.commandId) of
-    (ExtensionId "trim-trailing-spaces",          CommandId "trim")                      -> msgs.extTrimCmdTrimDesc
-    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankDesc
-    (ExtensionId "markdown-formatter",            CommandId "format-markdown")           -> msgs.extMdCmdFormatDesc
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc")                -> msgs.extMdCmdTocDesc
-    (ExtensionId "text-transform",                CommandId "sort-lines")                -> msgs.extTransformCmdSortDesc
-    (ExtensionId "text-transform",                CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeDesc
-    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumDesc
-    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines")
-        | isEnglishMessages msgs                                                         -> "Prepends and/or appends text to each line in the document or selection (prompts for parameters)."
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby")            -> msgs.extRubyCmdNormDesc
-    (ExtensionId "ruby-tools",                    CommandId "strip-ruby")                -> msgs.extRubyCmdStripDesc
-    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent")
-        | isEnglishMessages msgs                                                         -> "Prepends a fullwidth space to prose paragraphs while protecting dialogue, headings, and code blocks."
-    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent")
-        | isEnglishMessages msgs                                                         -> "Removes leading fullwidth spaces from paragraphs while protecting code blocks and Frontmatter."
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols")
-        | isEnglishMessages msgs                                                         -> "Pairs ellipses and dashes evenly and inserts fullwidth space after ! and ?."
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation")
-        | isEnglishMessages msgs                                                         -> "Unifies Japanese punctuation styles across prose while protecting code and URLs."
-    (ExtensionId "markdown-table-tools",          CommandId "align-tables")
-        | isEnglishMessages msgs                                                         -> "Aligns GFM Markdown table columns accounting for fullwidth/CJK character widths."
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table")
-        | isEnglishMessages msgs                                                         -> "Converts CSV or TSV in the selection or document into an aligned GFM table."
-    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv")
-        | isEnglishMessages msgs                                                         -> "Converts GFM tables in the selection or document into CSV or TSV."
-    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings")
-        | isEnglishMessages msgs                                                         -> "Demotes or promotes all ATX headings by one level (clamped to H1-H6)."
-    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links")
-        | isEnglishMessages msgs                                                         -> "Converts inline [text](url) links into numbered reference links and bottom definitions."
-    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown")
-        | isEnglishMessages msgs                                                         -> "Removes Markdown formatting (headings, emphasis, links, list markers) into plain text."
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta")
-        | isEnglishMessages msgs                                                         -> "Applies leading YAML Frontmatter title / folder / tags to document metadata."
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter")
-        | isEnglishMessages msgs                                                         -> "Inserts or updates leading YAML Frontmatter from document metadata while preserving custom keys."
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose")
-        | isEnglishMessages msgs                                                         -> "Checks Japanese prose for unmatched brackets, ra-nuki verbs, repeated endings, long sentences, variants, and watchwords."
-    _                                                                                    -> cmd.description
-
--- | 同梱拡張パラメータの表示ラベルを 'UiMessages' から解決する。
-localizeParamLabel :: UiMessages -> ExtensionId -> CommandId -> ExtensionParamSpec -> Text
-localizeParamLabel msgs extId cmdId spec = case (extId, cmdId, spec.paramKey) of
-    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines")         -> msgs.extTrimParamMaxBlanks
-    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker")             -> msgs.extMdParamMarker
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth")               -> msgs.extMdParamMaxDepth
-    (ExtensionId "text-transform",                CommandId "sort-lines",                "order")                   -> msgs.extTransformParamOrder
-    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context")         -> msgs.editorToolsUi.extTransformParamProtectContext
-    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "prefix")
-        | isEnglishMessages msgs                                                                                    -> "Line prefix"
-    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "suffix")
-        | isEnglishMessages msgs                                                                                    -> "Line suffix"
-    (ExtensionId "text-transform",                CommandId "prefix-suffix-lines",       "skip_blank")
-        | isEnglishMessages msgs                                                                                    -> "Skip blank lines"
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style")              -> msgs.extRubyParamStyle
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode")             -> msgs.extRubyParamBouten
-    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten")            -> msgs.extRubyParamStripBouten
-    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue")
-        | isEnglishMessages msgs                                                                                    -> "Dialogue / bracket lines"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode")
-        | isEnglishMessages msgs                                                                                    -> "Removal scope"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis")
-        | isEnglishMessages msgs                                                                                    -> "... / ・・・ conversion"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char")
-        | isEnglishMessages msgs                                                                                    -> "Dash character"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style")
-        | isEnglishMessages msgs                                                                                    -> "Punctuation style"
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter")
-        | isEnglishMessages msgs                                                                                    -> "Input delimiter"
-    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter")
-        | isEnglishMessages msgs                                                                                    -> "Output format"
-    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction")
-        | isEnglishMessages msgs                                                                                    -> "Shift direction"
-    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images")
-        | isEnglishMessages msgs                                                                                    -> "Image links"
-    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby")
-        | isEnglishMessages msgs                                                                                    -> "Ruby & emphasis dots"
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-frontmatter-to-meta",  "remove_frontmatter")
-        | isEnglishMessages msgs                                                                                    -> "Remove Frontmatter after applying"
-    (ExtensionId "markdown-structure-tools",      CommandId "sync-meta-to-frontmatter",  "include_empty_fields")
-        | isEnglishMessages msgs                                                                                    -> "Include empty folder / tags"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "max_sentence_chars")
-        | isEnglishMessages msgs                                                                                    -> "Long sentence threshold (chars)"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "max_consecutive_endings")
-        | isEnglishMessages msgs                                                                                    -> "Repeated sentence endings threshold"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "check_ranuki")
-        | isEnglishMessages msgs                                                                                    -> "Check ra-nuki verb forms"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "check_variants")
-        | isEnglishMessages msgs                                                                                    -> "Check spelling variants"
-    (ExtensionId "japanese-prose-lint",           CommandId "lint-japanese-prose",       "custom_ng_words")
-        | isEnglishMessages msgs                                                                                    -> "Custom watchwords (comma-separated)"
-    _                                                                                                               -> spec.label
-
--- | 同梱拡張パラメータ選択肢の表示ラベルを 'UiMessages' から解決する。
-localizeParamOptionLabel :: UiMessages -> ExtensionId -> CommandId -> Text -> ExtensionParamOption -> Text
-localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, opt.value) of
-    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines", "1")                -> msgs.extTrimOptBlank1
-    (ExtensionId "trim-trailing-spaces",          CommandId "normalize-blank-lines",     "max_blank_lines", "2")                -> msgs.extTrimOptBlank2
-    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker",     "-")                -> msgs.extMdOptHyphen
-    (ExtensionId "markdown-formatter",            CommandId "format-markdown",           "list_marker",     "*")                -> msgs.extMdOptAsterisk
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "2")                -> msgs.extMdOptDepth2
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "3")                -> msgs.extMdOptDepth3
-    (ExtensionId "markdown-formatter",            CommandId "insert-toc",                "max_depth",       "4")                -> msgs.extMdOptDepth4
-    (ExtensionId "text-transform",                CommandId "sort-lines",                "order",           "asc")              -> msgs.extTransformOptAsc
-    (ExtensionId "text-transform",                CommandId "sort-lines",                "order",           "desc")             -> msgs.extTransformOptDesc
-    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context", "code_url_indent")  -> msgs.editorToolsUi.extTransformOptProtectCodeUrl
-    (ExtensionId "text-transform",                CommandId "normalize-fullwidth-alnum", "protect_context", "none")             -> msgs.editorToolsUi.extTransformOptProtectNone
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "aozora_auto")      -> msgs.extRubyOptAozoraAuto
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "aozora_explicit")  -> msgs.extRubyOptAozoraExplicit
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "half_pipe_aozora") -> msgs.extRubyOptHalfPipe
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "ruby_style",      "markdown_brace")   -> msgs.extRubyOptBrace
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "keep_kakuyomu")    -> msgs.extRubyOptBoutenKeep
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "ruby_dots")        -> msgs.extRubyOptBoutenDots
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "aozora_note")      -> msgs.extRubyOptBoutenNote
-    (ExtensionId "ruby-tools",                    CommandId "normalize-ruby",            "bouten_mode",     "strip")            -> msgs.extRubyOptBoutenStrip
-    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten",    "false")            -> msgs.extRubyOptKeepBouten
-    (ExtensionId "ruby-tools",                    CommandId "strip-ruby",                "strip_bouten",    "true")             -> msgs.extRubyOptStripBouten
-    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue",   "true")
-        | isEnglishMessages msgs                                                                                                -> "Skip dialogue (standard manuscript)"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "add-paragraph-indent",      "skip_dialogue",   "false")
-        | isEnglishMessages msgs                                                                                                -> "Indent dialogue too"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode",            "single")
-        | isEnglishMessages msgs                                                                                                -> "Remove 1 leading space"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "remove-paragraph-indent",   "mode",            "all")
-        | isEnglishMessages msgs                                                                                                -> "Remove all leading fullwidth spaces"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis", "true")
-        | isEnglishMessages msgs                                                                                                -> "Convert to …… and pair evenly"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "convert_ascii_ellipsis", "false")
-        | isEnglishMessages msgs                                                                                                -> "Pair … only"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char",       "horizontal_bar")
-        | isEnglishMessages msgs                                                                                                -> "― (Horizontal bar)"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "normalize-novel-symbols",   "dash_char",       "em_dash")
-        | isEnglishMessages msgs                                                                                                -> "— (Em dash)"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "touten_kuten")
-        | isEnglishMessages msgs                                                                                                -> "「、」「。」 (Standard Japanese)"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "comma_period")
-        | isEnglishMessages msgs                                                                                                -> "「，」「．」 (Academic / Technical)"
-    (ExtensionId "japanese-manuscript-formatter", CommandId "unify-punctuation",         "style",           "comma_kuten")
-        | isEnglishMessages msgs                                                                                                -> "「，」「。」 (Horizontal hybrid)"
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "auto")
-        | isEnglishMessages msgs                                                                                                -> "Auto-detect (TSV if tabs present)"
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "csv")
-        | isEnglishMessages msgs                                                                                                -> "CSV (comma-separated)"
-    (ExtensionId "markdown-table-tools",          CommandId "csv-tsv-to-table",          "delimiter",       "tsv")
-        | isEnglishMessages msgs                                                                                                -> "TSV (tab-separated)"
-    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter",       "csv")
-        | isEnglishMessages msgs                                                                                                -> "CSV (comma-separated)"
-    (ExtensionId "markdown-table-tools",          CommandId "table-to-csv-tsv",          "delimiter",       "tsv")
-        | isEnglishMessages msgs                                                                                                -> "TSV (tab-separated)"
-    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction",       "demote")
-        | isEnglishMessages msgs                                                                                                -> "Demote 1 level (# -> ##)"
-    (ExtensionId "markdown-structure-tools",      CommandId "shift-headings",            "direction",       "promote")
-        | isEnglishMessages msgs                                                                                                -> "Promote 1 level (## -> #)"
-    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images",  "false")
-        | isEnglishMessages msgs                                                                                                -> "Regular links only"
-    (ExtensionId "markdown-structure-tools",      CommandId "inline-to-ref-links",       "include_images",  "true")
-        | isEnglishMessages msgs                                                                                                -> "Include ![alt](url) images"
-    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby",       "true")
-        | isEnglishMessages msgs                                                                                                -> "Keep ruby & emphasis dots"
-    (ExtensionId "markdown-structure-tools",      CommandId "strip-markdown",            "keep_ruby",       "false")
-        | isEnglishMessages msgs                                                                                                -> "Strip ruby & emphasis dots too"
-    _                                                                                                                           -> opt.label
-
--- | 同梱拡張テキストパラメータのプレースホルダを 'UiMessages' から解決する (M70 Phase 3)。
-localizeParamPlaceholder :: UiMessages -> ExtensionId -> CommandId -> Text -> Maybe Text -> Maybe Text
-localizeParamPlaceholder msgs extId cmdId pKey mDefault
-    | not (isEnglishMessages msgs) = mDefault
-    | otherwise = case (extId, cmdId, pKey) of
-        (ExtensionId "text-transform",      CommandId "prefix-suffix-lines", "prefix")          -> Just "e.g. > "
-        (ExtensionId "text-transform",      CommandId "prefix-suffix-lines", "suffix")          -> Just "e.g. ;"
-        (ExtensionId "japanese-prose-lint", CommandId "lint-japanese-prose", "custom_ng_words") -> Just "e.g. very,extremely"
-        _                                                                                       -> mDefault
-
--- | 拡張コマンドの実行完了サマリを解決する。
--- 拡張自身が非空の動的サマリ ('ExtensionResult.summary') を返した場合はそれを優先し、
--- 'Nothing' または空白のみの場合に限り 'UiMessages' の既定文言へフォールバックする。
-localizeExtensionSummary :: UiMessages -> ExtensionId -> CommandId -> Map Text Text -> Maybe Text -> Text
-localizeExtensionSummary msgs extId cmdId cmdParams mFallback =
-    case mFallback of
-        Just custom
-            | not (Txt.null (Txt.strip custom)) -> Txt.strip custom
-        _ -> case (extId, cmdId) of
-            (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimSummary
-            (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankSummary
-            (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatSummary
-            (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocSummary
-            (ExtensionId "text-transform",       CommandId "sort-lines") ->
-                if Map.lookup "order" cmdParams == Just "desc"
-                    then msgs.extTransformCmdSortDescSummary
-                    else msgs.extTransformCmdSortAscSummary
-            (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeSummary
-            (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumSummary
-            (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormSummary
-            (ExtensionId "ruby-tools",           CommandId "strip-ruby") ->
-                if Map.lookup "strip_bouten" cmdParams == Just "true"
-                    then msgs.extRubyCmdStripAllSummary
-                    else msgs.extRubyCmdStripRubySummary
-            _                                                                           -> msgs.noticeExtensionApplied
+-- | 拡張コマンドの実行完了サマリ ('Maybe LocalizedText') を現在の UI ロケールへ解決する。
+-- 拡張が非空のサマリを返した場合はそれを優先し、'Nothing' または空白のみの場合は
+-- 'noticeExtensionApplied' へフォールバックする。
+formatExtensionSummary :: UiMessages -> Maybe LocalizedText -> Text
+formatExtensionSummary msgs mSummary = case mSummary of
+    Just lt ->
+        let resolved :: Text
+            resolved = Txt.strip (localizeText msgs lt)
+        in  if Txt.null resolved
+                then msgs.noticeExtensionApplied
+                else resolved
+    Nothing ->
+        msgs.noticeExtensionApplied
 
 -- | ドメイン検証エラーをユーザー向けの表示文言へ整形する。
 formatValidationError :: UiMessages -> ValidationError -> Text
 formatValidationError msgs err = case err of
-    TitleTooLong actual limit ->
-        withLimit msgs.valTitleTooLong actual limit
-    TitleContainsControlChar ->
-        withDetail msgs.valTitleControlChar
-    BodyTooLarge{} ->
-        msgs.errPayloadTooLarge
-    EmptyTag ->
-        withDetail msgs.valEmptyTag
-    TagTooLong actual limit ->
-        withLimit msgs.valTagTooLong actual limit
-    TagContainsControlChar{} ->
-        withDetail msgs.valTagControlChar
-    TooManyTags actual limit ->
-        withLimit msgs.valTooManyTags actual limit
-    EmptyFolderPath ->
-        withDetail msgs.valEmptyFolder
-    FolderPathTooLong actual limit ->
-        withLimit msgs.valFolderTooLong actual limit
-    FolderPathTooDeep actual limit ->
-        withLimit msgs.valFolderTooDeep actual limit
-    InvalidFolderPathSegment{} ->
-        withDetail msgs.valFolderInvalidSegment
-    SearchQueryTooLong actual limit ->
-        withLimit msgs.valSearchTooLong actual limit
-    SearchQueryContainsControlChar ->
-        withDetail msgs.valSearchControlChar
-    UsernameTooShort actual minLen ->
-        withMinLimit msgs.valUsernameTooShort actual minLen
-    UsernameTooLong actual maxLen ->
-        withLimit msgs.valUsernameTooLong actual maxLen
-    InvalidUsernameFormat{} ->
-        withDetail msgs.valUsernameInvalidFormat
-    DisplayNameTooLong actual maxLen ->
-        withLimit msgs.valDisplayNameTooLong actual maxLen
-    DisplayNameContainsControlChar ->
-        withDetail msgs.valDisplayNameControlChar
-    EmptyPassword ->
-        withDetail msgs.valEmptyPassword
-    PasswordTooShort actual minLen ->
-        withMinLimit msgs.valPasswordTooShort actual minLen
-    PasswordTooLong actual maxBytes ->
-        withLimit msgs.valPasswordTooLong actual maxBytes
-    PasswordContainsNullChar ->
-        withDetail msgs.valPasswordNullChar
-    EmptyBatchDocuments ->
-        withDetail msgs.organizeUi.valBatchDocumentsEmpty
-    TooManyBatchDocuments actual limit ->
-        withLimit msgs.organizeUi.valBatchDocumentsTooMany actual limit
-    EmptyBatchTags ->
-        withDetail msgs.organizeUi.valBatchTagsEmpty
-    FolderRenameSamePath{} ->
-        withDetail msgs.organizeUi.valFolderRenameSame
-    FolderRenameIntoDescendant{} ->
-        withDetail msgs.organizeUi.valFolderRenameDescendant
-    TagRenameSameName{} ->
-        withDetail msgs.organizeUi.valTagRenameSame
-    EmptyTemplateId ->
-        withDetail msgs.templateUi.valTemplateIdInvalid
-    TemplateIdTooLong{} ->
-        withDetail msgs.templateUi.valTemplateIdInvalid
-    InvalidTemplateIdChar{} ->
-        withDetail msgs.templateUi.valTemplateIdInvalid
-    EmptyTemplateName ->
-        withDetail msgs.templateUi.valEmptyTemplateName
-    TemplateNameTooLong actual limit ->
-        withLimit msgs.templateUi.valTemplateNameTooLong actual limit
-    TemplateNameContainsControlChar ->
-        withDetail msgs.templateUi.valTemplateNameControlChar
-    TemplateTitleTooLong actual limit ->
-        withLimit msgs.templateUi.valTemplateTitleTooLong actual limit
-    TemplateTitleContainsControlChar ->
-        withDetail msgs.templateUi.valTemplateTitleControlChar
-    TemplateBodyTooLarge{} ->
-        msgs.templateUi.valTemplateBodyTooLarge
-    TrashRetentionDaysOutOfRange{} ->
-        msgs.accountStorageUi.valTrashRetentionOutOfRange
-    EmptySessionId ->
-        msgs.accountStorageUi.valSessionIdInvalid
-    SessionIdTooLong{} ->
-        msgs.accountStorageUi.valSessionIdInvalid
-    InvalidSessionIdChar{} ->
-        msgs.accountStorageUi.valSessionIdInvalid
-    EmptyShareToken ->
-        msgs.shareUi.valShareTokenInvalid
-    ShareTokenTooShort{} ->
-        msgs.shareUi.valShareTokenInvalid
-    ShareTokenTooLong{} ->
-        msgs.shareUi.valShareTokenInvalid
-    InvalidShareTokenChar{} ->
-        msgs.shareUi.valShareTokenInvalid
-    EmptySharePasscode ->
-        withDetail msgs.shareUi.valSharePasscodeEmpty
-    SharePasscodeTooShort actual minLen ->
-        withMinLimit msgs.shareUi.valSharePasscodeTooShort actual minLen
-    SharePasscodeTooLong actual maxBytes ->
-        withLimit msgs.shareUi.valSharePasscodeTooLong actual maxBytes
-    SharePasscodeContainsNullChar ->
-        withDetail msgs.shareUi.valSharePasscodeNullChar
-    ShareExpiryInPast ->
-        withDetail msgs.shareUi.valShareExpiryInPast
-    EmptyRevisionNote ->
-        withDetail msgs.diffUi.valRevisionNoteEmpty
-    RevisionNoteTooLong actual limit ->
-        withLimit msgs.diffUi.valRevisionNoteTooLong actual limit
-    RevisionNoteContainsControlChar ->
-        withDetail msgs.diffUi.valRevisionNoteControlChar
-    EmptySnapshotLabel ->
-        withDetail msgs.diffUi.valSnapshotLabelEmpty
-    SnapshotLabelTooLong actual limit ->
-        withLimit msgs.diffUi.valSnapshotLabelTooLong actual limit
-    SnapshotLabelContainsControlChar ->
-        withDetail msgs.diffUi.valSnapshotLabelControlChar
-    _ ->
-        withDetail (Txt.pack (show err))
+    DocumentValError sub    -> formatDocError sub
+    QueryValError sub       -> formatQueryError sub
+    AuthValError sub        -> formatAuthError sub
+    RevisionValError sub    -> formatRevisionError sub
+    TemplateValError sub    -> formatTemplateError sub
+    ShareValError sub       -> formatShareError sub
+    PreferencesValError sub -> formatPrefsError sub
   where
+    formatDocError :: DocumentValidationError -> Text
+    formatDocError sub = case sub of
+        TitleTooLong actual limit      -> withLimit msgs.valTitleTooLong actual limit
+        TitleContainsControlChar       -> withDetail msgs.valTitleControlChar
+        BodyTooLarge{}                 -> msgs.errPayloadTooLarge
+        EmptyTag                       -> withDetail msgs.valEmptyTag
+        TagTooLong actual limit        -> withLimit msgs.valTagTooLong actual limit
+        TagContainsControlChar{}       -> withDetail msgs.valTagControlChar
+        TooManyTags actual limit       -> withLimit msgs.valTooManyTags actual limit
+        EmptyFolderPath                -> withDetail msgs.valEmptyFolder
+        FolderPathTooLong actual limit -> withLimit msgs.valFolderTooLong actual limit
+        FolderPathTooDeep actual limit -> withLimit msgs.valFolderTooDeep actual limit
+        InvalidFolderPathSegment{}     -> withDetail msgs.valFolderInvalidSegment
+        _                              -> withDetail (toText err)
+
+    formatQueryError :: QueryValidationError -> Text
+    formatQueryError sub = case sub of
+        SearchQueryTooLong actual limit     -> withLimit msgs.valSearchTooLong actual limit
+        SearchQueryContainsControlChar      -> withDetail msgs.valSearchControlChar
+        EmptyBatchDocuments                 -> withDetail msgs.organizeUi.valBatchDocumentsEmpty
+        TooManyBatchDocuments actual limit  -> withLimit msgs.organizeUi.valBatchDocumentsTooMany actual limit
+        EmptyBatchTags                      -> withDetail msgs.organizeUi.valBatchTagsEmpty
+        FolderRenameSamePath{}              -> withDetail msgs.organizeUi.valFolderRenameSame
+        FolderRenameIntoDescendant{}        -> withDetail msgs.organizeUi.valFolderRenameDescendant
+        TagRenameSameName{}                 -> withDetail msgs.organizeUi.valTagRenameSame
+        _                                   -> withDetail (toText err)
+
+    formatAuthError :: AuthValidationError -> Text
+    formatAuthError sub = case sub of
+        UsernameTooShort actual minLen   -> withMinLimit msgs.valUsernameTooShort actual minLen
+        UsernameTooLong actual maxLen    -> withLimit msgs.valUsernameTooLong actual maxLen
+        InvalidUsernameFormat{}          -> withDetail msgs.valUsernameInvalidFormat
+        DisplayNameTooLong actual maxLen -> withLimit msgs.valDisplayNameTooLong actual maxLen
+        DisplayNameContainsControlChar   -> withDetail msgs.valDisplayNameControlChar
+        EmptyPassword                    -> withDetail msgs.valEmptyPassword
+        PasswordTooShort actual minLen   -> withMinLimit msgs.valPasswordTooShort actual minLen
+        PasswordTooLong actual maxBytes  -> withLimit msgs.valPasswordTooLong actual maxBytes
+        PasswordContainsNullChar         -> withDetail msgs.valPasswordNullChar
+        TrashRetentionDaysOutOfRange{}   -> msgs.accountStorageUi.valTrashRetentionOutOfRange
+        EmptySessionId                   -> msgs.accountStorageUi.valSessionIdInvalid
+        SessionIdTooLong{}               -> msgs.accountStorageUi.valSessionIdInvalid
+        InvalidSessionIdChar{}           -> msgs.accountStorageUi.valSessionIdInvalid
+        _                                -> withDetail (toText err)
+
+    formatRevisionError :: RevisionValidationError -> Text
+    formatRevisionError sub = case sub of
+        EmptyRevisionNote                  -> withDetail msgs.diffUi.valRevisionNoteEmpty
+        RevisionNoteTooLong actual limit   -> withLimit msgs.diffUi.valRevisionNoteTooLong actual limit
+        RevisionNoteContainsControlChar    -> withDetail msgs.diffUi.valRevisionNoteControlChar
+        EmptySnapshotLabel                 -> withDetail msgs.diffUi.valSnapshotLabelEmpty
+        SnapshotLabelTooLong actual limit  -> withLimit msgs.diffUi.valSnapshotLabelTooLong actual limit
+        SnapshotLabelContainsControlChar   -> withDetail msgs.diffUi.valSnapshotLabelControlChar
+        _                                  -> withDetail (toText err)
+
+    formatTemplateError :: TemplateValidationError -> Text
+    formatTemplateError sub = case sub of
+        EmptyTemplateId                     -> withDetail msgs.templateUi.valTemplateIdInvalid
+        TemplateIdTooLong{}                 -> withDetail msgs.templateUi.valTemplateIdInvalid
+        InvalidTemplateIdChar{}             -> withDetail msgs.templateUi.valTemplateIdInvalid
+        EmptyTemplateName                   -> withDetail msgs.templateUi.valEmptyTemplateName
+        TemplateNameTooLong actual limit    -> withLimit msgs.templateUi.valTemplateNameTooLong actual limit
+        TemplateNameContainsControlChar     -> withDetail msgs.templateUi.valTemplateNameControlChar
+        TemplateTitleTooLong actual limit   -> withLimit msgs.templateUi.valTemplateTitleTooLong actual limit
+        TemplateTitleContainsControlChar    -> withDetail msgs.templateUi.valTemplateTitleControlChar
+        TemplateBodyTooLarge{}              -> msgs.templateUi.valTemplateBodyTooLarge
+
+    formatShareError :: ShareValidationError -> Text
+    formatShareError sub = case sub of
+        EmptyShareToken                      -> msgs.shareUi.valShareTokenInvalid
+        ShareTokenTooShort{}                 -> msgs.shareUi.valShareTokenInvalid
+        ShareTokenTooLong{}                  -> msgs.shareUi.valShareTokenInvalid
+        InvalidShareTokenChar{}              -> msgs.shareUi.valShareTokenInvalid
+        EmptySharePasscode                   -> withDetail msgs.shareUi.valSharePasscodeEmpty
+        SharePasscodeTooShort actual minLen  -> withMinLimit msgs.shareUi.valSharePasscodeTooShort actual minLen
+        SharePasscodeTooLong actual maxBytes -> withLimit msgs.shareUi.valSharePasscodeTooLong actual maxBytes
+        SharePasscodeContainsNullChar        -> withDetail msgs.shareUi.valSharePasscodeNullChar
+        ShareExpiryInPast                    -> withDetail msgs.shareUi.valShareExpiryInPast
+
+    formatPrefsError :: PreferencesValidationError -> Text
+    formatPrefsError sub = case sub of
+        PreferencesPayloadTooLarge{} -> msgs.errPayloadTooLarge
+        PreferencesFieldInvalid{}    -> withDetail (toText err)
+
     withDetail :: Text -> Text
     withDetail detail = msgs.errValidationPrefix <> " (" <> detail <> ")"
 

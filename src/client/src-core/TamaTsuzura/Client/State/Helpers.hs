@@ -300,6 +300,7 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     , validateNewPassword
     , validateRegisterRequest
+    , validatedNewPassword
     )
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
@@ -335,6 +336,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , DocumentTitle
     , FolderPath
@@ -352,6 +354,7 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Quantity      (ConflictIndex, zeroNonNegativeInt)
 import           TamaTsuzura.Common.InlineDiff
     ( DiffDisplayMode(..)
     , buildSideBySideDiffView
@@ -371,6 +374,8 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionCommandInfo(..)
     , ExtensionId
     , ExtensionMetadata(..)
+    , isMarkdownOnlyScope
+    , profileSupportsSaveHook
     )
 
 import           TamaTsuzura.Client.State
@@ -864,9 +869,10 @@ validateRegisterForm msgs form = do
         req = RegisterRequest
             { username    = validUser
             , displayName = validDisplay
-            , password    = validPass
+            , password    = validatedNewPassword validPass
             }
-    mapValErr (validateRegisterRequest req)
+    _ <- mapValErr (validateRegisterRequest req)
+    Right req
   where
     mapValErr :: Either ValidationError a -> Either Text a
     mapValErr = either (Left . formatValidationError msgs) Right
@@ -1094,34 +1100,41 @@ isDraftDirty doc currentDraft
 -- | サーバまたはキャッシュの 'Document' へ未同期保存キュー ('PendingSyncSave') の最新内容を上書き適用する。
 -- 未同期のオフライン保存がある文書をオンラインで開いた際、サーバ旧版でローカル変更が巻き戻るのを防ぐ。
 applyPendingSaveToDocument :: PendingSyncSave -> Document -> Document
-applyPendingSaveToDocument ps doc = Document
-    { id        = doc.id
-    , title     = ps.title
-    , body      = ps.body
-    , format    = ps.format
-    , folder    = ps.folder
-    , tags      = ps.tags
-    , isPinned  = fromMaybe doc.isPinned ps.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = doc.updatedAt
-    , deletedAt = doc.deletedAt
-    }
+applyPendingSaveToDocument ps doc =
+    let nextLifecycle :: DocumentLifecycle
+        nextLifecycle = case doc.lifecycle of
+            DocActive curPinned -> DocActive (fromMaybe curPinned ps.isPinned)
+            DocTrashed ts       -> DocTrashed ts
+    in  Document
+            { summary = DocumentSummary
+                { id        = doc.id
+                , title     = ps.title
+                , format    = ps.format
+                , folder    = ps.folder
+                , tags      = ps.tags
+                , lifecycle = nextLifecycle
+                , revision  = doc.revision
+                , createdAt = doc.createdAt
+                , updatedAt = doc.updatedAt
+                }
+            , body = ps.body
+            }
 
 -- | キャッシュから LRU 退避された場合でも未同期保存キュー ('PendingSyncSave') 単体から閲覧・編集用の 'Document' を復元する。
 documentFromPendingSave :: PendingSyncSave -> Document
 documentFromPendingSave ps = Document
-    { id        = ps.docId
-    , title     = ps.title
-    , body      = ps.body
-    , format    = ps.format
-    , folder    = ps.folder
-    , tags      = ps.tags
-    , isPinned  = fromMaybe False ps.isPinned
-    , revision  = ps.baseRevision
-    , createdAt = ps.queuedAt
-    , updatedAt = ps.queuedAt
-    , deletedAt = Nothing
+    { summary = DocumentSummary
+        { id        = ps.docId
+        , title     = ps.title
+        , format    = ps.format
+        , folder    = ps.folder
+        , tags      = ps.tags
+        , lifecycle = DocActive (fromMaybe False ps.isPinned)
+        , revision  = ps.baseRevision
+        , createdAt = ps.queuedAt
+        , updatedAt = ps.queuedAt
+        }
+    , body = ps.body
     }
 
 -- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
@@ -1364,7 +1377,7 @@ knownSaveHookCommandKeys state = Set.fromList
     [ (entry.metadata.extensionId, cmd.commandId)
     | entry <- state.extRuntime.extensionCatalog
     , cmd <- entry.commands
-    , cmd.supportsSaveHook
+    , profileSupportsSaveHook cmd.executionProfile
     ]
 
 -- | 文書一覧サイドバーの詳細フィルタ（タグ・並び順・フォルダ階層ツリー）を展開表示すべきかを判定する。
@@ -1562,7 +1575,7 @@ buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload
 buildShortcutSyncPayload msgs state =
     let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
         enabledExtCmds =
-            [ (entry.metadata.extensionId, cmd.commandId, cmd.markdownOnly)
+            [ (entry.metadata.extensionId, cmd.commandId, isMarkdownOnlyScope cmd.formatScope)
             | entry <- state.extRuntime.extensionCatalog
             , Set.member entry.metadata.extensionId state.extRuntime.enabledExtensions
             , cmd <- entry.commands
@@ -2802,35 +2815,29 @@ findOwnedPendingSave uid targetId pendingMap =
 
 -- | 未同期保存キュー ('PendingSyncSave') の最新内容を既存 'Document' へ上書き合成する。
 overlayPendingSaveOnDocument :: PendingSyncSave -> Document -> Document
-overlayPendingSaveOnDocument ps doc = Document
-    { id        = doc.id
-    , title     = ps.title
-    , body      = ps.body
-    , format    = ps.format
-    , folder    = ps.folder
-    , tags      = ps.tags
-    , isPinned  = fromMaybe doc.isPinned ps.isPinned
-    , revision  = doc.revision
-    , createdAt = doc.createdAt
-    , updatedAt = ps.queuedAt
-    , deletedAt = doc.deletedAt
-    }
+overlayPendingSaveOnDocument ps doc =
+    let nextLifecycle :: DocumentLifecycle
+        nextLifecycle = case doc.lifecycle of
+            DocActive curPinned -> DocActive (fromMaybe curPinned ps.isPinned)
+            DocTrashed ts       -> DocTrashed ts
+    in  Document
+            { summary = DocumentSummary
+                { id        = doc.id
+                , title     = ps.title
+                , format    = ps.format
+                , folder    = ps.folder
+                , tags      = ps.tags
+                , lifecycle = nextLifecycle
+                , revision  = doc.revision
+                , createdAt = doc.createdAt
+                , updatedAt = ps.queuedAt
+                }
+            , body = ps.body
+            }
 
 -- | サーバ未同期のローカル新規文書 ('PendingSyncSave') をエクスポート用 'Document' へ変換する。
 pendingSaveToDocument :: PendingSyncSave -> Document
-pendingSaveToDocument ps = Document
-    { id        = ps.docId
-    , title     = ps.title
-    , body      = ps.body
-    , format    = ps.format
-    , folder    = ps.folder
-    , tags      = ps.tags
-    , isPinned  = fromMaybe False ps.isPinned
-    , revision  = ps.baseRevision
-    , createdAt = ps.queuedAt
-    , updatedAt = ps.queuedAt
-    , deletedAt = Nothing
-    }
+pendingSaveToDocument = documentFromPendingSave
 
 -- | 一括エクスポート対象文書一覧へ、該当ユーザーの未同期保存キュー ('pendingSaves') を
 -- 上書き合成およびローカル新規文書の追加として反映する。
@@ -2938,7 +2945,7 @@ resolveWikiLinkTitleInState state rawTitle =
 -- 対象文書へのバックリンク一覧を純粋に算出する (M67 Phase 3)。
 computeOfflineBacklinksForState :: Document -> ClientState -> BacklinksResponse
 computeOfflineBacklinksForState targetDoc state = case currentUserId state of
-    Nothing  -> BacklinksResponse { backlinks = [], total = 0 }
+    Nothing  -> BacklinksResponse { backlinks = [], total = zeroNonNegativeInt }
     Just uid ->
         let cachedOwned :: [Document]
             cachedOwned =
@@ -3031,7 +3038,7 @@ buildMergeSaveAsNewRequest ::
     -> Text
     -> Text
     -> MergeSession
-    -> Either (Either Int ValidationError) CreateDocumentRequest
+    -> Either (Either ConflictIndex ValidationError) CreateDocumentRequest
 buildMergeSaveAsNewRequest untitledLabel titleSuffix noteSuffix ms =
     case resolveMergeOutcome ms.choices ms.mergeOutcome of
         Left unresolvedIdx -> Left (Left unresolvedIdx)

@@ -387,8 +387,7 @@ import           TamaTsuzura.Common.Auth
     ( UserId
     )
 import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentBody(..)
+    ( DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
@@ -1039,6 +1038,8 @@ updateClient rawEnv action = do
         let nextEnv :: ClientEnv
             nextEnv = rawEnv { messages = nextMsgs }
         UpdateCore.syncEditorShortcuts nextEnv
+        unless (null stFinal.extRuntime.lintDiagnostics) $
+            io_ (nextEnv.sendEditorCmd (CmdSetDiagnostics nextLocale stFinal.extRuntime.lintDiagnostics))
     when (mayAffectDocLinkCandidates action) $ do
         let nextDocLinkCandidates :: [DocLinkCandidate]
             nextDocLinkCandidates = buildDocLinkCandidatesForState stFinal

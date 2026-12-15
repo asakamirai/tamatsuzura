@@ -112,7 +112,8 @@ import           TamaTsuzura.Common.Markdown.Frontmatter
     )
 import           TamaTsuzura.Common.ToText               (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( DocumentValidationError(..)
+    , ValidationError(..)
     , maxDocumentTitleLength
     , maxFolderDepth
     , maxFolderPathLength
@@ -454,7 +455,7 @@ parseBackupDocumentEntry idx (Aeson.Object obj) = do
             let rawCount :: Int
                 rawCount = length xs
             in  if rawCount > maxTagsPerDocument
-                    then failIssue (BackupEntryValidationFailed (TooManyTags rawCount maxTagsPerDocument))
+                    then failIssue (BackupEntryValidationFailed (DocumentValError (TooManyTags rawCount maxTagsPerDocument)))
                     else do
                         rawTexts <- traverse decodeTagText (Foldable.toList xs)
                         mapValidation (mkTagSetFromTexts rawTexts)

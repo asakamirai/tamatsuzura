@@ -111,6 +111,8 @@ import           TamaTsuzura.ExtensionApi
     , DiagnosticRange(..)
     , ExtensionDiagnostic(..)
     , ExtensionId(..)
+    , ResolvedLocale
+    , resolveLocalizedText
     )
 #ifdef WASM
 import           GHC.Wasm.Prim                           (JSVal)
@@ -1371,7 +1373,7 @@ data EditorCommand
       -- ^ プレビュー内検索で強調表示中のアクティブ一致要素 (@[data-preview-match-active="true"]@) へスクロールする
     | CmdSyncDocLinkCandidates ![DocLinkCandidate]
       -- ^ CodeMirror の @[[文書タイトル]]@ オートコンプリート候補文書一覧を同期する (M67 Phase 3)
-    | CmdSetDiagnostics ![ExtensionDiagnostic]
+    | CmdSetDiagnostics !ResolvedLocale ![ExtensionDiagnostic]
       -- ^ CodeMirror の校正・診断波線デコレート一覧を同期する (M69 Phase 2)
     | CmdSelectUtf16Range !Int !Int !Bool
       -- ^ 指定 UTF-16 オフセット範囲 @[startUtf16, endUtf16)@ を選択してスクロールする (開始, 終了, フォーカスするか)
@@ -1582,7 +1584,7 @@ instance ToJSON EditorCommand where
             , "title"  Aeson..= c.title
             , "folder" Aeson..= c.folder
             ]
-    toJSON (CmdSetDiagnostics diags) = Aeson.object
+    toJSON (CmdSetDiagnostics loc diags) = Aeson.object
         [ "type"        Aeson..= ("setDiagnostics" :: Text)
         , "diagnostics" Aeson..= map encodeDiagnostic diags
         ]
@@ -1593,7 +1595,7 @@ instance ToJSON EditorCommand where
             , "severity"   Aeson..= toText d.severity
             , "startUtf16" Aeson..= d.range.startUtf16
             , "endUtf16"   Aeson..= d.range.endUtf16
-            , "message"    Aeson..= d.message
+            , "message"    Aeson..= resolveLocalizedText loc d.message
             ]
     toJSON (CmdSelectUtf16Range startU16 endU16 shouldFocus) = Aeson.object
         [ "type"       Aeson..= ("selectUtf16Range" :: Text)

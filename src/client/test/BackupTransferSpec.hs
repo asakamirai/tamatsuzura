@@ -137,6 +137,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , DocumentTitle
     , FolderPath
@@ -152,9 +153,11 @@ import           TamaTsuzura.Common.Document
     , nextRevisionNumber
     , tagSetToList
     , toDocumentSummary
+    , withDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity     (clampNonNegativeInt, zeroNonNegativeInt)
 import           TamaTsuzura.Common.Text         (ToText(..))
-import           TamaTsuzura.Common.Validation   (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation   (DocumentValidationError(..), ValidationError(..), maxDocumentBodyBytes)
 import           Test.Hspec
     ( Spec
     , describe
@@ -246,7 +249,7 @@ spec = do
                     , content  = Txt.replicate (maxDocumentBodyBytes + 1) "x"
                     }
             case prepareImportedDocumentRequest hugeImported Nothing emptyTagSet of
-                Left (ImportValidationFailed BodyTooLarge{}) -> pure ()
+                Left (ImportValidationFailed (DocumentValError BodyTooLarge{})) -> pure ()
                 other -> expectationFailure ("Expected BodyTooLarge, got: " <> show other)
 
         it "decodes export and file-pick JSFFI JSON results and formats Japanese import errors" $ do
@@ -272,33 +275,25 @@ spec = do
             docBaseA <- mkSampleDocument "doc-m52-a" "プロローグ"
             docBaseB <- mkSampleDocument "doc-m52-b" "設定メモ"
             let docA :: Document
-                docA = Document
-                    { id        = docBaseA.id
-                    , title     = titleA
-                    , body      = DocumentBody "# 第一章\n|漢字《かんじ》と《《傍点》》。\n"
-                    , format    = FormatMarkdown
-                    , folder    = Just fpNovel
-                    , tags      = tagsA
-                    , isPinned  = True
-                    , revision  = docBaseA.revision
-                    , createdAt = docBaseA.createdAt
-                    , updatedAt = docBaseA.updatedAt
-                    , deletedAt = docBaseA.deletedAt
-                    }
+                docA = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = titleA
+                        , format    = FormatMarkdown
+                        , folder    = Just fpNovel
+                        , tags      = tagsA
+                        , lifecycle = DocActive True
+                        })
+                    (withDocBody (DocumentBody "# 第一章\n|漢字《かんじ》と《《傍点》》。\n") docBaseA)
                 docB :: Document
-                docB = Document
-                    { id        = docBaseB.id
-                    , title     = titleB
-                    , body      = DocumentBody "プレーン本文\n2行目"
-                    , format    = FormatPlainText
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = docBaseB.revision
-                    , createdAt = docBaseB.createdAt
-                    , updatedAt = docBaseB.updatedAt
-                    , deletedAt = docBaseB.deletedAt
-                    }
+                docB = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = titleB
+                        , format    = FormatPlainText
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        })
+                    (withDocBody (DocumentBody "プレーン本文\n2行目") docBaseB)
                 exported :: ExportSpec
                 exported = buildBulkExportSpec sampleUtcTime [docA, docB]
             bundle <- expectRight (parseBackupBundleJson ("\xFEFF" <> exported.content))
@@ -362,15 +357,15 @@ spec = do
             case bundle.entryIssues of
                 [i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13] -> do
                     i2.reason `shouldBe` BackupEntryNotObject
-                    i3.reason `shouldBe` BackupEntryValidationFailed TitleContainsControlChar
-                    i4.reason `shouldBe` BackupEntryValidationFailed (InvalidDocumentFormat "rst")
-                    i5.reason `shouldBe` BackupEntryValidationFailed (InvalidFolderPathSegment "../escape")
+                    i3.reason `shouldBe` BackupEntryValidationFailed (DocumentValError TitleContainsControlChar)
+                    i4.reason `shouldBe` BackupEntryValidationFailed (DocumentValError (InvalidDocumentFormat "rst"))
+                    i5.reason `shouldBe` BackupEntryValidationFailed (DocumentValError (InvalidFolderPathSegment "../escape"))
                     i6.reason `shouldBe` BackupEntryInvalidField "is_pinned" "expected boolean"
                     i7.reason `shouldBe` BackupEntryMissingField "title"
                     i8.reason `shouldBe` BackupEntryMissingField "body"
                     i9.reason `shouldBe` BackupEntryMissingField "format"
-                    i10.reason `shouldBe` BackupEntryValidationFailed EmptyFolderPath
-                    i11.reason `shouldBe` BackupEntryValidationFailed (TooManyTags 51 50)
+                    i10.reason `shouldBe` BackupEntryValidationFailed (DocumentValError EmptyFolderPath)
+                    i11.reason `shouldBe` BackupEntryValidationFailed (DocumentValError (TooManyTags 51 50))
                     i12.reason `shouldBe` BackupEntryInvalidField "tags" "every tag must be a string"
                     i13.reason `shouldBe` BackupEntryInvalidField "tags" "expected array of strings"
                 other -> expectationFailure ("Unexpected entry issues: " <> show other)
@@ -407,7 +402,7 @@ spec = do
             hugeBundle <- expectRight (parseBackupBundleJson hugeEntryJson)
             hugeBundle.validEntries `shouldBe` []
             case hugeBundle.entryIssues of
-                [issue] -> issue.reason `shouldBe` BackupEntryValidationFailed (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                [issue] -> issue.reason `shouldBe` BackupEntryValidationFailed (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
                 other   -> expectationFailure ("Expected single BodyTooLarge issue, got: " <> show other)
 
         it "plans backup restore with CreateAll vs SkipDuplicate ignoring trashed existing documents" $ do
@@ -417,33 +412,11 @@ spec = do
             let baseActive :: DocumentSummary
                 baseActive = toDocumentSummary docA
                 sumActive :: DocumentSummary
-                sumActive = DocumentSummary
-                    { id        = baseActive.id
-                    , title     = baseActive.title
-                    , format    = baseActive.format
-                    , folder    = Just fpWork
-                    , tags      = baseActive.tags
-                    , isPinned  = baseActive.isPinned
-                    , revision  = baseActive.revision
-                    , createdAt = baseActive.createdAt
-                    , updatedAt = baseActive.updatedAt
-                    , deletedAt = baseActive.deletedAt
-                    }
+                sumActive = baseActive { folder = Just fpWork, lifecycle = baseActive.lifecycle }
                 baseTrashed :: DocumentSummary
                 baseTrashed = toDocumentSummary docTrashed
                 sumTrashed :: DocumentSummary
-                sumTrashed = DocumentSummary
-                    { id        = baseTrashed.id
-                    , title     = baseTrashed.title
-                    , format    = baseTrashed.format
-                    , folder    = baseTrashed.folder
-                    , tags      = baseTrashed.tags
-                    , isPinned  = baseTrashed.isPinned
-                    , revision  = baseTrashed.revision
-                    , createdAt = baseTrashed.createdAt
-                    , updatedAt = baseTrashed.updatedAt
-                    , deletedAt = Just sampleLaterUtcTime
-                    }
+                sumTrashed = baseTrashed { lifecycle = DocTrashed sampleLaterUtcTime }
                 rawJson :: Text
                 rawJson = Txt.concat
                     [ "{\"version\":1,\"documents\":["
@@ -495,19 +468,13 @@ spec = do
             docBase <- mkSampleDocument "doc-fm" "タイトル: \"引用\" と #ハッシュ"
             tagsFm <- expectRight (mkTagSetFromTexts ["true", "日本語:タグ"])
             let docFm :: Document
-                docFm = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = DocumentBody "本文1行目\n本文2行目"
-                    , format    = docBase.format
-                    , folder    = Just fpSub
-                    , tags      = tagsFm
-                    , isPinned  = True
-                    , revision  = docBase.revision
-                    , createdAt = docBase.createdAt
-                    , updatedAt = docBase.updatedAt
-                    , deletedAt = docBase.deletedAt
-                    }
+                docFm = withDocumentSummary
+                    (\ sm -> sm
+                        { folder    = Just fpSub
+                        , tags      = tagsFm
+                        , lifecycle = DocActive True
+                        })
+                    (withDocBody (DocumentBody "本文1行目\n本文2行目") docBase)
                 (entrySpec, _) = prepareZipEntry seeded docFm
             entrySpec.modifiedAt `shouldBe` docFm.updatedAt
             entrySpec.content `shouldBe` Txt.intercalate "\n"
@@ -528,19 +495,13 @@ spec = do
                 ]
 
             let emptyDoc :: Document
-                emptyDoc = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = emptyDocumentBody
-                    , format    = docBase.format
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = docBase.revision
-                    , createdAt = docBase.createdAt
-                    , updatedAt = docBase.updatedAt
-                    , deletedAt = docBase.deletedAt
-                    }
+                emptyDoc = withDocumentSummary
+                    (\ sm -> sm
+                        { folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        })
+                    (withDocBody emptyDocumentBody docBase)
             Txt.isSuffixOf "---\n" (renderDocumentWithFrontmatter emptyDoc) `shouldBe` True
             Txt.isInfixOf "folder: null\ntags: []\nis_pinned: false\n" (renderDocumentWithFrontmatter emptyDoc) `shouldBe` True
 
@@ -609,33 +570,23 @@ spec = do
             localId1 <- expectRight (mkLocalDocumentId sampleUtcTime 55)
             titleLocal <- expectRight (mkDocumentTitle "オフライン草案")
             let doc1 :: Document
-                doc1 = Document
-                    { id        = docBase1.id
-                    , title     = docBase1.title
-                    , body      = DocumentBody "# 企画書\n本文A"
-                    , format    = FormatMarkdown
-                    , folder    = Just fpWork
-                    , tags      = tagDraft
-                    , isPinned  = True
-                    , revision  = docBase1.revision
-                    , createdAt = docBase1.createdAt
-                    , updatedAt = docBase1.updatedAt
-                    , deletedAt = Nothing
-                    }
+                doc1 = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatMarkdown
+                        , folder    = Just fpWork
+                        , tags      = tagDraft
+                        , lifecycle = DocActive True
+                        })
+                    (withDocBody (DocumentBody "# 企画書\n本文A") docBase1)
                 doc2 :: Document
-                doc2 = Document
-                    { id        = docBase2.id
-                    , title     = docBase2.title
-                    , body      = DocumentBody "日記テキスト"
-                    , format    = FormatPlainText
-                    , folder    = Just fpDiary
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = docBase2.revision
-                    , createdAt = docBase2.createdAt
-                    , updatedAt = docBase2.updatedAt
-                    , deletedAt = Nothing
-                    }
+                doc2 = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatPlainText
+                        , folder    = Just fpDiary
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        })
+                    (withDocBody (DocumentBody "日記テキスト") docBase2)
                 pendingLocal :: PendingSyncSave
                 pendingLocal = PendingSyncSave
                     { docId         = localId1
@@ -696,17 +647,18 @@ spec = do
                                         newId <- expectRight (mkDocumentId ("restored-" <> Txt.pack (show (cnt + 1))))
                                         let createdDoc :: Document
                                             createdDoc = Document
-                                                { id        = newId
-                                                , title     = cReq.title
-                                                , body      = cReq.body
-                                                , format    = cReq.format
-                                                , folder    = cReq.folder
-                                                , tags      = cReq.tags
-                                                , isPinned  = cReq.isPinned
-                                                , revision  = initialRevisionNumber
-                                                , createdAt = sampleLaterUtcTime
-                                                , updatedAt = sampleLaterUtcTime
-                                                , deletedAt = Nothing
+                                                { summary = DocumentSummary
+                                                    { id        = newId
+                                                    , title     = cReq.title
+                                                    , format    = cReq.format
+                                                    , folder    = cReq.folder
+                                                    , tags      = cReq.tags
+                                                    , lifecycle = DocActive cReq.isPinned
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = sampleLaterUtcTime
+                                                    , updatedAt = sampleLaterUtcTime
+                                                    }
+                                                , body = cReq.body
                                                 }
                                         pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
                         | otherwise ->
@@ -886,47 +838,17 @@ spec = do
             doc2 <- mkSampleDocument "doc-e2" "新規タイトル"
             docBodyOnly <- mkSampleDocument "doc-body-only" "タイトル不一致"
             let doc1Work :: Document
-                doc1Work = Document
-                    { id        = doc1.id
-                    , title     = doc1.title
-                    , body      = DocumentBody "本文1"
-                    , format    = FormatMarkdown
-                    , folder    = Just fpWork
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = doc1.revision
-                    , createdAt = doc1.createdAt
-                    , updatedAt = doc1.updatedAt
-                    , deletedAt = Nothing
-                    }
+                doc1Work = withDocumentSummary
+                    (\ sm -> sm { format = FormatMarkdown, folder = Just fpWork, tags = emptyTagSet, lifecycle = DocActive False })
+                    (withDocBody (DocumentBody "本文1") doc1)
                 doc2New :: Document
-                doc2New = Document
-                    { id        = doc2.id
-                    , title     = doc2.title
-                    , body      = DocumentBody "本文2"
-                    , format    = FormatMarkdown
-                    , folder    = Just fpWork
-                    , tags      = emptyTagSet
-                    , isPinned  = True
-                    , revision  = doc2.revision
-                    , createdAt = doc2.createdAt
-                    , updatedAt = doc2.updatedAt
-                    , deletedAt = Nothing
-                    }
+                doc2New = withDocumentSummary
+                    (\ sm -> sm { format = FormatMarkdown, folder = Just fpWork, tags = emptyTagSet, lifecycle = DocActive True })
+                    (withDocBody (DocumentBody "本文2") doc2)
                 docBodyOnlyFull :: Document
-                docBodyOnlyFull = Document
-                    { id        = docBodyOnly.id
-                    , title     = docBodyOnly.title
-                    , body      = DocumentBody "ここだけに特別キーワードが入る"
-                    , format    = FormatMarkdown
-                    , folder    = Just fpWork
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = docBodyOnly.revision
-                    , createdAt = docBodyOnly.createdAt
-                    , updatedAt = docBodyOnly.updatedAt
-                    , deletedAt = Nothing
-                    }
+                docBodyOnlyFull = withDocumentSummary
+                    (\ sm -> sm { format = FormatMarkdown, folder = Just fpWork, tags = emptyTagSet, lifecycle = DocActive False })
+                    (withDocBody (DocumentBody "ここだけに特別キーワードが入る") docBodyOnly)
 
             listCallsRef <- newIORef (0 :: Int)
             postModeRef <- newIORef ("ok" :: Text)
@@ -944,18 +866,7 @@ spec = do
                             let baseSum1 :: DocumentSummary
                                 baseSum1 = toDocumentSummary doc1Work
                                 sum1Pinned :: DocumentSummary
-                                sum1Pinned = DocumentSummary
-                                    { id        = baseSum1.id
-                                    , title     = baseSum1.title
-                                    , format    = baseSum1.format
-                                    , folder    = baseSum1.folder
-                                    , tags      = baseSum1.tags
-                                    , isPinned  = True
-                                    , revision  = baseSum1.revision
-                                    , createdAt = baseSum1.createdAt
-                                    , updatedAt = baseSum1.updatedAt
-                                    , deletedAt = baseSum1.deletedAt
-                                    }
+                                sum1Pinned = baseSum1 { lifecycle = DocActive True }
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1Pinned] 1))))
                         | Txt.isInfixOf "/api/tags" url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
@@ -978,17 +889,18 @@ spec = do
                                         newId <- expectRight (mkDocumentId "restored-skip-1")
                                         let created :: Document
                                             created = Document
-                                                { id        = newId
-                                                , title     = cReq.title
-                                                , body      = cReq.body
-                                                , format    = cReq.format
-                                                , folder    = cReq.folder
-                                                , tags      = cReq.tags
-                                                , isPinned  = cReq.isPinned
-                                                , revision  = initialRevisionNumber
-                                                , createdAt = sampleLaterUtcTime
-                                                , updatedAt = sampleLaterUtcTime
-                                                , deletedAt = Nothing
+                                                { summary = DocumentSummary
+                                                    { id        = newId
+                                                    , title     = cReq.title
+                                                    , format    = cReq.format
+                                                    , folder    = cReq.folder
+                                                    , tags      = cReq.tags
+                                                    , lifecycle = DocActive cReq.isPinned
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = sampleLaterUtcTime
+                                                    , updatedAt = sampleLaterUtcTime
+                                                    }
+                                                , body = cReq.body
                                                 }
                                         pure (Right (mkHttpResponse 201 (encodeStrict created)))
                         | otherwise -> pure (Left ("unexpected POST: " <> url))
@@ -1198,7 +1110,7 @@ spec = do
             formatBackupEntryIssue jaMessages (BackupEntryIssue 1 Nothing BackupEntryNotObject) `shouldSatisfy` Txt.isInfixOf "#1:"
             formatBackupEntryIssue jaMessages (BackupEntryIssue 2 (Just "題名") (BackupEntryMissingField "body")) `shouldSatisfy` Txt.isInfixOf "body"
             formatBackupEntryIssue jaMessages (BackupEntryIssue 3 Nothing (BackupEntryInvalidField "tags" "bad")) `shouldSatisfy` Txt.isInfixOf "tags"
-            formatBackupEntryIssue jaMessages (BackupEntryIssue 4 Nothing (BackupEntryValidationFailed TitleContainsControlChar)) `shouldSatisfy` Txt.isInfixOf "#4:"
+            formatBackupEntryIssue jaMessages (BackupEntryIssue 4 Nothing (BackupEntryValidationFailed (DocumentValError TitleContainsControlChar))) `shouldSatisfy` Txt.isInfixOf "#4:"
 
 
     describe "M66 Phase 2: YAML Frontmatter, ZIP Import, D&D & Sequential Multi-File Import" $ do
@@ -1209,17 +1121,18 @@ spec = do
             tags1  <- expectRight (mkTagSetFromTexts ["草案", "ファンタジー", "tag:colon"])
             let doc1 :: Document
                 doc1 = Document
-                    { id        = docId1
-                    , title     = title1
-                    , body      = DocumentBody "\n先頭空行付き本文\n---\n水平線あり"
-                    , format    = FormatMarkdown
-                    , folder    = Just fp1
-                    , tags      = tags1
-                    , isPinned  = True
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId1
+                        , title     = title1
+                        , format    = FormatMarkdown
+                        , folder    = Just fp1
+                        , tags      = tags1
+                        , lifecycle = DocActive True
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleLaterUtcTime
+                        }
+                    , body = DocumentBody "\n先頭空行付き本文\n---\n水平線あり"
                     }
                 rendered1 :: Text
                 rendered1 = renderDocumentWithFrontmatter doc1
@@ -1237,17 +1150,18 @@ spec = do
             docId2 <- expectRight (mkDocumentId "doc-fm-2")
             let doc2 :: Document
                 doc2 = Document
-                    { id        = docId2
-                    , title     = emptyDocumentTitle
-                    , body      = DocumentBody ""
-                    , format    = FormatPlainText
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId2
+                        , title     = emptyDocumentTitle
+                        , format    = FormatPlainText
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody ""
                     }
             case parseYamlFrontmatter (renderDocumentWithFrontmatter doc2) of
                 Nothing -> expectationFailure "expected valid parsed empty-doc Frontmatter"
@@ -1327,17 +1241,18 @@ spec = do
                     tSet <- expectRight (mkTagSetFromTexts ["tag1", "日本語"])
                     let doc :: Document
                         doc = Document
-                            { id        = docId
-                            , title     = docTitle
-                            , body      = DocumentBody rawBody
-                            , format    = fmt
-                            , folder    = if pinned then Just fp else Nothing
-                            , tags      = if isPlain then emptyTagSet else tSet
-                            , isPinned  = pinned
-                            , revision  = initialRevisionNumber
-                            , createdAt = sampleUtcTime
-                            , updatedAt = sampleUtcTime
-                            , deletedAt = Nothing
+                            { summary = DocumentSummary
+                                { id        = docId
+                                , title     = docTitle
+                                , format    = fmt
+                                , folder    = if pinned then Just fp else Nothing
+                                , tags      = if isPlain then emptyTagSet else tSet
+                                , lifecycle = DocActive pinned
+                                , revision  = initialRevisionNumber
+                                , createdAt = sampleUtcTime
+                                , updatedAt = sampleUtcTime
+                                }
+                            , body = DocumentBody rawBody
                             }
                     case parseYamlFrontmatter (renderDocumentWithFrontmatter doc) of
                         Nothing -> expectationFailure "round-trip parse failed"
@@ -1411,19 +1326,17 @@ spec = do
             docExist <- mkSampleDocument "doc-zip-exist" "既存メモ"
             fpWork <- expectRight (mkFolderPath "仕事")
             let docExistInWork :: Document
-                docExistInWork = Document
-                    { id        = docExist.id
-                    , title     = docExist.title
-                    , body      = docExist.body
-                    , format    = FormatMarkdown
-                    , folder    = Just fpWork
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
-                    }
+                docExistInWork = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatMarkdown
+                        , folder    = Just fpWork
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        })
+                    docExist
                 scanEntries :: [ZipScanEntry]
                 scanEntries =
                     [ ZipScanEntry 1 "仕事/既存メモ.md" Nothing 10 Nothing
@@ -1460,7 +1373,7 @@ spec = do
                 apiHandler req = case (req.method, req.url) of
                     (MethodGet, url)
                         | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docExistInWork] 1 Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docExistInWork] (clampNonNegativeInt 1) Map.empty))))
                         | "/api/tags" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | "/api/folders" `Txt.isPrefixOf` url ->
@@ -1478,17 +1391,18 @@ spec = do
                                         newDocId <- expectRight (mkDocumentId "doc-zip-created-1")
                                         let createdDoc :: Document
                                             createdDoc = Document
-                                                { id        = newDocId
-                                                , title     = cr.title
-                                                , body      = cr.body
-                                                , format    = cr.format
-                                                , folder    = cr.folder
-                                                , tags      = cr.tags
-                                                , isPinned  = cr.isPinned
-                                                , revision  = initialRevisionNumber
-                                                , createdAt = sampleLaterUtcTime
-                                                , updatedAt = sampleLaterUtcTime
-                                                , deletedAt = Nothing
+                                                { summary = DocumentSummary
+                                                    { id        = newDocId
+                                                    , title     = cr.title
+                                                    , format    = cr.format
+                                                    , folder    = cr.folder
+                                                    , tags      = cr.tags
+                                                    , lifecycle = DocActive cr.isPinned
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = sampleLaterUtcTime
+                                                    , updatedAt = sampleLaterUtcTime
+                                                    }
+                                                , body = cr.body
                                                 }
                                         pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
                     _ -> pure (Left ("unexpected req: " <> req.url))
@@ -1571,7 +1485,7 @@ spec = do
                 apiHandler req = case (req.method, req.url) of
                     (MethodGet, url)
                         | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0 Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] zeroNonNegativeInt Map.empty))))
                         | "/api/tags" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | "/api/folders" `Txt.isPrefixOf` url ->
@@ -1582,19 +1496,17 @@ spec = do
                                 Nothing -> pure (Right (mkHttpResponse 400 "{}"))
                                 Just ur ->
                                     let savedDoc :: Document
-                                        savedDoc = Document
-                                            { id        = existingDoc.id
-                                            , title     = ur.title
-                                            , body      = ur.body
-                                            , format    = ur.format
-                                            , folder    = ur.folder
-                                            , tags      = ur.tags
-                                            , isPinned  = existingDoc.isPinned
-                                            , revision  = nextRevisionNumber existingDoc.revision
-                                            , createdAt = existingDoc.createdAt
-                                            , updatedAt = sampleLaterUtcTime
-                                            , deletedAt = Nothing
-                                            }
+                                        savedDoc = withDocumentSummary
+                                            (\ sm -> sm
+                                                { title     = ur.title
+                                                , format    = ur.format
+                                                , folder    = ur.folder
+                                                , tags      = ur.tags
+                                                , lifecycle = DocActive existingDoc.isPinned
+                                                , revision  = nextRevisionNumber existingDoc.revision
+                                                , updatedAt = sampleLaterUtcTime
+                                                })
+                                            (withDocBody ur.body existingDoc)
                                     in  pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
                     (MethodPost, "/api/documents") ->
                         case req.body >>= (Aeson.decodeStrict' :: ByteString -> Maybe CreateDocumentRequest) of
@@ -1612,17 +1524,18 @@ spec = do
                                         did <- expectRight (mkDocumentId ("doc-seq-" <> Txt.pack (show nextN)))
                                         let created :: Document
                                             created = Document
-                                                { id        = did
-                                                , title     = cr.title
-                                                , body      = cr.body
-                                                , format    = cr.format
-                                                , folder    = cr.folder
-                                                , tags      = cr.tags
-                                                , isPinned  = cr.isPinned
-                                                , revision  = initialRevisionNumber
-                                                , createdAt = sampleLaterUtcTime
-                                                , updatedAt = sampleLaterUtcTime
-                                                , deletedAt = Nothing
+                                                { summary = DocumentSummary
+                                                    { id        = did
+                                                    , title     = cr.title
+                                                    , format    = cr.format
+                                                    , folder    = cr.folder
+                                                    , tags      = cr.tags
+                                                    , lifecycle = DocActive cr.isPinned
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = sampleLaterUtcTime
+                                                    , updatedAt = sampleLaterUtcTime
+                                                    }
+                                                , body = cr.body
                                                 }
                                         pure (Right (mkHttpResponse 201 (encodeStrict created)))
                     _ -> pure (Left ("unexpected req: " <> req.url))

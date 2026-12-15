@@ -14,7 +14,6 @@ module TamaTsuzura.Extensions.JapaneseProseLint
     , ProseLintOptions(..)
     , defaultProseLintOptions
     , lintJapaneseProse
-    , lintJapaneseProseWithLocale
     , maxProseDiagnostics
     ) where
 
@@ -24,6 +23,7 @@ import qualified Data.IntMap.Strict              as IntMap
 import           Data.IntSet                     (IntSet)
 import qualified Data.IntSet                     as IntSet
 import           Data.List                       (sortOn)
+import           Data.List.NonEmpty              (NonEmpty(..))
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (fromMaybe)
 import           Data.Set                        (Set)
@@ -34,28 +34,31 @@ import           TamaTsuzura.Common.Document     (DocumentBody(..), DocumentForm
 import           TamaTsuzura.Common.Ruby         (stripRubyText)
 import           TamaTsuzura.Common.ToText       (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandExecutionProfile(..)
+    , CommandFormatScope(..)
+    , CommandId(..)
     , DiagnosticQuickFix(..)
     , DiagnosticRange(..)
     , DiagnosticSeverity(..)
     , Extension(..)
     , ExtensionCategory(..)
-    , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionDiagnostic(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionResult(..)
+    , LocalizedText
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , defaultParamTextMaxLength
+    , jaEnText
     , mkBoolParam
     , mkIntParam
     , mkTextParam
     , parseBoolParam
     , parseIntParam
+    , withExecutionProfile
     )
 import           TamaTsuzura.Extensions.Internal
     ( BacktickRuns
@@ -66,7 +69,6 @@ import           TamaTsuzura.Extensions.Internal
     , decrementBacktickRuns
     , formatCountEn
     , isClosingFence
-    , isEnglishLocale
     , isThematicBreak
     , matchExactBacktickSpan
     , normalizeLineEndings
@@ -108,43 +110,43 @@ japaneseProseLintExtension :: Extension
 japaneseProseLintExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "japanese-prose-lint"
-        , name           = ExtensionName "日本語文章校正（Lint）"
-        , description    = "括弧対応漏れ・ら抜き言葉・文末連続・長文警告・表記揺れ・カスタム注意語を検出し、波線表示と Quick Fix を提供します。"
+        , name           = jaEnText "日本語文章校正（Lint）" "Japanese Prose Lint"
+        , description    = jaEnText
+            "括弧対応漏れ・ら抜き言葉・文末連続・長文警告・表記揺れ・カスタム注意語を検出し、波線表示と Quick Fix を提供します。"
+            "Detects unmatched brackets, ra-nuki verb forms, repeated sentence endings, long sentences, spelling variants, and custom watchwords with inline underlines and Quick Fixes."
         , version        = defaultExtensionVersion
         , category       = CategoryLint
         , defaultEnabled = False
         }
     , commands =
-        [ (defaultExtensionCommand
-            (CommandId "lint-japanese-prose")
-            (CommandName "日本語文章を校正チェック")
-            "本文全体を校正チェックし、括弧漏れ・ら抜き言葉・文末連続・長文・表記揺れ・カスタム注意語を診断パネルと波線で表示します。"
-            False
-            [ mkIntParam "max_sentence_chars" "長文警告の文字数しきい値" 120 (Just 40) (Just 500)
-            , mkIntParam "max_consecutive_endings" "文末連続の警告回数" 3 (Just 2) (Just 10)
-            , mkBoolParam "check_ranuki" "ら抜き言葉をチェック" True
-            , mkBoolParam "check_variants" "表記揺れをチェック" True
-            , mkTextParam "custom_ng_words" "カスタム注意語（カンマ区切り）" "" (Just "例: とても,非常に")
-            ]
-            (\ ctx ->
-                let isEn :: Bool
-                    isEn = isEnglishLocale ctx.locale
+        withExecutionProfile DiagnosticCommand
+            (defaultExtensionCommand
+                (CommandId "lint-japanese-prose")
+                (jaEnText "日本語文章を校正チェック" "Run Japanese prose lint")
+                (jaEnText
+                    "本文全体を校正チェックし、括弧漏れ・ら抜き言葉・文末連続・長文・表記揺れ・カスタム注意語を診断パネルと波線で表示します。"
+                    "Checks Japanese prose for unmatched brackets, ra-nuki verbs, repeated endings, long sentences, variants, and watchwords.")
+                AnyFormat
+                [ mkIntParam "max_sentence_chars" (jaEnText "長文警告の文字数しきい値" "Long sentence threshold (chars)") 120 (Just 40) (Just 500)
+                , mkIntParam "max_consecutive_endings" (jaEnText "文末連続の警告回数" "Repeated sentence endings threshold") 3 (Just 2) (Just 10)
+                , mkBoolParam "check_ranuki" (jaEnText "ら抜き言葉をチェック" "Check ra-nuki verb forms") True
+                , mkBoolParam "check_variants" (jaEnText "表記揺れをチェック" "Check spelling variants") True
+                , mkTextParam "custom_ng_words" (jaEnText "カスタム注意語（カンマ区切り）" "Custom watchwords (comma-separated)") "" defaultParamTextMaxLength (Just (jaEnText "例: とても,非常に" "e.g. very,extremely"))
+                ]
+                (\ ctx ->
+                    let opts :: ProseLintOptions
+                        opts = parseLintOptions ctx.params
 
-                    opts :: ProseLintOptions
-                    opts = parseLintOptions ctx.params
+                        diags :: [ExtensionDiagnostic]
+                        diags = lintJapaneseProse opts ctx.format ctx.body
 
-                    diags :: [ExtensionDiagnostic]
-                    diags = lintJapaneseProseWithLocale isEn opts ctx.format ctx.body
-
-                    summaryTxt :: Text
-                    summaryTxt = formatLintSummary isEn diags
-                in  Right (defaultExtensionResult ctx.body)
-                        { summary     = Just summaryTxt
-                        , diagnostics = diags
-                        }))
-            { producesDiagnostics = True }
-        ]
-    , transformBuffer = id
+                        summaryTxt :: LocalizedText
+                        summaryTxt = formatLintSummary diags
+                    in  Right (defaultExtensionResult ctx.body)
+                            { summary     = Just summaryTxt
+                            , diagnostics = diags
+                            }))
+            :| []
     }
   where
     parseLintOptions :: Map.Map Text Text -> ProseLintOptions
@@ -178,28 +180,19 @@ japaneseProseLintExtension = Extension
             | Set.member x seen = go seen xs
             | otherwise         = x : go (Set.insert x seen) xs
 
-    formatLintSummary :: Bool -> [ExtensionDiagnostic] -> Text
-    formatLintSummary isEn []
-        | isEn      = "Lint complete: no issues found."
-        | otherwise = "校正チェック完了: 問題は見つかりませんでした。"
-    formatLintSummary isEn diags =
+    formatLintSummary :: [ExtensionDiagnostic] -> LocalizedText
+    formatLintSummary [] = jaEnText
+        "校正チェック完了: 問題は見つかりませんでした。"
+        "Lint complete: no issues found."
+    formatLintSummary diags =
         let errCnt :: Int
             errCnt = length (filter (\ d -> d.severity == DiagError) diags)
             warnCnt :: Int
             warnCnt = length (filter (\ d -> d.severity == DiagWarning) diags)
             infoCnt :: Int
             infoCnt = length (filter (\ d -> d.severity == DiagInfo) diags)
-        in  if isEn
-                then "Lint complete: "
-                    <> formatCountEn (length diags) "issue" "issues"
-                    <> " ("
-                    <> formatCountEn errCnt "error" "errors"
-                    <> " / "
-                    <> formatCountEn warnCnt "warning" "warnings"
-                    <> " / "
-                    <> Txt.pack (show infoCnt)
-                    <> " info)"
-                else "校正チェック完了: "
+        in  jaEnText
+                ( "校正チェック完了: "
                     <> Txt.pack (show (length diags))
                     <> " 件の指摘（エラー "
                     <> Txt.pack (show errCnt)
@@ -208,6 +201,17 @@ japaneseProseLintExtension = Extension
                     <> " / 情報 "
                     <> Txt.pack (show infoCnt)
                     <> "）"
+                )
+                ( "Lint complete: "
+                    <> formatCountEn (length diags) "issue" "issues"
+                    <> " ("
+                    <> formatCountEn errCnt "error" "errors"
+                    <> " / "
+                    <> formatCountEn warnCnt "warning" "warnings"
+                    <> " / "
+                    <> Txt.pack (show infoCnt)
+                    <> " info)"
+                )
 
 -- =============================================================================
 -- 行・保護区間解析（UTF-16 オフセットおよび 1 始まり行・列を厳密追跡）
@@ -229,22 +233,14 @@ data IndexedLine = IndexedLine
     , ilSegments   :: ![ProseSegment]
     } deriving (Eq, Show)
 
--- | 本文全体へ日本語校正チェックを実行し、位置順（開始 UTF-16 オフセット昇順）に整列した診断一覧を返す（日本語メッセージ）。
+-- | 本文全体へ日本語校正チェックを実行し、位置順（開始 UTF-16 オフセット昇順）に整列した
+-- 多言語 ('LocalizedText') 診断一覧を返す。
 lintJapaneseProse ::
        ProseLintOptions
     -> DocumentFormat
     -> DocumentBody
     -> [ExtensionDiagnostic]
-lintJapaneseProse = lintJapaneseProseWithLocale False
-
--- | ロケール（@isEn == True@ で英語メッセージ）を指定して日本語校正チェックを実行する (M70 Phase 3)。
-lintJapaneseProseWithLocale ::
-       Bool
-    -> ProseLintOptions
-    -> DocumentFormat
-    -> DocumentBody
-    -> [ExtensionDiagnostic]
-lintJapaneseProseWithLocale isEn opts fmt body =
+lintJapaneseProse opts fmt body =
     let normalized :: Text
         normalized = normalizeLineEndings (toText body)
 
@@ -255,10 +251,10 @@ lintJapaneseProseWithLocale isEn opts fmt body =
         allSegments = concatMap (.ilSegments) (filter (not . (.ilSkipAll)) indexed)
 
         segmentDiags :: [ExtensionDiagnostic]
-        segmentDiags = runSegmentRules isEn opts allSegments
+        segmentDiags = runSegmentRules opts allSegments
 
         sentenceDiags :: [ExtensionDiagnostic]
-        sentenceDiags = checkParagraphSentences isEn opts indexed
+        sentenceDiags = checkParagraphSentences opts indexed
 
         combined :: [ExtensionDiagnostic]
         combined = segmentDiags <> sentenceDiags
@@ -722,8 +718,8 @@ emptySegScanState = SegScanState
 -- 単一の 'ProseSegment' 列走査で同時に評価する。
 -- トリガー先頭文字以外の文字は 'Txt.break' で塊スキップし、各ストリームの保持件数は
 -- 'maxProseDiagnostics' で有界化しつつ表記揺れの文書全体出現回数は厳密に計上する。
-runSegmentRules :: Bool -> ProseLintOptions -> [ProseSegment] -> [ExtensionDiagnostic]
-runSegmentRules isEn opts segs =
+runSegmentRules :: ProseLintOptions -> [ProseSegment] -> [ExtensionDiagnostic]
+runSegmentRules opts segs =
     let finalSt :: SegScanState
         finalSt = foldl' scanSegment emptySegScanState segs
 
@@ -854,10 +850,9 @@ runSegmentRules isEn opts segs =
         { ruleId   = "unmatched-bracket"
         , severity = DiagError
         , range    = rng
-        , message  =
-            if isEn
-                then "Missing closing bracket \"" <> Txt.singleton closeCh <> "\" for opening bracket \"" <> Txt.singleton openCh <> "\"."
-                else "開き括弧「" <> Txt.singleton openCh <> "」に対応する閉じ括弧「" <> Txt.singleton closeCh <> "」が見つかりません。"
+        , message  = jaEnText
+            ("開き括弧「" <> Txt.singleton openCh <> "」に対応する閉じ括弧「" <> Txt.singleton closeCh <> "」が見つかりません。")
+            ("Missing closing bracket \"" <> Txt.singleton closeCh <> "\" for opening bracket \"" <> Txt.singleton openCh <> "\".")
         , quickFix = Nothing
         }
 
@@ -866,10 +861,9 @@ runSegmentRules isEn opts segs =
         { ruleId   = "unmatched-bracket"
         , severity = DiagError
         , range    = rng
-        , message  =
-            if isEn
-                then "Unmatched closing bracket \"" <> Txt.singleton closeCh <> "\" without an opening bracket."
-                else "対応する開き括弧のない閉じ括弧「" <> Txt.singleton closeCh <> "」があります。"
+        , message  = jaEnText
+            ("対応する開き括弧のない閉じ括弧「" <> Txt.singleton closeCh <> "」があります。")
+            ("Unmatched closing bracket \"" <> Txt.singleton closeCh <> "\" without an opening bracket.")
         , quickFix = Nothing
         }
 
@@ -886,12 +880,11 @@ runSegmentRules isEn opts segs =
                             { ruleId   = "ranuki-kotoba"
                             , severity = DiagWarning
                             , range    = DiagnosticRange u16 (u16 + mU16) lnNo col
-                            , message  =
-                                if isEn
-                                    then "Possible ra-nuki verb form (\"" <> matchedTxt <> "\" -> \"" <> fixedTxt <> "\")."
-                                    else "ら抜き言葉の可能性があります（「" <> matchedTxt <> "」→「" <> fixedTxt <> "」）。"
+                            , message  = jaEnText
+                                ("ら抜き言葉の可能性があります（「" <> matchedTxt <> "」→「" <> fixedTxt <> "」）。")
+                                ("Possible ra-nuki verb form (\"" <> matchedTxt <> "\" -> \"" <> fixedTxt <> "\").")
                             , quickFix = Just DiagnosticQuickFix
-                                { fixTitle    = if isEn then "Replace with \"" <> fixedTxt <> "\"" else "「" <> fixedTxt <> "」へ修正"
+                                { fixTitle    = jaEnText ("「" <> fixedTxt <> "」へ修正") ("Replace with \"" <> fixedTxt <> "\"")
                                 , replacement = fixedTxt
                                 }
                             }
@@ -980,28 +973,29 @@ runSegmentRules isEn opts segs =
             { ruleId   = "orthography-variant"
             , severity = DiagInfo
             , range    = rng
-            , message  =
-                if isEn
-                    then "Spelling variant: both \""
-                        <> domForm
-                        <> "\" ("
-                        <> Txt.pack (show domCnt)
-                        <> "x) and \""
-                        <> minForm
-                        <> "\" ("
-                        <> Txt.pack (show minCnt)
-                        <> "x) appear in this document."
-                    else "表記揺れ: 文書内に「"
-                        <> domForm
-                        <> "」（"
-                        <> Txt.pack (show domCnt)
-                        <> "回）と「"
-                        <> minForm
-                        <> "」（"
-                        <> Txt.pack (show minCnt)
-                        <> "回）が混在しています。"
+            , message  = jaEnText
+                ( "表記揺れ: 文書内に「"
+                    <> domForm
+                    <> "」（"
+                    <> Txt.pack (show domCnt)
+                    <> "回）と「"
+                    <> minForm
+                    <> "」（"
+                    <> Txt.pack (show minCnt)
+                    <> "回）が混在しています。"
+                )
+                ( "Spelling variant: both \""
+                    <> domForm
+                    <> "\" ("
+                    <> Txt.pack (show domCnt)
+                    <> "x) and \""
+                    <> minForm
+                    <> "\" ("
+                    <> Txt.pack (show minCnt)
+                    <> "x) appear in this document."
+                )
             , quickFix = Just DiagnosticQuickFix
-                { fixTitle    = if isEn then "Unify to \"" <> domForm <> "\"" else "「" <> domForm <> "」へ統一"
+                { fixTitle    = jaEnText ("「" <> domForm <> "」へ統一") ("Unify to \"" <> domForm <> "\"")
                 , replacement = domForm
                 }
             }
@@ -1025,10 +1019,9 @@ runSegmentRules isEn opts segs =
                                     { ruleId   = "custom-ng-word"
                                     , severity = DiagWarning
                                     , range    = DiagnosticRange u16 (u16 + ng.ngU16) lnNo col
-                                    , message  =
-                                        if isEn
-                                            then "Contains custom watchword \"" <> ng.ngWord <> "\"."
-                                            else "カスタム注意語「" <> ng.ngWord <> "」が含まれています。"
+                                    , message  = jaEnText
+                                        ("カスタム注意語「" <> ng.ngWord <> "」が含まれています。")
+                                        ("Contains custom watchword \"" <> ng.ngWord <> "\".")
                                     , quickFix = Nothing
                                     }
                             in  curSt
@@ -1067,8 +1060,8 @@ sentenceEndingClasses =
     , "だ"
     ]
 
-checkParagraphSentences :: Bool -> ProseLintOptions -> [IndexedLine] -> [ExtensionDiagnostic]
-checkParagraphSentences isEn opts indexed =
+checkParagraphSentences :: ProseLintOptions -> [IndexedLine] -> [ExtensionDiagnostic]
+checkParagraphSentences opts indexed =
     let (revLong, revRep) = goParagraphs 0 [] 0 [] (splitProseParagraphs indexed)
     in  reverse revLong <> reverse revRep
   where
@@ -1238,10 +1231,9 @@ checkParagraphSentences isEn opts indexed =
                                     { ruleId   = "long-sentence"
                                     , severity = DiagInfo
                                     , range    = DiagnosticRange sp.ssStartUtf16 sp.ssEndUtf16 sp.ssStartLine sp.ssStartCol
-                                    , message  =
-                                        if isEn
-                                            then "Sentence is " <> formatCountEn charCnt "character" "characters" <> " long (threshold: " <> Txt.pack (show threshold) <> "). Consider splitting it."
-                                            else "1文が " <> Txt.pack (show charCnt) <> " 文字あります（しきい値: " <> Txt.pack (show threshold) <> " 文字）。文の分割を検討してください。"
+                                    , message  = jaEnText
+                                        ("1文が " <> Txt.pack (show charCnt) <> " 文字あります（しきい値: " <> Txt.pack (show threshold) <> " 文字）。文の分割を検討してください。")
+                                        ("Sentence is " <> formatCountEn charCnt "character" "characters" <> " long (threshold: " <> Txt.pack (show threshold) <> "). Consider splitting it.")
                                     , quickFix = Nothing
                                     }
                             in  goLong (cnt + 1) (diag : acc) rest
@@ -1284,10 +1276,9 @@ checkParagraphSentences isEn opts indexed =
                                         { ruleId   = "repeated-sentence-ending"
                                         , severity = DiagWarning
                                         , range    = DiagnosticRange endStartU16 sp.ssEndUtf16 sp.ssEndLine endStartCol
-                                        , message  =
-                                            if isEn
-                                                then "Sentence ending \"" <> endLabel <> "\" repeats " <> formatCountEn nextRun "time" "times" <> " in a row. Consider varying sentence endings."
-                                                else "文末「" <> endLabel <> "」が " <> Txt.pack (show nextRun) <> " 回連続しています。語尾に変化をつけることを検討してください。"
+                                        , message  = jaEnText
+                                            ("文末「" <> endLabel <> "」が " <> Txt.pack (show nextRun) <> " 回連続しています。語尾に変化をつけることを検討してください。")
+                                            ("Sentence ending \"" <> endLabel <> "\" repeats " <> formatCountEn nextRun "time" "times" <> " in a row. Consider varying sentence endings.")
                                         , quickFix = Nothing
                                         }
                                 in  goRep (Just endCls) nextRun (cnt + 1) (diag : acc) rest

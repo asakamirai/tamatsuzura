@@ -8,7 +8,7 @@ import           Data.ByteString                (ByteString)
 import qualified Data.ByteString                as BS
 import           Data.Either                    (isLeft, isRight)
 import qualified Data.Text                      as Txt
-import           TamaTsuzura.Common.Auth        (mkPassword)
+import           TamaTsuzura.Common.Auth        (mkPassword, validateNewPassword)
 import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto
     ( AuthCryptoError(..)
@@ -91,9 +91,10 @@ authCryptoSpec = describe "Auth cryptography (Argon2id PHC, session/CSRF tokens)
 
     it "generates unique random salts per hash and verifies with OWASP default parameters" $ do
         pw <- mustRight (mkPassword "日本語パスフレーズ-2026!")
+        valPw <- mustRight (validateNewPassword pw)
         wrongPw <- mustRight (mkPassword "日本語パスフレーズ-2025!")
-        h1 <- mustRight =<< hashPassword fastTestPasswordHashParams pw
-        h2 <- mustRight =<< hashPassword fastTestPasswordHashParams pw
+        h1 <- mustRight =<< hashPassword fastTestPasswordHashParams valPw
+        h2 <- mustRight =<< hashPassword fastTestPasswordHashParams valPw
         h1 `shouldNotBe` h2
         passwordHashToText h1 `shouldNotBe` passwordHashToText h2
         verifyPassword pw h1 `shouldBe` True
@@ -101,7 +102,7 @@ authCryptoSpec = describe "Auth cryptography (Argon2id PHC, session/CSRF tokens)
         verifyPassword wrongPw h1 `shouldBe` False
 
         -- OWASP 既定パラメータ (m=19456 KiB, t=2, p=1) での実計算・検証を 1 回疎通確認する
-        defaultHashed <- mustRight =<< hashPassword defaultPasswordHashParams pw
+        defaultHashed <- mustRight =<< hashPassword defaultPasswordHashParams valPw
         Txt.isPrefixOf "$argon2id$v=19$m=19456,t=2,p=1$" (passwordHashToText defaultHashed) `shouldBe` True
         verifyPassword pw defaultHashed `shouldBe` True
         verifyPassword wrongPw defaultHashed `shouldBe` False

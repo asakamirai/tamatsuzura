@@ -142,6 +142,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , RevisionNumber
     , emptyTagSet
@@ -153,6 +154,7 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -160,6 +162,12 @@ import           TamaTsuzura.Common.Merge
     , MergeOutcome(..)
     , MergeRegion(..)
     , mergeThreeWay
+    )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , nextConflictIndex
+    , zeroConflictIndex
+    , zeroNonNegativeInt
     )
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest(..)
@@ -175,7 +183,11 @@ import           TamaTsuzura.Common.Revision
     , toRevisionSummary
     )
 import           TamaTsuzura.Common.Text              (ToText(..))
-import           TamaTsuzura.Common.Validation        (ValidationError(..))
+import           TamaTsuzura.Common.Validation
+    ( DocumentValidationError(..)
+    , RevisionValidationError(..)
+    , ValidationError(..)
+    )
 import           Test.Hspec
     ( Spec
     , describe
@@ -250,25 +262,27 @@ spec = do
             csrf   <- mkSampleCsrfToken
             let detail1 :: RevisionDetail
                 detail1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = doc.title
-                    , body             = doc.body
-                    , format           = doc.format
-                    , diff             = generateUnifiedDiff "" (toText doc.body)
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = doc.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = doc.title
+                        , format           = doc.format
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = doc.body
+                    , diff = generateUnifiedDiff "" (toText doc.body)
                     }
                 listRes :: RevisionListResponse
                 listRes = RevisionListResponse
                     { revisions = [toRevisionSummary detail1]
-                    , total     = 1
+                    , total     = clampNonNegativeInt 1
                     }
                 mkClient :: HttpResponse -> ApiClient
                 mkClient fixed = ApiClient
@@ -301,44 +315,48 @@ spec = do
 
                 detail1 :: RevisionDetail
                 detail1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc1.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = doc1.title
-                    , body             = DocumentBody "初版本文"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" "初版本文"
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = doc1.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = doc1.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "初版本文"
+                    , diff = generateUnifiedDiff "" "初版本文"
                     }
 
                 detail2 :: RevisionDetail
                 detail2 = RevisionDetail
-                    { id               = revId2
-                    , documentId       = doc1.id
-                    , revision         = rev2
-                    , parentRevisionId = Just revId1
-                    , title            = doc1.title
-                    , body             = DocumentBody "第2版本文"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "初版本文" "第2版本文"
-                    , contentHash      = hash2
-                    , createdAt        = sampleLaterUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId2
+                        , documentId       = doc1.id
+                        , revision         = rev2
+                        , parentRevisionId = Just revId1
+                        , title            = doc1.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash2
+                        , createdAt        = sampleLaterUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "第2版本文"
+                    , diff = generateUnifiedDiff "初版本文" "第2版本文"
                     }
 
                 listRes :: RevisionListResponse
                 listRes = RevisionListResponse
                     { revisions = [toRevisionSummary detail2, toRevisionSummary detail1]
-                    , total     = 2
+                    , total     = clampNonNegativeInt 2
                     }
 
                 sOpen :: ClientState
@@ -433,72 +451,74 @@ spec = do
                 docV2 = withDocRevision rev2 (withDocBody (DocumentBody "line1\nline2-v2\n") docBase)
 
                 docV3 :: Document
-                docV3 = Document
-                    { id        = docV2.id
-                    , title     = titleV1
-                    , body      = DocumentBody "line1\nline2-v1\n"
-                    , format    = FormatMarkdown
-                    , folder    = docV2.folder
-                    , tags      = docV2.tags
-                    , isPinned  = docV2.isPinned
-                    , revision  = rev3
-                    , createdAt = docV2.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docV3 = withDocumentSummary
+                    (\ sm -> sm
+                        { title     = titleV1
+                        , format    = FormatMarkdown
+                        , lifecycle = DocActive docV2.isPinned
+                        , revision  = rev3
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "line1\nline2-v1\n") docV2)
 
                 detail1 :: RevisionDetail
                 detail1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = docV2.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = titleV1
-                    , body             = DocumentBody "line1\nline2-v1\n"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" "line1\nline2-v1\n"
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = docV2.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = titleV1
+                        , format           = FormatMarkdown
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "line1\nline2-v1\n"
+                    , diff = generateUnifiedDiff "" "line1\nline2-v1\n"
                     }
 
                 detail2 :: RevisionDetail
                 detail2 = RevisionDetail
-                    { id               = revId2
-                    , documentId       = docV2.id
-                    , revision         = rev2
-                    , parentRevisionId = Just revId1
-                    , title            = docV2.title
-                    , body             = docV2.body
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "line1\nline2-v1\n" "line1\nline2-v2\n"
-                    , contentHash      = hash2
-                    , createdAt        = sampleLaterUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId2
+                        , documentId       = docV2.id
+                        , revision         = rev2
+                        , parentRevisionId = Just revId1
+                        , title            = docV2.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash2
+                        , createdAt        = sampleLaterUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = docV2.body
+                    , diff = generateUnifiedDiff "line1\nline2-v1\n" "line1\nline2-v2\n"
                     }
 
                 detail3 :: RevisionDetail
                 detail3 = RevisionDetail
-                    { id               = revId3
-                    , documentId       = docV2.id
-                    , revision         = rev3
-                    , parentRevisionId = Just revId2
-                    , title            = titleV1
-                    , body             = DocumentBody "line1\nline2-v1\n"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "line1\nline2-v2\n" "line1\nline2-v1\n"
-                    , contentHash      = hash3
-                    , createdAt        = sampleLaterUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId3
+                        , documentId       = docV2.id
+                        , revision         = rev3
+                        , parentRevisionId = Just revId2
+                        , title            = titleV1
+                        , format           = FormatMarkdown
+                        , contentHash      = hash3
+                        , createdAt        = sampleLaterUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "line1\nline2-v1\n"
+                    , diff = generateUnifiedDiff "line1\nline2-v2\n" "line1\nline2-v1\n"
                     }
 
             restoredFlagRef <- newIORef False
@@ -514,7 +534,7 @@ spec = do
                             res :: RevisionListResponse
                             res = RevisionListResponse
                                 { revisions = summaries
-                                , total     = length summaries
+                                , total     = clampNonNegativeInt (length summaries)
                                 }
                         pure (Right (mkHttpResponse 200 (encodeStrict res)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/1" =
@@ -647,45 +667,49 @@ spec = do
 
                 detail1 :: RevisionDetail
                 detail1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc1.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = doc1.title
-                    , body             = DocumentBody "v1-no-nl"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" "v1-no-nl"
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = doc1.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = doc1.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "v1-no-nl"
+                    , diff = generateUnifiedDiff "" "v1-no-nl"
                     }
 
                 detail2 :: RevisionDetail
                 detail2 = RevisionDetail
-                    { id               = revId2
-                    , documentId       = doc1.id
-                    , revision         = rev2
-                    , parentRevisionId = Just revId1
-                    , title            = doc1.title
-                    , body             = DocumentBody "lineA\nv2"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "lineA\nv1" "lineA\nv2"
-                    , contentHash      = hash2
-                    , createdAt        = sampleLaterUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId2
+                        , documentId       = doc1.id
+                        , revision         = rev2
+                        , parentRevisionId = Just revId1
+                        , title            = doc1.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash2
+                        , createdAt        = sampleLaterUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "lineA\nv2"
+                    , diff = generateUnifiedDiff "lineA\nv1" "lineA\nv2"
                     }
 
                 page1 :: RevisionListResponse
-                page1 = RevisionListResponse { revisions = [toRevisionSummary detail2], total = 2 }
+                page1 = RevisionListResponse { revisions = [toRevisionSummary detail2], total = clampNonNegativeInt 2 }
 
                 page2 :: RevisionListResponse
-                page2 = RevisionListResponse { revisions = [toRevisionSummary detail1], total = 2 }
+                page2 = RevisionListResponse { revisions = [toRevisionSummary detail1], total = clampNonNegativeInt 2 }
 
                 conflictErr :: ApiError
                 conflictErr = ApiError ErrConflict "base_revision mismatch" Nothing
@@ -792,20 +816,22 @@ spec = do
 
                 detail1 :: RevisionDetail
                 detail1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = doc.title
-                    , body             = doc.body
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" (toText doc.body)
-                    , contentHash      = hash1
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = doc.id
+                        , revision         = initialRevisionNumber
+                        , parentRevisionId = Nothing
+                        , title            = doc.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hash1
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = doc.body
+                    , diff = generateUnifiedDiff "" (toText doc.body)
                     }
 
                 st :: ClientState
@@ -842,18 +868,16 @@ spec = do
                 rev2 = nextRevisionNumber rev1
 
                 sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
 
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hashVal sampleLaterUtcTime Nothing Nothing 0 0
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hashVal sampleLaterUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
 
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse
                     { documentId    = doc.id
                     , fromRevision  = sum1
                     , toRevision    = sum2
-                    , titleChanged  = False
-                    , formatChanged = False
                     , bodyDiff      = generateUnifiedDiff "old\n" "new\n"
                     }
 
@@ -912,51 +936,43 @@ spec = do
 
                 baseDetail :: RevisionDetail
                 baseDetail = RevisionDetail
-                    { id               = revId1
-                    , documentId       = docBase.id
-                    , revision         = rev1
-                    , parentRevisionId = Nothing
-                    , title            = docBase.title
-                    , body             = DocumentBody "header\noriginal\nfooter\n"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" "header\noriginal\nfooter\n"
-                    , contentHash      = hashVal
-                    , createdAt        = sampleUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 0
-                    , removedLines     = 0
+                    { summary = RevisionSummary
+                        { id               = revId1
+                        , documentId       = docBase.id
+                        , revision         = rev1
+                        , parentRevisionId = Nothing
+                        , title            = docBase.title
+                        , format           = FormatMarkdown
+                        , contentHash      = hashVal
+                        , createdAt        = sampleUtcTime
+                        , note             = Nothing
+                        , snapshotLabel    = Nothing
+                        , addedLines       = zeroNonNegativeInt
+                        , removedLines     = zeroNonNegativeInt
+                        }
+                    , body = DocumentBody "header\noriginal\nfooter\n"
+                    , diff = generateUnifiedDiff "" "header\noriginal\nfooter\n"
                     }
 
                 serverDoc :: Document
                 serverDoc = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = DocumentBody "header\nserver-edit\nfooter\n"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = rev2
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docBase.id
+                        , title     = docBase.title
+                        , format    = FormatMarkdown
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = rev2
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleLaterUtcTime
+                        }
+                    , body = DocumentBody "header\nserver-edit\nfooter\n"
                     }
 
                 mergedSavedDoc :: Document
-                mergedSavedDoc = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = DocumentBody "header\nlocal-edit\nserver-edit\nfooter\n"
-                    , format    = FormatMarkdown
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = rev3
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                mergedSavedDoc = withDocRevision rev3
+                    (withDocBody (DocumentBody "header\nlocal-edit\nserver-edit\nfooter\n") serverDoc)
 
                 conflict :: SyncConflict
                 conflict = SyncConflict
@@ -1012,7 +1028,7 @@ spec = do
             readIORef reqRef >>= (`shouldBe` [])
 
             -- 3. Selecting ChooseBothOursFirst and saving sends PUT with base_revision = r2 and clears conflict
-            (sChosen, _) <- runUpdateStep env (DraftCenterMergeAct (SelectMergeChoice 0 ChooseBothOursFirst)) sReady
+            (sChosen, _) <- runUpdateStep env (DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex ChooseBothOursFirst)) sReady
             (sMerged, _) <- runActionQueue env [DraftCenterMergeAct SaveResolvedMerge] sChosen
             sMerged.conflictMerge `shouldBe` Nothing
             sMerged.syncConflicts `shouldBe` Map.empty
@@ -1038,6 +1054,7 @@ spec = do
             revId1 <- expectRight (mkRevisionId "rev-edge-1")
             revId2 <- expectRight (mkRevisionId "rev-edge-2")
             hashVal <- expectRight (mkContentHash (Txt.replicate 64 "c"))
+            rev2Title <- expectRight (mkDocumentTitle "エッジ比較 v2")
             let rev1 :: RevisionNumber
                 rev1 = initialRevisionNumber
 
@@ -1045,23 +1062,24 @@ spec = do
                 rev2 = nextRevisionNumber rev1
 
                 sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing 0 0
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
 
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatPlainText hashVal sampleLaterUtcTime Nothing Nothing 0 0
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) rev2Title FormatPlainText hashVal sampleLaterUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
 
                 cmpResp :: RevisionCompareResponse
                 cmpResp = RevisionCompareResponse
                     { documentId    = doc.id
                     , fromRevision  = sum2
                     , toRevision    = sum1
-                    , titleChanged  = True
-                    , formatChanged = True
                     , bodyDiff      = generateUnifiedDiff "new\n" "old\n"
                     }
 
                 detail2 :: RevisionDetail
-                detail2 = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "new\n") FormatPlainText (generateUnifiedDiff "old\n" "new\n") hashVal sampleLaterUtcTime Nothing Nothing 1 1
+                detail2 = RevisionDetail
+                    (RevisionSummary revId2 doc.id rev2 (Just revId1) rev2Title FormatPlainText hashVal sampleLaterUtcTime Nothing Nothing (clampNonNegativeInt 1) (clampNonNegativeInt 1))
+                    (DocumentBody "new\n")
+                    (generateUnifiedDiff "old\n" "new\n")
 
             authBase <- mkAuthenticatedState
             let histOpen :: ClientState
@@ -1114,10 +1132,15 @@ spec = do
 
             -- 3. 3-way merge edge cases: SelectAllMergeChoices, 409 re-conflict, CloseConflictMerge guard, auto-clean merge, and other-doc preservation
             let baseDet :: RevisionDetail
-                baseDet = RevisionDetail revId1 doc.id rev1 Nothing doc.title (DocumentBody "a\nb\nc\n") FormatMarkdown (generateUnifiedDiff "" "a\nb\nc\n") hashVal sampleUtcTime Nothing Nothing 3 0
+                baseDet = RevisionDetail
+                    (RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hashVal sampleUtcTime Nothing Nothing (clampNonNegativeInt 3) zeroNonNegativeInt)
+                    (DocumentBody "a\nb\nc\n")
+                    (generateUnifiedDiff "" "a\nb\nc\n")
 
                 serverCleanDoc :: Document
-                serverCleanDoc = Document doc.id doc.title (DocumentBody "a\nb\nC-SERVER\n") FormatMarkdown Nothing emptyTagSet False rev2 sampleUtcTime sampleLaterUtcTime Nothing
+                serverCleanDoc = Document
+                    (DocumentSummary doc.id doc.title FormatMarkdown Nothing emptyTagSet (DocActive False) rev2 sampleUtcTime sampleLaterUtcTime)
+                    (DocumentBody "a\nb\nC-SERVER\n")
 
                 conflictClean :: SyncConflict
                 conflictClean = SyncConflict
@@ -1205,35 +1228,25 @@ spec = do
 
                 serverDoc :: Document
                 serverDoc = Document
-                    { id        = docBase.id
-                    , title     = serverTitle
-                    , body      = DocumentBody "top\nserver-line\nbottom\n"
-                    , format    = FormatPlainText
-                    , folder    = Just serverFolder
-                    , tags      = expectPureTagSet serverTag
-                    , isPinned  = False
-                    , revision  = rev2
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docBase.id
+                        , title     = serverTitle
+                        , format    = FormatPlainText
+                        , folder    = Just serverFolder
+                        , tags      = expectPureTagSet serverTag
+                        , lifecycle = DocActive False
+                        , revision  = rev2
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleLaterUtcTime
+                        }
+                    , body = DocumentBody "top\nserver-line\nbottom\n"
                     }
 
                 baseDet :: RevisionDetail
                 baseDet = RevisionDetail
-                    revId1
-                    docBase.id
-                    rev1
-                    Nothing
-                    docBase.title
+                    (RevisionSummary revId1 docBase.id rev1 Nothing docBase.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing (clampNonNegativeInt 3) zeroNonNegativeInt)
                     (DocumentBody "top\nbase-line\nbottom\n")
-                    FormatMarkdown
                     (generateUnifiedDiff "" "top\nbase-line\nbottom\n")
-                    hash1
-                    sampleUtcTime
-                    Nothing
-                    Nothing
-                    3
-                    0
 
                 localPending :: PendingSyncSave
                 localPending = PendingSyncSave
@@ -1283,17 +1296,18 @@ spec = do
             -- 3. Metadata selection (title=Theirs, format=Ours, folder=Theirs, tags=Ours) + ChooseCustom body
             let mergedSavedDoc :: Document
                 mergedSavedDoc = Document
-                    { id        = docBase.id
-                    , title     = serverTitle
-                    , body      = DocumentBody "top\ncustom-merged-line\nbottom\n"
-                    , format    = FormatMarkdown
-                    , folder    = Just serverFolder
-                    , tags      = expectPureTagSet localTag
-                    , isPinned  = False
-                    , revision  = rev3
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docBase.id
+                        , title     = serverTitle
+                        , format    = FormatMarkdown
+                        , folder    = Just serverFolder
+                        , tags      = expectPureTagSet localTag
+                        , lifecycle = DocActive False
+                        , revision  = rev3
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleLaterUtcTime
+                        }
+                    , body = DocumentBody "top\ncustom-merged-line\nbottom\n"
                     }
             putBodyRef <- newIORef Nothing
             (envMerge, _, _) <- mkMockClientEnv $ \ req ->
@@ -1315,7 +1329,7 @@ spec = do
             (sMergeDone, _) <- runActionQueue envMerge
                 [ DraftCenterMergeAct (SelectMergeMetadataChoice MetaFieldTitle  MetaChooseTheirs)
                 , DraftCenterMergeAct (SelectMergeMetadataChoice MetaFieldFolder MetaChooseTheirs)
-                , DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "custom-merged-line\n"))
+                , DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex (ChooseCustom "custom-merged-line\n"))
                 , DraftCenterMergeAct SaveResolvedMerge
                 ]
                 sMergeOpen
@@ -1419,7 +1433,7 @@ spec = do
                 html404 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st404 (viewClient jaMessages st404)))
             html404 `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionOpenConflictMerge)
 
-            (sCustomSelected, _) <- runUpdateStep envMerge (DraftCenterMergeAct (SelectMergeChoice 0 (ChooseCustom "編集テスト"))) sMergeOpen
+            (sCustomSelected, _) <- runUpdateStep envMerge (DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex (ChooseCustom "編集テスト"))) sMergeOpen
             let htmlMerge :: Text
                 htmlMerge = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCustomSelected (viewClient jaMessages sCustomSelected)))
             htmlMerge `shouldSatisfy` Txt.isInfixOf jaMessages.mergeMetadataHeading
@@ -1609,7 +1623,7 @@ spec = do
                 stBadDraft = stWide { draft = withDraftTitle "不正\nタイトル" stWide.draft }
             (stBadModal, _) <- runActionQueue envBase [RevisionDiffAct OpenDiffBeforeSaveModal] stBadDraft
             stBadModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            stBadModal.diffBeforeSave.saveDiffValidation `shouldBe` Just TitleContainsControlChar
+            stBadModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (DocumentValError TitleContainsControlChar)
             (stStillOpen, _) <- runActionQueue envBase [RevisionDiffAct SaveFromDiffBeforeSave] stBadModal
             stStillOpen.diffBeforeSave.diffModalOpen `shouldBe` True
 
@@ -1623,15 +1637,15 @@ spec = do
             hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
             hash2 <- expectRight (mkContentHash (Txt.replicate 64 "b"))
             let sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
+                sum1 = RevisionSummary revId1 doc.id rev1 Nothing doc.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                sum2 = RevisionSummary revId2 doc.id rev2 (Just revId1) doc.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing (clampNonNegativeInt 1) (clampNonNegativeInt 1)
                 sampleDiff :: UnifiedDiff
                 sampleDiff = generateUnifiedDiff "段落A\n吾輩は猫である。\n段落B\n" "段落A\n吾輩は犬である。\n段落B\n"
                 cmpResp :: RevisionCompareResponse
-                cmpResp = RevisionCompareResponse doc.id sum1 sum2 False False sampleDiff
+                cmpResp = RevisionCompareResponse doc.id sum1 sum2 sampleDiff
                 revDet :: RevisionDetail
-                revDet = RevisionDetail revId2 doc.id rev2 (Just revId1) doc.title (DocumentBody "段落A\n吾輩は犬である。\n段落B\n") FormatMarkdown sampleDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                revDet = RevisionDetail sum2 (DocumentBody "段落A\n吾輩は犬である。\n段落B\n") sampleDiff
 
             cmpUrlsRef <- newIORef ([] :: [Text])
             (env, _, _) <- mkMockClientEnv $ \ req -> do
@@ -1721,7 +1735,7 @@ spec = do
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabResolve
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -1866,15 +1880,15 @@ spec = do
 
             -- 6. RevTabCompare HTML, same-value context no-op, offline context guard, and stale compareRequestSeq guard
             let sum1 :: RevisionSummary
-                sum1 = RevisionSummary revId1 doc1.id rev1 Nothing doc1.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing 0 0
+                sum1 = RevisionSummary revId1 doc1.id rev1 Nothing doc1.title FormatMarkdown hash1 sampleUtcTime Nothing Nothing zeroNonNegativeInt zeroNonNegativeInt
                 sum2 :: RevisionSummary
-                sum2 = RevisionSummary revId2 doc1.id rev2 (Just revId1) doc1.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                sum2 = RevisionSummary revId2 doc1.id rev2 (Just revId1) doc1.title FormatMarkdown hash2 sampleLaterUtcTime Nothing Nothing (clampNonNegativeInt 1) (clampNonNegativeInt 1)
                 cmpDiff :: UnifiedDiff
                 cmpDiff = generateUnifiedDiff "古い文章\n" "新しい文章\n"
                 cmpResp :: RevisionCompareResponse
-                cmpResp = RevisionCompareResponse doc1.id sum1 sum2 False False cmpDiff
+                cmpResp = RevisionCompareResponse doc1.id sum1 sum2 cmpDiff
                 revDet2 :: RevisionDetail
-                revDet2 = RevisionDetail revId2 doc1.id rev2 (Just revId1) doc1.title (DocumentBody "新しい文章\n") FormatMarkdown cmpDiff hash2 sampleLaterUtcTime Nothing Nothing 1 1
+                revDet2 = RevisionDetail sum2 (DocumentBody "新しい文章\n") cmpDiff
                 stCmp :: ClientState
                 stCmp = baseAuth
                     { selectedDocument = Just doc1
@@ -1907,19 +1921,17 @@ spec = do
 
             -- Stale compareRequestSeq response is ignored
             let staleResp :: RevisionCompareResponse
-                staleResp = RevisionCompareResponse doc1.id sum1 sum2 True True emptyUnifiedDiff
+                staleResp = RevisionCompareResponse doc1.id sum1 sum2 emptyUnifiedDiff
             (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.authSessionSeq 4 doc1.id (Right staleResp))] stCmp
             stAfterStaleCmp.revisionHistory.compareResult `shouldBe` Just cmpResp
 
             -- 7. 3-way merge conflict rendering: empty side shows mergeEmptyBlockHint and fallback renders no <mark>
             let emptyAndFallbackOutcome :: MergeOutcome
                 emptyAndFallbackOutcome = MergeOutcome
-                    { regions       =
-                        [ MergeConflict (ConflictBlock 0 ["元の行\n"] [] ["サーバ追加\n"])
-                        , MergeConflict (ConflictBlock 1 ["元\n"] ["ABCDEFGH\n"] ["12345678\n"])
+                    { regions =
+                        [ MergeConflict (ConflictBlock zeroConflictIndex ["元の行\n"] [] ["サーバ追加\n"])
+                        , MergeConflict (ConflictBlock (nextConflictIndex zeroConflictIndex) ["元\n"] ["ABCDEFGH\n"] ["12345678\n"])
                         ]
-                    , conflictCount = 2
-                    , hasConflicts  = True
                     }
                 fallbackLocal :: PendingSyncSave
                 fallbackLocal = PendingSyncSave
@@ -1955,7 +1967,7 @@ spec = do
                     , isSavingAsNew         = False
                     , expandedCleanRegions  = Set.empty
                     , lastJumpedConflictIdx = Nothing
-                    , activeConflictIdx     = Just 0
+                    , activeConflictIdx     = Just zeroConflictIndex
                     , mergeViewTab          = MergeTabResolve
                     , compareBaseline       = MergeCompareOursVsTheirs
                     , previewBaseline       = MergePreviewVsServer
@@ -2022,7 +2034,7 @@ spec = do
                 stDirty
             stModal.diffBeforeSave.diffModalOpen `shouldBe` True
             stModal.diffBeforeSave.saveDiffContentChanged `shouldBe` True
-            stModal.diffBeforeSave.saveDiffValidation `shouldBe` Just RevisionNoteContainsControlChar
+            stModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (RevisionValError RevisionNoteContainsControlChar)
 
             (stReady, _) <- runActionQueue envOnline
                 [ RevisionDiffAct (SetDiffBeforeSaveNote "章末を加筆")
@@ -2185,8 +2197,8 @@ spec = do
                     , createdAt        = sampleUtcTime
                     , note             = Just note1
                     , snapshotLabel    = Just lbl1
-                    , addedLines       = 3
-                    , removedLines     = 0
+                    , addedLines       = clampNonNegativeInt 3
+                    , removedLines     = zeroNonNegativeInt
                     }
                 sum2 :: RevisionSummary
                 sum2 = RevisionSummary
@@ -2200,42 +2212,20 @@ spec = do
                     , createdAt        = sampleLaterUtcTime
                     , note             = Nothing
                     , snapshotLabel    = Nothing
-                    , addedLines       = 1
-                    , removedLines     = 1
+                    , addedLines       = clampNonNegativeInt 1
+                    , removedLines     = clampNonNegativeInt 1
                     }
                 det1 :: RevisionDetail
                 det1 = RevisionDetail
-                    { id               = revId1
-                    , documentId       = doc0.id
-                    , revision         = initialRevisionNumber
-                    , parentRevisionId = Nothing
-                    , title            = doc0.title
-                    , body             = DocumentBody "line1\nline2-v1\nline3\n"
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "" "line1\nline2-v1\nline3\n"
-                    , contentHash      = hashVal
-                    , createdAt        = sampleUtcTime
-                    , note             = Just note1
-                    , snapshotLabel    = Just lbl1
-                    , addedLines       = 3
-                    , removedLines     = 0
+                    { summary = sum1
+                    , body    = DocumentBody "line1\nline2-v1\nline3\n"
+                    , diff    = generateUnifiedDiff "" "line1\nline2-v1\nline3\n"
                     }
                 det2 :: RevisionDetail
                 det2 = RevisionDetail
-                    { id               = revId2
-                    , documentId       = doc0.id
-                    , revision         = rev2
-                    , parentRevisionId = Just revId1
-                    , title            = doc0.title
-                    , body             = doc0.body
-                    , format           = FormatMarkdown
-                    , diff             = generateUnifiedDiff "line1\nline2-v1\nline3\n" "line1\nline2-v2\nline3\n"
-                    , contentHash      = hashVal
-                    , createdAt        = sampleLaterUtcTime
-                    , note             = Nothing
-                    , snapshotLabel    = Nothing
-                    , addedLines       = 1
-                    , removedLines     = 1
+                    { summary = sum2
+                    , body    = doc0.body
+                    , diff    = generateUnifiedDiff "line1\nline2-v1\nline3\n" "line1\nline2-v2\nline3\n"
                     }
             forkedDoc <- mkSampleDocument "doc-m68-forked" "物語本編 (r1 から複製)"
             (envFull, reqRef, _, _, _, exportsRef) <- mkFullMockClientEnv
@@ -2247,7 +2237,7 @@ spec = do
                     else if req.method == MethodGet && Txt.isInfixOf "/revisions" req.url
                         then do
                             let revs = if Txt.isInfixOf "named_only=true" req.url then [sum1] else [sum2, sum1]
-                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (length revs)))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (clampNonNegativeInt (length revs))))))
                     else if req.method == MethodPut && Txt.isSuffixOf "/revisions/1/metadata" req.url
                         then do
                             let updatedSum1 :: RevisionSummary

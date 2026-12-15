@@ -252,6 +252,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , emptyDocumentTitle
     , emptyTagSet
@@ -262,9 +263,16 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkTag
     , toDocumentSummary
+    , withDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt)
 import           TamaTsuzura.Common.Text              (ToText(..))
-import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation
+    ( AuthValidationError(..)
+    , DocumentValidationError(..)
+    , ValidationError(..)
+    , maxDocumentBodyBytes
+    )
 import           Test.Hspec
     ( Spec
     , describe
@@ -285,6 +293,7 @@ import           TestHelpers
     , mkSampleDocument
     , expectRight
     , isLeftEither
+    , withDocBody
     , withDocDeletedAt
     , expectPureTagSet
     , withDraftTitle
@@ -498,7 +507,7 @@ spec = do
 
             shortPass <- expectRight (mkPassword "short")
             buildRegisterRequest base (RegisterRequest uname Nothing shortPass)
-                `shouldBe` Left (PasswordTooShort 5 8)
+                `shouldBe` Left (AuthValError (PasswordTooShort 5 8))
 
             createReq <- expectRight (buildCreateDocumentRequest base csrf defaultCreateDocumentRequest)
             createReq.method `shouldBe` MethodPost
@@ -549,12 +558,12 @@ spec = do
                     }
             regRes <- registerUser client (RegisterRequest uname Nothing shortPass)
             case regRes of
-                Left (ClientValidationError PasswordTooShort{}) -> pure ()
+                Left (ClientValidationError (AuthValError PasswordTooShort{})) -> pure ()
                 other -> expectationFailure ("Expected PasswordTooShort, got: " <> show other)
 
             res <- createDocument client csrf req
             case res of
-                Left (ClientValidationError BodyTooLarge{}) -> pure ()
+                Left (ClientValidationError (DocumentValError BodyTooLarge{})) -> pure ()
                 other -> expectationFailure ("Expected ClientValidationError BodyTooLarge, got: " <> show other)
 
             docId <- expectRight (mkDocumentId "doc-huge")
@@ -573,7 +582,7 @@ spec = do
                     }
             updRes <- updateDocument client csrf docId updReq
             case updRes of
-                Left (ClientValidationError BodyTooLarge{}) -> pure ()
+                Left (ClientValidationError (DocumentValError BodyTooLarge{})) -> pure ()
                 other -> expectationFailure ("Expected ClientValidationError BodyTooLarge on update, got: " <> show other)
 
 
@@ -640,7 +649,7 @@ spec = do
                 sampleList :: DocumentListResponse
                 sampleList = DocumentListResponse
                     { documents     = [sampleSummary]
-                    , total         = 1
+                    , total         = clampNonNegativeInt 1
                     , searchMatches = Map.empty
                     }
 
@@ -2937,19 +2946,13 @@ spec = do
             sessionBob   <- mkSampleAuthSession "user-swr-bob" "bob" (Just "ボブ")
             docBase      <- mkSampleDocument "doc-swr-1" "キャッシュ済みの文書"
             let docNewer :: Document
-                docNewer = Document
-                    { id        = docBase.id
-                    , title     = docBase.title
-                    , body      = DocumentBody "サーバ側の最新更新本文"
-                    , format    = docBase.format
-                    , folder    = docBase.folder
-                    , tags      = docBase.tags
-                    , isPinned  = docBase.isPinned
-                    , revision  = nextRevisionNumber docBase.revision
-                    , createdAt = docBase.createdAt
-                    , updatedAt = sampleLaterUtcTime
-                    , deletedAt = Nothing
-                    }
+                docNewer = withDocumentSummary
+                    (\ sm -> sm
+                        { lifecycle = DocActive docBase.isPinned
+                        , revision  = nextRevisionNumber docBase.revision
+                        , updatedAt = sampleLaterUtcTime
+                        })
+                    (withDocBody (DocumentBody "サーバ側の最新更新本文") docBase)
 
                 docTrashed :: Document
                 docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docNewer

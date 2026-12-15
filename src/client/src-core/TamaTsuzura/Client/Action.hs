@@ -107,9 +107,7 @@ import           TamaTsuzura.Client.I18n
     , ShareUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
-    , localizeCommandDescription
-    , localizeCommandLabel
-    , localizeExtensionName
+    , localizeText
     )
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
@@ -210,6 +208,7 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionCommandInfo(..)
     , ExtensionId
     , ExtensionMetadata(..)
+    , isMarkdownOnlyScope
     )
 
 import           TamaTsuzura.Client.State
@@ -1022,7 +1021,7 @@ isExtensionCommandDisabled state extId cmdId =
                             && any
                                 (\ cmd ->
                                     cmd.commandId == cmdId
-                                        && (not cmd.markdownOnly || state.draft.format == FormatMarkdown)
+                                        && (not (isMarkdownOnlyScope cmd.formatScope) || state.draft.format == FormatMarkdown)
                                 )
                                 entry.commands
                     )
@@ -1192,8 +1191,8 @@ buildPaletteCommands msgs state =
                 { key          = PalKeyExt extId cmdId
                 , category     = PalCatExtension
                 , categoryName = pUi.catExtension
-                , label        = localizeCommandLabel msgs extId cmd
-                , description  = extName <> " — " <> localizeCommandDescription msgs extId cmd
+                , label        = localizeText msgs cmd.label
+                , description  = extName <> " — " <> localizeText msgs cmd.description
                 , keywords     = [extName, toText extId, toText cmdId]
                 , shortcutId   = Nothing
                 , isDisabled   = isExtensionCommandDisabled state extId cmdId
@@ -1203,7 +1202,7 @@ buildPaletteCommands msgs state =
             | entry <- state.extRuntime.extensionCatalog
             , let extId = entry.metadata.extensionId
             , Set.member extId state.extRuntime.enabledExtensions
-            , let extName = localizeExtensionName msgs entry.metadata
+            , let extName = localizeText msgs entry.metadata.name
             , cmd <- entry.commands
             , let cmdId = cmd.commandId
             ]

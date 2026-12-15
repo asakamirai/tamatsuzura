@@ -49,8 +49,7 @@ import           TamaTsuzura.Client.I18n
     , formatMacroExtStepLabel
     , formatRecStepsCount
     , isEnglishMessages
-    , localizeCommandLabel
-    , localizeExtensionName
+    , localizeText
     )
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
@@ -366,8 +365,8 @@ viewShortcutsHelpModal msgs state =
             baseName :: Text
             baseName = case found of
                 Just (entry, cmd) ->
-                    localizeCommandLabel msgs extId cmd
-                        <> " (" <> localizeExtensionName msgs entry.metadata <> ")"
+                    localizeText msgs cmd.label
+                        <> " (" <> localizeText msgs entry.metadata.name <> ")"
                 Nothing ->
                     toText extId <> "/" <> toText cmdId
 
@@ -594,10 +593,10 @@ viewShortcutsHelpModal msgs state =
                     hasBinding = not (null chords)
 
                     lbl :: Text
-                    lbl = localizeCommandLabel msgs extId cmd
+                    lbl = localizeText msgs cmd.label
 
                     extName :: Text
-                    extName = localizeExtensionName msgs entry.metadata
+                    extName = localizeText msgs entry.metadata.name
                 in  (isEditMode || hasAnyFilter || hasBinding)
                         && matchesRev target
                         && (not onlyModified || hasBinding)
@@ -771,10 +770,10 @@ viewShortcutsHelpModal msgs state =
                     <> [ textProp "data-shortcut-recording" "true" | isRecording ]
 
             lbl :: Text
-            lbl = localizeCommandLabel msgs extId cmd
+            lbl = localizeText msgs cmd.label
 
             extName :: Text
-            extName = localizeExtensionName msgs entry.metadata
+            extName = localizeText msgs entry.metadata.name
 
             badges :: [View () () ClientState ClientAction]
             badges =
@@ -1015,8 +1014,8 @@ viewMacroManagerModal msgs state =
                     Just (entry, cmd) ->
                         formatMacroExtStepLabel
                             msgs
-                            (localizeCommandLabel msgs extId cmd)
-                            (localizeExtensionName msgs entry.metadata)
+                            (localizeText msgs cmd.label)
+                            (localizeText msgs entry.metadata.name)
                             (fmap Map.size mParams)
                     Nothing -> formatMacroStepLocalized (isEnglishMessages msgs) step
         formatStepLabel step = formatMacroStepLocalized (isEnglishMessages msgs) step

@@ -9,7 +9,7 @@ module TamaTsuzura.Client.Update.Share
 
 import           Control.Monad                   (when)
 import           Control.Monad.State.Class       (get)
-import           Data.Maybe                      (isJust, isNothing)
+import           Data.Maybe                      (isJust)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime, addUTCTime)
@@ -73,17 +73,19 @@ import           TamaTsuzura.Client.Update.Nav
     )
 import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..))
-import           TamaTsuzura.Common.Document     (Document(..), DocumentId, isTrashed)
+import           TamaTsuzura.Common.Document     (DocumentId, isTrashed)
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
     , PublicSharedDocumentResponse(..)
     , SharePasscode
+    , SharePasscodeUpdate(..)
     , ShareToken
     , UnlockSharedDocumentRequest(..)
     , UpsertDocumentShareRequest(..)
     , mkSharePasscode
     , validateNewSharePasscode
+    , validatedSharePasscode
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 
@@ -309,8 +311,10 @@ submitShareMutation env doRotate = do
                                 chosenPreset :: ShareExpiryPreset
                                 chosenPreset = sm.shareExpiryPreset
 
-                                clearPc :: Bool
-                                clearPc = sm.shareClearPasscode && isNothing mPasscode
+                                passcodeUpd :: SharePasscodeUpdate SharePasscode
+                                passcodeUpd = case mPasscode of
+                                    Just pc -> SetPasscode pc
+                                    Nothing -> if sm.shareClearPasscode then ClearPasscode else KeepPasscode
                             modify $ \ s -> s
                                 { shareModal = s.shareModal
                                     { shareSubmitting    = True
@@ -328,10 +332,9 @@ submitShareMutation env doRotate = do
 
                                     req :: UpsertDocumentShareRequest
                                     req = UpsertDocumentShareRequest
-                                        { expiresAt     = resolvedExp
-                                        , passcode      = mPasscode
-                                        , clearPasscode = clearPc
-                                        , rotateToken   = doRotate
+                                        { expiresAt      = resolvedExp
+                                        , passcodeUpdate = passcodeUpd
+                                        , rotateToken    = doRotate
                                         }
                                 ShareAct . ShareActSaved authSeq reqSeq docId doRotate <$> upsertDocumentShare api session.csrfToken docId req
             _ -> pure ()
@@ -341,7 +344,7 @@ submitShareMutation env doRotate = do
         | Txt.null raw = Right Nothing
         | otherwise    = case mkSharePasscode raw >>= validateNewSharePasscode of
             Left vErr -> Left (formatValidationError env.messages vErr)
-            Right pc  -> Right (Just pc)
+            Right pc  -> Right (Just (validatedSharePasscode pc))
 
 handleShareSaved ::
        ClientEnv
@@ -439,7 +442,7 @@ handleShareDeleted env authSeq seqNo docId eRes = do
                     setAutoDismissNotice env.messages.shareUi.noticeShareStopped s
                         { shareModal = s.shareModal
                             { shareSubmitting    = False
-                            , shareStatus        = Just DocumentShareStatusResponse { shared = False, share = Nothing }
+                            , shareStatus        = Just ShareNotShared
                             , shareExpiryPreset  = ShareExpiryNever
                             , sharePasscodeInput = ""
                             , shareShowPasscode  = False

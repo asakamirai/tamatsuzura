@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -15,10 +16,18 @@ module TamaTsuzura.Common.InlineDiff
       -- * インライン差分・表示行データ型
     , InlineSegmentKind(..)
     , InlineSegment(..)
+    , InlineLineContent(..)
+    , inlineLinePlainText
+    , inlineLineSegments
+    , inlineLineHasHighlight
     , InlineDiffResult(..)
+    , inlineOldSegments
+    , inlineNewSegments
+    , inlineIsFallback
     , DiffDisplayMode(..)
     , DiffSideCell(..)
     , UnifiedDisplayRow(..)
+    , SideBySideChangePair(..)
     , SideBySideDisplayRow(..)
     , UnifiedHunkView(..)
     , SideBySideHunkView(..)
@@ -33,13 +42,14 @@ module TamaTsuzura.Common.InlineDiff
     , computeConflictInline
     ) where
 
-import           Data.Array              (Array)
-import qualified Data.Array              as Arr
-import qualified Data.Char               as Char
-import           Data.Map.Strict         (Map)
-import qualified Data.Map.Strict         as Map
-import           Data.Text               (Text)
-import qualified Data.Text               as Txt
+import           Data.Array               (Array)
+import qualified Data.Array               as Arr
+import qualified Data.Char                as Char
+import           Data.Map.Strict          (Map)
+import qualified Data.Map.Strict          as Map
+import           Data.Text                (Text)
+import qualified Data.Text                as Txt
+import           GHC.Records              (HasField(..))
 import           TamaTsuzura.Common.Diff
     ( DiffHunk(..)
     , DiffLine(..)
@@ -102,19 +112,62 @@ data InlineSegment = InlineSegment
       -- ^ 断片テキスト (非空)
     } deriving (Eq, Show)
 
+-- | 変更行 1 行分の本文表現 (プレーンテキスト vs インライン強調セグメント列)。
+-- 「@hasInline = True@ なのにセグメント空」といった矛盾状態を直和型で排除する。
+data InlineLineContent
+    = PlainLineContent !Text
+      -- ^ インライン強調なしの通常行本文
+    | HighlightedLineContent ![InlineSegment]
+      -- ^ インライン強調 (@<mark>@) 付きセグメント列
+    deriving (Eq, Show)
+
+-- | 'InlineLineContent' の生テキスト表現を取り出す。
+inlineLinePlainText :: InlineLineContent -> Text
+inlineLinePlainText (PlainLineContent txt)        = txt
+inlineLinePlainText (HighlightedLineContent segs) = Txt.concat (map (.text) segs)
+
+-- | 'InlineLineContent' のセグメント列を取り出す (プレーン行は単一 'InlineChanged' または空リスト)。
+inlineLineSegments :: InlineLineContent -> [InlineSegment]
+inlineLineSegments (PlainLineContent txt)        = singleIfNonEmpty InlineChanged txt
+inlineLineSegments (HighlightedLineContent segs) = segs
+
+-- | 'InlineLineContent' がインライン強調付きかどうかを返す。
+inlineLineHasHighlight :: InlineLineContent -> Bool
+inlineLineHasHighlight PlainLineContent{}       = False
+inlineLineHasHighlight HighlightedLineContent{} = True
+
 -- | 2 行間のインライン差分計算結果。
--- 不変条件:
---   * @Txt.concat (map (.text) oldSegments) == oldLine@
---   * @Txt.concat (map (.text) newSegments) == newLine@
---   * 共通断片 ('InlineEqual') の連結テキストは旧側・新側で必ず一致する。
-data InlineDiffResult = InlineDiffResult
-    { oldSegments :: ![InlineSegment]
-      -- ^ 旧行側のセグメント列
-    , newSegments :: ![InlineSegment]
-      -- ^ 新行側のセグメント列
-    , isFallback  :: !Bool
-      -- ^ 長さ・編集距離・低類似度等により行単位表示へフォールバックした場合 'True'
-    } deriving (Eq, Show)
+-- フォールバック時 ('InlineDiffFallback') とインライン強調時 ('InlineDiffDetailed') を直和型で分離する。
+data InlineDiffResult
+    = InlineDiffFallback !Text !Text
+      -- ^ 長さ・編集距離・低類似度等により行単位表示へフォールバック (旧行本文, 新行本文)
+    | InlineDiffDetailed ![InlineSegment] ![InlineSegment]
+      -- ^ トークン単位のインライン差分結果 (旧行セグメント列, 新行セグメント列)
+    deriving (Eq, Show)
+
+-- | 'InlineDiffResult' の旧行側セグメント列を取り出す。
+inlineOldSegments :: InlineDiffResult -> [InlineSegment]
+inlineOldSegments (InlineDiffFallback oldTxt _)  = singleIfNonEmpty InlineChanged oldTxt
+inlineOldSegments (InlineDiffDetailed oldSegs _) = oldSegs
+
+-- | 'InlineDiffResult' の新行側セグメント列を取り出す。
+inlineNewSegments :: InlineDiffResult -> [InlineSegment]
+inlineNewSegments (InlineDiffFallback _ newTxt)  = singleIfNonEmpty InlineChanged newTxt
+inlineNewSegments (InlineDiffDetailed _ newSegs) = newSegs
+
+-- | 'InlineDiffResult' が行単位フォールバックかどうかを返す。
+inlineIsFallback :: InlineDiffResult -> Bool
+inlineIsFallback InlineDiffFallback{} = True
+inlineIsFallback InlineDiffDetailed{} = False
+
+instance HasField "oldSegments" InlineDiffResult [InlineSegment] where
+    getField = inlineOldSegments
+
+instance HasField "newSegments" InlineDiffResult [InlineSegment] where
+    getField = inlineNewSegments
+
+instance HasField "isFallback" InlineDiffResult Bool where
+    getField = inlineIsFallback
 
 -- | 差分ビューのレイアウトモード。
 data DiffDisplayMode
@@ -125,45 +178,84 @@ data DiffDisplayMode
     deriving (Eq, Ord, Enum, Bounded, Show)
 
 -- | Side-by-Side 表示における片側 1 セル分の行情報。
+-- 左右の削除／追加種別は親の 'SideBySideChangePair' で静的に確定するため冗長な 'DiffLineKind' を持たない。
 data DiffSideCell = DiffSideCell
     { lineNumber :: !Int
       -- ^ 1 始まりの行番号
-    , kind       :: !DiffLineKind
-      -- ^ 行種別 ('RemovedLine' または 'AddedLine')
-    , content    :: !Text
-      -- ^ 末尾改行を除いた行内容
+    , content    :: !InlineLineContent
+      -- ^ 行本文またはインライン強調セグメント列
     , hasNewline :: !Bool
       -- ^ 末尾改行 (@\n@) の有無
-    , segments   :: ![InlineSegment]
-      -- ^ インライン差分セグメント列 (フォールバック時は全体単一セグメントまたは空)
-    , hasInline  :: !Bool
-      -- ^ インライン強調 (<mark>) を適用すべきか
     } deriving (Eq, Show)
 
--- | Unified 表示における 1 行分の行番号・インライン情報付き表現。
-data UnifiedDisplayRow = UnifiedDisplayRow
-    { oldLineNo  :: !(Maybe Int)
-      -- ^ 旧テキスト側の 1 始まり行番号 (追加行は 'Nothing')
-    , newLineNo  :: !(Maybe Int)
-      -- ^ 新テキスト側の 1 始まり行番号 (削除行は 'Nothing')
-    , kind       :: !DiffLineKind
-      -- ^ 行種別 (コンテキスト / 削除 / 追加)
-    , content    :: !Text
-      -- ^ 末尾改行を除いた行内容
-    , hasNewline :: !Bool
-      -- ^ 末尾改行 (@\n@) の有無
-    , segments   :: ![InlineSegment]
-      -- ^ インライン差分セグメント列
-    , hasInline  :: !Bool
-      -- ^ インライン強調 (<mark>) を適用すべきか
-    } deriving (Eq, Show)
+instance HasField "segments" DiffSideCell [InlineSegment] where
+    getField cell = inlineLineSegments cell.content
+
+instance HasField "hasInline" DiffSideCell Bool where
+    getField cell = inlineLineHasHighlight cell.content
+
+-- | Unified 表示における 1 行分の行番号・インライン情報付き直和表現。
+-- コンテキスト行の片側行番号欠落や、削除行への新行番号付与・追加行への旧行番号付与を型で排除する。
+data UnifiedDisplayRow
+    = UnifiedContextRow !Int !Int !Text !Bool
+      -- ^ 共通行 (旧行番号, 新行番号, 行内容, 末尾改行有無)
+    | UnifiedRemovedRow !Int !InlineLineContent !Bool
+      -- ^ 削除行 (旧行番号, 行本文／インラインセグメント, 末尾改行有無)
+    | UnifiedAddedRow !Int !InlineLineContent !Bool
+      -- ^ 追加行 (新行番号, 行本文／インラインセグメント, 末尾改行有無)
+    deriving (Eq, Show)
+
+instance HasField "oldLineNo" UnifiedDisplayRow (Maybe Int) where
+    getField (UnifiedContextRow oNo _ _ _) = Just oNo
+    getField (UnifiedRemovedRow oNo _ _)   = Just oNo
+    getField UnifiedAddedRow{}             = Nothing
+
+instance HasField "newLineNo" UnifiedDisplayRow (Maybe Int) where
+    getField (UnifiedContextRow _ nNo _ _) = Just nNo
+    getField UnifiedRemovedRow{}           = Nothing
+    getField (UnifiedAddedRow nNo _ _)     = Just nNo
+
+instance HasField "kind" UnifiedDisplayRow DiffLineKind where
+    getField UnifiedContextRow{} = ContextLine
+    getField UnifiedRemovedRow{} = RemovedLine
+    getField UnifiedAddedRow{}   = AddedLine
+
+instance HasField "content" UnifiedDisplayRow Text where
+    getField (UnifiedContextRow _ _ txt _) = txt
+    getField (UnifiedRemovedRow _ lc _)    = inlineLinePlainText lc
+    getField (UnifiedAddedRow _ lc _)      = inlineLinePlainText lc
+
+instance HasField "hasNewline" UnifiedDisplayRow Bool where
+    getField (UnifiedContextRow _ _ _ nl) = nl
+    getField (UnifiedRemovedRow _ _ nl)   = nl
+    getField (UnifiedAddedRow _ _ nl)     = nl
+
+instance HasField "segments" UnifiedDisplayRow [InlineSegment] where
+    getField (UnifiedContextRow _ _ txt _) = singleIfNonEmpty InlineEqual txt
+    getField (UnifiedRemovedRow _ lc _)    = inlineLineSegments lc
+    getField (UnifiedAddedRow _ lc _)      = inlineLineSegments lc
+
+instance HasField "hasInline" UnifiedDisplayRow Bool where
+    getField UnifiedContextRow{}        = False
+    getField (UnifiedRemovedRow _ lc _) = inlineLineHasHighlight lc
+    getField (UnifiedAddedRow _ lc _)   = inlineLineHasHighlight lc
+
+-- | Side-by-Side 表示の変更行ペア。左右どちらも欠けた空行 (@Nothing, Nothing@) を型で禁止する。
+data SideBySideChangePair
+    = SbsRemovedOnly !DiffSideCell
+      -- ^ 左側 (削除) のみの行
+    | SbsAddedOnly !DiffSideCell
+      -- ^ 右側 (追加) のみの行
+    | SbsModifiedPair !DiffSideCell !DiffSideCell
+      -- ^ 左右双方に対応する変更行ペア (左: 削除セル, 右: 追加セル)
+    deriving (Eq, Show)
 
 -- | Side-by-Side 表示における 1 行分の左右ペア表現。
 data SideBySideDisplayRow
     = SbsContextRow !Int !Int !Text !Bool
       -- ^ 変更なしの共通行 (旧行番号, 新行番号, 行内容, 末尾改行有無)
-    | SbsChangeRow !(Maybe DiffSideCell) !(Maybe DiffSideCell)
-      -- ^ 変更行ペア (左: 旧/削除セル, 右: 新/追加セル。片側のみの場合は他方が 'Nothing')
+    | SbsChangeRow !SideBySideChangePair
+      -- ^ 変更行ペア (削除のみ・追加のみ・左右変更ペア)
     deriving (Eq, Show)
 
 -- | 行番号・インライン差分を付与済みの Unified 表示用 hunk。
@@ -230,15 +322,13 @@ tokenizeInline txt
 -- 行単位フォールバック ('isFallback' = @True@) を返す。
 computeInlineDiff :: Text -> Text -> InlineDiffResult
 computeInlineDiff oldLine newLine
-    | oldLine == newLine = InlineDiffResult
-        { oldSegments = singleIfNonEmpty InlineEqual oldLine
-        , newSegments = singleIfNonEmpty InlineEqual newLine
-        , isFallback  = False
-        }
-    | Txt.null oldLine || Txt.null newLine = fallbackInlineDiff oldLine newLine
+    | oldLine == newLine = InlineDiffDetailed
+        (singleIfNonEmpty InlineEqual oldLine)
+        (singleIfNonEmpty InlineEqual newLine)
+    | Txt.null oldLine || Txt.null newLine = InlineDiffFallback oldLine newLine
     | Txt.compareLength oldLine maxInlineLineChars == GT
         || Txt.compareLength newLine maxInlineLineChars == GT =
-        fallbackInlineDiff oldLine newLine
+        InlineDiffFallback oldLine newLine
     | otherwise =
         let oldTokens :: [Text]
             oldTokens = tokenizeInline oldLine
@@ -246,7 +336,7 @@ computeInlineDiff oldLine newLine
             newTokens :: [Text]
             newTokens = tokenizeInline newLine
         in  case computeTokenEditScript oldTokens newTokens of
-                Nothing -> fallbackInlineDiff oldLine newLine
+                Nothing -> InlineDiffFallback oldLine newLine
                 Just edits ->
                     let (oldSegs, newSegs) = editsToSegments edits
                         eqChars :: Int
@@ -271,19 +361,8 @@ computeInlineDiff oldLine newLine
                                 || onlyWhitespaceEqual
                                 || (eqChars * 4 < min oldChars newChars && eqChars * 5 < max oldChars newChars)
                     in  if isTooDissimilar
-                            then fallbackInlineDiff oldLine newLine
-                            else InlineDiffResult
-                                { oldSegments = oldSegs
-                                , newSegments = newSegs
-                                , isFallback  = False
-                                }
-
-fallbackInlineDiff :: Text -> Text -> InlineDiffResult
-fallbackInlineDiff oldLine newLine = InlineDiffResult
-    { oldSegments = singleIfNonEmpty InlineChanged oldLine
-    , newSegments = singleIfNonEmpty InlineChanged newLine
-    , isFallback  = True
-    }
+                            then InlineDiffFallback oldLine newLine
+                            else InlineDiffDetailed oldSegs newSegs
 
 singleIfNonEmpty :: InlineSegmentKind -> Text -> [InlineSegment]
 singleIfNonEmpty kindVal txt
@@ -643,15 +722,8 @@ buildUnifiedHunkRows initialBudget initialInline h =
     pairVisiblePrefix (r : rs) (a : as) = PairBoth r a : pairVisiblePrefix rs as
 
     mkContextRow :: (Int, Int, DiffLine) -> UnifiedDisplayRow
-    mkContextRow (oNo, nNo, dl) = UnifiedDisplayRow
-        { oldLineNo  = Just oNo
-        , newLineNo  = Just nNo
-        , kind       = ContextLine
-        , content    = dl.content
-        , hasNewline = dl.hasNewline
-        , segments   = singleIfNonEmpty InlineEqual dl.content
-        , hasInline  = False
-        }
+    mkContextRow (oNo, nNo, dl) =
+        UnifiedContextRow oNo nNo dl.content dl.hasNewline
 
     evalUnifiedPairs ::
            Int
@@ -674,53 +746,26 @@ buildUnifiedHunkRows initialBudget initialInline h =
                     (mkPlainAdded nNo nDl : revAdd)
                     rest
             | otherwise ->
-                let res :: InlineDiffResult
-                    res = computeInlineDiff oDl.content nDl.content
+                let (oldContent, newContent) = case computeInlineDiff oDl.content nDl.content of
+                        InlineDiffFallback oldTxt newTxt ->
+                            (PlainLineContent oldTxt, PlainLineContent newTxt)
+                        InlineDiffDetailed oldSegs newSegs ->
+                            (HighlightedLineContent oldSegs, HighlightedLineContent newSegs)
 
                     rRow :: UnifiedDisplayRow
-                    rRow = UnifiedDisplayRow
-                        { oldLineNo  = Just oNo
-                        , newLineNo  = Nothing
-                        , kind       = RemovedLine
-                        , content    = oDl.content
-                        , hasNewline = oDl.hasNewline
-                        , segments   = res.oldSegments
-                        , hasInline  = not res.isFallback
-                        }
+                    rRow = UnifiedRemovedRow oNo oldContent oDl.hasNewline
 
                     aRow :: UnifiedDisplayRow
-                    aRow = UnifiedDisplayRow
-                        { oldLineNo  = Nothing
-                        , newLineNo  = Just nNo
-                        , kind       = AddedLine
-                        , content    = nDl.content
-                        , hasNewline = nDl.hasNewline
-                        , segments   = res.newSegments
-                        , hasInline  = not res.isFallback
-                        }
+                    aRow = UnifiedAddedRow nNo newContent nDl.hasNewline
                 in  evalUnifiedPairs (inlineBudget - 1) (rRow : revRem) (aRow : revAdd) rest
 
     mkPlainRemoved :: Int -> DiffLine -> UnifiedDisplayRow
-    mkPlainRemoved oNo dl = UnifiedDisplayRow
-        { oldLineNo  = Just oNo
-        , newLineNo  = Nothing
-        , kind       = RemovedLine
-        , content    = dl.content
-        , hasNewline = dl.hasNewline
-        , segments   = singleIfNonEmpty InlineChanged dl.content
-        , hasInline  = False
-        }
+    mkPlainRemoved oNo dl =
+        UnifiedRemovedRow oNo (PlainLineContent dl.content) dl.hasNewline
 
     mkPlainAdded :: Int -> DiffLine -> UnifiedDisplayRow
-    mkPlainAdded nNo dl = UnifiedDisplayRow
-        { oldLineNo  = Nothing
-        , newLineNo  = Just nNo
-        , kind       = AddedLine
-        , content    = dl.content
-        , hasNewline = dl.hasNewline
-        , segments   = singleIfNonEmpty InlineChanged dl.content
-        , hasInline  = False
-        }
+    mkPlainAdded nNo dl =
+        UnifiedAddedRow nNo (PlainLineContent dl.content) dl.hasNewline
 
 buildSideBySideHunkRows :: Int -> Int -> DiffHunk -> ([SideBySideDisplayRow], Int, Int, Bool)
 buildSideBySideHunkRows initialBudget initialInline h =
@@ -776,57 +821,53 @@ buildSideBySideHunkRows initialBudget initialInline h =
         SbsPlanPaired (oNo, oDl) (nNo, nDl)
             | inlineBudget <= 0 ->
                 let row :: SideBySideDisplayRow
-                    row = SbsChangeRow
-                        (Just (mkPlainCell oNo RemovedLine oDl))
-                        (Just (mkPlainCell nNo AddedLine nDl))
+                    row = SbsChangeRow (SbsModifiedPair (mkPlainCell oNo oDl) (mkPlainCell nNo nDl))
                 in  evalSideBySideEntries 0 (row : revRows) rest
             | otherwise ->
-                let res :: InlineDiffResult
-                    res = computeInlineDiff oDl.content nDl.content
+                let (leftContent, rightContent) = case computeInlineDiff oDl.content nDl.content of
+                        InlineDiffFallback oldTxt newTxt ->
+                            (PlainLineContent oldTxt, PlainLineContent newTxt)
+                        InlineDiffDetailed oldSegs newSegs ->
+                            (HighlightedLineContent oldSegs, HighlightedLineContent newSegs)
 
                     leftCell :: DiffSideCell
                     leftCell = DiffSideCell
                         { lineNumber = oNo
-                        , kind       = RemovedLine
-                        , content    = oDl.content
+                        , content    = leftContent
                         , hasNewline = oDl.hasNewline
-                        , segments   = res.oldSegments
-                        , hasInline  = not res.isFallback
                         }
 
                     rightCell :: DiffSideCell
                     rightCell = DiffSideCell
                         { lineNumber = nNo
-                        , kind       = AddedLine
-                        , content    = nDl.content
+                        , content    = rightContent
                         , hasNewline = nDl.hasNewline
-                        , segments   = res.newSegments
-                        , hasInline  = not res.isFallback
                         }
                 in  evalSideBySideEntries
                         (inlineBudget - 1)
-                        (SbsChangeRow (Just leftCell) (Just rightCell) : revRows)
+                        (SbsChangeRow (SbsModifiedPair leftCell rightCell) : revRows)
                         rest
-        SbsPlanUnpaired mRem mAdd ->
+        SbsPlanRemovedOnly (oNo, dl) ->
+            evalSideBySideEntries inlineBudget (SbsChangeRow (SbsRemovedOnly (mkPlainCell oNo dl)) : revRows) rest
+        SbsPlanAddedOnly (nNo, dl) ->
+            evalSideBySideEntries inlineBudget (SbsChangeRow (SbsAddedOnly (mkPlainCell nNo dl)) : revRows) rest
+        SbsPlanUnpairedBoth (oNo, oDl) (nNo, nDl) ->
             let row :: SideBySideDisplayRow
-                row = SbsChangeRow
-                    (fmap (\ (oNo, dl) -> mkPlainCell oNo RemovedLine dl) mRem)
-                    (fmap (\ (nNo, dl) -> mkPlainCell nNo AddedLine dl) mAdd)
+                row = SbsChangeRow (SbsModifiedPair (mkPlainCell oNo oDl) (mkPlainCell nNo nDl))
             in  evalSideBySideEntries inlineBudget (row : revRows) rest
 
-    mkPlainCell :: Int -> DiffLineKind -> DiffLine -> DiffSideCell
-    mkPlainCell lineNo lineKind dl = DiffSideCell
+    mkPlainCell :: Int -> DiffLine -> DiffSideCell
+    mkPlainCell lineNo dl = DiffSideCell
         { lineNumber = lineNo
-        , kind       = lineKind
-        , content    = dl.content
+        , content    = PlainLineContent dl.content
         , hasNewline = dl.hasNewline
-        , segments   = singleIfNonEmpty InlineChanged dl.content
-        , hasInline  = False
         }
 
 data SbsPlanEntry
     = SbsPlanPaired !(Int, DiffLine) !(Int, DiffLine)
-    | SbsPlanUnpaired !(Maybe (Int, DiffLine)) !(Maybe (Int, DiffLine))
+    | SbsPlanRemovedOnly !(Int, DiffLine)
+    | SbsPlanAddedOnly !(Int, DiffLine)
+    | SbsPlanUnpairedBoth !(Int, DiffLine) !(Int, DiffLine)
 
 -- | ペア済みアンカー ('PairBoth') 間に挟まれた未ペア削除行・追加行を、
 -- 両側の順序を保ったまま横に詰めて不要な空行ギャップを抑える。
@@ -844,16 +885,16 @@ compactSideBySideEntries = go [] []
 
     flushUnpaired :: [(Int, DiffLine)] -> [(Int, DiffLine)] -> [SbsPlanEntry]
     flushUnpaired []       []       = []
-    flushUnpaired (r : rs) []       = SbsPlanUnpaired (Just r) Nothing : flushUnpaired rs []
-    flushUnpaired []       (a : as) = SbsPlanUnpaired Nothing (Just a) : flushUnpaired [] as
-    flushUnpaired (r : rs) (a : as) = SbsPlanUnpaired (Just r) (Just a) : flushUnpaired rs as
+    flushUnpaired (r : rs) []       = SbsPlanRemovedOnly r : flushUnpaired rs []
+    flushUnpaired []       (a : as) = SbsPlanAddedOnly a : flushUnpaired [] as
+    flushUnpaired (r : rs) (a : as) = SbsPlanUnpairedBoth r a : flushUnpaired rs as
 
 -- | 大規模変更ブロック (片側 > 'maxSmartPairBlockSize') 向けに先頭から逐次ペアリングし、
 -- O(budget) 時間・O(1) 追加空間で 'SbsPlanEntry' 列を生成する。
 streamPrefixSbs :: [(Int, DiffLine)] -> [(Int, DiffLine)] -> [SbsPlanEntry]
 streamPrefixSbs []       []       = []
-streamPrefixSbs (r : rs) []       = SbsPlanUnpaired (Just r) Nothing : streamPrefixSbs rs []
-streamPrefixSbs []       (a : as) = SbsPlanUnpaired Nothing (Just a) : streamPrefixSbs [] as
+streamPrefixSbs (r : rs) []       = SbsPlanRemovedOnly r : streamPrefixSbs rs []
+streamPrefixSbs []       (a : as) = SbsPlanAddedOnly a : streamPrefixSbs [] as
 streamPrefixSbs (r : rs) (a : as) = SbsPlanPaired r a : streamPrefixSbs rs as
 
 isWithinLimit :: Int -> [a] -> Bool

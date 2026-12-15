@@ -98,6 +98,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , parseDocumentFormat
     )
+import           TamaTsuzura.Common.Quantity        (TrashRetentionDays, trashRetentionDaysValue)
 import           TamaTsuzura.Common.Search          (normalizeSearchText)
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode
@@ -895,12 +896,12 @@ recalculateStorageUsageInTx conn = do
         }
 
 -- | ゴミ箱保持日数および基準 UTC 時刻から、削除対象となる @deleted_at <= cutoff@ の SQLite 文字列を算出する。
-trashRetentionCutoffSql :: Int -> UTCTime -> Text
+trashRetentionCutoffSql :: TrashRetentionDays -> UTCTime -> Text
 trashRetentionCutoffSql days now =
-    formatSqliteUtcTime (truncateToMicros (addUTCTime (negate (fromIntegral days * 86400)) now))
+    formatSqliteUtcTime (truncateToMicros (addUTCTime (negate (fromIntegral (trashRetentionDaysValue days) * 86400)) now))
 
 -- | トランザクション内で指定ユーザーの @users.trash_retention_days@ を読み取り検証する。
-readUserTrashRetentionInTx :: SQLite.Connection -> UserId -> IO (Either StorageError (Maybe Int))
+readUserTrashRetentionInTx :: SQLite.Connection -> UserId -> IO (Either StorageError (Maybe TrashRetentionDays))
 readUserTrashRetentionInTx conn ownerId = do
     rows <- SQLite.query
         conn
@@ -914,7 +915,7 @@ readUserTrashRetentionInTx conn ownerId = do
 
 -- | 生の @owner_id@ テキスト・検証済み保持日数・基準時刻で期限切れゴミ箱文書を完全削除し、
 -- @user_storage_usage.trashed_bytes@ を差分減算したうえで削除件数を返す。
-purgeExpiredTrashForRawOwnerWithDaysInTx :: SQLite.Connection -> Text -> Int -> UTCTime -> IO Int
+purgeExpiredTrashForRawOwnerWithDaysInTx :: SQLite.Connection -> Text -> TrashRetentionDays -> UTCTime -> IO Int
 purgeExpiredTrashForRawOwnerWithDaysInTx conn rawOwnerId days now = do
     let cutoffSql :: Text
         cutoffSql = trashRetentionCutoffSql days now

@@ -81,6 +81,7 @@ import           TamaTsuzura.Common.Document
     , parseDocumentFormat
     , revisionNumberValue
     )
+import           TamaTsuzura.Common.Quantity       (mkNonNegativeInt)
 import           TamaTsuzura.Common.Revision
     ( ContentHash
     , RevisionCompareResponse(..)
@@ -97,7 +98,7 @@ import           TamaTsuzura.Common.Revision
     , mkSnapshotLabel
     , revisionContentCanonicalText
     )
-import           TamaTsuzura.Common.Search         (ParsedSearchQuery(..), SearchTerm(..), parseSearchQueryText)
+import           TamaTsuzura.Common.Search         (ParsedSearchQuery(..), SearchTerm, parseSearchQueryText, searchTermNormalized)
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation     (maxDiffContextLines, minDiffContextLines)
 import           TamaTsuzura.Server.Storage.Schema
@@ -414,10 +415,14 @@ listDocumentRevisionsFiltered handle ownerId docId flt limit offset =
                         [Only totalCount] -> do
                             rows <- SQLite.queryNamed handle.connection selectSql selectParams :: IO [RevisionSummaryRow]
                             pure $ do
+                                totalNn <- either
+                                    (Left . CorruptedData)
+                                    Right
+                                    (mkNonNegativeInt totalCount)
                                 summaries <- traverse decodeRevisionSummaryRow rows
                                 Right RevisionListResponse
                                     { revisions = summaries
-                                    , total     = totalCount
+                                    , total     = totalNn
                                     }
                         _ ->
                             pure (Left (CorruptedData "Unexpected row count from SELECT COUNT(*) on document_revisions"))
@@ -467,7 +472,7 @@ listDocumentRevisionsFiltered handle ownerId docId flt limit offset =
 
             clause :: Text
             clause = if isInclude then matchExpr else "NOT " <> matchExpr
-        in  (clause, paramName := escapeLikePattern term.normalizedText)
+        in  (clause, paramName := escapeLikePattern (searchTermNormalized term))
 
 -- | 指定ユーザーが所有する文書の特定リビジョン詳細 (再構成済み本文と既定コンテキストの unified diff) を取得する。
 -- 最新本文から対象リビジョンまで保存済み unified diff を逆適用して本文を再構成し、
@@ -531,20 +536,9 @@ getDocumentRevisionWithContext handle ownerId docId targetRev rawContextLines
                     customDiff <- evaluate (generateUnifiedDiffWithContext clampedContext (toText prevBody) (toText targetBody))
                     _ <- evaluate (Txt.length (toText customDiff))
                     pure $ Right RevisionDetail
-                        { id               = summary.id
-                        , documentId       = summary.documentId
-                        , revision         = summary.revision
-                        , parentRevisionId = summary.parentRevisionId
-                        , title            = summary.title
-                        , body             = targetBody
-                        , format           = summary.format
-                        , diff             = customDiff
-                        , contentHash      = summary.contentHash
-                        , createdAt        = summary.createdAt
-                        , note             = summary.note
-                        , snapshotLabel    = summary.snapshotLabel
-                        , addedLines       = summary.addedLines
-                        , removedLines     = summary.removedLines
+                        { summary = summary
+                        , body    = targetBody
+                        , diff    = customDiff
                         }
   where
     clampedContext :: Int
@@ -660,24 +654,20 @@ compareDocumentRevisionsWithContext handle ownerId docId fromRev toRev rawContex
             Left err -> pure (Left err)
             Right (Left summary) ->
                 pure $ Right RevisionCompareResponse
-                    { documentId    = docId
-                    , fromRevision  = summary
-                    , toRevision    = summary
-                    , titleChanged  = False
-                    , formatChanged = False
-                    , bodyDiff      = emptyUnifiedDiff
+                    { documentId   = docId
+                    , fromRevision = summary
+                    , toRevision   = summary
+                    , bodyDiff     = emptyUnifiedDiff
                     }
             Right (Right (fromSummary, fromBody, toSummary, toBody)) -> do
                 -- SQLite 読み取りトランザクション解放後に unified diff を正格評価する
                 bodyDiff <- evaluate (generateUnifiedDiffWithContext clampedContext (toText fromBody) (toText toBody))
                 _ <- evaluate (Txt.length (toText bodyDiff))
                 pure $ Right RevisionCompareResponse
-                    { documentId    = docId
-                    , fromRevision  = fromSummary
-                    , toRevision    = toSummary
-                    , titleChanged  = fromSummary.title /= toSummary.title
-                    , formatChanged = fromSummary.format /= toSummary.format
-                    , bodyDiff      = bodyDiff
+                    { documentId   = docId
+                    , fromRevision = fromSummary
+                    , toRevision   = toSummary
+                    , bodyDiff     = bodyDiff
                     }
 
 -- | トランザクション内で指定リビジョン番号のサマリ・再構成済み本文・保存済み diff を取得・整合性検証する。
@@ -797,20 +787,9 @@ reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
                 | otherwise =
                     storedDiff
         in  RevisionDetail
-                { id               = summary.id
-                , documentId       = summary.documentId
-                , revision         = summary.revision
-                , parentRevisionId = summary.parentRevisionId
-                , title            = summary.title
-                , body             = body
-                , format           = summary.format
-                , diff             = effectiveDiff
-                , contentHash      = summary.contentHash
-                , createdAt        = summary.createdAt
-                , note             = summary.note
-                , snapshotLabel    = summary.snapshotLabel
-                , addedLines       = summary.addedLines
-                , removedLines     = summary.removedLines
+                { summary = summary
+                , body    = body
+                , diff    = effectiveDiff
                 }
 
 -- | 対象リビジョン以上の最近傍チェックポイント (@snapshot_body IS NOT NULL@) が存在すれば
@@ -1015,9 +994,8 @@ decodeRevisionSummaryRow ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawF
     createdAt <- parseSqliteUtcTime rawCreatedAt
     mNote     <- traverse (mapValidationToCorrupted "note" . mkRevisionNote) mRawNote
     mLabel    <- traverse (mapValidationToCorrupted "snapshot_label" . mkSnapshotLabel) mRawLabel
-    if rawAdded < 0 || rawRemoved < 0
-        then Left (CorruptedData "Negative added_lines or removed_lines in document_revisions")
-        else Right RevisionSummary
+    case (mkNonNegativeInt rawAdded, mkNonNegativeInt rawRemoved) of
+        (Right addedNn, Right removedNn) -> Right RevisionSummary
             { id               = revId
             , documentId       = docId
             , revision         = rev
@@ -1028,9 +1006,10 @@ decodeRevisionSummaryRow ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawF
             , createdAt        = createdAt
             , note             = mNote
             , snapshotLabel    = mLabel
-            , addedLines       = rawAdded
-            , removedLines     = rawRemoved
+            , addedLines       = addedNn
+            , removedLines     = removedNn
             }
+        _ -> Left (CorruptedData "Negative added_lines or removed_lines in document_revisions")
 
 decodeRevisionRowBase :: RevisionDetailRow -> Either StorageError (RevisionSummary, UnifiedDiff, Maybe Text)
 decodeRevisionRowBase ((rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) SQLite.:. (rawDiff, mSnapshotBody, mRawNote, mRawLabel, rawAdded, rawRemoved)) = do

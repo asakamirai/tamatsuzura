@@ -108,9 +108,10 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , formatExtensionCategory
     , formatExtensionError
+    , formatExtensionSummary
     , jaMessages
-    , localizeExtensionSummary
     )
+import           TamaTsuzura.Client.I18n.En           (enMessages)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocumentSummary(..)
     , DisplaySettings(..)
@@ -122,6 +123,7 @@ import           TamaTsuzura.Client.OfflineSync
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UiLocale(..)
     , UserExtensionPrefs(..)
     , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
@@ -255,6 +257,7 @@ import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
     , DocumentFormat(..)
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , FolderPath
     , TagSet
@@ -265,7 +268,9 @@ import           TamaTsuzura.Common.Document
     , mkTagSetFromTexts
     , nextRevisionNumber
     , toDocumentSummary
+    , withDocumentSummary
     )
+import           TamaTsuzura.Common.Quantity          (zeroNonNegativeInt)
 import           TamaTsuzura.Common.Revision          (RevisionListResponse(..))
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..))
@@ -274,8 +279,11 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionCategory(..)
     , ExtensionCommandInfo(..)
     , ExtensionError(..)
+    , ExtensionErrorCode(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
+    , ResolvedLocale(..)
+    , jaEnText
     )
 import           Test.Hspec
     ( Spec
@@ -394,7 +402,7 @@ spec = do
             let handler :: HttpRequest -> IO (Either Text HttpResponse)
                 handler req
                     | req.method == MethodGet && req.url == "/api/documents/doc-ext-g1/revisions" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt))))
                     | req.method == MethodGet && req.url == "/api/documents?status=trashed" =
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     | otherwise =
@@ -494,7 +502,7 @@ spec = do
                 `shouldBe` jaMessages.errExtensionUnsupportedFmt
             formatExtensionError jaMessages (ExtensionCommandNotFound (ExtensionId "e") (CommandId "c"))
                 `shouldBe` jaMessages.errExtensionNotFound
-            formatExtensionError jaMessages (ExtensionCommandFailed "boom")
+            formatExtensionError jaMessages (ExtensionExecutionError ExtErrCommandFailed (jaEnText "boom" "boom"))
                 `shouldBe` (jaMessages.errExtensionFailedPrefix <> " (boom)")
 
 
@@ -516,20 +524,14 @@ spec = do
             sNoDocClosed.extRuntime.extensionsPanelOpen `shouldBe` False
             sNoDocClosed.mobilePane `shouldBe` PaneList
 
-            -- formatExtensionError translates "no_headings" via UiMessages, and custom UiMessages localizes panel UI
-            let customMsgs :: UiMessages
-                customMsgs = jaMessages
-                    { errExtensionTocNoHeadings = "No headings found."
-                    , extMdName                 = "Custom MD Formatter"
-                    , extMdCmdTocLabel          = "Generate TOC"
-                    }
-            formatExtensionError customMsgs (ExtensionCommandFailed "no_headings")
-                `shouldBe` (customMsgs.errExtensionFailedPrefix <> " (No headings found.)")
-            let customPanelHtml :: Text
-                customPanelHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sNoDocOpen (viewClient customMsgs sNoDocOpen)))
-            customPanelHtml `shouldSatisfy` Txt.isInfixOf "Custom MD Formatter"
-            customPanelHtml `shouldSatisfy` Txt.isInfixOf "Generate TOC"
-            customPanelHtml `shouldSatisfy` Txt.isInfixOf "disabled"
+            -- formatExtensionError resolves LocalizedText per locale, and enMessages renders extension panel in English via LocalizedText
+            formatExtensionError enMessages (ExtensionExecutionError ExtErrNoTargetFound (jaEnText "見出しがありません。" "No headings found."))
+                `shouldBe` (enMessages.errExtensionFailedPrefix <> " (No headings found.)")
+            let enPanelHtml :: Text
+                enPanelHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sNoDocOpen (viewClient enMessages sNoDocOpen)))
+            enPanelHtml `shouldSatisfy` Txt.isInfixOf "Markdown Formatter"
+            enPanelHtml `shouldSatisfy` Txt.isInfixOf "Generate / update TOC"
+            enPanelHtml `shouldSatisfy` Txt.isInfixOf "disabled"
 
             -- Opening extensions panel from mobile list view while a doc is selected switches mobilePane to PaneEditor
             docMob <- mkSampleDocument "doc-mob-ext" "モバイル文書"
@@ -578,9 +580,11 @@ spec = do
                 ]
                 activeState
             sNorm.draft.body `shouldBe` DocumentBody "漢字《かんじ》と強《・》調《・》"
-            statusNoticeMessage sNorm `shouldBe` Just jaMessages.extRubyCmdNormSummary
-            localizeExtensionSummary jaMessages (ExtensionId "ruby-tools") (CommandId "strip-ruby") (Map.singleton "strip_bouten" "true") Nothing
-                `shouldBe` jaMessages.extRubyCmdStripAllSummary
+            statusNoticeMessage sNorm `shouldBe` Just "ルビ・傍点記法を統一しました。"
+            formatExtensionSummary jaMessages (Just (jaEnText "ルビと傍点を除去しました。" "Stripped ruby and emphasis dots."))
+                `shouldBe` "ルビと傍点を除去しました。"
+            formatExtensionSummary enMessages (Just (jaEnText "ルビと傍点を除去しました。" "Stripped ruby and emphasis dots."))
+                `shouldBe` "Stripped ruby and emphasis dots."
 
         it "builds standalone HTML exports with strict XSS escaping, TOC anchor alignment, and all three HTML bouten styles" $ do
             let rawTitle :: Text
@@ -1457,19 +1461,17 @@ spec = do
             uidBob <- mkSampleUserId "user-bob"
             docMd <- mkSampleDocument "doc-m31-guard-1" "Guard MD"
             let docPlain :: Document
-                docPlain = Document
-                    { id        = docMd.id
-                    , title     = docMd.title
-                    , body      = DocumentBody "# heading"
-                    , format    = FormatPlainText
-                    , folder    = Nothing
-                    , tags      = emptyTagSet
-                    , isPinned  = False
-                    , revision  = initialRevisionNumber
-                    , createdAt = sampleUtcTime
-                    , updatedAt = sampleUtcTime
-                    , deletedAt = Nothing
-                    }
+                docPlain = withDocumentSummary
+                    (\ sm -> sm
+                        { format    = FormatPlainText
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        })
+                    (withDocBody (DocumentBody "# heading") docMd)
                 docTrashed :: Document
                 docTrashed = withDocDeletedAt (Just sampleUtcTime) docMd
             authBase <- mkAuthenticatedState
@@ -2485,17 +2487,11 @@ spec = do
             let mkSum :: Document -> Maybe FolderPath -> TagSet -> UTCTime -> Maybe UTCTime -> DocumentSummary
                 mkSum d mFol tSet upd mDel =
                     let base = toDocumentSummary d
-                    in  DocumentSummary
-                            { id        = base.id
-                            , title     = base.title
-                            , format    = base.format
-                            , folder    = mFol
+                    in  base
+                            { folder    = mFol
                             , tags      = tSet
-                            , isPinned  = base.isPinned
-                            , revision  = base.revision
-                            , createdAt = base.createdAt
                             , updatedAt = upd
-                            , deletedAt = mDel
+                            , lifecycle = maybe (DocActive base.isPinned) DocTrashed mDel
                             }
                 sumA = mkSum rawDocA (Just folderNovel) tagsSf sampleUtcTime Nothing
                 sumB = mkSum rawDocB (Just folderWork) tagsNote sampleLaterUtcTime Nothing
@@ -3266,19 +3262,12 @@ spec = do
                             Just (updReq :: UpdateDocumentRequest) -> do
                                 modifyIORef' savedBodiesRef (<> [toText updReq.body])
                                 let savedDoc :: Document
-                                    savedDoc = Document
-                                        { id        = doc.id
-                                        , title     = doc.title
-                                        , body      = updReq.body
-                                        , format    = doc.format
-                                        , folder    = doc.folder
-                                        , tags      = doc.tags
-                                        , isPinned  = doc.isPinned
-                                        , revision  = nextRevisionNumber doc.revision
-                                        , createdAt = doc.createdAt
-                                        , updatedAt = sampleLaterUtcTime
-                                        , deletedAt = doc.deletedAt
-                                        }
+                                    savedDoc = withDocumentSummary
+                                        (\ sm -> sm
+                                            { revision  = nextRevisionNumber doc.revision
+                                            , updatedAt = sampleLaterUtcTime
+                                            })
+                                        (withDocBody updReq.body doc)
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict savedDoc
                             Nothing -> pure (Right (mkHttpResponse 400 "{}"))
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
@@ -3389,12 +3378,20 @@ spec = do
                     { extRuntime = (applyDocumentCreated jaMessages (Right doc) authBase).extRuntime { enabledExtensions = Set.insert extLint authBase.extRuntime.enabledExtensions }
                     , draft             = withDraftBody (DocumentBody "見れるし食べれない。できるし、できるし、出来る。\n") (draftFromDocument doc)
                     }
-            -- Run lint command -> populates diagnostics, opens lint panel, dispatches CmdSetDiagnostics
+            -- Run lint command -> populates diagnostics, opens lint panel, dispatches CmdSetDiagnostics with active locale
             (stLinted, _) <- runActionQueue env [RunExtensionCommand extLint cmdLint] stLintBase
             stLinted.extRuntime.lintPanelOpen `shouldBe` True
             length stLinted.extRuntime.lintDiagnostics `shouldBe` 3
             cmdsAfterLint <- readIORef editorCmdsRef
-            any (\case CmdSetDiagnostics ds -> length ds == 3; _ -> False) cmdsAfterLint `shouldBe` True
+            any (\case CmdSetDiagnostics ResolvedLocaleJa ds -> length ds == 3; _ -> False) cmdsAfterLint `shouldBe` True
+
+            -- Runtime UI locale switch while lintDiagnostics is non-empty re-emits CmdSetDiagnostics in the new locale
+            writeIORef editorCmdsRef []
+            (stLintedEn, _) <- runActionQueue env [SetUiLocale LocaleEn] stLinted
+            cmdsAfterLocaleSwitch <- readIORef editorCmdsRef
+            any (\case CmdSetDiagnostics ResolvedLocaleEn ds -> length ds == 3; _ -> False) cmdsAfterLocaleSwitch `shouldBe` True
+            encodeEditorCommandJson (CmdSetDiagnostics ResolvedLocaleEn stLintedEn.extRuntime.lintDiagnostics)
+                `shouldSatisfy` Txt.isInfixOf "ra-nuki"
 
             -- View renders lint panel & statusbar counter & Quick Fix buttons
             let htmlLint :: Text
@@ -3425,7 +3422,7 @@ spec = do
             stAfterEdit.extRuntime.lintDiagnostics `shouldBe` []
             toText stAfterEdit.draft.body `shouldBe` editedBody
             cmdsEditClear <- readIORef editorCmdsRef
-            any (\case CmdSetDiagnostics [] -> True; _ -> False) cmdsEditClear `shouldBe` True
+            any (\case CmdSetDiagnostics _ [] -> True; _ -> False) cmdsEditClear `shouldBe` True
 
             -- ToggleLintPanel closes extensionsPanelOpen when opening
             (stLintPanelToggled, _) <- runActionQueue env [ToggleLintPanel] (stLinted { extRuntime = stLinted.extRuntime { lintPanelOpen = False, extensionsPanelOpen = True } })
@@ -3448,7 +3445,7 @@ spec = do
             stCleared.extRuntime.lintDiagnostics `shouldBe` []
             stCleared.extRuntime.lintPanelOpen `shouldBe` False
             cmdsClear <- readIORef editorCmdsRef
-            any (\case CmdSetDiagnostics [] -> True; _ -> False) cmdsClear `shouldBe` True
+            any (\case CmdSetDiagnostics _ [] -> True; _ -> False) cmdsClear `shouldBe` True
 
 
     describe "M69 Phase 3: Macro Manager Enhancements, TargetMacroSlot, Snapshots & Shortcut Filtering" $ do

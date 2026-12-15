@@ -45,7 +45,7 @@ import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.IORef                       (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import           Data.Maybe                       (fromMaybe, isJust, isNothing)
+import           Data.Maybe                       (fromMaybe, isNothing)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
@@ -96,16 +96,18 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
-    , ChangePasswordRequest(..)
+    , ChangePasswordRequest
     , DeleteAccountRequest(..)
     , LoginRequest(..)
-    , RegisterRequest(..)
+    , RegisterRequest
     , RevokeSessionsResponse(..)
     , StorageUsageResponse
     , UpdateProfileRequest(..)
-    , UpdateTrashRetentionRequest(..)
+    , UpdateTrashRetentionRequest
     , UserId
     , UserProfile(..)
+    , ValidatedChangePasswordRequest(..)
+    , ValidatedRegisterRequest(..)
     , validateChangePasswordRequest
     , validateRegisterRequest
     , validateUpdateTrashRetentionRequest
@@ -121,6 +123,7 @@ import           TamaTsuzura.Common.Preferences
     , validateBatchUpsertCursorsRequest
     , validateUpdateUserPreferencesRequest
     )
+import           TamaTsuzura.Common.Quantity      (clampNonNegativeInt)
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -135,7 +138,8 @@ import           TamaTsuzura.Common.Share
     , PublicSharedDocumentResponse(..)
     , ShareToken
     , UnlockSharedDocumentRequest(..)
-    , UpsertDocumentShareRequest(..)
+    , UpsertDocumentShareRequest
+    , ValidatedUpsertDocumentShareRequest(..)
     , validateUpsertDocumentShareRequest
     )
 import           TamaTsuzura.Common.Template
@@ -1307,7 +1311,7 @@ handleRevokeOtherSessions storageRunner csrfSession = do
     count <- runStorage storageRunner $ \ handle ->
         deleteOtherUserSessions handle csrfSession.authenticated.user.id csrfSession.authenticated.session.tokenHash
     pure RevokeSessionsResponse
-        { revokedCount = count
+        { revokedCount = clampNonNegativeInt count
         }
 
 handleRevokeAllSessions ::
@@ -1321,7 +1325,7 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
     let clearHeader :: Text
         clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
-        { revokedCount = count
+        { revokedCount = clampNonNegativeInt count
         }
 
 handleRevokeSessionById ::
@@ -1413,7 +1417,7 @@ handleUpdateTrashRetention ::
     -> UpdateTrashRetentionRequest
     -> Handler StorageUsageResponse
 handleUpdateTrashRetention storageRunner csrfSession req = do
-    validatedReq <-
+    validRetention <-
         either
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
@@ -1422,7 +1426,7 @@ handleUpdateTrashRetention storageRunner csrfSession req = do
         Storage.updateUserTrashRetention
             handle
             csrfSession.authenticated.user.id
-            validatedReq.trashRetentionDays
+            validRetention
 
 handleGetUserPreferences ::
        StorageRunner
@@ -1655,8 +1659,8 @@ handleUpsertDocumentShare authCfg storageRunner rawId csrfSession reqVault rawRe
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateUpsertDocumentShareRequest now rawReq)
-    passcodeUpdate <- case req.passcode of
-        Just pc -> do
+    passcodeUpdate <- case req.passcodeUpdate of
+        SetPasscode pc -> do
             let mClientIp :: Maybe Text
                 mClientIp = lookupClientIpFromVault reqVault
 
@@ -1680,8 +1684,8 @@ handleUpsertDocumentShare authCfg storageRunner rawId csrfSession reqVault rawRe
                     Left cryptoErr -> do
                         logStderrText ("Share passcode hashing failed: " <> toText cryptoErr)
                         Servant.throwError (apiErrorToServerError internalServerError)
-        Nothing ->
-            pure (if req.clearPasscode then ClearPasscode else KeepPasscode)
+        ClearPasscode -> pure ClearPasscode
+        KeepPasscode  -> pure KeepPasscode
     eFreshToken <- liftIO generateShareToken
     freshToken <- case eFreshToken of
         Right tok -> pure tok
@@ -1721,18 +1725,9 @@ handleGetPublicSharedDocument storageRunner rawToken = do
     case mLookup of
         Nothing ->
             Servant.throwError (apiErrorToServerError (storageErrorToApiError SharedDocumentNotFound))
-        Just lookupRec ->
-            if isJust lookupRec.passcodeHash
-                then pure PublicSharedDocumentResponse
-                    { passcodeRequired = True
-                    , expiresAt        = lookupRec.document.expiresAt
-                    , document         = Nothing
-                    }
-                else pure PublicSharedDocumentResponse
-                    { passcodeRequired = False
-                    , expiresAt        = lookupRec.document.expiresAt
-                    , document         = Just lookupRec.document
-                    }
+        Just lookupRec -> case lookupRec.passcodeHash of
+            Just _  -> pure (ShareLocked lookupRec.document.expiresAt)
+            Nothing -> pure (ShareUnlocked lookupRec.document)
 
 handleUnlockPublicSharedDocument ::
        AuthConfig
@@ -1775,12 +1770,7 @@ handleUnlockPublicSharedDocument authCfg storageRunner rawToken reqVault req = d
         case mLookup of
             Just lookupRec | Just storedHash <- lookupRec.passcodeHash ->
                 if verifySharePasscode req.passcode storedHash
-                    then
-                        pure PublicSharedDocumentResponse
-                            { passcodeRequired = False
-                            , expiresAt        = lookupRec.document.expiresAt
-                            , document         = Just lookupRec.document
-                            }
+                    then pure (ShareUnlocked lookupRec.document)
                     else
                         Servant.throwError $ apiErrorToServerError ApiError
                             { code    = ErrUnauthorized

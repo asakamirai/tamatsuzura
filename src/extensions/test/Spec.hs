@@ -15,22 +15,29 @@ import           TamaTsuzura.Common.Document               (DocumentBody(..), Do
 import           TamaTsuzura.Common.Ruby                   (defaultRubyConvertOptions)
 import           TamaTsuzura.Common.Text                   (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
+    ( CommandExecutionProfile(..)
+    , CommandId(..)
     , DiagnosticQuickFix(..)
     , DiagnosticRange(..)
     , DiagnosticSeverity(..)
-    , Extension(..)
     , ExtensionCommand(..)
     , ExtensionContext(..)
     , ExtensionDiagnostic(..)
     , ExtensionDocumentMeta(..)
     , ExtensionError(..)
+    , ExtensionErrorCode(..)
     , ExtensionMetadataPatch(..)
     , ExtensionResult(..)
+    , PatchField(..)
+    , ResolvedLocale(..)
     , TextSelection(..)
     , defaultExtensionContext
     , defaultExtensionResult
     , findExtensionCommand
+    , jaEnText
+    , profilePromptsOnRun
+    , resolveExtensionError
+    , resolveLocalizedText
     , runExtensionCommand
     , validateExtensionRegistry
     )
@@ -48,7 +55,6 @@ import           TamaTsuzura.Extensions.JapaneseProseLint
     , defaultProseLintOptions
     , japaneseProseLintExtension
     , lintJapaneseProse
-    , lintJapaneseProseWithLocale
     , maxProseDiagnostics
     )
 import           TamaTsuzura.Extensions.MarkdownFormatter
@@ -109,7 +115,7 @@ spec = do
                 input = DocumentBody "hello   \r\nworld\t \r\n"
                 expected :: DocumentBody
                 expected = DocumentBody "hello\nworld\n"
-            trimTrailingSpacesExtension.transformBuffer input `shouldBe` expected
+            trimTrailingSpaces input `shouldBe` expected
             fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (defaultExtensionContext input FormatPlainText))
                 `shouldBe` Right expected
             trimTrailingSpaces (DocumentBody "") `shouldBe` DocumentBody ""
@@ -257,9 +263,9 @@ spec = do
                 Right (DocumentBody out) -> do
                     out `shouldSatisfy` Txt.isInfixOf "# 残る見出し"
                     out `shouldSatisfy` Txt.isInfixOf "本文"
-                Left err -> fail ("Expected Right for unclosed TOC, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected Right for unclosed TOC, got: " <> show err)
 
-            -- Document without headings returns ExtensionCommandFailed via runExtensionCommand
+            -- Document without headings returns ExtensionExecutionError via runExtensionCommand
             runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext (DocumentBody "見出しなしテキスト") FormatMarkdown)
                 `shouldSatisfy` isCommandFailed
 
@@ -315,7 +321,7 @@ spec = do
                 trickyInput = DocumentBody "---\n# a\n```\n---\n"
             case insertOrUpdateToc trickyInput of
                 Right res -> insertOrUpdateToc res `shouldBe` Right res
-                Left err  -> fail ("Expected Right for trickyInput, got: " <> Txt.unpack err)
+                Left err  -> fail ("Expected Right for trickyInput, got: " <> show err)
 
             -- Unclosed <!-- TOC --> before a fenced block containing <!-- /TOC --> must NOT corrupt the fence
             let fenceTocInput :: DocumentBody
@@ -324,7 +330,7 @@ spec = do
                 Right (DocumentBody out) -> do
                     out `shouldSatisfy` Txt.isInfixOf "```markdown\n<!-- /TOC -->\n```"
                     insertOrUpdateToc (DocumentBody out) `shouldBe` Right (DocumentBody out)
-                Left err -> fail ("Expected Right for fenceTocInput, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected Right for fenceTocInput, got: " <> show err)
 
             -- M21 Phase 3: blockquote headings (> # Title) share slug numbering with top-level headings,
             -- while fenced code blocks inside blockquotes are ignored
@@ -419,7 +425,12 @@ spec = do
                     , "# section"
                     ])
             insertOrUpdateToc emptyThenSection `shouldBe` Right expected
-            insertOrUpdateToc (DocumentBody "#\n##   \n") `shouldBe` Left "no_headings"
+            insertOrUpdateToc (DocumentBody "#\n##   \n") `shouldBe` Left
+                (ExtensionExecutionError
+                    ExtErrNoTargetFound
+                    (jaEnText
+                        "見出しが見つからないため目次を生成できません。"
+                        "No headings found to generate Table of Contents."))
 
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
             property $ \ str ->
@@ -466,12 +477,12 @@ spec = do
                 `shouldBe` Right (DocumentBody "b\na\n")
             runExtensionCommand textTransformExtension (CommandId "sort-lines") selSortCtx
                 `shouldBe` Right (defaultExtensionResult (DocumentBody "header\na\nb\nc\nfooter"))
-                    { summary       = Just "行を昇順ソートしました。"
+                    { summary       = Just (jaEnText "行を昇順ソートしました。" "Sorted lines in ascending order.")
                     , nextSelection = Just (TextSelection 7 12)
                     }
             runExtensionCommand textTransformExtension (CommandId "sort-lines") emojiSelCtx
                 `shouldBe` Right (defaultExtensionResult (DocumentBody "📝\na\nc\n"))
-                    { summary       = Just "行を昇順ソートしました。"
+                    { summary       = Just (jaEnText "行を昇順ソートしました。" "Sorted lines in ascending order.")
                     , nextSelection = Just (TextSelection 3 6)
                     }
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "dedupe-lines") dedupeCtx)
@@ -505,14 +516,14 @@ spec = do
             resDefault <- either (fail . show) pure $
                 runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxDefault
             resDefault.nextBody `shouldBe` expectedProtected
-            resDefault.summary `shouldBe` Just "全角英数字を半角へ統一しました（9 文字変換）。"
+            resDefault.summary `shouldBe` Just (jaEnText "全角英数字を半角へ統一しました（9 文字変換）。" "Converted fullwidth alphanumerics to halfwidth (9 characters).")
 
             let ctxNone :: ExtensionContext
                 ctxNone = ctxDefault { params = Map.singleton "protect_context" "none" }
             resNone <- either (fail . show) pure $
                 runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxNone
             resNone.nextBody `shouldBe` normalizeFullwidthAlnum sample
-            resNone.summary `shouldSatisfy` maybe False (Txt.isInfixOf "文字変換")
+            fmap (resolveLocalizedText ResolvedLocaleJa) resNone.summary `shouldSatisfy` maybe False (Txt.isInfixOf "文字変換")
 
             -- Mid-line selection converts leading fullwidth space inside selection; inside-fence selection stays protected
             let midLineDoc :: DocumentBody
@@ -531,7 +542,7 @@ spec = do
             resInFence <- either (fail . show) pure $
                 runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxInFence
             resInFence.nextBody `shouldBe` fencedDoc
-            resInFence.summary `shouldBe` Just "全角英数字を半角へ統一しました（変換対象なし）。"
+            resInFence.summary `shouldBe` Just (jaEnText "全角英数字を半角へ統一しました（変換対象なし）。" "No fullwidth alphanumerics to convert.")
 
             -- Mid-line selection starting with "~~~" outside a fence must not falsely open a fence
             let midTildeDoc :: DocumentBody
@@ -614,7 +625,7 @@ spec = do
                 `shouldBe` Right (DocumentBody "｜a{b}《r》")
             runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxSel
                 `shouldBe` Right (defaultExtensionResult (DocumentBody "昨日｜今日《きょう》と{明日|あした}"))
-                    { summary       = Just "ルビ・傍点記法を統一しました。"
+                    { summary       = Just (jaEnText "ルビ・傍点記法を統一しました。" "Normalized ruby and emphasis dot notation.")
                     , nextSelection = Just (TextSelection 2 10)
                     }
 
@@ -777,12 +788,12 @@ spec = do
             let csvInput :: DocumentBody
                 csvInput = DocumentBody "名前,説明,備考\n\"山田, 太郎\",A|B,\"\"\"引用\"\"\"\n"
             case csvTsvToMarkdownTable DelimAuto csvInput of
-                Left err -> fail ("Expected CSV->table success, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected CSV->table success, got: " <> show err)
                 Right tbl -> do
                     toText tbl `shouldSatisfy` Txt.isInfixOf "山田, 太郎"
                     toText tbl `shouldSatisfy` Txt.isInfixOf "A\\|B"
                     case markdownTableToCsvTsv DelimCsv tbl of
-                        Left err2 -> fail ("Expected table->CSV success, got: " <> Txt.unpack err2)
+                        Left err2 -> fail ("Expected table->CSV success, got: " <> show err2)
                         Right backCsv -> do
                             toText backCsv `shouldSatisfy` Txt.isInfixOf "\"山田, 太郎\""
                             toText backCsv `shouldSatisfy` Txt.isInfixOf "A|B"
@@ -791,7 +802,7 @@ spec = do
             let tsvInput :: DocumentBody
                 tsvInput = DocumentBody "Col1\tCol2\nval1\tval2\n"
             case csvTsvToMarkdownTable DelimAuto tsvInput of
-                Left err -> fail ("Expected TSV->table success, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected TSV->table success, got: " <> show err)
                 Right tbl ->
                     markdownTableToCsvTsv DelimTsv tbl `shouldBe` Right tsvInput
 
@@ -939,12 +950,12 @@ spec = do
             let csvBsPipe :: DocumentBody
                 csvBsPipe = DocumentBody "K,V\n\"a\\|b\",\"line1\n\nline2\"\n"
             case csvTsvToMarkdownTable DelimCsv csvBsPipe of
-                Left err -> fail ("Expected CSV backslash-pipe success, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected CSV backslash-pipe success, got: " <> show err)
                 Right tbl -> do
                     -- Must stay 2 columns (not split on a\\|b)
                     toText tbl `shouldSatisfy` Txt.isInfixOf "a\\\\\\|b"
                     case markdownTableToCsvTsv DelimCsv tbl of
-                        Left err2 -> fail ("Expected table->CSV round-trip success, got: " <> Txt.unpack err2)
+                        Left err2 -> fail ("Expected table->CSV round-trip success, got: " <> show err2)
                         Right back ->
                             toText back `shouldSatisfy` Txt.isInfixOf "a\\|b,line1  line2"
             csvTsvToMarkdownTable DelimCsv (DocumentBody "\"foo\"bar,baz\nnext,row\n")
@@ -982,19 +993,20 @@ spec = do
 
             -- Read back via sync-frontmatter-to-meta
             case syncFrontmatterToMetadataBody False written of
-                Left err -> fail ("Expected Frontmatter parse success, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected Frontmatter parse success, got: " <> show err)
                 Right (keptBody, mPatch, fields) -> do
                     keptBody `shouldBe` written
-                    fields `shouldBe` ["タイトル", "フォルダ", "タグ"]
+                    map (resolveLocalizedText ResolvedLocaleJa) fields `shouldBe` ["タイトル", "フォルダ", "タグ"]
+                    map (resolveLocalizedText ResolvedLocaleEn) fields `shouldBe` ["title", "folder", "tags"]
                     mPatch `shouldBe` Just ExtensionMetadataPatch
-                        { patchTitle  = Just "第一章 \"旅立ち\""
-                        , patchFolder = Just (Just "novel/arc1")
-                        , patchTags   = Just ["小説", "長編"]
+                        { patchTitle  = SetField "第一章 \"旅立ち\""
+                        , patchFolder = SetField (Just "novel/arc1")
+                        , patchTags   = SetField ["小説", "長編"]
                         }
 
             -- Remove frontmatter option strips header and single blank line
             case syncFrontmatterToMetadataBody True written of
-                Left err -> fail ("Expected Frontmatter removal success, got: " <> Txt.unpack err)
+                Left err -> fail ("Expected Frontmatter removal success, got: " <> show err)
                 Right (strippedBody, _, _) ->
                     strippedBody `shouldBe` DocumentBody "本文スタート。\n"
 
@@ -1013,9 +1025,11 @@ spec = do
                     toText res.nextBody `shouldSatisfy` Txt.isPrefixOf "---\ntitle: "
                     toText res.nextBody `shouldSatisfy` Txt.isSuffixOf "---\n\n初稿です。\n"
 
-        it "applies interactive prefix-suffix-lines command with promptOnRun flag and blank-line skipping" $ do
-            fmap (.promptOnRun) (findExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines"))
+        it "applies interactive prefix-suffix-lines command with InteractiveTransformCommand profile and blank-line skipping" $ do
+            fmap (profilePromptsOnRun . (.executionProfile)) (findExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines"))
                 `shouldBe` Just True
+            fmap (.executionProfile) (findExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines"))
+                `shouldBe` Just InteractiveTransformCommand
             let ctx :: ExtensionContext
                 ctx = (defaultExtensionContext (DocumentBody "一行目\n\n二行目\n") FormatPlainText)
                     { params = Map.fromList [("prefix", "> "), ("suffix", "。"), ("skip_blank", "true")]
@@ -1098,61 +1112,65 @@ spec = do
                     map (.ruleId) res.diagnostics `shouldBe` ["custom-ng-word"]
                     fmap (.line) (take 1 (map (.range) res.diagnostics)) `shouldBe` [8]
 
-        it "M70 Phase 3: localizes extension summaries, errors, lint diagnostics, and Quick Fix labels when ctx.locale is English" $ do
+        it "M70 Phase 3 / M76 v3: localizes extension summaries, structured errors, lint diagnostics, and Quick Fix labels via LocalizedText" $ do
             let baseCtx :: DocumentBody -> DocumentFormat -> ExtensionContext
-                baseCtx b fmt = (defaultExtensionContext b fmt) { locale = "en" }
+                baseCtx b fmt = (defaultExtensionContext b fmt) { locale = ResolvedLocaleEn }
 
-            -- defaultExtensionContext defaults to "ja"
-            (defaultExtensionContext (DocumentBody "") FormatPlainText).locale `shouldBe` "ja"
+            -- defaultExtensionContext defaults to ResolvedLocaleJa
+            (defaultExtensionContext (DocumentBody "") FormatPlainText).locale `shouldBe` ResolvedLocaleJa
 
-            -- 1. TrimTrailingSpaces English summary
+            -- 1. TrimTrailingSpaces bilingual summary
             case runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (baseCtx (DocumentBody "abc   \ndef  \n") FormatPlainText) of
-                Right res -> res.summary `shouldBe` Just "Removed trailing whitespace."
+                Right res -> do
+                    fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldBe` Just "Removed trailing whitespace."
+                    fmap (resolveLocalizedText ResolvedLocaleJa) res.summary `shouldBe` Just "行末の不要な空白を除去しました。"
                 Left err  -> fail ("Expected success, got: " <> show err)
 
-            -- 2. TextTransform English summary
+            -- 2. TextTransform bilingual summary
             let pfxCtx :: ExtensionContext
                 pfxCtx = (baseCtx (DocumentBody "one line\n") FormatPlainText)
                     { params = Map.fromList [("prefix", "> "), ("skip_blank", "true")]
                     }
             case runExtensionCommand textTransformExtension (CommandId "prefix-suffix-lines") pfxCtx of
-                Right res -> res.summary `shouldBe` Just "Applied prefix/suffix to lines."
+                Right res -> fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldBe` Just "Applied prefix/suffix to lines."
                 Left err  -> fail ("Expected success, got: " <> show err)
 
-            -- 3. MarkdownFormatter English summary
+            -- 3. MarkdownFormatter bilingual summary
             case runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") (baseCtx (DocumentBody "#Heading\n") FormatMarkdown) of
-                Right res -> res.summary `shouldBe` Just "Formatted Markdown."
+                Right res -> fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldBe` Just "Formatted Markdown."
                 Left err  -> fail ("Expected success, got: " <> show err)
 
-            -- 4. MarkdownTableTools English summary & localized error
+            -- 4. MarkdownTableTools bilingual summary & structured error
             case runExtensionCommand markdownTableToolsExtension (CommandId "align-tables") (baseCtx (DocumentBody "no table\n") FormatMarkdown) of
-                Right res -> res.summary `shouldBe` Just "No GFM tables found to align."
+                Right res -> fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldBe` Just "No GFM tables found to align."
                 Left err  -> fail ("Expected success, got: " <> show err)
             case runExtensionCommand markdownTableToolsExtension (CommandId "table-to-csv-tsv") (baseCtx (DocumentBody "no table\n") FormatMarkdown) of
-                Left (ExtensionCommandFailed msg) -> msg `shouldBe` "No Markdown tables found to convert."
-                other                             -> fail ("Expected English table error, got: " <> show other)
+                Left err@(ExtensionExecutionError ExtErrNoTargetFound _) ->
+                    resolveExtensionError ResolvedLocaleEn err `shouldBe` "No Markdown tables found to convert."
+                other -> fail ("Expected structured English table error, got: " <> show other)
 
-            -- 5. MarkdownStructureTools English summary & error
+            -- 5. MarkdownStructureTools bilingual summary & structured error
             case runExtensionCommand markdownStructureToolsExtension (CommandId "sync-frontmatter-to-meta") (baseCtx (DocumentBody "# Only heading\n") FormatMarkdown) of
-                Left (ExtensionCommandFailed msg) -> msg `shouldSatisfy` Txt.isInfixOf "YAML Frontmatter"
-                other                             -> fail ("Expected English frontmatter error, got: " <> show other)
+                Left err@(ExtensionExecutionError ExtErrNoTargetFound _) ->
+                    resolveExtensionError ResolvedLocaleEn err `shouldSatisfy` Txt.isInfixOf "YAML Frontmatter"
+                other -> fail ("Expected structured English frontmatter error, got: " <> show other)
             case runExtensionCommand markdownStructureToolsExtension (CommandId "shift-headings") (baseCtx (DocumentBody "# Title\n") FormatMarkdown) of
-                Right res -> res.summary `shouldBe` Just "Shifted heading levels (1 heading)."
+                Right res -> fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldBe` Just "Shifted heading levels (1 heading)."
                 Left err  -> fail ("Expected success, got: " <> show err)
 
-            -- 6. JapaneseProseLint English diagnostics, Quick Fix titles, and summary
+            -- 6. JapaneseProseLint bilingual diagnostics, Quick Fix titles, and summary
             let lintDoc :: DocumentBody
                 lintDoc = DocumentBody "見れる。できるし、できるけれど、出来る。「未閉鎖\n"
-                enDiags :: [ExtensionDiagnostic]
-                enDiags = lintJapaneseProseWithLocale True defaultProseLintOptions FormatPlainText lintDoc
-            any (\ d -> d.ruleId == "ranuki-kotoba" && Txt.isInfixOf "ra-nuki" d.message) enDiags `shouldBe` True
-            any (\ d -> d.ruleId == "ranuki-kotoba" && fmap (.fixTitle) d.quickFix == Just "Replace with \"見られる\"") enDiags `shouldBe` True
-            any (\ d -> d.ruleId == "unmatched-bracket" && Txt.isInfixOf "Missing closing bracket" d.message) enDiags `shouldBe` True
-            any (\ d -> d.ruleId == "orthography-variant" && Txt.isInfixOf "Spelling variant" d.message) enDiags `shouldBe` True
+                diags :: [ExtensionDiagnostic]
+                diags = lintJapaneseProse defaultProseLintOptions FormatPlainText lintDoc
+            any (\ d -> d.ruleId == "ranuki-kotoba" && Txt.isInfixOf "ra-nuki" (resolveLocalizedText ResolvedLocaleEn d.message)) diags `shouldBe` True
+            any (\ d -> d.ruleId == "ranuki-kotoba" && fmap (resolveLocalizedText ResolvedLocaleEn . (.fixTitle)) d.quickFix == Just "Replace with \"見られる\"") diags `shouldBe` True
+            any (\ d -> d.ruleId == "unmatched-bracket" && Txt.isInfixOf "Missing closing bracket" (resolveLocalizedText ResolvedLocaleEn d.message)) diags `shouldBe` True
+            any (\ d -> d.ruleId == "orthography-variant" && Txt.isInfixOf "Spelling variant" (resolveLocalizedText ResolvedLocaleEn d.message)) diags `shouldBe` True
             case runExtensionCommand japaneseProseLintExtension (CommandId "lint-japanese-prose") (baseCtx lintDoc FormatPlainText) of
                 Right res -> do
-                    res.summary `shouldSatisfy` maybe False (Txt.isInfixOf "Lint complete:")
-                    all (\ d -> not (Txt.isInfixOf "ら抜き" d.message)) res.diagnostics `shouldBe` True
+                    fmap (resolveLocalizedText ResolvedLocaleEn) res.summary `shouldSatisfy` maybe False (Txt.isInfixOf "Lint complete:")
+                    all (\ d -> not (Txt.isInfixOf "ら抜き" (resolveLocalizedText ResolvedLocaleEn d.message))) res.diagnostics `shouldBe` True
                 Left err -> fail ("Expected English lint success, got: " <> show err)
 
         it "M75 Phase 2: preserves YAML Frontmatter in MarkdownFormatter even when listMarker is '*'" $ do
@@ -1244,7 +1262,7 @@ spec = do
             length varDiags `shouldBe` maxProseDiagnostics
             let variantOnly :: [ExtensionDiagnostic]
                 variantOnly = filter (\ d -> d.ruleId == "orthography-variant") varDiags
-            any (\ d -> Txt.isInfixOf "260回" d.message && Txt.isInfixOf "220回" d.message) variantOnly `shouldBe` True
+            any (\ d -> Txt.isInfixOf "260回" (resolveLocalizedText ResolvedLocaleJa d.message) && Txt.isInfixOf "220回" (resolveLocalizedText ResolvedLocaleJa d.message)) variantOnly `shouldBe` True
 
             -- Long sentence with ruby (stripped length <= threshold must NOT warn) vs without ruby (> threshold MUST warn)
             let rubySentence :: Text
@@ -1275,8 +1293,8 @@ spec = do
             all (\ d -> d.ruleId == "unmatched-bracket") stormDiags `shouldBe` True
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
-isCommandFailed (Left ExtensionCommandFailed{}) = True
-isCommandFailed _                               = False
+isCommandFailed (Left ExtensionExecutionError{}) = True
+isCommandFailed _                                = False
 
 isFullwidthTarget :: Char -> Bool
 isFullwidthTarget ch =

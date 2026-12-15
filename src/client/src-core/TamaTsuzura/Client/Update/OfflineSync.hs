@@ -177,11 +177,13 @@ import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , Tag
     , isTrashed
     , toDocumentSummary
     , validateDocumentBody
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -191,6 +193,11 @@ import           TamaTsuzura.Common.Merge
     , mergeThreeWay
     , resolveConflictBlock
     , resolveMergeOutcome
+    )
+import           TamaTsuzura.Common.Quantity
+    ( ConflictIndex
+    , conflictIndexValue
+    , zeroConflictIndex
     )
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
@@ -399,7 +406,7 @@ handleApplyStaleDraft env = do
                     , restoredDraftDocId  = Just doc.id
                     , staleDraftPrompt    = Nothing
                     }
-                unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                 syncLocalDraftForCurrentState env
                 syncEditorFromCurrentState env True
         _ -> pure ()
@@ -441,7 +448,7 @@ handleDiscardCurrentDraft env = do
                             , canUndo            = False
                             , canRedo            = False
                             }
-                        unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics [])))
+                        unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                         syncEditorFromCurrentState env True
                 for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
 
@@ -954,20 +961,8 @@ handleTabEventReceived env ev = do
             modify $ \ s ->
                 let promotedDoc :: Maybe Document
                     promotedDoc = case (promotedSelected, s.selectedDocument) of
-                        (True, Just selDoc) -> Just Document
-                            { id        = newDocId
-                            , title     = selDoc.title
-                            , body      = selDoc.body
-                            , format    = selDoc.format
-                            , folder    = selDoc.folder
-                            , tags      = selDoc.tags
-                            , isPinned  = selDoc.isPinned
-                            , revision  = selDoc.revision
-                            , createdAt = selDoc.createdAt
-                            , updatedAt = selDoc.updatedAt
-                            , deletedAt = selDoc.deletedAt
-                            }
-                        _ -> s.selectedDocument
+                        (True, Just selDoc) -> Just (withDocumentSummary (\ sm -> sm { id = newDocId }) selDoc)
+                        _                   -> s.selectedDocument
 
                     nextStoredDrafts :: Map DocumentId StoredDraft
                     nextStoredDrafts = case mOldId of
@@ -1050,34 +1045,14 @@ handleTabEventReceived env ev = do
                             (TabSoftDelete (Just _), Just selDoc) -> isNothing selDoc.deletedAt
                             _                                     -> False
 
-                markDocTrashed :: Maybe UTCTime -> Document -> Document
-                markDocTrashed mTs d = Document
-                    { id        = d.id
-                    , title     = d.title
-                    , body      = d.body
-                    , format    = d.format
-                    , folder    = d.folder
-                    , tags      = d.tags
-                    , isPinned  = False
-                    , revision  = d.revision
-                    , createdAt = d.createdAt
-                    , updatedAt = d.updatedAt
-                    , deletedAt = mTs <|> d.deletedAt
-                    }
-
                 markSummaryTrashed :: Maybe UTCTime -> DocumentSummary -> DocumentSummary
-                markSummaryTrashed mTs ds = DocumentSummary
-                    { id        = ds.id
-                    , title     = ds.title
-                    , format    = ds.format
-                    , folder    = ds.folder
-                    , tags      = ds.tags
-                    , isPinned  = False
-                    , revision  = ds.revision
-                    , createdAt = ds.createdAt
-                    , updatedAt = ds.updatedAt
-                    , deletedAt = mTs <|> ds.deletedAt
-                    }
+                markSummaryTrashed mTs ds = case (mTs, ds.lifecycle) of
+                    (Just ts, _)            -> ds { lifecycle = DocTrashed ts }
+                    (Nothing, DocTrashed _) -> ds
+                    (Nothing, DocActive _)  -> ds { lifecycle = DocActive False }
+
+                markDocTrashed :: Maybe UTCTime -> Document -> Document
+                markDocTrashed mTs = withDocumentSummary (markSummaryTrashed mTs)
             modify $ \ s ->
                 let nextCachedDocs :: Map DocumentId CachedDocument
                     nextCachedDocs = case deleteKind of
@@ -1238,7 +1213,7 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                 , canRedo           = bodyUnchanged && s.canRedo
                                 }
                             when (not bodyUnchanged && not (null st.extRuntime.lintDiagnostics)) $
-                                io_ (env.sendEditorCmd (CmdSetDiagnostics []))
+                                io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
                             when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
                 Left err | fromDelete && isNotFoundError err -> do
                     for_ (currentUserId st) $ \ uid ->
@@ -2087,7 +2062,7 @@ handleConflictMergeLoaded env seqNo reqSeq docId eServerDoc eBaseRev = do
                                     , isSavingAsNew         = False
                                     , expandedCleanRegions  = Set.empty
                                     , lastJumpedConflictIdx = Nothing
-                                    , activeConflictIdx     = if outcome.conflictCount > 0 then Just 0 else Nothing
+                                    , activeConflictIdx     = if outcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
                                     , mergeViewTab          = MergeTabResolve
                                     , compareBaseline       = MergeCompareOursVsTheirs
                                     , previewBaseline       = MergePreviewVsServer
@@ -2110,7 +2085,7 @@ handleConflictMergeLoaded env seqNo reqSeq docId eServerDoc eBaseRev = do
             _ -> pure ()
 
 -- | 'SelectMergeChoice' アクションを処理する: 3-way マージ内の特定競合ブロックの解決方針を選択する
-handleSelectMergeChoice :: Int -> ConflictChoice -> Effect () () ClientState ClientAction
+handleSelectMergeChoice :: ConflictIndex -> ConflictChoice -> Effect () () ClientState ClientAction
 handleSelectMergeChoice idx choice =
     modify $ \ s -> case s.conflictMerge of
         Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
@@ -2139,8 +2114,8 @@ handleSelectAllMergeChoices :: ConflictChoice -> Effect () () ClientState Client
 handleSelectAllMergeChoices choice =
     modify $ \ s -> case s.conflictMerge of
         Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
-            let allChoices :: Map Int ConflictChoice
-                allChoices = Map.fromList [ (i, choice) | i <- [0 .. ms.mergeOutcome.conflictCount - 1] ]
+            let allChoices :: Map ConflictIndex ConflictChoice
+                allChoices = Map.fromList [ (cb.conflictIndex, choice) | MergeConflict cb <- ms.mergeOutcome.regions ]
 
                 nextMeta :: Map MetadataField MetadataChoice
                 nextMeta = case choice of
@@ -2412,7 +2387,7 @@ handleConflictMergeReloaded env seqNo reqSeq docId preservedLocal eNewServerDoc 
                                 , isSavingAsNew         = False
                                 , expandedCleanRegions  = Set.empty
                                 , lastJumpedConflictIdx = Nothing
-                                , activeConflictIdx     = if nextOutcome.conflictCount > 0 then Just 0 else Nothing
+                                , activeConflictIdx     = if nextOutcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
                                 , mergeViewTab          = MergeTabResolve
                                 , compareBaseline       = prevMs.compareBaseline
                                 , previewBaseline       = prevMs.previewBaseline
@@ -2458,7 +2433,7 @@ handleJumpToNextUnresolvedConflict = do
     st <- get
     case st.conflictMerge of
         Just (MergeReady ms) ->
-            let unresolvedIndices :: [Int]
+            let unresolvedIndices :: [ConflictIndex]
                 unresolvedIndices =
                     [ cb.conflictIndex
                     | MergeConflict cb <- ms.mergeOutcome.regions
@@ -2467,7 +2442,7 @@ handleJumpToNextUnresolvedConflict = do
             in  case unresolvedIndices of
                     [] -> pure ()
                     (firstIdx : _) ->
-                        let nextIdx :: Int
+                        let nextIdx :: ConflictIndex
                             nextIdx = case ms.lastJumpedConflictIdx of
                                 Nothing -> firstIdx
                                 Just prevIdx ->
@@ -2482,7 +2457,7 @@ handleJumpToNextUnresolvedConflict = do
                                     , mergeViewTab          = MergeTabResolve
                                     })
                                 }
-                            io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
+                            io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
 
 -- | 'OpenDraftCenter' アクションを処理する: 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)。
@@ -2690,10 +2665,10 @@ handleExpandMergePreviewDiff showAll =
         _ -> s
 
 -- | 'FocusMergeConflict' アクションを処理する: 3-way マージ内の指定競合ブロックをアクティブ化する (M68 Phase 2)
-handleFocusMergeConflict :: Int -> Effect () () ClientState ClientAction
+handleFocusMergeConflict :: ConflictIndex -> Effect () () ClientState ClientAction
 handleFocusMergeConflict idx =
     modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | idx >= 0 && idx < ms.mergeOutcome.conflictCount ->
+        Just (MergeReady ms) | conflictIndexValue idx < ms.mergeOutcome.conflictCount ->
             s
                 { conflictMerge = Just (MergeReady ms
                     { activeConflictIdx = Just idx
@@ -2707,25 +2682,35 @@ handleJumpToMergeConflictStep :: Int -> Effect () () ClientState ClientAction
 handleJumpToMergeConflictStep delta = do
     st <- get
     case st.conflictMerge of
-        Just (MergeReady ms) | ms.mergeOutcome.conflictCount > 0 -> do
-            let cnt :: Int
-                cnt = ms.mergeOutcome.conflictCount
+        Just (MergeReady ms) ->
+            let conflictIndices :: [ConflictIndex]
+                conflictIndices = [ cb.conflictIndex | MergeConflict cb <- ms.mergeOutcome.regions ]
 
-                nextIdx :: Int
-                nextIdx = case ms.activeConflictIdx of
-                    Nothing  -> if delta >= 0 then 0 else cnt - 1
-                    Just cur -> (cur + delta) `mod` cnt
-            modify $ \ s -> s
-                { conflictMerge = Just (MergeReady ms
-                    { activeConflictIdx = Just nextIdx
-                    , mergeViewTab      = MergeTabResolve
-                    })
-                }
-            io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
+                cnt :: Int
+                cnt = length conflictIndices
+            in  case conflictIndices of
+                    [] -> pure ()
+                    (firstIdx : _) -> do
+                        let curPos :: Int
+                            curPos = case ms.activeConflictIdx of
+                                Nothing  -> if delta >= 0 then 0 else cnt - 1
+                                Just cur -> (conflictIndexValue cur + delta) `mod` cnt
+
+                            nextIdx :: ConflictIndex
+                            nextIdx = case drop curPos conflictIndices of
+                                (x : _) -> x
+                                []      -> firstIdx
+                        modify $ \ s -> s
+                            { conflictMerge = Just (MergeReady ms
+                                { activeConflictIdx = Just nextIdx
+                                , mergeViewTab      = MergeTabResolve
+                                })
+                            }
+                        io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
 
 -- | 'InsertConflictCustomTemplate' アクションを処理する: カスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける (M68 Phase 2)
-handleInsertConflictCustomTemplate :: Int -> ConflictChoice -> Effect () () ClientState ClientAction
+handleInsertConflictCustomTemplate :: ConflictIndex -> ConflictChoice -> Effect () () ClientState ClientAction
 handleInsertConflictCustomTemplate idx templateChoice =
     modify $ \ s -> case s.conflictMerge of
         Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->

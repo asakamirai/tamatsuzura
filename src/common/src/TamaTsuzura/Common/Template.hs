@@ -53,7 +53,8 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( TemplateValidationError(..)
+    , ValidationError(..)
     , maxDocumentTitleLength
     , maxTemplateBodyBytes
     , maxTemplateIdLength
@@ -83,9 +84,9 @@ instance FromJSON TemplateId where
 -- | テンプレート ID を厳格検証して構築する (URL セーフ ASCII 英数字・ハイフン・アンダースコア、1..64 文字)。
 mkTemplateId :: Text -> Either ValidationError TemplateId
 mkTemplateId raw
-    | Txt.null raw                        = Left EmptyTemplateId
-    | Txt.length raw > maxTemplateIdLength = Left (TemplateIdTooLong (Txt.length raw) maxTemplateIdLength)
-    | not (Txt.all isSafeIdChar raw)      = Left (InvalidTemplateIdChar raw)
+    | Txt.null raw                        = Left (TemplateValError EmptyTemplateId)
+    | Txt.length raw > maxTemplateIdLength = Left (TemplateValError (TemplateIdTooLong (Txt.length raw) maxTemplateIdLength))
+    | not (Txt.all isSafeIdChar raw)      = Left (TemplateValError (InvalidTemplateIdChar raw))
     | otherwise                           = Right (TemplateId raw)
   where
     isSafeIdChar :: Char -> Bool
@@ -114,16 +115,16 @@ instance FromJSON TemplateName where
 -- | テンプレート名を検証して構築する。
 mkTemplateName :: Text -> Either ValidationError TemplateName
 mkTemplateName raw
-    | Txt.any Char.isControl raw = Left TemplateNameContainsControlChar
+    | Txt.any Char.isControl raw = Left (TemplateValError TemplateNameContainsControlChar)
     | otherwise =
         let trimmed :: Text
             trimmed = Txt.strip raw
             len :: Int
             len = Txt.length trimmed
         in  if Txt.null trimmed
-                then Left EmptyTemplateName
+                then Left (TemplateValError EmptyTemplateName)
                 else if len > maxTemplateNameLength
-                    then Left (TemplateNameTooLong len maxTemplateNameLength)
+                    then Left (TemplateValError (TemplateNameTooLong len maxTemplateNameLength))
                     else Right (TemplateName trimmed)
 
 -- | 新規作成時のタイトル雛形 (任意・0..255 文字・制御文字禁止・@{{date}}@ 等の変数を含み得る)。
@@ -152,14 +153,14 @@ emptyTemplateTitlePattern = TemplateTitlePattern ""
 -- | タイトル雛形を検証して構築する。
 mkTemplateTitlePattern :: Text -> Either ValidationError TemplateTitlePattern
 mkTemplateTitlePattern raw
-    | Txt.any Char.isControl raw = Left TemplateTitleContainsControlChar
+    | Txt.any Char.isControl raw = Left (TemplateValError TemplateTitleContainsControlChar)
     | otherwise =
         let trimmed :: Text
             trimmed = Txt.strip raw
             len :: Int
             len = Txt.length trimmed
         in  if len > maxTemplateTitleLength
-                then Left (TemplateTitleTooLong len maxTemplateTitleLength)
+                then Left (TemplateValError (TemplateTitleTooLong len maxTemplateTitleLength))
                 else Right (TemplateTitlePattern trimmed)
 
 -- | テンプレートの本文雛形 (UTF-8 最大 64 KiB)。
@@ -192,7 +193,7 @@ validateTemplateBody body =
     let byteLen :: Int
         byteLen = TxtForeign.lengthWord8 (toText body)
     in  if byteLen > maxTemplateBodyBytes
-            then Left (TemplateBodyTooLarge byteLen maxTemplateBodyBytes)
+            then Left (TemplateValError (TemplateBodyTooLarge byteLen maxTemplateBodyBytes))
             else Right body
 
 -- | テンプレート本文の UTF-8 バイト長を検証して構築する。

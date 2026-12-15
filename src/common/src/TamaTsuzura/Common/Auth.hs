@@ -16,19 +16,24 @@ module TamaTsuzura.Common.Auth
     , mkDisplayName
     , Password
     , mkPassword
+    , ValidatedNewPassword
     , validateNewPassword
+    , validatedNewPassword
     , passwordCharLength
     , passwordByteLength
     , unsafePasswordText
+    , unsafeValidatedNewPasswordText
     , CsrfToken
     , mkCsrfToken
       -- * 認証 API DTO
     , UserProfile(..)
     , RegisterRequest(..)
+    , ValidatedRegisterRequest(..)
     , validateRegisterRequest
     , LoginRequest(..)
     , UpdateProfileRequest(..)
     , ChangePasswordRequest(..)
+    , ValidatedChangePasswordRequest(..)
     , validateChangePasswordRequest
     , DeleteAccountRequest(..)
     , ActiveSessionInfo(..)
@@ -45,24 +50,30 @@ import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
 import           Data.Bits                     (xor, (.|.))
 import qualified Data.Char                     as Char
-import           Data.Int                      (Int64)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
+import           TamaTsuzura.Common.Quantity
+    ( NonNegativeInt
+    , NonNegativeInt64
+    , PositiveInt
+    , PositiveInt64
+    , TrashRetentionDays
+    , mkTrashRetentionDays
+    )
 import           TamaTsuzura.Common.ToText     (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( AuthValidationError(..)
+    , ValidationError(..)
     , maxCsrfTokenLength
     , maxDisplayNameLength
     , maxPasswordBytes
     , maxSessionIdLength
-    , maxTrashRetentionDays
     , maxUserIdLength
     , maxUsernameLength
     , minCsrfTokenLength
     , minPasswordLength
-    , minTrashRetentionDays
     , minUsernameLength
     )
 
@@ -87,9 +98,9 @@ instance FromJSON UserId where
 -- | 文字列を検証して 'UserId' を構築するスマートコンストラクタ。
 mkUserId :: Text -> Either ValidationError UserId
 mkUserId raw
-    | Txt.null raw                   = Left EmptyUserId
-    | len > maxUserIdLength          = Left (UserIdTooLong len maxUserIdLength)
-    | not (Txt.all isUrlSafeAsc raw) = Left (InvalidUserIdChar raw)
+    | Txt.null raw                   = Left (AuthValError EmptyUserId)
+    | len > maxUserIdLength          = Left (AuthValError (UserIdTooLong len maxUserIdLength))
+    | not (Txt.all isUrlSafeAsc raw) = Left (AuthValError (InvalidUserIdChar raw))
     | otherwise                      = Right (UserId raw)
   where
     len :: Int
@@ -116,9 +127,9 @@ instance FromJSON SessionId where
 -- | 文字列を検証して 'SessionId' を構築するスマートコンストラクタ。
 mkSessionId :: Text -> Either ValidationError SessionId
 mkSessionId raw
-    | Txt.null raw                   = Left EmptySessionId
-    | len > maxSessionIdLength       = Left (SessionIdTooLong len maxSessionIdLength)
-    | not (Txt.all isUrlSafeAsc raw) = Left (InvalidSessionIdChar raw)
+    | Txt.null raw                   = Left (AuthValError EmptySessionId)
+    | len > maxSessionIdLength       = Left (AuthValError (SessionIdTooLong len maxSessionIdLength))
+    | not (Txt.all isUrlSafeAsc raw) = Left (AuthValError (InvalidSessionIdChar raw))
     | otherwise                      = Right (SessionId raw)
   where
     len :: Int
@@ -146,10 +157,10 @@ instance FromJSON Username where
 -- | 入力文字列を検証・小文字正規化して 'Username' を構築するスマートコンストラクタ。
 mkUsername :: Text -> Either ValidationError Username
 mkUsername raw
-    | Txt.any Char.isControl raw                 = Left (InvalidUsernameFormat raw)
-    | len < minUsernameLength                    = Left (UsernameTooShort len minUsernameLength)
-    | len > maxUsernameLength                    = Left (UsernameTooLong len maxUsernameLength)
-    | not (isValidNormalizedUsername normalized) = Left (InvalidUsernameFormat raw)
+    | Txt.any Char.isControl raw                 = Left (AuthValError (InvalidUsernameFormat raw))
+    | len < minUsernameLength                    = Left (AuthValError (UsernameTooShort len minUsernameLength))
+    | len > maxUsernameLength                    = Left (AuthValError (UsernameTooLong len maxUsernameLength))
+    | not (isValidNormalizedUsername normalized) = Left (AuthValError (InvalidUsernameFormat raw))
     | otherwise                                  = Right (Username normalized)
   where
     trimmed :: Text
@@ -199,9 +210,9 @@ instance FromJSON DisplayName where
 -- | 制御文字を排除し前後空白を除去して 'DisplayName' を構築するスマートコンストラクタ。
 mkDisplayName :: Text -> Either ValidationError DisplayName
 mkDisplayName raw
-    | Txt.any Char.isControl raw = Left DisplayNameContainsControlChar
-    | Txt.null trimmed           = Left EmptyDisplayName
-    | len > maxDisplayNameLength = Left (DisplayNameTooLong len maxDisplayNameLength)
+    | Txt.any Char.isControl raw = Left (AuthValError DisplayNameContainsControlChar)
+    | Txt.null trimmed           = Left (AuthValError EmptyDisplayName)
+    | len > maxDisplayNameLength = Left (AuthValError (DisplayNameTooLong len maxDisplayNameLength))
     | otherwise                  = Right (DisplayName trimmed)
   where
     trimmed :: Text
@@ -235,22 +246,34 @@ instance FromJSON Password where
 -- パスワード前後の空白は有意な文字として保持し、トリムしない。
 mkPassword :: Text -> Either ValidationError Password
 mkPassword raw
-    | Txt.any (== '\0') raw      = Left PasswordContainsNullChar
-    | Txt.null raw               = Left EmptyPassword
-    | byteLen > maxPasswordBytes = Left (PasswordTooLong byteLen maxPasswordBytes)
+    | Txt.any (== '\0') raw      = Left (AuthValError PasswordContainsNullChar)
+    | Txt.null raw               = Left (AuthValError EmptyPassword)
+    | byteLen > maxPasswordBytes = Left (AuthValError (PasswordTooLong byteLen maxPasswordBytes))
     | otherwise                  = Right (Password raw)
   where
     byteLen :: Int
     byteLen = TxtForeign.lengthWord8 raw
 
+-- | 新規アカウント登録・パスワード変更時の最小文字数 ('minPasswordLength') を検証済みのパスワード。
+-- コンストラクタを非公開とし、強度未検証の 'Password' がハッシュ化へ渡ることを型で防止する。
+newtype ValidatedNewPassword = ValidatedNewPassword Password
+    deriving (Eq)
+
+instance Show ValidatedNewPassword where
+    show _ = "<redacted>"
+
 -- | 新規アカウント登録時のパスワード強度要件 (最小 'minPasswordLength' 文字) を検証する。
-validateNewPassword :: Password -> Either ValidationError Password
+validateNewPassword :: Password -> Either ValidationError ValidatedNewPassword
 validateNewPassword pw@(Password raw)
-    | charLen < minPasswordLength = Left (PasswordTooShort charLen minPasswordLength)
-    | otherwise                   = Right pw
+    | charLen < minPasswordLength = Left (AuthValError (PasswordTooShort charLen minPasswordLength))
+    | otherwise                   = Right (ValidatedNewPassword pw)
   where
     charLen :: Int
     charLen = Txt.length raw
+
+-- | 検証済み 'ValidatedNewPassword' から元の 'Password' を取り出す。
+validatedNewPassword :: ValidatedNewPassword -> Password
+validatedNewPassword (ValidatedNewPassword pw) = pw
 
 -- | パスワードの Unicode 文字数を返す。
 passwordCharLength :: Password -> Int
@@ -264,6 +287,10 @@ passwordByteLength (Password raw) = TxtForeign.lengthWord8 raw
 -- ログ出力・エラーメッセージ生成などの一般用途では絶対に使用しないこと。
 unsafePasswordText :: Password -> Text
 unsafePasswordText (Password raw) = raw
+
+-- | 暗号ハッシュ化境界専用に強度検証済みパスワードの生 'Text' を取り出す。
+unsafeValidatedNewPasswordText :: ValidatedNewPassword -> Text
+unsafeValidatedNewPasswordText = unsafePasswordText . validatedNewPassword
 
 -- | セッションに紐づく CSRF 対策トークン (Synchronizer Token Pattern)。
 -- HTTP ヘッダ (@X-CSRF-Token@) で安全に転送できるよう、URL セーフな ASCII 文字
@@ -291,8 +318,8 @@ instance FromJSON CsrfToken where
 -- | 文字列を検証して 'CsrfToken' を構築するスマートコンストラクタ。
 mkCsrfToken :: Text -> Either ValidationError CsrfToken
 mkCsrfToken raw
-    | len < minCsrfTokenLength || len > maxCsrfTokenLength = Left InvalidCsrfToken
-    | not (Txt.all isUrlSafeAsc raw)                       = Left InvalidCsrfToken
+    | len < minCsrfTokenLength || len > maxCsrfTokenLength = Left (AuthValError InvalidCsrfToken)
+    | not (Txt.all isUrlSafeAsc raw)                       = Left (AuthValError InvalidCsrfToken)
     | otherwise                                            = Right (CsrfToken raw)
   where
     len :: Int
@@ -369,11 +396,25 @@ instance FromJSON RegisterRequest where
             <*> obj Aeson..:? "display_name"
             <*> obj Aeson..:  "password"
 
+-- | パスワード強度検証済みの新規ユーザー登録リクエスト。
+data ValidatedRegisterRequest = ValidatedRegisterRequest
+    { username    :: !Username
+      -- ^ 正規化済みユーザー名
+    , displayName :: !(Maybe DisplayName)
+      -- ^ 任意の表示名
+    , password    :: !ValidatedNewPassword
+      -- ^ 強度検証済みの新規パスワード
+    } deriving (Eq, Show)
+
 -- | 新規ユーザー登録リクエストの追加ドメイン制約 (パスワード最小文字数) を検証する。
-validateRegisterRequest :: RegisterRequest -> Either ValidationError RegisterRequest
+validateRegisterRequest :: RegisterRequest -> Either ValidationError ValidatedRegisterRequest
 validateRegisterRequest req = do
-    _ <- validateNewPassword req.password
-    Right req
+    validPw <- validateNewPassword req.password
+    Right ValidatedRegisterRequest
+        { username    = req.username
+        , displayName = req.displayName
+        , password    = validPw
+        }
 
 -- | ログイン API (@POST /api/auth/login@) のリクエスト DTO。
 data LoginRequest = LoginRequest
@@ -479,11 +520,22 @@ instance FromJSON ChangePasswordRequest where
             <$> obj Aeson..: "current_password"
             <*> obj Aeson..: "new_password"
 
+-- | 新パスワードの強度検証済みパスワード変更リクエスト。
+data ValidatedChangePasswordRequest = ValidatedChangePasswordRequest
+    { currentPassword :: !Password
+      -- ^ 本人確認用の現在のパスワード
+    , newPassword     :: !ValidatedNewPassword
+      -- ^ 強度検証済みの新しいパスワード
+    } deriving (Eq, Show)
+
 -- | パスワード変更リクエストの新しいパスワード強度要件 (最小 'minPasswordLength' 文字) を検証する。
-validateChangePasswordRequest :: ChangePasswordRequest -> Either ValidationError ChangePasswordRequest
+validateChangePasswordRequest :: ChangePasswordRequest -> Either ValidationError ValidatedChangePasswordRequest
 validateChangePasswordRequest req = do
-    _ <- validateNewPassword req.newPassword
-    Right req
+    validNewPw <- validateNewPassword req.newPassword
+    Right ValidatedChangePasswordRequest
+        { currentPassword = req.currentPassword
+        , newPassword     = validNewPw
+        }
 
 -- | セルフサービスアカウント削除 API (@DELETE /api/auth/account@) のリクエスト DTO。
 -- 本人再認証のため現在のパスワード入力を必須とする。
@@ -582,7 +634,7 @@ instance FromJSON ActiveSessionListResponse where
 
 -- | セッション一括強制失効 API (@POST /api/auth/sessions/revoke-all@ / @POST /api/auth/sessions/revoke-others@) のレスポンス DTO。
 newtype RevokeSessionsResponse = RevokeSessionsResponse
-    { revokedCount :: Int
+    { revokedCount :: NonNegativeInt
       -- ^ 失効させたセッション件数 (0 以上)
     } deriving (Eq, Show)
 
@@ -595,44 +647,37 @@ instance ToJSON RevokeSessionsResponse where
         ("revoked_count" Aeson..= res.revokedCount)
 
 instance FromJSON RevokeSessionsResponse where
-    parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj -> do
-        cnt <- obj Aeson..: "revoked_count"
-        if cnt < 0
-            then fail "revoked_count must be non-negative"
-            else pure RevokeSessionsResponse
-                { revokedCount = cnt
-                }
+    parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj ->
+        RevokeSessionsResponse
+            <$> obj Aeson..: "revoked_count"
 
--- | ゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で 'minTrashRetentionDays'〜'maxTrashRetentionDays' 日) を検証する。
-validateTrashRetentionDays :: Maybe Int -> Either ValidationError (Maybe Int)
-validateTrashRetentionDays Nothing = Right Nothing
-validateTrashRetentionDays (Just days)
-    | days < minTrashRetentionDays || days > maxTrashRetentionDays =
-        Left (TrashRetentionDaysOutOfRange days minTrashRetentionDays maxTrashRetentionDays)
-    | otherwise =
-        Right (Just days)
+-- | ゴミ箱自動期限削除の保持日数 ('Nothing' で無効、'Just' で 'minTrashRetentionDays'〜'maxTrashRetentionDays' 日) を検証し、
+-- 検証済みの 'Maybe TrashRetentionDays' を返す。
+validateTrashRetentionDays :: Maybe Int -> Either ValidationError (Maybe TrashRetentionDays)
+validateTrashRetentionDays Nothing     = Right Nothing
+validateTrashRetentionDays (Just days) = Just <$> mkTrashRetentionDays days
 
 -- | ストレージ使用量・クォータ・ゴミ箱保持期間応答 DTO (@GET /api/auth/storage-usage@ / @PUT /api/auth/trash-retention@)。
 data StorageUsageResponse = StorageUsageResponse
-    { activeDocuments             :: !Int
+    { activeDocuments             :: !NonNegativeInt
       -- ^ 稼働中文書件数 (0 以上)
-    , trashedDocuments            :: !Int
+    , trashedDocuments            :: !NonNegativeInt
       -- ^ ゴミ箱内文書件数 (0 以上)
-    , maxDocumentsPerUser         :: !Int
+    , maxDocumentsPerUser         :: !PositiveInt
       -- ^ ユーザーあたりの総文書件数上限 (1 以上)
-    , activeBytes                 :: !Int64
+    , activeBytes                 :: !NonNegativeInt64
       -- ^ 稼働中文書および履歴の合計使用バイト数 (0 以上)
-    , trashedBytes                :: !Int64
+    , trashedBytes                :: !NonNegativeInt64
       -- ^ ゴミ箱内文書および履歴の合計使用バイト数 (0 以上)
-    , preferencesBytes            :: !Int64
+    , preferencesBytes            :: !NonNegativeInt64
       -- ^ ユーザー同期設定 JSON の使用バイト数 (0 以上)
-    , totalBytes                  :: !Int64
+    , totalBytes                  :: !NonNegativeInt64
       -- ^ ユーザー総使用バイト数 (稼働中＋ゴミ箱＋設定、0 以上)
-    , maxTotalStorageBytesPerUser :: !Int64
+    , maxTotalStorageBytesPerUser :: !PositiveInt64
       -- ^ ユーザーあたりの総容量クォータ上限 (バイト、1 以上)
-    , maxRevisionsPerDocument     :: !Int
+    , maxRevisionsPerDocument     :: !PositiveInt
       -- ^ 1 文書あたりの最大リビジョン件数上限 (1 以上)
-    , trashRetentionDays          :: !(Maybe Int)
+    , trashRetentionDays          :: !(Maybe TrashRetentionDays)
       -- ^ ゴミ箱の自動期限削除保持日数 ('Nothing' は自動削除無効、'Just' は 1〜3650 日)
     } deriving (Eq, Show)
 
@@ -664,41 +709,24 @@ instance ToJSON StorageUsageResponse where
         )
 
 instance FromJSON StorageUsageResponse where
-    parseJSON = Aeson.withObject "StorageUsageResponse" $ \ obj -> do
-        activeDocs  <- obj Aeson..:  "active_documents"
-        trashedDocs <- obj Aeson..:  "trashed_documents"
-        maxDocs     <- obj Aeson..:  "max_documents_per_user"
-        activeB     <- obj Aeson..:  "active_bytes"
-        trashedB    <- obj Aeson..:  "trashed_bytes"
-        prefsB      <- obj Aeson..:  "preferences_bytes"
-        totalB      <- obj Aeson..:  "total_bytes"
-        maxBytes    <- obj Aeson..:  "max_total_storage_bytes_per_user"
-        maxRevs     <- obj Aeson..:  "max_revisions_per_document"
-        mRetention  <- obj Aeson..:? "trash_retention_days"
-        if activeDocs < 0 || trashedDocs < 0 || activeB < 0 || trashedB < 0 || prefsB < 0 || totalB < 0
-            then fail "storage usage counts and bytes must be non-negative"
-            else if maxDocs < 1 || maxBytes < 1 || maxRevs < 1
-                then fail "storage quota limits must be positive"
-                else case validateTrashRetentionDays mRetention of
-                    Left err -> fail (Txt.unpack (toText err))
-                    Right validRetention -> pure StorageUsageResponse
-                        { activeDocuments             = activeDocs
-                        , trashedDocuments            = trashedDocs
-                        , maxDocumentsPerUser         = maxDocs
-                        , activeBytes                 = activeB
-                        , trashedBytes                = trashedB
-                        , preferencesBytes            = prefsB
-                        , totalBytes                  = totalB
-                        , maxTotalStorageBytesPerUser = maxBytes
-                        , maxRevisionsPerDocument     = maxRevs
-                        , trashRetentionDays          = validRetention
-                        }
+    parseJSON = Aeson.withObject "StorageUsageResponse" $ \ obj ->
+        StorageUsageResponse
+            <$> obj Aeson..:  "active_documents"
+            <*> obj Aeson..:  "trashed_documents"
+            <*> obj Aeson..:  "max_documents_per_user"
+            <*> obj Aeson..:  "active_bytes"
+            <*> obj Aeson..:  "trashed_bytes"
+            <*> obj Aeson..:  "preferences_bytes"
+            <*> obj Aeson..:  "total_bytes"
+            <*> obj Aeson..:  "max_total_storage_bytes_per_user"
+            <*> obj Aeson..:  "max_revisions_per_document"
+            <*> obj Aeson..:? "trash_retention_days"
 
 -- | ゴミ箱自動期限削除の保持期間更新 API (@PUT /api/auth/trash-retention@) のリクエスト DTO。
 -- @trash_retention_days@ を @null@ にすると自動削除を無効化する。
 newtype UpdateTrashRetentionRequest = UpdateTrashRetentionRequest
     { trashRetentionDays :: Maybe Int
-      -- ^ 保持日数 ('Nothing' で無効、'Just' は 1〜3650 日)
+      -- ^ 保持日数 ('Nothing' で無効、'Just' は 1〜3650 日。ドメイン検証は 'validateUpdateTrashRetentionRequest' で行う)
     } deriving (Eq, Show)
 
 instance ToJSON UpdateTrashRetentionRequest where
@@ -714,15 +742,12 @@ instance FromJSON UpdateTrashRetentionRequest where
         UpdateTrashRetentionRequest
             <$> obj Aeson..: "trash_retention_days"
 
--- | ゴミ箱保持期間更新リクエストの保持日数範囲を検証する。
+-- | ゴミ箱保持期間更新リクエストの保持日数範囲を検証し、検証済みの 'Maybe TrashRetentionDays' を返す。
 validateUpdateTrashRetentionRequest ::
        UpdateTrashRetentionRequest
-    -> Either ValidationError UpdateTrashRetentionRequest
-validateUpdateTrashRetentionRequest req = do
-    validDays <- validateTrashRetentionDays req.trashRetentionDays
-    Right UpdateTrashRetentionRequest
-        { trashRetentionDays = validDays
-        }
+    -> Either ValidationError (Maybe TrashRetentionDays)
+validateUpdateTrashRetentionRequest req =
+    validateTrashRetentionDays req.trashRetentionDays
 
 isUrlSafeAsc :: Char -> Bool
 isUrlSafeAsc ch =

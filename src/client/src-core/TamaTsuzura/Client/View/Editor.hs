@@ -8,6 +8,7 @@ module TamaTsuzura.Client.View.Editor
     ) where
 
 import           Data.Either                     (fromRight)
+import qualified Data.List.NonEmpty              as NE
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
 import qualified Data.Set                        as Set
@@ -88,13 +89,7 @@ import           TamaTsuzura.Client.I18n
     , formatParen
     , formatReadingTime
     , formatRecStepsCount
-    , localizeCommandDescription
-    , localizeCommandLabel
-    , localizeExtensionDescription
-    , localizeExtensionName
-    , localizeParamLabel
-    , localizeParamOptionLabel
-    , localizeParamPlaceholder
+    , localizeText
     )
 import           TamaTsuzura.Client.Macro        (MacroSlot(..), getActiveMacroSlot)
 import           TamaTsuzura.Client.Markdown
@@ -155,10 +150,14 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionDiagnostic(..)
     , ExtensionId
     , ExtensionMetadata(..)
-    , ExtensionParamKind(..)
     , ExtensionParamOption(..)
     , ExtensionParamSpec(..)
+    , ExtensionParamType(..)
+    , isMarkdownOnlyScope
+    , paramDefaultValueText
     , parseBoolParam
+    , profilePromptsOnRun
+    , profileSupportsSaveHook
     )
 
 -- | エディタペイン（ツールバー・メタデータ・検索・履歴・拡張・CodeMirror/プレビュー・ステータスバー）を描画する。
@@ -1426,9 +1425,9 @@ viewExtensionsPanel msgs state readOnly =
         let extId :: ExtensionId
             extId = entry.metadata.extensionId
             cmdLbl :: Text
-            cmdLbl = localizeCommandLabel msgs extId cmd
+            cmdLbl = localizeText msgs cmd.label
             extLbl :: Text
-            extLbl = localizeExtensionName msgs entry.metadata
+            extLbl = localizeText msgs entry.metadata.name
         in  H.li_ [ HP.class_ "tt-ext-qb-item" ]
                 [ H.span_ [ HP.class_ "tt-ext-qb-item-label" ]
                     [ H.span_ [ HP.class_ "tt-ext-qb-item-cmd" ] [ text (ms cmdLbl) ]
@@ -1482,14 +1481,14 @@ viewExtensionsPanel msgs state readOnly =
                     [ H.div_ [ HP.class_ "tt-ext-card-info" ]
                         [ H.div_ [ HP.class_ "tt-ext-card-title-row" ]
                             [ H.span_ [ HP.class_ "tt-ext-card-name" ]
-                                [ text (ms (localizeExtensionName msgs entry.metadata)) ]
+                                [ text (ms (localizeText msgs entry.metadata.name)) ]
                             , H.span_ [ HP.class_ "tt-doc-format" ]
                                 [ text (ms (formatExtensionCategory msgs entry.metadata.category)) ]
                             , H.span_ [ HP.class_ "tt-ext-version" ]
                                 [ text (ms ("v" <> toText entry.metadata.version)) ]
                             ]
                         , H.p_ [ HP.class_ "tt-ext-card-desc" ]
-                            [ text (ms (localizeExtensionDescription msgs entry.metadata)) ]
+                            [ text (ms (localizeText msgs entry.metadata.description)) ]
                         ]
                     , H.label_ [ HP.class_ "tt-checkbox-label tt-ext-toggle" ]
                         [ H.input_
@@ -1508,8 +1507,11 @@ viewExtensionsPanel msgs state readOnly =
 
     viewCommandRow :: ExtensionId -> ExtensionCommandInfo -> View () () ClientState ClientAction
     viewCommandRow extId cmd =
-        let formatIncompatible :: Bool
-            formatIncompatible = cmd.markdownOnly && state.draft.format /= FormatMarkdown
+        let isMdOnly :: Bool
+            isMdOnly = isMarkdownOnlyScope cmd.formatScope
+
+            formatIncompatible :: Bool
+            formatIncompatible = isMdOnly && state.draft.format /= FormatMarkdown
 
             isDisabled :: Bool
             isDisabled = readOnly || isBusy || formatIncompatible
@@ -1520,14 +1522,14 @@ viewExtensionsPanel msgs state readOnly =
             renderParamControl :: ExtensionParamSpec -> View () () ClientState ClientAction
             renderParamControl spec =
                 let currentVal :: Text
-                    currentVal = Map.findWithDefault spec.defaultValue spec.paramKey cmdParamMap
+                    currentVal = Map.findWithDefault (paramDefaultValueText spec.paramType) spec.paramKey cmdParamMap
 
                     paramLabel :: Text
-                    paramLabel = localizeParamLabel msgs extId cmd.commandId spec
-                in  case spec.paramKind of
-                        ParamKindBool ->
+                    paramLabel = localizeText msgs spec.label
+                in  case spec.paramType of
+                        ParamBool defVal ->
                             let isChecked :: Bool
-                                isChecked = parseBoolParam False currentVal
+                                isChecked = parseBoolParam defVal currentVal
                             in  H.label_ [ HP.class_ "tt-ext-param-field tt-ext-param-bool" ]
                                     [ H.input_
                                         [ HP.type_ "checkbox"
@@ -1536,7 +1538,7 @@ viewExtensionsPanel msgs state readOnly =
                                         ]
                                     , H.span_ [] [ text (ms paramLabel) ]
                                     ]
-                        ParamKindInt mMin mMax ->
+                        ParamInt mMin mMax _ ->
                             H.label_ [ HP.class_ "tt-ext-param-field" ]
                                 [ H.span_ [] [ text (ms paramLabel) ]
                                 , H.input_
@@ -1549,49 +1551,43 @@ viewExtensionsPanel msgs state readOnly =
                                         <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
                                     )
                                 ]
-                        ParamKindText mPh ->
+                        ParamText _ maxLen mPh ->
+                            let effectiveMaxLen :: Int
+                                effectiveMaxLen = min maxExtensionParamValueLength maxLen
+                            in  H.label_ [ HP.class_ "tt-ext-param-field" ]
+                                    [ H.span_ [] [ text (ms paramLabel) ]
+                                    , H.input_
+                                        ( [ HP.type_ "text"
+                                          , HP.class_ "tt-input tt-input-compact"
+                                          , textProp "maxlength" (ms (Txt.pack (show effectiveMaxLen)))
+                                          , HP.value_ (ms currentVal)
+                                          , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                          ]
+                                            <> maybe [] (\ ph -> [HP.placeholder_ (ms (localizeText msgs ph))]) mPh
+                                        )
+                                    ]
+                        ParamSelect opts _ ->
                             H.label_ [ HP.class_ "tt-ext-param-field" ]
                                 [ H.span_ [] [ text (ms paramLabel) ]
-                                , H.input_
-                                    ( [ HP.type_ "text"
-                                      , HP.class_ "tt-input tt-input-compact"
-                                      , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
-                                      , HP.value_ (ms currentVal)
-                                      , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
-                                      ]
-                                        <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) (localizeParamPlaceholder msgs extId cmd.commandId spec.paramKey mPh)
-                                    )
-                                ]
-                        ParamKindSelect ->
-                            H.label_ [ HP.class_ "tt-ext-param-field" ]
-                                [ H.span_ [] [ text (ms paramLabel) ]
-                                , if null spec.options
-                                    then H.input_
-                                        [ HP.type_ "text"
-                                        , HP.class_ "tt-input tt-input-compact"
-                                        , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
-                                        , HP.value_ (ms currentVal)
-                                        , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                , H.select_
+                                    [ HP.class_ "tt-select tt-select-compact"
+                                    , HP.value_ (ms currentVal)
+                                    , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                    ]
+                                    [ H.option_
+                                        [ HP.value_ (ms opt.value)
+                                        , HP.selected_ (opt.value == currentVal)
                                         ]
-                                    else H.select_
-                                        [ HP.class_ "tt-select tt-select-compact"
-                                        , HP.value_ (ms currentVal)
-                                        , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
-                                        ]
-                                        [ H.option_
-                                            [ HP.value_ (ms opt.value)
-                                            , HP.selected_ (opt.value == currentVal)
-                                            ]
-                                            [ text (ms (localizeParamOptionLabel msgs extId cmd.commandId spec.paramKey opt)) ]
-                                        | opt <- spec.options
-                                        ]
+                                        [ text (ms (localizeText msgs opt.label)) ]
+                                    | opt <- NE.toList opts
+                                    ]
                                 ]
 
             cmdLabel :: Text
-            cmdLabel = localizeCommandLabel msgs extId cmd
+            cmdLabel = localizeText msgs cmd.label
 
             cmdDesc :: Text
-            cmdDesc = localizeCommandDescription msgs extId cmd
+            cmdDesc = localizeText msgs cmd.description
 
             isPinnedInBar :: Bool
             isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
@@ -1609,7 +1605,7 @@ viewExtensionsPanel msgs state readOnly =
                     ( [ H.div_ [ HP.class_ "tt-ext-cmd-title-row" ]
                             ( H.span_ [ HP.class_ "tt-ext-cmd-label" ] [ text (ms cmdLabel) ]
                             : [ H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms msgs.extensionsMarkdownOnly) ]
-                              | cmd.markdownOnly
+                              | isMdOnly
                               ]
                                 <> [ H.span_ [ HP.class_ "tt-tag-chip tt-ext-save-hook-badge" ] [ text (ms eUi.extSaveHookActiveBadge) ]
                                    | isSaveHookActive
@@ -1626,7 +1622,7 @@ viewExtensionsPanel msgs state readOnly =
                                     ]
                                 , H.span_ [] [ text (ms eUi.extSaveHookToggleLabel) ]
                                 ]
-                           | cmd.supportsSaveHook
+                           | profileSupportsSaveHook cmd.executionProfile
                            ]
                         <> [ H.div_ [ HP.class_ "tt-ext-params" ] (map renderParamControl cmd.paramSpecs)
                            | not (null cmd.paramSpecs)
@@ -1648,7 +1644,7 @@ viewExtensionsPanel msgs state readOnly =
                                   ] <> disabledAttr isDisabled
                                 )
                                 [ text (ms eUi.extParamPromptOpenLabel) ]
-                           | not (null cmd.paramSpecs) && not cmd.promptOnRun
+                           | not (null cmd.paramSpecs) && not (profilePromptsOnRun cmd.executionProfile)
                            ]
                         <> [ H.button_
                                 ( [ HP.type_ "button"
@@ -1771,7 +1767,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                         , HE.onClick (JumpToDiagnostic idx)
                         ]
                         [ text (ms locTxt) ]
-                    , H.span_ [ HP.class_ "tt-lint-msg" ] [ text (ms diag.message) ]
+                    , H.span_ [ HP.class_ "tt-lint-msg" ] [ text (ms (localizeText msgs diag.message)) ]
                     ]
                 , case diag.quickFix of
                     Just qf | not readOnly ->
@@ -1782,7 +1778,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                                   , HE.onClick (ApplyDiagnosticQuickFix idx)
                                   ] <> disabledAttr isBusy
                                 )
-                                [ text (ms qf.fixTitle) ]
+                                [ text (ms (localizeText msgs qf.fixTitle)) ]
                             ]
                     _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
                 ]
@@ -2630,7 +2626,7 @@ visibleExtensionQuickCommands :: ClientState -> [(ExtensionCatalogEntry, Extensi
 visibleExtensionQuickCommands state =
     [ (entry, cmd)
     | (entry, cmd) <- effectiveQuickBarCommands state
-    , not cmd.markdownOnly || state.draft.format == FormatMarkdown
+    , not (isMarkdownOnlyScope cmd.formatScope) || state.draft.format == FormatMarkdown
     ]
 
 viewExtensionQuickActions ::
@@ -2696,8 +2692,8 @@ viewExtensionQuickActions msgs state readOnly enabledCommands isExpanded =
         H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-cmd-btn"
-              , HP.title_ (ms (localizeCommandDescription msgs entry.metadata.extensionId cmd))
+              , HP.title_ (ms (localizeText msgs cmd.description))
               , HE.onClick (RunExtensionCommand entry.metadata.extensionId cmd.commandId)
               ] <> disabledAttr (readOnly || isBusy)
             )
-            [ text (ms (localizeCommandLabel msgs entry.metadata.extensionId cmd)) ]
+            [ text (ms (localizeText msgs cmd.label)) ]

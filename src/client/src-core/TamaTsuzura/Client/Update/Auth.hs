@@ -159,10 +159,14 @@ import           TamaTsuzura.Common.Auth
     , mkPassword
     , validateNewPassword
     , validateTrashRetentionDays
+    , validatedNewPassword
+    )
+import           TamaTsuzura.Common.Quantity
+    ( nonNegativeIntValue
+    , trashRetentionDaysValue
     )
 import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentId
+    ( DocumentId
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 
@@ -1257,7 +1261,7 @@ handleSubmitChangePassword env = do
                                         req :: ChangePasswordRequest
                                         req = ChangePasswordRequest
                                             { currentPassword = curPw
-                                            , newPassword     = newPw
+                                            , newPassword     = validatedNewPassword newPw
                                             }
                                     modify $ \ s -> s
                                         { accountSettings = acc
@@ -1450,6 +1454,9 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
                             not acc.isSavingTrashRetention
                                 && (acc.trashRetentionDraft == s.trashRetentionDays || isNothing acc.storageUsage)
 
+                        retentionDaysInt :: Maybe Int
+                        retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
+
                         nextAcc :: AccountSettingsState
                         nextAcc
                             | acc.accountModalOpen = acc
@@ -1458,12 +1465,12 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
                                 , storageUsageError     = Nothing
                                 , trashRetentionDraft   =
                                     if shouldSyncDraft
-                                        then usage.trashRetentionDays
+                                        then retentionDaysInt
                                         else acc.trashRetentionDraft
                                 }
                             | otherwise = acc
                     in  s
-                            { trashRetentionDays = usage.trashRetentionDays
+                            { trashRetentionDays = retentionDaysInt
                             , trashNowUtc        = Just nowUtc
                             , accountSettings    = nextAcc
                             }
@@ -1607,7 +1614,7 @@ handleSubmitTrashRetention env = do
 
                             req :: UpdateTrashRetentionRequest
                             req = UpdateTrashRetentionRequest
-                                { trashRetentionDays = validDays
+                                { trashRetentionDays = fmap trashRetentionDaysValue validDays
                                 }
                         modify $ \ s -> s
                             { accountSettings = s.accountSettings
@@ -1638,18 +1645,20 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
                         }
                     }
             Right usage -> do
+                let retentionDaysInt :: Maybe Int
+                    retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
                 modify $ \ s -> s
-                    { trashRetentionDays = usage.trashRetentionDays
+                    { trashRetentionDays = retentionDaysInt
                     , trashNowUtc        = Just nowUtc
                     , accountSettings    = s.accountSettings
                         { isSavingTrashRetention = False
                         , storageUsage           = Just usage
                         , storageUsageError      = Nothing
-                        , trashRetentionDraft    = usage.trashRetentionDays
+                        , trashRetentionDraft    = retentionDaysInt
                         , panelError             = Nothing
                         }
                     }
-                    & setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages usage.trashRetentionDays)
+                    & setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages retentionDaysInt)
                 stAfter <- get
                 when (stAfter.filterState.status == StatusTrashed || stAfter.filterState.status == StatusAll) $ do
                     reloadDocumentsForCurrentFilter env
@@ -1836,7 +1845,7 @@ handleOtherSessionsRevoked env seqNo eRes =
                         , activeSessions          = filter (.isCurrent) s.accountSettings.activeSessions
                         }
                     }
-                    & setAutoDismissNotice (formatOtherSessionsRevokedNotice env.messages res.revokedCount)
+                    & setAutoDismissNotice (formatOtherSessionsRevokedNotice env.messages (nonNegativeIntValue res.revokedCount))
 
 -- | 'InputDeleteAccountPassword' アクションを処理する: アカウント削除確認用の現在パスワード入力変更
 handleInputDeleteAccountPassword :: Text -> Effect () () ClientState ClientAction

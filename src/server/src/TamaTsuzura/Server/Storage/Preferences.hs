@@ -47,6 +47,11 @@ import           TamaTsuzura.Common.Preferences
     , maxStoredUserCursors
     , maxUserPreferencesBytes
     )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , mkNonNegativeInt
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
@@ -86,7 +91,7 @@ getUserPreferences handle uid = catchSqliteErrors $ do
         :: IO [(Text, Int, Text)]
     pure $ case rows of
         [] -> Right UserPreferencesResponse
-            { version     = 0
+            { version     = zeroNonNegativeInt
             , updatedAt   = Nothing
             , preferences = emptyUserPreferencesPayload
             }
@@ -95,11 +100,13 @@ getUserPreferences handle uid = catchSqliteErrors $ do
             payload <- decodeStoredPreferences rawJson
             if ver < 1
                 then Left (CorruptedData ("Invalid user_preferences version: " <> Txt.pack (show ver)))
-                else Right UserPreferencesResponse
-                    { version     = ver
-                    , updatedAt   = Just updatedAtVal
-                    , preferences = payload
-                    }
+                else case mkNonNegativeInt ver of
+                    Left err -> Left (CorruptedData ("Invalid user_preferences version: " <> err))
+                    Right verNn -> Right UserPreferencesResponse
+                        { version     = verNn
+                        , updatedAt   = Just updatedAtVal
+                        , preferences = payload
+                        }
 
 -- | 現在時刻でユーザー同期設定を楽観ロック・容量上限・ユーザークォータ付きで保存する。
 upsertUserPreferences ::
@@ -188,7 +195,7 @@ upsertUserPreferencesAt handle uid now req =
                                                 (toText uid, canonicalText, nextVer, savedAtSql)
                                             setUserPreferencesBytesInTx handle.connection uid (fromIntegral newBytes)
                                             pure $ Right UserPreferencesResponse
-                                                { version     = nextVer
+                                                { version     = clampNonNegativeInt nextVer
                                                 , updatedAt   = Just savedAt
                                                 , preferences = req.preferences
                                                 }
@@ -251,8 +258,8 @@ upsertUserCursorPositionsAt handle uid now req =
                         dedupedList = Map.elems (foldl' insertLatest Map.empty req.cursors)
                     if null dedupedList
                         then pure $ Right BatchUpsertCursorsResponse
-                            { appliedCount = 0
-                            , skippedCount = 0
+                            { appliedCount = zeroNonNegativeInt
+                            , skippedCount = zeroNonNegativeInt
                             }
                         else do
                             ownedDocIds <- fetchOwnedDocIdsInTx handle.connection uid (map (.documentId) dedupedList)
@@ -265,8 +272,8 @@ upsertUserCursorPositionsAt handle uid now req =
                             when (applied > 0) $
                                 pruneExcessCursorsInTx handle.connection uid
                             pure $ Right BatchUpsertCursorsResponse
-                                { appliedCount = applied
-                                , skippedCount = unownedSkipped + staleSkipped
+                                { appliedCount = clampNonNegativeInt applied
+                                , skippedCount = clampNonNegativeInt (unownedSkipped + staleSkipped)
                                 }
   where
     insertLatest ::

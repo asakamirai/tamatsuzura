@@ -63,6 +63,7 @@ import           TamaTsuzura.Common.Markdown.Syntax
     , parseOpeningFence
     , stripUpTo3Spaces
     )
+import           TamaTsuzura.Common.Quantity             (NonNegativeInt)
 import           TamaTsuzura.Common.Search               (normalizeSearchText)
 
 -- | 文書本文から抽出された他文書へのリンク参照先。
@@ -122,7 +123,7 @@ instance FromJSON BacklinkItem where
 data BacklinksResponse = BacklinksResponse
     { backlinks :: ![BacklinkItem]
       -- ^ 更新日時降順のバックリンク一覧
-    , total     :: !Int
+    , total     :: !NonNegativeInt
       -- ^ 返却件数 (上限 'maxBacklinksPerQuery')
     } deriving (Eq, Show)
 
@@ -138,15 +139,10 @@ instance ToJSON BacklinksResponse where
         )
 
 instance FromJSON BacklinksResponse where
-    parseJSON = Aeson.withObject "BacklinksResponse" $ \ obj -> do
-        items <- obj .: "backlinks"
-        tot   <- obj .: "total"
-        if tot < 0
-            then fail "BacklinksResponse.total must be non-negative"
-            else pure BacklinksResponse
-                { backlinks = items
-                , total     = tot
-                }
+    parseJSON = Aeson.withObject "BacklinksResponse" $ \ obj ->
+        BacklinksResponse
+            <$> obj .: "backlinks"
+            <*> obj .: "total"
 
 -- | 1 回のバックリンク照会で返却する最大件数。
 maxBacklinksPerQuery :: Int

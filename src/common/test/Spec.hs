@@ -93,6 +93,8 @@ import           TamaTsuzura.Common.Auth
     , UserId
     , UserProfile(..)
     , Username
+    , ValidatedChangePasswordRequest(..)
+    , ValidatedRegisterRequest(..)
     , mkCsrfToken
     , mkDisplayName
     , mkPassword
@@ -107,6 +109,7 @@ import           TamaTsuzura.Common.Auth
     , validateRegisterRequest
     , validateTrashRetentionDays
     , validateUpdateTrashRetentionRequest
+    , validatedNewPassword
     )
 import           TamaTsuzura.Common.Display
     ( EditorContentWidth(..)
@@ -192,6 +195,7 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentLifecycle(..)
     , DocumentSummary(..)
     , DocumentTitle
     , FolderPath
@@ -209,6 +213,7 @@ import           TamaTsuzura.Common.Document
     , isFolderPrefixOf
     , isSummaryTrashed
     , isTrashed
+    , lifecycleFromFlags
     , memberTag
     , mkDocumentBody
     , mkDocumentId
@@ -224,6 +229,7 @@ import           TamaTsuzura.Common.Document
     , tagSetSize
     , tagSetToList
     , toDocumentSummary
+    , withDocumentSummary
     )
 import           TamaTsuzura.Common.InlineDiff
     ( ConflictInlineView(..)
@@ -231,14 +237,15 @@ import           TamaTsuzura.Common.InlineDiff
     , InlineDiffResult(..)
     , InlineSegment(..)
     , InlineSegmentKind(..)
+    , SideBySideChangePair(..)
     , SideBySideDisplayRow(..)
     , SideBySideHunkView(..)
-    , UnifiedDisplayRow(..)
     , UnifiedHunkView(..)
     , buildSideBySideDiffView
     , buildUnifiedDiffView
     , computeConflictInline
     , computeInlineDiff
+    , inlineLinePlainText
     , maxConflictInlineLines
     , maxInlineHalfDistance
     , maxInlineLineChars
@@ -258,10 +265,42 @@ import           TamaTsuzura.Common.Merge
     , resolveMergeOutcome
     , splitLinesPreserveNewlines
     )
+import           TamaTsuzura.Common.Quantity
+    ( ConflictIndex
+    , NonNegativeInt
+    , NonNegativeInt64
+    , PositiveInt
+    , PositiveInt64
+    , TrashRetentionDays
+    , WritingGoal
+    , clampNonNegativeInt
+    , clampNonNegativeInt64
+    , conflictIndexValue
+    , maxWritingGoalChars
+    , minWritingGoalChars
+    , mkConflictIndex
+    , mkNonNegativeInt
+    , mkNonNegativeInt64
+    , mkPositiveInt
+    , mkPositiveInt64
+    , mkTrashRetentionDays
+    , mkWritingGoal
+    , nextConflictIndex
+    , nonNegativeInt64Value
+    , nonNegativeIntValue
+    , onePositiveInt
+    , positiveInt64Value
+    , positiveIntValue
+    , trashRetentionDaysValue
+    , writingGoalValue
+    , zeroConflictIndex
+    , zeroNonNegativeInt
+    , zeroNonNegativeInt64
+    )
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo(..)
-    , SearchTerm(..)
+    , SearchTerm
     , canUseFts5Trigram
     , computeSearchMatchInfo
     , escapeFts5Phrase
@@ -271,8 +310,11 @@ import           TamaTsuzura.Common.Search
     , maxSearchMatchCountCap
     , maxSearchTerms
     , minFts5TrigramChars
+    , mkSearchTerm
     , normalizeSearchText
     , parseSearchQueryText
+    , searchTermNormalized
+    , searchTermRaw
     , splitSnippetHighlights
     )
 import           TamaTsuzura.Common.Preferences
@@ -301,6 +343,7 @@ import           TamaTsuzura.Common.Preferences
     , validateBatchUpsertCursorsRequest
     , validateUpdateUserPreferencesRequest
     , validateUserPreferencesPayload
+    , validateUserPreferencesPayloadV
     )
 import           TamaTsuzura.Common.Revision
     ( ContentHash
@@ -326,13 +369,16 @@ import           TamaTsuzura.Common.Share
     , DocumentShareStatusResponse(..)
     , PublicSharedDocument(..)
     , PublicSharedDocumentResponse(..)
+    , SharePasscodeUpdate(..)
     , UnlockSharedDocumentRequest(..)
     , UpsertDocumentShareRequest(..)
+    , ValidatedUpsertDocumentShareRequest(..)
     , mkSharePasscode
     , mkShareToken
     , unsafeSharePasscodeText
     , validateNewSharePasscode
     , validateUpsertDocumentShareRequest
+    , validatedSharePasscode
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -384,7 +430,14 @@ import           TamaTsuzura.Common.Text
     , toHeadingAnchorId
     )
 import           TamaTsuzura.Common.Validation
-    ( ValidationError(..)
+    ( AuthValidationError(..)
+    , DocumentValidationError(..)
+    , PreferencesValidationError(..)
+    , QueryValidationError(..)
+    , RevisionValidationError(..)
+    , ShareValidationError(..)
+    , TemplateValidationError(..)
+    , ValidationError(..)
     , contentHashHexLength
     , defaultListLimit
     , maxBatchDocumentIds
@@ -563,13 +616,13 @@ spec = do
                 goodReq :: ChangePasswordRequest
                 goodReq = ChangePasswordRequest { currentPassword = curPw, newPassword = goodPw }
             validateChangePasswordRequest badReq `shouldSatisfy` isLeft
-            validateChangePasswordRequest goodReq `shouldBe` Right goodReq
+            fmap (\ v -> validatedNewPassword v.newPassword) (validateChangePasswordRequest goodReq) `shouldBe` Right goodPw
             Aeson.decode (Aeson.encode goodReq) `shouldBe` Just goodReq
 
             let revResp :: RevokeSessionsResponse
-                revResp = RevokeSessionsResponse { revokedCount = 3 }
+                revResp = RevokeSessionsResponse { revokedCount = clampNonNegativeInt 3 }
                 zeroRevResp :: RevokeSessionsResponse
-                zeroRevResp = RevokeSessionsResponse { revokedCount = 0 }
+                zeroRevResp = RevokeSessionsResponse { revokedCount = zeroNonNegativeInt }
             Aeson.decode (Aeson.encode revResp) `shouldBe` Just revResp
             Aeson.decode (Aeson.encode zeroRevResp) `shouldBe` Just zeroRevResp
             (Aeson.decode "{\"revoked_count\":-1}" :: Maybe RevokeSessionsResponse) `shouldBe` Nothing
@@ -585,12 +638,12 @@ spec = do
             fmap toText (mkDocumentId maxId) `shouldBe` Right maxId
 
         it "rejects empty, overly long, or non-URL-safe IDs" $ do
-            mkDocumentId "" `shouldBe` Left EmptyDocumentId
+            mkDocumentId "" `shouldBe` Left (DocumentValError EmptyDocumentId)
             mkDocumentId (Txt.replicate (maxDocumentIdLength + 1) "a")
-                `shouldBe` Left (DocumentIdTooLong (maxDocumentIdLength + 1) maxDocumentIdLength)
-            mkDocumentId "bad/id" `shouldBe` Left (InvalidDocumentIdChar "bad/id")
-            mkDocumentId "bad id" `shouldBe` Left (InvalidDocumentIdChar "bad id")
-            mkDocumentId "日本語" `shouldBe` Left (InvalidDocumentIdChar "日本語")
+                `shouldBe` Left (DocumentValError (DocumentIdTooLong (maxDocumentIdLength + 1) maxDocumentIdLength))
+            mkDocumentId "bad/id" `shouldBe` Left (DocumentValError (InvalidDocumentIdChar "bad/id"))
+            mkDocumentId "bad id" `shouldBe` Left (DocumentValError (InvalidDocumentIdChar "bad id"))
+            mkDocumentId "日本語" `shouldBe` Left (DocumentValError (InvalidDocumentIdChar "日本語"))
 
         it "roundtrips valid DocumentId and rejects invalid JSON" $ do
             case mkDocumentId "doc_01-abc" of
@@ -609,10 +662,10 @@ spec = do
                 maxTitle = Txt.replicate maxDocumentTitleLength "あ"
             fmap toText (mkDocumentTitle maxTitle) `shouldBe` Right maxTitle
             mkDocumentTitle (Txt.replicate (maxDocumentTitleLength + 1) "あ")
-                `shouldBe` Left (TitleTooLong (maxDocumentTitleLength + 1) maxDocumentTitleLength)
-            mkDocumentTitle "line1\nline2" `shouldBe` Left TitleContainsControlChar
-            mkDocumentTitle "tab\there" `shouldBe` Left TitleContainsControlChar
-            mkDocumentTitle "nul\0byte" `shouldBe` Left TitleContainsControlChar
+                `shouldBe` Left (DocumentValError (TitleTooLong (maxDocumentTitleLength + 1) maxDocumentTitleLength))
+            mkDocumentTitle "line1\nline2" `shouldBe` Left (DocumentValError TitleContainsControlChar)
+            mkDocumentTitle "tab\there" `shouldBe` Left (DocumentValError TitleContainsControlChar)
+            mkDocumentTitle "nul\0byte" `shouldBe` Left (DocumentValError TitleContainsControlChar)
 
         it "roundtrips arbitrary valid titles through JSON" $
             property $ \ str ->
@@ -641,9 +694,9 @@ spec = do
                 overMultibyteBody = Txt.replicate multibyteCount "あ"
             fmap documentBodyByteLength (mkDocumentBody exactBody) `shouldBe` Right maxDocumentBodyBytes
             mkDocumentBody overAsciiBody
-                `shouldBe` Left (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                `shouldBe` Left (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
             mkDocumentBody overMultibyteBody
-                `shouldBe` Left (BodyTooLarge (multibyteCount * 3) maxDocumentBodyBytes)
+                `shouldBe` Left (DocumentValError (BodyTooLarge (multibyteCount * 3) maxDocumentBodyBytes))
 
         it "preserves arbitrary UTF-8 string content via ToText" $
             property $ \ str ->
@@ -660,20 +713,20 @@ spec = do
             map (Aeson.decode . Aeson.encode) allFormats `shouldBe` map Just allFormats
 
         it "rejects unknown format names" $ do
-            parseDocumentFormat "html" `shouldBe` Left (InvalidDocumentFormat "html")
+            parseDocumentFormat "html" `shouldBe` Left (DocumentValError (InvalidDocumentFormat "html"))
             (Aeson.decode "\"html\"" :: Maybe DocumentFormat) `shouldBe` Nothing
 
     describe "Tag and TagSet" $ do
         it "validates and trims tags while rejecting empty, control chars, and overly long tags" $ do
             fmap toText (mkTag "  仕事  ") `shouldBe` Right "仕事"
-            mkTag "" `shouldBe` Left EmptyTag
-            mkTag "   " `shouldBe` Left EmptyTag
-            mkTag "a\nb" `shouldBe` Left (TagContainsControlChar "a\nb")
+            mkTag "" `shouldBe` Left (DocumentValError EmptyTag)
+            mkTag "   " `shouldBe` Left (DocumentValError EmptyTag)
+            mkTag "a\nb" `shouldBe` Left (DocumentValError (TagContainsControlChar "a\nb"))
             let maxTag :: Text
                 maxTag = Txt.replicate maxTagLength "t"
             fmap toText (mkTag maxTag) `shouldBe` Right maxTag
             mkTag (Txt.replicate (maxTagLength + 1) "t")
-                `shouldBe` Left (TagTooLong (maxTagLength + 1) maxTagLength)
+                `shouldBe` Left (DocumentValError (TagTooLong (maxTagLength + 1) maxTagLength))
 
         it "deduplicates, sorts canonically, and enforces maxTagsPerDocument on raw input length" $ do
             case mkTagSetFromTexts ["beta", "alpha", "beta"] of
@@ -692,9 +745,9 @@ spec = do
                 tooManyDupTexts = replicate (maxTagsPerDocument + 1) "dup"
             fmap tagSetSize (mkTagSetFromTexts exactTagTexts) `shouldBe` Right maxTagsPerDocument
             mkTagSetFromTexts tooManyTagTexts
-                `shouldBe` Left (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument)
+                `shouldBe` Left (DocumentValError (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument))
             mkTagSetFromTexts tooManyDupTexts
-                `shouldBe` Left (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument)
+                `shouldBe` Left (DocumentValError (TooManyTags (maxTagsPerDocument + 1) maxTagsPerDocument))
 
         it "deduplicates tags during JSON decoding and rejects invalid or oversized tag arrays" $ do
             let decoded :: Maybe TagSet
@@ -741,32 +794,32 @@ spec = do
                 _ -> expectationFailure "Expected all sample folder paths to construct successfully"
 
         it "rejects empty, traversal, backslash, control chars, edge whitespace, and excessive depth/length" $ do
-            mkFolderPath "" `shouldBe` Left EmptyFolderPath
-            mkFolderPath "/" `shouldBe` Left EmptyFolderPath
-            mkFolderPath "///" `shouldBe` Left EmptyFolderPath
-            mkFolderPath "work//notes" `shouldBe` Left (InvalidFolderPathSegment "work//notes")
-            mkFolderPath "." `shouldBe` Left (InvalidFolderPathSegment ".")
-            mkFolderPath ".." `shouldBe` Left (InvalidFolderPathSegment "..")
-            mkFolderPath "work/./notes" `shouldBe` Left (InvalidFolderPathSegment "work/./notes")
-            mkFolderPath "work/../secret" `shouldBe` Left (InvalidFolderPathSegment "work/../secret")
-            mkFolderPath "work\\notes" `shouldBe` Left (InvalidFolderPathSegment "work\\notes")
-            mkFolderPath "work/\nnotes" `shouldBe` Left (InvalidFolderPathSegment "work/\nnotes")
-            mkFolderPath " work/notes" `shouldBe` Left (InvalidFolderPathSegment " work/notes")
-            mkFolderPath "work/notes " `shouldBe` Left (InvalidFolderPathSegment "work/notes ")
+            mkFolderPath "" `shouldBe` Left (DocumentValError EmptyFolderPath)
+            mkFolderPath "/" `shouldBe` Left (DocumentValError EmptyFolderPath)
+            mkFolderPath "///" `shouldBe` Left (DocumentValError EmptyFolderPath)
+            mkFolderPath "work//notes" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work//notes"))
+            mkFolderPath "." `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "."))
+            mkFolderPath ".." `shouldBe` Left (DocumentValError (InvalidFolderPathSegment ".."))
+            mkFolderPath "work/./notes" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work/./notes"))
+            mkFolderPath "work/../secret" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work/../secret"))
+            mkFolderPath "work\\notes" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work\\notes"))
+            mkFolderPath "work/\nnotes" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work/\nnotes"))
+            mkFolderPath " work/notes" `shouldBe` Left (DocumentValError (InvalidFolderPathSegment " work/notes"))
+            mkFolderPath "work/notes " `shouldBe` Left (DocumentValError (InvalidFolderPathSegment "work/notes "))
 
             let maxDepthPath :: Text
                 maxDepthPath = Txt.intercalate "/" (replicate maxFolderDepth "a")
                 tooDeepPath :: Text
                 tooDeepPath = Txt.intercalate "/" (replicate (maxFolderDepth + 1) "a")
             fmap toText (mkFolderPath maxDepthPath) `shouldBe` Right maxDepthPath
-            mkFolderPath tooDeepPath `shouldBe` Left (FolderPathTooDeep (maxFolderDepth + 1) maxFolderDepth)
+            mkFolderPath tooDeepPath `shouldBe` Left (DocumentValError (FolderPathTooDeep (maxFolderDepth + 1) maxFolderDepth))
 
             let maxLenPath :: Text
                 maxLenPath = Txt.replicate maxFolderPathLength "a"
                 tooLongPath :: Text
                 tooLongPath = Txt.replicate (maxFolderPathLength + 1) "a"
             fmap toText (mkFolderPath maxLenPath) `shouldBe` Right maxLenPath
-            mkFolderPath tooLongPath `shouldBe` Left (FolderPathTooLong (maxFolderPathLength + 1) maxFolderPathLength)
+            mkFolderPath tooLongPath `shouldBe` Left (DocumentValError (FolderPathTooLong (maxFolderPathLength + 1) maxFolderPathLength))
 
         it "rejects empty string when decoding FolderPath from JSON" $
             (Aeson.decode "\"\"" :: Maybe FolderPath) `shouldBe` Nothing
@@ -794,48 +847,27 @@ spec = do
                 (Right docId, Right docTitle, Right docFolder, Right docTags) -> do
                     let doc :: Document
                         doc = Document
-                            { id        = docId
-                            , title     = docTitle
-                            , body      = DocumentBody "# Hello\n本文です。"
-                            , format    = FormatMarkdown
-                            , folder    = Just docFolder
-                            , tags      = docTags
-                            , isPinned  = False
-                            , revision  = initialRevisionNumber
-                            , createdAt = sampleTime
-                            , updatedAt = sampleLaterTime
-                            , deletedAt = Nothing
+                            { summary = DocumentSummary
+                                { id        = docId
+                                , title     = docTitle
+                                , format    = FormatMarkdown
+                                , folder    = Just docFolder
+                                , tags      = docTags
+                                , lifecycle = DocActive False
+                                , revision  = initialRevisionNumber
+                                , createdAt = sampleTime
+                                , updatedAt = sampleLaterTime
+                                }
+                            , body = DocumentBody "# Hello\n本文です。"
                             }
                         summary :: DocumentSummary
                         summary = toDocumentSummary doc
                         pinnedDoc :: Document
-                        pinnedDoc = Document
-                            { id        = doc.id
-                            , title     = doc.title
-                            , body      = doc.body
-                            , format    = doc.format
-                            , folder    = doc.folder
-                            , tags      = doc.tags
-                            , isPinned  = True
-                            , revision  = doc.revision
-                            , createdAt = doc.createdAt
-                            , updatedAt = doc.updatedAt
-                            , deletedAt = doc.deletedAt
-                            }
+                        pinnedDoc = withDocumentSummary (\ sm -> sm { lifecycle = DocActive True }) doc
                         trashedDoc :: Document
-                        trashedDoc = Document
-                            { id        = doc.id
-                            , title     = doc.title
-                            , body      = doc.body
-                            , format    = doc.format
-                            , folder    = doc.folder
-                            , tags      = doc.tags
-                            , isPinned  = False
-                            , revision  = nextRevisionNumber doc.revision
-                            , createdAt = doc.createdAt
-                            , updatedAt = doc.updatedAt
-                            , deletedAt = Just sampleLaterTime
-                            }
+                        trashedDoc = withDocumentSummary
+                            (\ sm -> sm { revision = nextRevisionNumber doc.revision, lifecycle = DocTrashed sampleLaterTime })
+                            doc
                         expectedDocValue :: Aeson.Value
                         expectedDocValue = Aeson.object
                             [ "id"         Aeson..= ("doc-1" :: Text)
@@ -938,14 +970,14 @@ spec = do
             mapM_ (\ s -> Aeson.decode (Aeson.encode s) `shouldBe` Just s) allSorts
             parseDocumentSortOrder "deleted_desc" `shouldBe` Right SortDeletedDesc
             parseDocumentSortOrder "deleted_asc" `shouldBe` Right SortDeletedAsc
-            parseDocumentSortOrder "unknown_sort" `shouldBe` Left (InvalidDocumentSortOrder "unknown_sort")
+            parseDocumentSortOrder "unknown_sort" `shouldBe` Left (QueryValError (InvalidDocumentSortOrder "unknown_sort"))
 
         it "parses and matches DocumentStatusFilter values" $ do
             let allFilters :: [DocumentStatusFilter]
                 allFilters = [minBound .. maxBound]
             map (parseDocumentStatusFilter . toText) allFilters `shouldBe` map Right allFilters
             map (Aeson.decode . Aeson.encode) allFilters `shouldBe` map Just allFilters
-            parseDocumentStatusFilter "deleted" `shouldBe` Left (InvalidDocumentStatusFilter "deleted")
+            parseDocumentStatusFilter "deleted" `shouldBe` Left (QueryValError (InvalidDocumentStatusFilter "deleted"))
 
             matchesDocumentStatus StatusActive Nothing `shouldBe` True
             matchesDocumentStatus StatusActive (Just sampleTime) `shouldBe` False
@@ -961,19 +993,19 @@ spec = do
             let maxQuery :: Text
                 maxQuery = Txt.replicate maxSearchQueryLength "q"
             fmap (fmap toText) (mkSearchQuery maxQuery) `shouldBe` Right (Just maxQuery)
-            mkSearchQuery "bad\nquery" `shouldBe` Left SearchQueryContainsControlChar
+            mkSearchQuery "bad\nquery" `shouldBe` Left (QueryValError SearchQueryContainsControlChar)
             mkSearchQuery (Txt.replicate (maxSearchQueryLength + 1) "q")
-                `shouldBe` Left (SearchQueryTooLong (maxSearchQueryLength + 1) maxSearchQueryLength)
+                `shouldBe` Left (QueryValError (SearchQueryTooLong (maxSearchQueryLength + 1) maxSearchQueryLength))
 
             fmap listLimitValue (mkListLimit minListLimit) `shouldBe` Right minListLimit
             fmap listLimitValue (mkListLimit maxListLimit) `shouldBe` Right maxListLimit
-            mkListLimit 0 `shouldBe` Left (ListLimitOutOfRange 0 minListLimit maxListLimit)
+            mkListLimit 0 `shouldBe` Left (QueryValError (ListLimitOutOfRange 0 minListLimit maxListLimit))
             mkListLimit (maxListLimit + 1)
-                `shouldBe` Left (ListLimitOutOfRange (maxListLimit + 1) minListLimit maxListLimit)
+                `shouldBe` Left (QueryValError (ListLimitOutOfRange (maxListLimit + 1) minListLimit maxListLimit))
 
             fmap listOffsetValue (mkListOffset 0) `shouldBe` Right 0
             fmap listOffsetValue (mkListOffset 100) `shouldBe` Right 100
-            mkListOffset (-1) `shouldBe` Left (NegativeListOffset (-1))
+            mkListOffset (-1) `shouldBe` Left (QueryValError (NegativeListOffset (-1)))
 
         it "decodes empty object into defaultCreateDocumentRequest, rejects null on non-nullable fields, and validates body size" $ do
             Aeson.decode "{}" `shouldBe` Just defaultCreateDocumentRequest
@@ -1009,7 +1041,7 @@ spec = do
                     , snapshotLabel = Nothing
                     }
             validateCreateDocumentRequest oversizedReq
-                `shouldBe` Left (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                `shouldBe` Left (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
 
         it "requires explicit fields on UpdateDocumentRequest and allows optional folder and base_revision" $ do
             let validJson :: Maybe UpdateDocumentRequest
@@ -1106,7 +1138,7 @@ spec = do
             let emptyListRes :: DocumentListResponse
                 emptyListRes = DocumentListResponse
                     { documents     = []
-                    , total         = 0
+                    , total         = zeroNonNegativeInt
                     , searchMatches = Map.empty
                     }
             Aeson.decode (Aeson.encode emptyListRes) `shouldBe` Just emptyListRes
@@ -1119,14 +1151,16 @@ spec = do
             (Aeson.decode "{\"documents\":[],\"total\":-1}" :: Maybe DocumentListResponse) `shouldBe` Nothing
 
             Right matchDocId <- pure (mkDocumentId "doc-match-1")
+            Right pos3 <- pure (mkPositiveInt 3)
+            Right pos4 <- pure (mkPositiveInt 4)
             let withMatchRes :: DocumentListResponse
                 withMatchRes = DocumentListResponse
                     { documents     = []
-                    , total         = 0
+                    , total         = zeroNonNegativeInt
                     , searchMatches = Map.singleton matchDocId SearchMatchInfo
                         { snippet      = "…これは検索テスト本文です…"
-                        , matchCount   = 3
-                        , firstHitLine = Just 4
+                        , matchCount   = pos3
+                        , firstHitLine = Just pos4
                         }
                     }
             Aeson.decode (Aeson.encode withMatchRes) `shouldBe` Just withMatchRes
@@ -1136,14 +1170,14 @@ spec = do
                     let tagRes :: TagListResponse
                         tagRes = TagListResponse
                             { tags      = [tag]
-                            , tagCounts = [TagCountEntry { tag = tag, count = 4 }]
+                            , tagCounts = [TagCountEntry { tag = tag, count = clampNonNegativeInt 4 }]
                             }
                         folderRes :: FolderListResponse
                         folderRes = FolderListResponse
                             { folders      = [fp]
-                            , folderCounts = [FolderCountEntry { folder = fp, count = 3 }]
-                            , rootCount    = 2
-                            , totalCount   = 5
+                            , folderCounts = [FolderCountEntry { folder = fp, count = clampNonNegativeInt 3 }]
+                            , rootCount    = clampNonNegativeInt 2
+                            , totalCount   = clampNonNegativeInt 5
                             }
                     Aeson.decode (Aeson.encode tagRes) `shouldBe` Just tagRes
                     Aeson.decode (Aeson.encode emptyTagListResponse) `shouldBe` Just emptyTagListResponse
@@ -1192,18 +1226,21 @@ spec = do
             validateDocumentBatchRequest (DocumentBatchRequest [doc1, doc2, doc1] BatchSoftDelete)
                 `shouldBe` Right (DocumentBatchRequest [doc1, doc2] BatchSoftDelete)
             validateDocumentBatchRequest (DocumentBatchRequest [] BatchSoftDelete)
-                `shouldBe` Left EmptyBatchDocuments
+                `shouldBe` Left (QueryValError EmptyBatchDocuments)
             validateDocumentBatchRequest (DocumentBatchRequest (replicate (maxBatchDocumentIds + 1) doc1) BatchSoftDelete)
-                `shouldBe` Left (TooManyBatchDocuments (maxBatchDocumentIds + 1) maxBatchDocumentIds)
+                `shouldBe` Left (QueryValError (TooManyBatchDocuments (maxBatchDocumentIds + 1) maxBatchDocumentIds))
             validateDocumentBatchRequest (DocumentBatchRequest [doc1] (BatchAddTags emptyTagSet))
-                `shouldBe` Left EmptyBatchTags
+                `shouldBe` Left (QueryValError EmptyBatchTags)
             validateDocumentBatchRequest (DocumentBatchRequest [doc1] (BatchRemoveTags emptyTagSet))
-                `shouldBe` Left EmptyBatchTags
+                `shouldBe` Left (QueryValError EmptyBatchTags)
 
             let batchRes :: DocumentBatchResponse
-                batchRes = DocumentBatchResponse 1 [doc1] [doc2]
+                batchRes = DocumentBatchResponse [doc1] [doc2]
+            batchRes.affectedCount `shouldBe` 1
             Aeson.decode (Aeson.encode batchRes) `shouldBe` Just batchRes
             (Aeson.decode "{\"affected_count\":-1,\"affected_ids\":[],\"skipped_ids\":[]}" :: Maybe DocumentBatchResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"affected_count\":2,\"affected_ids\":[\"doc-batch-1\"],\"skipped_ids\":[]}" :: Maybe DocumentBatchResponse)
                 `shouldBe` Nothing
 
             -- Folder rename/delete & tag rename/delete roundtrip + validation
@@ -1211,9 +1248,9 @@ spec = do
                 renF = RenameFolderRequest fpA fpB
             Aeson.decode (Aeson.encode renF) `shouldBe` Just renF
             validateRenameFolderRequest renF `shouldBe` Right renF
-            validateRenameFolderRequest (RenameFolderRequest fpA fpA) `shouldBe` Left (FolderRenameSamePath "novel/vol1")
+            validateRenameFolderRequest (RenameFolderRequest fpA fpA) `shouldBe` Left (QueryValError (FolderRenameSamePath "novel/vol1"))
             validateRenameFolderRequest (RenameFolderRequest fpA fpDesc)
-                `shouldBe` Left (FolderRenameIntoDescendant "novel/vol1" "novel/vol1/ch1")
+                `shouldBe` Left (QueryValError (FolderRenameIntoDescendant "novel/vol1" "novel/vol1/ch1"))
             isDescendantFolderPath fpA fpDesc `shouldBe` True
             isDescendantFolderPath fpA fpB `shouldBe` False
 
@@ -1224,14 +1261,14 @@ spec = do
             Aeson.decode (Aeson.encode delF1) `shouldBe` Just delF1
             Aeson.decode (Aeson.encode delF2) `shouldBe` Just delF2
             parseFolderDeleteMode "invalid" `shouldSatisfy` isLeft
-            Aeson.decode (Aeson.encode (FolderMutationResponse 3)) `shouldBe` Just (FolderMutationResponse 3)
+            Aeson.decode (Aeson.encode (FolderMutationResponse (clampNonNegativeInt 3))) `shouldBe` Just (FolderMutationResponse (clampNonNegativeInt 3))
 
             let renT :: RenameTagRequest
                 renT = RenameTagRequest t1 t2
             Aeson.decode (Aeson.encode renT) `shouldBe` Just renT
             validateRenameTagRequest renT `shouldBe` Right renT
-            validateRenameTagRequest (RenameTagRequest t1 t1) `shouldBe` Left (TagRenameSameName "draft")
-            Aeson.decode (Aeson.encode (TagMutationResponse 2)) `shouldBe` Just (TagMutationResponse 2)
+            validateRenameTagRequest (RenameTagRequest t1 t1) `shouldBe` Left (QueryValError (TagRenameSameName "draft"))
+            Aeson.decode (Aeson.encode (TagMutationResponse (clampNonNegativeInt 2))) `shouldBe` Just (TagMutationResponse (clampNonNegativeInt 2))
 
         it "encodes ApiError JSON keys accurately, omits field when Nothing, and maps ValidationError variants" $ do
             let allCodes :: [ApiErrorCode]
@@ -1247,9 +1284,9 @@ spec = do
                     , field   = Nothing
                     }
                 fieldErr :: ApiError
-                fieldErr = validationErrorToApiError TitleContainsControlChar
+                fieldErr = validationErrorToApiError (DocumentValError TitleContainsControlChar)
                 tooLargeErr :: ApiError
-                tooLargeErr = validationErrorToApiError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                tooLargeErr = validationErrorToApiError (DocumentValError (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes))
 
             Aeson.toJSON noFieldErr `shouldBe` Aeson.object
                 [ "error"   Aeson..= ("not_found" :: Text)
@@ -1257,7 +1294,7 @@ spec = do
                 ]
             Aeson.toJSON fieldErr `shouldBe` Aeson.object
                 [ "error"   Aeson..= ("validation_error" :: Text)
-                , "message" Aeson..= toText TitleContainsControlChar
+                , "message" Aeson..= toText (DocumentValError TitleContainsControlChar)
                 , "field"   Aeson..= ("title" :: Text)
                 ]
             Aeson.decode (Aeson.encode noFieldErr) `shouldBe` Just noFieldErr
@@ -1270,47 +1307,49 @@ spec = do
         it "maps every ValidationError variant to its canonical API field name" $ do
             let cases :: [(ValidationError, Text)]
                 cases =
-                    [ (EmptyDocumentId,                         "id")
-                    , (DocumentIdTooLong 65 64,                 "id")
-                    , (InvalidDocumentIdChar "bad/id",          "id")
-                    , (TitleTooLong 256 255,                    "title")
-                    , (TitleContainsControlChar,                "title")
-                    , (BodyTooLarge 10 5,                       "body")
-                    , (InvalidDocumentFormat "html",            "format")
-                    , (EmptyTag,                                "tags")
-                    , (TagTooLong 65 64,                        "tags")
-                    , (TagContainsControlChar "a\nb",           "tags")
-                    , (TooManyTags 51 50,                       "tags")
-                    , (EmptyFolderPath,                         "folder")
-                    , (FolderPathTooLong 256 255,               "folder")
-                    , (FolderPathTooDeep 11 10,                 "folder")
-                    , (InvalidFolderPathSegment "..",           "folder")
-                    , (InvalidDocumentStatusFilter "bad",       "status")
-                    , (InvalidDocumentSortOrder "bad",          "sort")
-                    , (InvalidTagFilterMode "xor",              "tag_mode")
-                    , (SearchQueryTooLong 201 200,              "q")
-                    , (SearchQueryContainsControlChar,          "q")
-                    , (ListLimitOutOfRange 0 1 200,             "limit")
-                    , (NegativeListOffset (-1),                 "offset")
-                    , (EmptyUserId,                             "user_id")
-                    , (UserIdTooLong 65 64,                     "user_id")
-                    , (InvalidUserIdChar "bad/uid",             "user_id")
-                    , (UsernameTooShort 2 3,                    "username")
-                    , (UsernameTooLong 33 32,                   "username")
-                    , (InvalidUsernameFormat "-bad",            "username")
-                    , (EmptyDisplayName,                        "display_name")
-                    , (DisplayNameTooLong 65 64,                "display_name")
-                    , (DisplayNameContainsControlChar,          "display_name")
-                    , (EmptyPassword,                           "password")
-                    , (PasswordTooShort 4 8,                    "password")
-                    , (PasswordTooLong 129 128,                 "password")
-                    , (PasswordContainsNullChar,                "password")
-                    , (InvalidCsrfToken,                        "csrf_token")
-                    , (EmptyRevisionId,                         "revision_id")
-                    , (RevisionIdTooLong 65 64,                 "revision_id")
-                    , (InvalidRevisionIdChar "bad/rev",         "revision_id")
-                    , (InvalidRevisionNumber 0,                 "revision")
-                    , (InvalidContentHash "short",              "content_hash")
+                    [ (DocumentValError EmptyDocumentId,                         "id")
+                    , (DocumentValError (DocumentIdTooLong 65 64),               "id")
+                    , (DocumentValError (InvalidDocumentIdChar "bad/id"),        "id")
+                    , (DocumentValError (TitleTooLong 256 255),                  "title")
+                    , (DocumentValError TitleContainsControlChar,                "title")
+                    , (DocumentValError (BodyTooLarge 10 5),                     "body")
+                    , (DocumentValError (InvalidDocumentFormat "html"),          "format")
+                    , (DocumentValError EmptyTag,                                "tags")
+                    , (DocumentValError (TagTooLong 65 64),                      "tags")
+                    , (DocumentValError (TagContainsControlChar "a\nb"),         "tags")
+                    , (DocumentValError (TooManyTags 51 50),                     "tags")
+                    , (DocumentValError EmptyFolderPath,                         "folder")
+                    , (DocumentValError (FolderPathTooLong 256 255),             "folder")
+                    , (DocumentValError (FolderPathTooDeep 11 10),               "folder")
+                    , (DocumentValError (InvalidFolderPathSegment ".."),         "folder")
+                    , (QueryValError (InvalidDocumentStatusFilter "bad"),        "status")
+                    , (QueryValError (InvalidDocumentSortOrder "bad"),           "sort")
+                    , (QueryValError (InvalidTagFilterMode "xor"),               "tag_mode")
+                    , (QueryValError (SearchQueryTooLong 201 200),               "q")
+                    , (QueryValError SearchQueryContainsControlChar,             "q")
+                    , (QueryValError (ListLimitOutOfRange 0 1 200),              "limit")
+                    , (QueryValError (NegativeListOffset (-1)),                  "offset")
+                    , (AuthValError EmptyUserId,                                 "user_id")
+                    , (AuthValError (UserIdTooLong 65 64),                       "user_id")
+                    , (AuthValError (InvalidUserIdChar "bad/uid"),               "user_id")
+                    , (AuthValError (UsernameTooShort 2 3),                      "username")
+                    , (AuthValError (UsernameTooLong 33 32),                     "username")
+                    , (AuthValError (InvalidUsernameFormat "-bad"),              "username")
+                    , (AuthValError EmptyDisplayName,                            "display_name")
+                    , (AuthValError (DisplayNameTooLong 65 64),                  "display_name")
+                    , (AuthValError DisplayNameContainsControlChar,              "display_name")
+                    , (AuthValError EmptyPassword,                               "password")
+                    , (AuthValError (PasswordTooShort 4 8),                      "password")
+                    , (AuthValError (PasswordTooLong 129 128),                   "password")
+                    , (AuthValError PasswordContainsNullChar,                    "password")
+                    , (AuthValError InvalidCsrfToken,                            "csrf_token")
+                    , (RevisionValError EmptyRevisionId,                         "revision_id")
+                    , (RevisionValError (RevisionIdTooLong 65 64),               "revision_id")
+                    , (RevisionValError (InvalidRevisionIdChar "bad/rev"),       "revision_id")
+                    , (RevisionValError (InvalidRevisionNumber 0),               "revision")
+                    , (RevisionValError (InvalidContentHash "short"),            "content_hash")
+                    , (PreferencesValError (PreferencesPayloadTooLarge 300 256), "preferences")
+                    , (PreferencesValError (PreferencesFieldInvalid "writing_goals" "bad"), "writing_goals")
                     ]
             map (validationErrorField . fst) cases `shouldBe` map snd cases
 
@@ -1328,22 +1367,22 @@ spec = do
             let maxUid :: Text
                 maxUid = Txt.replicate maxUserIdLength "u"
             fmap toText (mkUserId maxUid) `shouldBe` Right maxUid
-            mkUserId "" `shouldBe` Left EmptyUserId
+            mkUserId "" `shouldBe` Left (AuthValError EmptyUserId)
             mkUserId (Txt.replicate (maxUserIdLength + 1) "u")
-                `shouldBe` Left (UserIdTooLong (maxUserIdLength + 1) maxUserIdLength)
-            mkUserId "user/1" `shouldBe` Left (InvalidUserIdChar "user/1")
+                `shouldBe` Left (AuthValError (UserIdTooLong (maxUserIdLength + 1) maxUserIdLength))
+            mkUserId "user/1" `shouldBe` Left (AuthValError (InvalidUserIdChar "user/1"))
             (Aeson.decode "\"user/1\"" :: Maybe UserId) `shouldBe` Nothing
 
         it "normalizes Username to lowercase ASCII and validates format boundaries" $ do
             fmap toText (mkUsername "  Alice_01-dev  ") `shouldBe` Right "alice_01-dev"
-            mkUsername "ab" `shouldBe` Left (UsernameTooShort 2 minUsernameLength)
+            mkUsername "ab" `shouldBe` Left (AuthValError (UsernameTooShort 2 minUsernameLength))
             mkUsername (Txt.replicate (maxUsernameLength + 1) "a")
-                `shouldBe` Left (UsernameTooLong (maxUsernameLength + 1) maxUsernameLength)
-            mkUsername "_alice" `shouldBe` Left (InvalidUsernameFormat "_alice")
-            mkUsername "-alice" `shouldBe` Left (InvalidUsernameFormat "-alice")
-            mkUsername "alice.dev" `shouldBe` Left (InvalidUsernameFormat "alice.dev")
-            mkUsername "ありす" `shouldBe` Left (InvalidUsernameFormat "ありす")
-            mkUsername "alice\n01" `shouldBe` Left (InvalidUsernameFormat "alice\n01")
+                `shouldBe` Left (AuthValError (UsernameTooLong (maxUsernameLength + 1) maxUsernameLength))
+            mkUsername "_alice" `shouldBe` Left (AuthValError (InvalidUsernameFormat "_alice"))
+            mkUsername "-alice" `shouldBe` Left (AuthValError (InvalidUsernameFormat "-alice"))
+            mkUsername "alice.dev" `shouldBe` Left (AuthValError (InvalidUsernameFormat "alice.dev"))
+            mkUsername "ありす" `shouldBe` Left (AuthValError (InvalidUsernameFormat "ありす"))
+            mkUsername "alice\n01" `shouldBe` Left (AuthValError (InvalidUsernameFormat "alice\n01"))
             (Aeson.decode "\"_invalid\"" :: Maybe Username) `shouldBe` Nothing
 
         it "satisfies Username normalization idempotency and JSON roundtrip property" $
@@ -1357,25 +1396,25 @@ spec = do
 
         it "validates optional DisplayName with trimming, control-char rejection, and length limits" $ do
             fmap toText (mkDisplayName "  アリス  ") `shouldBe` Right "アリス"
-            mkDisplayName "" `shouldBe` Left EmptyDisplayName
-            mkDisplayName "   " `shouldBe` Left EmptyDisplayName
-            mkDisplayName "line1\nline2" `shouldBe` Left DisplayNameContainsControlChar
+            mkDisplayName "" `shouldBe` Left (AuthValError EmptyDisplayName)
+            mkDisplayName "   " `shouldBe` Left (AuthValError EmptyDisplayName)
+            mkDisplayName "line1\nline2" `shouldBe` Left (AuthValError DisplayNameContainsControlChar)
             let maxName :: Text
                 maxName = Txt.replicate maxDisplayNameLength "あ"
             fmap toText (mkDisplayName maxName) `shouldBe` Right maxName
             mkDisplayName (Txt.replicate (maxDisplayNameLength + 1) "あ")
-                `shouldBe` Left (DisplayNameTooLong (maxDisplayNameLength + 1) maxDisplayNameLength)
+                `shouldBe` Left (AuthValError (DisplayNameTooLong (maxDisplayNameLength + 1) maxDisplayNameLength))
             (Aeson.decode "\"\"" :: Maybe DisplayName) `shouldBe` Nothing
 
         it "validates Password, redacts Show output, preserves whitespace, and enforces signup min length" $ do
-            mkPassword "" `shouldBe` Left EmptyPassword
-            mkPassword "abc\0defg" `shouldBe` Left PasswordContainsNullChar
+            mkPassword "" `shouldBe` Left (AuthValError EmptyPassword)
+            mkPassword "abc\0defg" `shouldBe` Left (AuthValError PasswordContainsNullChar)
             mkPassword (Txt.replicate (maxPasswordBytes + 1) "a")
-                `shouldBe` Left (PasswordTooLong (maxPasswordBytes + 1) maxPasswordBytes)
+                `shouldBe` Left (AuthValError (PasswordTooLong (maxPasswordBytes + 1) maxPasswordBytes))
             let multibyteOver :: Text
                 multibyteOver = Txt.replicate ((maxPasswordBytes `div` 3) + 1) "あ"
             mkPassword multibyteOver
-                `shouldBe` Left (PasswordTooLong (((maxPasswordBytes `div` 3) + 1) * 3) maxPasswordBytes)
+                `shouldBe` Left (AuthValError (PasswordTooLong (((maxPasswordBytes `div` 3) + 1) * 3) maxPasswordBytes))
 
             -- ログイン用に 8 文字未満も mkPassword 自体は通しつつ、validateNewPassword で拒否する
             case mkPassword " short " of
@@ -1385,23 +1424,23 @@ spec = do
                     passwordCharLength pw `shouldBe` 7
                     passwordByteLength pw `shouldBe` 7
                     show pw `shouldBe` "<redacted>"
-                    validateNewPassword pw `shouldBe` Left (PasswordTooShort 7 minPasswordLength)
+                    validateNewPassword pw `shouldBe` Left (AuthValError (PasswordTooShort 7 minPasswordLength))
 
             case mkPassword "correct-horse-battery" of
                 Left err -> expectationFailure ("Expected valid password, got: " <> show err)
                 Right pw -> do
-                    validateNewPassword pw `shouldBe` Right pw
+                    fmap validatedNewPassword (validateNewPassword pw) `shouldBe` Right pw
                     show pw `shouldBe` "<redacted>"
                     Aeson.decode (Aeson.encode pw) `shouldBe` Just pw
             -- 正当境界値: ちょうど 8 文字およびちょうど 128 UTF-8 バイト
             case mkPassword (Txt.replicate minPasswordLength "p") of
                 Left err -> expectationFailure ("Expected 8-char password to succeed, got: " <> show err)
-                Right pw -> validateNewPassword pw `shouldBe` Right pw
+                Right pw -> fmap validatedNewPassword (validateNewPassword pw) `shouldBe` Right pw
             case mkPassword (Txt.replicate maxPasswordBytes "a") of
                 Left err -> expectationFailure ("Expected 128-byte password to succeed, got: " <> show err)
                 Right pw -> do
                     passwordByteLength pw `shouldBe` maxPasswordBytes
-                    validateNewPassword pw `shouldBe` Right pw
+                    fmap validatedNewPassword (validateNewPassword pw) `shouldBe` Right pw
             (Aeson.decode "\"\"" :: Maybe Password) `shouldBe` Nothing
             (Aeson.decode "\"abc\\u0000def\"" :: Maybe Password) `shouldBe` Nothing
 
@@ -1418,9 +1457,9 @@ spec = do
                     (tokA == tokA) `shouldBe` True
                     (tokA == tokB) `shouldBe` False
                 _ -> expectationFailure "Expected valid CsrfToken samples"
-            mkCsrfToken (Txt.replicate (minCsrfTokenLength - 1) "A") `shouldBe` Left InvalidCsrfToken
-            mkCsrfToken (Txt.replicate (maxCsrfTokenLength + 1) "A") `shouldBe` Left InvalidCsrfToken
-            mkCsrfToken (Txt.replicate minCsrfTokenLength "!") `shouldBe` Left InvalidCsrfToken
+            mkCsrfToken (Txt.replicate (minCsrfTokenLength - 1) "A") `shouldBe` Left (AuthValError InvalidCsrfToken)
+            mkCsrfToken (Txt.replicate (maxCsrfTokenLength + 1) "A") `shouldBe` Left (AuthValError InvalidCsrfToken)
+            mkCsrfToken (Txt.replicate minCsrfTokenLength "!") `shouldBe` Left (AuthValError InvalidCsrfToken)
             (Aeson.decode "\"too-short\"" :: Maybe CsrfToken) `shouldBe` Nothing
 
         it "encodes and decodes UserProfile, RegisterRequest, LoginRequest, and AuthSessionResponse matching OpenAPI" $ do
@@ -1509,8 +1548,9 @@ spec = do
                         `shouldBe` Just sessionRes
                     Aeson.decode (Aeson.encode regReq) `shouldBe` Just regReq
                     Aeson.decode (Aeson.encode loginReq) `shouldBe` Just loginReq
-                    validateRegisterRequest regReq `shouldBe` Right regReq
-                    validateRegisterRequest shortRegReq `shouldBe` Left (PasswordTooShort 7 minPasswordLength)
+                    fmap (\ v -> (v.username, v.displayName, validatedNewPassword v.password)) (validateRegisterRequest regReq)
+                        `shouldBe` Right (regReq.username, regReq.displayName, regReq.password)
+                    validateRegisterRequest shortRegReq `shouldBe` Left (AuthValError (PasswordTooShort 7 minPasswordLength))
 
                     -- UserProfile の必須 nullable キー display_name が欠落した JSON は拒否される
                     let missingDisplayKey :: Aeson.Value
@@ -1853,17 +1893,17 @@ spec = do
             let maxRevId :: Text
                 maxRevId = Txt.replicate maxRevisionIdLength "r"
             fmap toText (mkRevisionId maxRevId) `shouldBe` Right maxRevId
-            mkRevisionId "" `shouldBe` Left EmptyRevisionId
+            mkRevisionId "" `shouldBe` Left (RevisionValError EmptyRevisionId)
             mkRevisionId (Txt.replicate (maxRevisionIdLength + 1) "r")
-                `shouldBe` Left (RevisionIdTooLong (maxRevisionIdLength + 1) maxRevisionIdLength)
-            mkRevisionId "rev/1" `shouldBe` Left (InvalidRevisionIdChar "rev/1")
+                `shouldBe` Left (RevisionValError (RevisionIdTooLong (maxRevisionIdLength + 1) maxRevisionIdLength))
+            mkRevisionId "rev/1" `shouldBe` Left (RevisionValError (InvalidRevisionIdChar "rev/1"))
             (Aeson.decode "\"rev/1\"" :: Maybe RevisionId) `shouldBe` Nothing
 
             revisionNumberValue initialRevisionNumber `shouldBe` minRevisionNumber
             revisionNumberValue (nextRevisionNumber initialRevisionNumber) `shouldBe` 2
             fmap revisionNumberValue (mkRevisionNumber 1) `shouldBe` Right 1
-            mkRevisionNumber 0 `shouldBe` Left (InvalidRevisionNumber 0)
-            mkRevisionNumber (-5) `shouldBe` Left (InvalidRevisionNumber (-5))
+            mkRevisionNumber 0 `shouldBe` Left (RevisionValError (InvalidRevisionNumber 0))
+            mkRevisionNumber (-5) `shouldBe` Left (RevisionValError (InvalidRevisionNumber (-5)))
             (Aeson.decode "0" :: Maybe RevisionNumber) `shouldBe` Nothing
             Aeson.decode (Aeson.encode initialRevisionNumber) `shouldBe` Just initialRevisionNumber
 
@@ -1874,9 +1914,9 @@ spec = do
                 nonHexHash :: Text
                 nonHexHash = Txt.replicate contentHashHexLength "g"
             fmap toText (mkContentHash validHash) `shouldBe` Right validHash
-            mkContentHash upperHash `shouldBe` Left (InvalidContentHash upperHash)
-            mkContentHash nonHexHash `shouldBe` Left (InvalidContentHash nonHexHash)
-            mkContentHash "deadbeef" `shouldBe` Left (InvalidContentHash "deadbeef")
+            mkContentHash upperHash `shouldBe` Left (RevisionValError (InvalidContentHash upperHash))
+            mkContentHash nonHexHash `shouldBe` Left (RevisionValError (InvalidContentHash nonHexHash))
+            mkContentHash "deadbeef" `shouldBe` Left (RevisionValError (InvalidContentHash "deadbeef"))
             (Aeson.decode "\"deadbeef\"" :: Maybe ContentHash) `shouldBe` Nothing
             (Aeson.decode (Aeson.encode upperHash) :: Maybe ContentHash) `shouldBe` Nothing
             (Aeson.decode (Aeson.encode nonHexHash) :: Maybe ContentHash) `shouldBe` Nothing
@@ -1890,27 +1930,29 @@ spec = do
                         sampleDiff = generateUnifiedDiff "old\n" "new\n"
                         detail :: RevisionDetail
                         detail = RevisionDetail
-                            { id               = revId
-                            , documentId       = docId
-                            , revision         = revNum
-                            , parentRevisionId = Just parentId
-                            , title            = revTitle
-                            , body             = DocumentBody "new\n"
-                            , format           = FormatMarkdown
-                            , diff             = sampleDiff
-                            , contentHash      = hashVal
-                            , createdAt        = sampleLaterTime
-                            , note             = Nothing
-                            , snapshotLabel    = Nothing
-                            , addedLines       = 1
-                            , removedLines     = 1
+                            { summary = RevisionSummary
+                                { id               = revId
+                                , documentId       = docId
+                                , revision         = revNum
+                                , parentRevisionId = Just parentId
+                                , title            = revTitle
+                                , format           = FormatMarkdown
+                                , contentHash      = hashVal
+                                , createdAt        = sampleLaterTime
+                                , note             = Nothing
+                                , snapshotLabel    = Nothing
+                                , addedLines       = clampNonNegativeInt 1
+                                , removedLines     = clampNonNegativeInt 1
+                                }
+                            , body = DocumentBody "new\n"
+                            , diff = sampleDiff
                             }
                         summary :: RevisionSummary
                         summary = toRevisionSummary detail
                         listRes :: RevisionListResponse
                         listRes = RevisionListResponse
                             { revisions = [summary]
-                            , total     = 2
+                            , total     = clampNonNegativeInt 2
                             }
                         restoreReq :: RestoreRevisionRequest
                         restoreReq = RestoreRevisionRequest
@@ -1960,32 +2002,32 @@ spec = do
                     -- 初期リビジョン (parent_revision_id = null) の往復
                     let initialDetail :: RevisionDetail
                         initialDetail = RevisionDetail
-                            { id               = parentId
-                            , documentId       = docId
-                            , revision         = initialRevisionNumber
-                            , parentRevisionId = Nothing
-                            , title            = emptyDocumentTitle
-                            , body             = DocumentBody "old\n"
-                            , format           = FormatMarkdown
-                            , diff             = generateUnifiedDiff "" "old\n"
-                            , contentHash      = hashVal
-                            , createdAt        = sampleTime
-                            , note             = Nothing
-                            , snapshotLabel    = Nothing
-                            , addedLines       = 1
-                            , removedLines     = 0
+                            { summary = RevisionSummary
+                                { id               = parentId
+                                , documentId       = docId
+                                , revision         = initialRevisionNumber
+                                , parentRevisionId = Nothing
+                                , title            = emptyDocumentTitle
+                                , format           = FormatMarkdown
+                                , contentHash      = hashVal
+                                , createdAt        = sampleTime
+                                , note             = Nothing
+                                , snapshotLabel    = Nothing
+                                , addedLines       = clampNonNegativeInt 1
+                                , removedLines     = zeroNonNegativeInt
+                                }
+                            , body = DocumentBody "old\n"
+                            , diff = generateUnifiedDiff "" "old\n"
                             }
                     Aeson.decode (Aeson.encode initialDetail) `shouldBe` Just initialDetail
 
                     -- RevisionCompareResponse の JSON キーおよび往復
                     let cmpRes :: RevisionCompareResponse
                         cmpRes = RevisionCompareResponse
-                            { documentId    = docId
-                            , fromRevision  = toRevisionSummary initialDetail
-                            , toRevision    = summary
-                            , titleChanged  = True
-                            , formatChanged = False
-                            , bodyDiff      = sampleDiff
+                            { documentId   = docId
+                            , fromRevision = toRevisionSummary initialDetail
+                            , toRevision   = summary
+                            , bodyDiff     = sampleDiff
                             }
 
                         expectedCmpJson :: Aeson.Value
@@ -2018,22 +2060,22 @@ spec = do
 
                     -- M68 Phase 1: RevisionNote / SnapshotLabel / UpdateRevisionMetadataRequest / backward-compat JSON / negative line counts
                     fmap toText (mkRevisionNote "  第2章を加筆  ") `shouldBe` Right "第2章を加筆"
-                    mkRevisionNote "   " `shouldBe` Left EmptyRevisionNote
-                    mkRevisionNote "line1\nline2" `shouldBe` Left RevisionNoteContainsControlChar
+                    mkRevisionNote "   " `shouldBe` Left (RevisionValError EmptyRevisionNote)
+                    mkRevisionNote "line1\nline2" `shouldBe` Left (RevisionValError RevisionNoteContainsControlChar)
                     mkRevisionNote (Txt.replicate (maxRevisionNoteLength + 1) "あ")
-                        `shouldBe` Left (RevisionNoteTooLong (maxRevisionNoteLength + 1) maxRevisionNoteLength)
+                        `shouldBe` Left (RevisionValError (RevisionNoteTooLong (maxRevisionNoteLength + 1) maxRevisionNoteLength))
                     mkOptionalRevisionNote "   " `shouldBe` Right Nothing
                     fmap (fmap toText) (mkOptionalRevisionNote " 初稿 ") `shouldBe` Right (Just "初稿")
-                    validationErrorField EmptyRevisionNote `shouldBe` "revision_note"
+                    validationErrorField (RevisionValError EmptyRevisionNote) `shouldBe` "revision_note"
 
                     fmap toText (mkSnapshotLabel "  v1.0 初稿完了 ") `shouldBe` Right "v1.0 初稿完了"
-                    mkSnapshotLabel "" `shouldBe` Left EmptySnapshotLabel
-                    mkSnapshotLabel "v1\tbeta" `shouldBe` Left SnapshotLabelContainsControlChar
+                    mkSnapshotLabel "" `shouldBe` Left (RevisionValError EmptySnapshotLabel)
+                    mkSnapshotLabel "v1\tbeta" `shouldBe` Left (RevisionValError SnapshotLabelContainsControlChar)
                     mkSnapshotLabel (Txt.replicate (maxSnapshotLabelLength + 1) "a")
-                        `shouldBe` Left (SnapshotLabelTooLong (maxSnapshotLabelLength + 1) maxSnapshotLabelLength)
+                        `shouldBe` Left (RevisionValError (SnapshotLabelTooLong (maxSnapshotLabelLength + 1) maxSnapshotLabelLength))
                     mkOptionalSnapshotLabel "" `shouldBe` Right Nothing
                     fmap (fmap toText) (mkOptionalSnapshotLabel " v1.0 ") `shouldBe` Right (Just "v1.0")
-                    validationErrorField EmptySnapshotLabel `shouldBe` "snapshot_label"
+                    validationErrorField (RevisionValError EmptySnapshotLabel) `shouldBe` "snapshot_label"
 
                     case (mkRevisionNote "誤字修正", mkSnapshotLabel "初稿完了") of
                         (Right noteVal, Right labelVal) -> do
@@ -2100,8 +2142,8 @@ spec = do
                         Just decodedLegacy -> do
                             decodedLegacy.note `shouldBe` Nothing
                             decodedLegacy.snapshotLabel `shouldBe` Nothing
-                            decodedLegacy.addedLines `shouldBe` 0
-                            decodedLegacy.removedLines `shouldBe` 0
+                            decodedLegacy.addedLines `shouldBe` zeroNonNegativeInt
+                            decodedLegacy.removedLines `shouldBe` zeroNonNegativeInt
 
                     let negativeCountsJson :: Aeson.Value
                         negativeCountsJson = Aeson.object
@@ -2192,16 +2234,16 @@ spec = do
 
         it "auto-merges non-overlapping edits on opposite ends without conflicts" $ do
             -- Short-circuit structural invariants for empty, identical, one-sided, and convergent inputs
-            mergeThreeWay "" "" "" `shouldBe` MergeOutcome { regions = [], conflictCount = 0, hasConflicts = False }
-            mergeThreeWay "a\nb\n" "" "" `shouldBe` MergeOutcome { regions = [], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "" "" "" `shouldBe` MergeOutcome { regions = [] }
+            mergeThreeWay "a\nb\n" "" "" `shouldBe` MergeOutcome { regions = [] }
             mergeThreeWay "a\nb\n" "a\nb\n" "a\nb\n"
-                `shouldBe` MergeOutcome { regions = [MergeClean ["a\n", "b\n"]], conflictCount = 0, hasConflicts = False }
+                `shouldBe` MergeOutcome { regions = [MergeClean ["a\n", "b\n"]] }
             mergeThreeWay "a\nb\n" "x\n" "a\nb\n"
-                `shouldBe` MergeOutcome { regions = [MergeClean ["x\n"]], conflictCount = 0, hasConflicts = False }
+                `shouldBe` MergeOutcome { regions = [MergeClean ["x\n"]] }
             mergeThreeWay "a\nb\n" "a\nb\n" "y\n"
-                `shouldBe` MergeOutcome { regions = [MergeClean ["y\n"]], conflictCount = 0, hasConflicts = False }
+                `shouldBe` MergeOutcome { regions = [MergeClean ["y\n"]] }
             mergeThreeWay "a\nb\n" "z" "z"
-                `shouldBe` MergeOutcome { regions = [MergeClean ["z"]], conflictCount = 0, hasConflicts = False }
+                `shouldBe` MergeOutcome { regions = [MergeClean ["z"]] }
 
             let base :: Text
                 base = "line1\nline2\nline3\nline4\n"
@@ -2231,28 +2273,30 @@ spec = do
 
                 outcome :: MergeOutcome
                 outcome = mergeThreeWay base ours theirs
+            let c0 :: ConflictIndex
+                c0 = zeroConflictIndex
             outcome.hasConflicts `shouldBe` True
             outcome.conflictCount `shouldBe` 1
-            resolveMergeOutcome Map.empty outcome `shouldBe` Left 0
-            resolveMergeOutcome (Map.singleton 0 ChooseOurs) outcome `shouldBe` Right ours
-            resolveMergeOutcome (Map.singleton 0 ChooseTheirs) outcome `shouldBe` Right theirs
-            resolveMergeOutcome (Map.singleton 0 ChooseBase) outcome `shouldBe` Right base
-            resolveMergeOutcome (Map.singleton 0 ChooseBothOursFirst) outcome
+            resolveMergeOutcome Map.empty outcome `shouldBe` Left c0
+            resolveMergeOutcome (Map.singleton c0 ChooseOurs) outcome `shouldBe` Right ours
+            resolveMergeOutcome (Map.singleton c0 ChooseTheirs) outcome `shouldBe` Right theirs
+            resolveMergeOutcome (Map.singleton c0 ChooseBase) outcome `shouldBe` Right base
+            resolveMergeOutcome (Map.singleton c0 ChooseBothOursFirst) outcome
                 `shouldBe` Right "header\nlocal-change\nserver-change\nfooter\n"
-            resolveMergeOutcome (Map.singleton 0 ChooseBothTheirsFirst) outcome
+            resolveMergeOutcome (Map.singleton c0 ChooseBothTheirsFirst) outcome
                 `shouldBe` Right "header\nserver-change\nlocal-change\nfooter\n"
-            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "manual-merge\n")) outcome
+            resolveMergeOutcome (Map.singleton c0 (ChooseCustom "manual-merge\n")) outcome
                 `shouldBe` Right "header\nmanual-merge\nfooter\n"
             -- ChooseCustom without trailing newline before following lines automatically inserts '\n' to prevent line-join corruption
-            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "manual-merge-no-nl")) outcome
+            resolveMergeOutcome (Map.singleton c0 (ChooseCustom "manual-merge-no-nl")) outcome
                 `shouldBe` Right "header\nmanual-merge-no-nl\nfooter\n"
             -- ChooseCustom empty (deletion) does not inject a spurious blank line
-            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "")) outcome
+            resolveMergeOutcome (Map.singleton c0 (ChooseCustom "")) outcome
                 `shouldBe` Right "header\nfooter\n"
             -- ChooseCustom at EOF preserves absence of trailing newline
             let eofOutcome :: MergeOutcome
                 eofOutcome = mergeThreeWay "top\nbase-eof" "top\nours-eof" "top\ntheirs-eof"
-            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "custom-eof")) eofOutcome
+            resolveMergeOutcome (Map.singleton c0 (ChooseCustom "custom-eof")) eofOutcome
                 `shouldBe` Right "top\ncustom-eof"
             let rendered :: Text
                 rendered = renderMergedText defaultConflictMarkerLabels outcome
@@ -2260,14 +2304,18 @@ spec = do
                 `shouldBe` True
 
         it "handles empty base, no-trailing-newline conflicts, same-position pure insertions, transitive clustering, and adjacent edits" $ do
+            let c0 :: ConflictIndex
+                c0 = zeroConflictIndex
+                c1 :: ConflictIndex
+                c1 = nextConflictIndex c0
             -- 1. Empty base with divergent insertions on both sides
             let emptyDiv :: MergeOutcome
                 emptyDiv = mergeThreeWay "" "local-only" "server-only"
             emptyDiv.hasConflicts `shouldBe` True
             emptyDiv.conflictCount `shouldBe` 1
-            resolveMergeOutcome (Map.singleton 0 ChooseBothOursFirst) emptyDiv
+            resolveMergeOutcome (Map.singleton c0 ChooseBothOursFirst) emptyDiv
                 `shouldBe` Right "local-only\nserver-only"
-            resolveMergeOutcome (Map.singleton 0 ChooseBothTheirsFirst) emptyDiv
+            resolveMergeOutcome (Map.singleton c0 ChooseBothTheirsFirst) emptyDiv
                 `shouldBe` Right "server-only\nlocal-only"
 
             -- 2. Custom marker labels and no-trailing-newline conflict rendering
@@ -2309,8 +2357,8 @@ spec = do
                 transOutcome :: MergeOutcome
                 transOutcome = mergeThreeWay transBase transOurs transTheirs
             transOutcome.conflictCount `shouldBe` 1
-            resolveMergeOutcome (Map.singleton 0 ChooseOurs) transOutcome `shouldBe` Right transOurs
-            resolveMergeOutcome (Map.singleton 0 ChooseTheirs) transOutcome `shouldBe` Right transTheirs
+            resolveMergeOutcome (Map.singleton c0 ChooseOurs) transOutcome `shouldBe` Right transOurs
+            resolveMergeOutcome (Map.singleton c0 ChooseTheirs) transOutcome `shouldBe` Right transTheirs
 
             -- 5. Adjacent non-overlapping edits [0,1) vs [1,2) merge cleanly; [0,1) vs pure insert [1,1) conflicts
             let adjClean :: MergeOutcome
@@ -2326,8 +2374,8 @@ spec = do
             let multiOutcome :: MergeOutcome
                 multiOutcome = mergeThreeWay "a\nmid\nb\n" "A1\nmid\nB1\n" "A2\nmid\nB2\n"
             multiOutcome.conflictCount `shouldBe` 2
-            resolveMergeOutcome (Map.singleton 0 ChooseOurs) multiOutcome `shouldBe` Left 1
-            resolveMergeOutcome (Map.fromList [(0, ChooseOurs), (1, ChooseTheirs)]) multiOutcome
+            resolveMergeOutcome (Map.singleton c0 ChooseOurs) multiOutcome `shouldBe` Left c1
+            resolveMergeOutcome (Map.fromList [(c0, ChooseOurs), (c1, ChooseTheirs)]) multiOutcome
                 `shouldBe` Right "A1\nmid\nB2\n"
 
         it "satisfies MergeOutcome structural invariants and resolution laws on multi-line inputs (QuickCheck)" $
@@ -2336,7 +2384,7 @@ spec = do
                     outcome = mergeThreeWay b o t
 
                     conflictIndices :: [Int]
-                    conflictIndices = [ cb.conflictIndex | MergeConflict cb <- outcome.regions ]
+                    conflictIndices = [ conflictIndexValue cb.conflictIndex | MergeConflict cb <- outcome.regions ]
 
                     hasNoEmptyOrAdjacentClean :: [MergeRegion] -> Bool
                     hasNoEmptyOrAdjacentClean []                                = True
@@ -2344,11 +2392,11 @@ spec = do
                     hasNoEmptyOrAdjacentClean (MergeClean{} : MergeClean{} : _) = False
                     hasNoEmptyOrAdjacentClean (_ : rest)                        = hasNoEmptyOrAdjacentClean rest
 
-                    allOurs :: Map.Map Int ConflictChoice
-                    allOurs = Map.fromList [ (i, ChooseOurs) | i <- [0 .. outcome.conflictCount - 1] ]
+                    allOurs :: Map.Map ConflictIndex ConflictChoice
+                    allOurs = Map.fromList [ (cb.conflictIndex, ChooseOurs) | MergeConflict cb <- outcome.regions ]
 
-                    allTheirs :: Map.Map Int ConflictChoice
-                    allTheirs = Map.fromList [ (i, ChooseTheirs) | i <- [0 .. outcome.conflictCount - 1] ]
+                    allTheirs :: Map.Map ConflictIndex ConflictChoice
+                    allTheirs = Map.fromList [ (cb.conflictIndex, ChooseTheirs) | MergeConflict cb <- outcome.regions ]
 
                     checkRegion :: MergeRegion -> Bool
                     checkRegion (MergeConflict cb) =
@@ -2892,9 +2940,9 @@ spec = do
                 ]
 
         it "handles identical lines, empty lines, whitespace-only matches, low-similarity, and maxInlineLineChars fallback safely" $ do
-            computeInlineDiff "" "" `shouldBe` InlineDiffResult [] [] False
+            computeInlineDiff "" "" `shouldBe` InlineDiffDetailed [] []
             computeInlineDiff "同一行" "同一行" `shouldBe`
-                InlineDiffResult [InlineSegment InlineEqual "同一行"] [InlineSegment InlineEqual "同一行"] False
+                InlineDiffDetailed [InlineSegment InlineEqual "同一行"] [InlineSegment InlineEqual "同一行"]
 
             let emptySide :: InlineDiffResult
                 emptySide = computeInlineDiff "" "新規追加"
@@ -2999,12 +3047,12 @@ spec = do
             case sHunks of
                 [sh] -> case sh.rows of
                     [ SbsContextRow 1 1 "前置き" True
-                        , SbsChangeRow Nothing (Just insertedCell)
-                        , SbsChangeRow (Just oldCell) (Just newCell)
+                        , SbsChangeRow (SbsAddedOnly insertedCell)
+                        , SbsChangeRow (SbsModifiedPair oldCell newCell)
                         , SbsContextRow 3 4 "結び" True
                         ] -> do
                             insertedCell.lineNumber `shouldBe` 2
-                            insertedCell.content `shouldBe` "新規の冒頭行。"
+                            inlineLinePlainText insertedCell.content `shouldBe` "新規の冒頭行。"
                             insertedCell.hasInline `shouldBe` False
                             oldCell.lineNumber `shouldBe` 2
                             oldCell.hasInline `shouldBe` True
@@ -3019,7 +3067,7 @@ spec = do
                 (insSbs, _) = buildSideBySideDiffView 10 insParsed
             case insSbs of
                 [sh] -> case sh.rows of
-                    [SbsChangeRow Nothing (Just c1), SbsChangeRow Nothing (Just c2)] -> do
+                    [SbsChangeRow (SbsAddedOnly c1), SbsChangeRow (SbsAddedOnly c2)] -> do
                         c1.lineNumber `shouldBe` 1
                         c2.lineNumber `shouldBe` 2
                     other -> expectationFailure ("Unexpected insertion rows: " <> show other)
@@ -3038,7 +3086,7 @@ spec = do
                 _ -> expectationFailure "Expected 1 unified hunk for pure deletion"
             case delSbs of
                 [sh] -> case sh.rows of
-                    [SbsChangeRow (Just c1) Nothing, SbsChangeRow (Just c2) Nothing] -> do
+                    [SbsChangeRow (SbsRemovedOnly c1), SbsChangeRow (SbsRemovedOnly c2)] -> do
                         c1.lineNumber `shouldBe` 1
                         c2.lineNumber `shouldBe` 2
                     other -> expectationFailure ("Unexpected deletion rows: " <> show other)
@@ -3113,7 +3161,7 @@ spec = do
                 inlineRowsCount :: Int
                 inlineRowsCount = length
                     [ ()
-                    | SbsChangeRow (Just l) (Just r) <- allRows
+                    | SbsChangeRow (SbsModifiedPair l r) <- allRows
                     , l.hasInline || r.hasInline
                     ]
             sAllTrunc `shouldBe` False
@@ -3195,30 +3243,37 @@ spec = do
                                 && segOk
 
                     extractOld :: SideBySideDisplayRow -> [(Text, Bool)]
-                    extractOld (SbsContextRow _ _ c nl)          = [(c, nl)]
-                    extractOld (SbsChangeRow (Just cell) _)      = [(cell.content, cell.hasNewline)]
-                    extractOld (SbsChangeRow Nothing _)          = []
+                    extractOld (SbsContextRow _ _ c nl)                  = [(c, nl)]
+                    extractOld (SbsChangeRow (SbsRemovedOnly cell))      = [(inlineLinePlainText cell.content, cell.hasNewline)]
+                    extractOld (SbsChangeRow (SbsModifiedPair cell _))   = [(inlineLinePlainText cell.content, cell.hasNewline)]
+                    extractOld (SbsChangeRow SbsAddedOnly{})             = []
 
                     extractNew :: SideBySideDisplayRow -> [(Text, Bool)]
-                    extractNew (SbsContextRow _ _ c nl)          = [(c, nl)]
-                    extractNew (SbsChangeRow _ (Just cell))      = [(cell.content, cell.hasNewline)]
-                    extractNew (SbsChangeRow _ Nothing)          = []
+                    extractNew (SbsContextRow _ _ c nl)                  = [(c, nl)]
+                    extractNew (SbsChangeRow (SbsAddedOnly cell))        = [(inlineLinePlainText cell.content, cell.hasNewline)]
+                    extractNew (SbsChangeRow (SbsModifiedPair _ cell))   = [(inlineLinePlainText cell.content, cell.hasNewline)]
+                    extractNew (SbsChangeRow SbsRemovedOnly{})           = []
 
                     extractOldNo :: SideBySideDisplayRow -> [Int]
-                    extractOldNo (SbsContextRow o _ _ _)         = [o]
-                    extractOldNo (SbsChangeRow (Just cell) _)    = [cell.lineNumber]
-                    extractOldNo (SbsChangeRow Nothing _)        = []
+                    extractOldNo (SbsContextRow o _ _ _)                 = [o]
+                    extractOldNo (SbsChangeRow (SbsRemovedOnly cell))    = [cell.lineNumber]
+                    extractOldNo (SbsChangeRow (SbsModifiedPair cell _)) = [cell.lineNumber]
+                    extractOldNo (SbsChangeRow SbsAddedOnly{})           = []
 
                     extractNewNo :: SideBySideDisplayRow -> [Int]
-                    extractNewNo (SbsContextRow _ n _ _)         = [n]
-                    extractNewNo (SbsChangeRow _ (Just cell))    = [cell.lineNumber]
-                    extractNewNo (SbsChangeRow _ Nothing)        = []
+                    extractNewNo (SbsContextRow _ n _ _)                 = [n]
+                    extractNewNo (SbsChangeRow (SbsAddedOnly cell))      = [cell.lineNumber]
+                    extractNewNo (SbsChangeRow (SbsModifiedPair _ cell)) = [cell.lineNumber]
+                    extractNewNo (SbsChangeRow SbsRemovedOnly{})         = []
+
+                    checkCellSeg :: DiffSideCell -> Bool
+                    checkCellSeg c = Txt.concat (map (.text) c.segments) == inlineLinePlainText c.content
 
                     checkSbsSeg :: SideBySideDisplayRow -> Bool
-                    checkSbsSeg SbsContextRow{} = True
-                    checkSbsSeg (SbsChangeRow mL mR) =
-                        maybe True (\ c -> Txt.concat (map (.text) c.segments) == c.content) mL
-                            && maybe True (\ c -> Txt.concat (map (.text) c.segments) == c.content) mR
+                    checkSbsSeg SbsContextRow{}                          = True
+                    checkSbsSeg (SbsChangeRow (SbsRemovedOnly l))        = checkCellSeg l
+                    checkSbsSeg (SbsChangeRow (SbsAddedOnly r))          = checkCellSeg r
+                    checkSbsSeg (SbsChangeRow (SbsModifiedPair l r))     = checkCellSeg l && checkCellSeg r
                 in  not uTrunc
                         && not sTrunc
                         && length uHunks == length parsed.hunks
@@ -3403,7 +3458,7 @@ spec = do
                     }
                 resp :: UserPreferencesResponse
                 resp = UserPreferencesResponse
-                    { version     = 3
+                    { version     = clampNonNegativeInt 3
                     , updatedAt   = Just ts
                     , preferences = payload
                     }
@@ -3421,7 +3476,10 @@ spec = do
                 batchReq :: BatchUpsertCursorsRequest
                 batchReq = BatchUpsertCursorsRequest { cursors = [cursor] }
                 batchResp :: BatchUpsertCursorsResponse
-                batchResp = BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 0 }
+                batchResp = BatchUpsertCursorsResponse
+                    { appliedCount = clampNonNegativeInt 1
+                    , skippedCount = zeroNonNegativeInt
+                    }
             Aeson.decode (Aeson.encode cursorListResp) `shouldBe` Just cursorListResp
             Aeson.decode (Aeson.encode batchReq) `shouldBe` Just batchReq
             Aeson.decode (Aeson.encode batchResp) `shouldBe` Just batchResp
@@ -3757,26 +3815,26 @@ spec = do
             isSearchWhitespace '\x3000' `shouldBe` True
             isSearchWhitespace 'a' `shouldBe` False
 
-            parseSearchQueryText "  小説　設定 -下書き \"第 1 章\" -\"没 ネタ\" - \"\" " `shouldBe` ParsedSearchQuery
-                { includeTerms =
-                    [ SearchTerm "小説" "小説"
-                    , SearchTerm "設定" "設定"
-                    , SearchTerm "第 1 章" "第 1 章"
-                    , SearchTerm "-" "-"
-                    ]
-                , excludeTerms =
-                    [ SearchTerm "下書き" "下書き"
-                    , SearchTerm "没 ネタ" "没 ネタ"
-                    ]
-                }
+            let termPairs :: [SearchTerm] -> [(Text, Text)]
+                termPairs = map (\ t -> (searchTermRaw t, searchTermNormalized t))
+                parsedMulti :: ParsedSearchQuery
+                parsedMulti = parseSearchQueryText "  小説　設定 -下書き \"第 1 章\" -\"没 ネタ\" - \"\" "
+            termPairs parsedMulti.includeTerms `shouldBe`
+                [ ("小説", "小説")
+                , ("設定", "設定")
+                , ("第 1 章", "第 1 章")
+                , ("-", "-")
+                ]
+            termPairs parsedMulti.excludeTerms `shouldBe`
+                [ ("下書き", "下書き")
+                , ("没 ネタ", "没 ネタ")
+                ]
 
             -- Deduplicates by ASCII-normalized form and caps total terms at maxSearchTerms
             let dupParsed :: ParsedSearchQuery
                 dupParsed = parseSearchQueryText "Alpha alpha -Beta -BETA"
-            dupParsed `shouldBe` ParsedSearchQuery
-                { includeTerms = [SearchTerm "Alpha" "alpha"]
-                , excludeTerms = [SearchTerm "Beta" "beta"]
-                }
+            termPairs dupParsed.includeTerms `shouldBe` [("Alpha", "alpha")]
+            termPairs dupParsed.excludeTerms `shouldBe` [("Beta", "beta")]
 
             let manyQuery :: Text
                 manyQuery = Txt.unwords [ "term" <> Txt.pack (show i) | i <- [1 .. 30 :: Int] ]
@@ -3786,25 +3844,25 @@ spec = do
             capped.excludeTerms `shouldBe` []
 
             -- Unclosed quotes (include and exclude) are treated as phrase up to end of string
-            parseSearchQueryText "\"hello world" `shouldBe` ParsedSearchQuery
-                { includeTerms = [SearchTerm "hello world" "hello world"]
-                , excludeTerms = []
-                }
-            parseSearchQueryText "-\"skip me" `shouldBe` ParsedSearchQuery
-                { includeTerms = []
-                , excludeTerms = [SearchTerm "skip me" "skip me"]
-                }
+            let unclosedInc :: ParsedSearchQuery
+                unclosedInc = parseSearchQueryText "\"hello world"
+                unclosedExc :: ParsedSearchQuery
+                unclosedExc = parseSearchQueryText "-\"skip me"
+            termPairs unclosedInc.includeTerms `shouldBe` [("hello world", "hello world")]
+            unclosedInc.excludeTerms `shouldBe` []
+            unclosedExc.includeTerms `shouldBe` []
+            termPairs unclosedExc.excludeTerms `shouldBe` [("skip me", "skip me")]
 
         it "escapes FTS5 phrases and checks Unicode code-point trigram threshold" $ do
             escapeFts5Phrase "plain" `shouldBe` "\"plain\""
             escapeFts5Phrase "say \"hi\"" `shouldBe` "\"say \"\"hi\"\"\""
             minFts5TrigramChars `shouldBe` 3
-            canUseFts5Trigram (SearchTerm "ab" "ab") `shouldBe` False
-            canUseFts5Trigram (SearchTerm "abc" "abc") `shouldBe` True
-            canUseFts5Trigram (SearchTerm "小説" "小説") `shouldBe` False
-            canUseFts5Trigram (SearchTerm "小説家" "小説家") `shouldBe` True
-            canUseFts5Trigram (SearchTerm "😀😀" "😀😀") `shouldBe` False
-            canUseFts5Trigram (SearchTerm "😀😀😀" "😀😀😀") `shouldBe` True
+            fmap canUseFts5Trigram (mkSearchTerm "ab") `shouldBe` Just False
+            fmap canUseFts5Trigram (mkSearchTerm "abc") `shouldBe` Just True
+            fmap canUseFts5Trigram (mkSearchTerm "小説") `shouldBe` Just False
+            fmap canUseFts5Trigram (mkSearchTerm "小説家") `shouldBe` Just True
+            fmap canUseFts5Trigram (mkSearchTerm "😀😀") `shouldBe` Just False
+            fmap canUseFts5Trigram (mkSearchTerm "😀😀😀") `shouldBe` Just True
 
         it "evaluates matchesSearchFields and matchesSearchSummaryFields across all 4 fields" $ do
             fpNovel <- either (fail . show) pure (mkFolderPath "novel/arc")
@@ -3825,7 +3883,7 @@ spec = do
         it "parses TagFilterMode and evaluates matchesTagFilter for all/untagged/AND/OR" $ do
             parseTagFilterMode "and" `shouldBe` Right TagModeAnd
             parseTagFilterMode "or" `shouldBe` Right TagModeOr
-            parseTagFilterMode "xor" `shouldBe` Left (InvalidTagFilterMode "xor")
+            parseTagFilterMode "xor" `shouldBe` Left (QueryValError (InvalidTagFilterMode "xor"))
 
             tagSetEmpty <- either (fail . show) pure (mkTagSetFromTexts [])
             tagSetA     <- either (fail . show) pure (mkTagSetFromTexts ["alpha"])
@@ -3868,8 +3926,8 @@ spec = do
             case computeSearchMatchInfo q "My AlphaWord Note" bodyTxt (Just fp) ts of
                 Nothing -> expectationFailure "Expected SearchMatchInfo"
                 Just info -> do
-                    info.firstHitLine `shouldBe` Just 3
-                    info.matchCount `shouldBe` 3 -- 1 in title + 2 in body
+                    fmap positiveIntValue info.firstHitLine `shouldBe` Just 3
+                    positiveIntValue info.matchCount `shouldBe` 3 -- 1 in title + 2 in body
                     info.snippet `shouldSatisfy` Txt.isPrefixOf "…"
                     info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
                     info.snippet `shouldSatisfy` Txt.isInfixOf "AlphaWord"
@@ -3880,14 +3938,14 @@ spec = do
                 Just info -> do
                     info.firstHitLine `shouldBe` Nothing
                     info.snippet `shouldBe` ""
-                    info.matchCount `shouldBe` 1
+                    positiveIntValue info.matchCount `shouldBe` 1
 
             -- Match count caps at maxSearchMatchCountCap (999)
             let manyBody :: Text
                 manyBody = Txt.unwords (replicate 1200 "hit")
             case computeSearchMatchInfo (parseSearchQueryText "hit") "t" manyBody Nothing emptyTagSet of
                 Nothing   -> expectationFailure "Expected capped SearchMatchInfo"
-                Just info -> info.matchCount `shouldBe` maxSearchMatchCountCap
+                Just info -> positiveIntValue info.matchCount `shouldBe` maxSearchMatchCountCap
 
         it "segments highlight spans without losing or reordering text" $ do
             let q :: ParsedSearchQuery
@@ -4017,15 +4075,15 @@ spec = do
 
     describe "M66 Phase 3: Document templates & variable expansion" $ do
         it "validates template fields, JSON DTOs, and maps TemplateBodyTooLarge to ErrPayloadTooLarge" $ do
-            mkTemplateId "" `shouldBe` Left EmptyTemplateId
+            mkTemplateId "" `shouldBe` Left (TemplateValError EmptyTemplateId)
             mkTemplateId "bad/id" `shouldSatisfy` isLeft
-            mkTemplateName "   " `shouldBe` Left EmptyTemplateName
-            mkTemplateName "line\nbreak" `shouldBe` Left TemplateNameContainsControlChar
-            mkTemplateTitlePattern "ok\tno" `shouldBe` Left TemplateTitleContainsControlChar
+            mkTemplateName "   " `shouldBe` Left (TemplateValError EmptyTemplateName)
+            mkTemplateName "line\nbreak" `shouldBe` Left (TemplateValError TemplateNameContainsControlChar)
+            mkTemplateTitlePattern "ok\tno" `shouldBe` Left (TemplateValError TemplateTitleContainsControlChar)
             let bigBody :: Text
                 bigBody = Txt.replicate (65 * 1024) "a"
             case mkTemplateBody bigBody of
-                Left err@TemplateBodyTooLarge{} -> do
+                Left err@(TemplateValError TemplateBodyTooLarge{}) -> do
                     validationErrorField err `shouldBe` "body_template"
                     (validationErrorToApiError err).code `shouldBe` ErrPayloadTooLarge
                 other -> expectationFailure ("expected TemplateBodyTooLarge, got: " <> show other)
@@ -4192,7 +4250,7 @@ spec = do
                 item :: BacklinkItem
                 item = BacklinkItem did ttl (Just fp) FormatMarkdown ts "本文から[[対象]]を参照"
                 resp :: BacklinksResponse
-                resp = BacklinksResponse [item] 1
+                resp = BacklinksResponse [item] (clampNonNegativeInt 1)
                 encoded :: Text
                 encoded = Txt.pack (show (Aeson.encode resp))
             encoded `shouldSatisfy` Txt.isInfixOf "updated_at"
@@ -4210,32 +4268,36 @@ spec = do
 
     describe "M71 Phase 1 StorageUsageResponse and trash retention DTOs" $ do
         it "validates trash retention boundaries and maps error field" $ do
-            validateTrashRetentionDays Nothing `shouldBe` Right Nothing
-            validateTrashRetentionDays (Just minTrashRetentionDays) `shouldBe` Right (Just 1)
-            validateTrashRetentionDays (Just 30) `shouldBe` Right (Just 30)
-            validateTrashRetentionDays (Just maxTrashRetentionDays) `shouldBe` Right (Just 3650)
+            fmap (fmap trashRetentionDaysValue) (validateTrashRetentionDays Nothing) `shouldBe` Right Nothing
+            fmap (fmap trashRetentionDaysValue) (validateTrashRetentionDays (Just minTrashRetentionDays)) `shouldBe` Right (Just 1)
+            fmap (fmap trashRetentionDaysValue) (validateTrashRetentionDays (Just 30)) `shouldBe` Right (Just 30)
+            fmap (fmap trashRetentionDaysValue) (validateTrashRetentionDays (Just maxTrashRetentionDays)) `shouldBe` Right (Just 3650)
             validateTrashRetentionDays (Just 0)
-                `shouldBe` Left (TrashRetentionDaysOutOfRange 0 minTrashRetentionDays maxTrashRetentionDays)
+                `shouldBe` Left (AuthValError (TrashRetentionDaysOutOfRange 0 minTrashRetentionDays maxTrashRetentionDays))
             validateTrashRetentionDays (Just (maxTrashRetentionDays + 1))
-                `shouldBe` Left (TrashRetentionDaysOutOfRange 3651 minTrashRetentionDays maxTrashRetentionDays)
-            validationErrorField (TrashRetentionDaysOutOfRange 0 1 3650) `shouldBe` "trash_retention_days"
-            validateUpdateTrashRetentionRequest (UpdateTrashRetentionRequest (Just 90))
-                `shouldBe` Right (UpdateTrashRetentionRequest (Just 90))
+                `shouldBe` Left (AuthValError (TrashRetentionDaysOutOfRange 3651 minTrashRetentionDays maxTrashRetentionDays))
+            validationErrorField (AuthValError (TrashRetentionDaysOutOfRange 0 1 3650)) `shouldBe` "trash_retention_days"
+            fmap (fmap trashRetentionDaysValue) (validateUpdateTrashRetentionRequest (UpdateTrashRetentionRequest (Just 90)))
+                `shouldBe` Right (Just 90)
             validateUpdateTrashRetentionRequest (UpdateTrashRetentionRequest (Just (-1))) `shouldSatisfy` isLeft
 
         it "round-trips StorageUsageResponse and UpdateTrashRetentionRequest JSON and rejects malformed payloads" $ do
+            Right maxDocs <- pure (mkPositiveInt 2000)
+            Right maxStorage <- pure (mkPositiveInt64 104857600)
+            Right maxRevs <- pure (mkPositiveInt 1000)
+            Right ret30 <- pure (mkTrashRetentionDays 30)
             let usage :: StorageUsageResponse
                 usage = StorageUsageResponse
-                    { activeDocuments             = 12
-                    , trashedDocuments            = 3
-                    , maxDocumentsPerUser         = 2000
-                    , activeBytes                 = 102400
-                    , trashedBytes                = 8192
-                    , preferencesBytes            = 512
-                    , totalBytes                  = 111104
-                    , maxTotalStorageBytesPerUser = 104857600
-                    , maxRevisionsPerDocument     = 1000
-                    , trashRetentionDays          = Just 30
+                    { activeDocuments             = clampNonNegativeInt 12
+                    , trashedDocuments            = clampNonNegativeInt 3
+                    , maxDocumentsPerUser         = maxDocs
+                    , activeBytes                 = clampNonNegativeInt64 102400
+                    , trashedBytes                = clampNonNegativeInt64 8192
+                    , preferencesBytes            = clampNonNegativeInt64 512
+                    , totalBytes                  = clampNonNegativeInt64 111104
+                    , maxTotalStorageBytesPerUser = maxStorage
+                    , maxRevisionsPerDocument     = maxRevs
+                    , trashRetentionDays          = Just ret30
                     }
             Aeson.decode (Aeson.encode usage) `shouldBe` Just usage
             let usageOff :: StorageUsageResponse
@@ -4251,25 +4313,16 @@ spec = do
                     , maxRevisionsPerDocument     = usage.maxRevisionsPerDocument
                     , trashRetentionDays          = Nothing
                     }
-                usageBadRet :: StorageUsageResponse
-                usageBadRet = StorageUsageResponse
-                    { activeDocuments             = usage.activeDocuments
-                    , trashedDocuments            = usage.trashedDocuments
-                    , maxDocumentsPerUser         = usage.maxDocumentsPerUser
-                    , activeBytes                 = usage.activeBytes
-                    , trashedBytes                = usage.trashedBytes
-                    , preferencesBytes            = usage.preferencesBytes
-                    , totalBytes                  = usage.totalBytes
-                    , maxTotalStorageBytesPerUser = usage.maxTotalStorageBytesPerUser
-                    , maxRevisionsPerDocument     = usage.maxRevisionsPerDocument
-                    , trashRetentionDays          = Just 0
-                    }
             Aeson.decode (Aeson.encode usageOff) `shouldBe` Just usageOff
             -- Rejects negative bytes, zero quotas, and out-of-range trash_retention_days
-            (Aeson.decode (Aeson.encode usage { activeDocuments = -1 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
-            (Aeson.decode (Aeson.encode usage { maxDocumentsPerUser = 0 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
-            (Aeson.decode (Aeson.encode usage { maxRevisionsPerDocument = 0 }) :: Maybe StorageUsageResponse) `shouldBe` Nothing
-            (Aeson.decode (Aeson.encode usageBadRet) :: Maybe StorageUsageResponse) `shouldBe` Nothing
+            (Aeson.decode "{\"active_documents\":-1,\"trashed_documents\":3,\"max_documents_per_user\":2000,\"active_bytes\":102400,\"trashed_bytes\":8192,\"preferences_bytes\":512,\"total_bytes\":111104,\"max_total_storage_bytes_per_user\":104857600,\"max_revisions_per_document\":1000,\"trash_retention_days\":30}" :: Maybe StorageUsageResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"active_documents\":12,\"trashed_documents\":3,\"max_documents_per_user\":0,\"active_bytes\":102400,\"trashed_bytes\":8192,\"preferences_bytes\":512,\"total_bytes\":111104,\"max_total_storage_bytes_per_user\":104857600,\"max_revisions_per_document\":1000,\"trash_retention_days\":30}" :: Maybe StorageUsageResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"active_documents\":12,\"trashed_documents\":3,\"max_documents_per_user\":2000,\"active_bytes\":102400,\"trashed_bytes\":8192,\"preferences_bytes\":512,\"total_bytes\":111104,\"max_total_storage_bytes_per_user\":104857600,\"max_revisions_per_document\":0,\"trash_retention_days\":30}" :: Maybe StorageUsageResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"active_documents\":12,\"trashed_documents\":3,\"max_documents_per_user\":2000,\"active_bytes\":102400,\"trashed_bytes\":8192,\"preferences_bytes\":512,\"total_bytes\":111104,\"max_total_storage_bytes_per_user\":104857600,\"max_revisions_per_document\":1000,\"trash_retention_days\":0}" :: Maybe StorageUsageResponse)
+                `shouldBe` Nothing
             -- UpdateTrashRetentionRequest requires explicit trash_retention_days key (null allowed, missing rejected)
             let reqOn :: UpdateTrashRetentionRequest
                 reqOn = UpdateTrashRetentionRequest (Just 7)
@@ -4281,14 +4334,14 @@ spec = do
 
     describe "M71 Phase 2 SessionId, ActiveSessionInfo, and DeleteAccountRequest DTOs" $ do
         it "validates SessionId boundaries and maps validationErrorField to session_id" $ do
-            mkSessionId "" `shouldBe` Left EmptySessionId
+            mkSessionId "" `shouldBe` Left (AuthValError EmptySessionId)
             mkSessionId (Txt.replicate (maxSessionIdLength + 1) "a")
-                `shouldBe` Left (SessionIdTooLong (maxSessionIdLength + 1) maxSessionIdLength)
-            mkSessionId "bad/id" `shouldBe` Left (InvalidSessionIdChar "bad/id")
-            mkSessionId "bad id" `shouldBe` Left (InvalidSessionIdChar "bad id")
-            validationErrorField EmptySessionId `shouldBe` "session_id"
-            validationErrorField (SessionIdTooLong 65 64) `shouldBe` "session_id"
-            validationErrorField (InvalidSessionIdChar "bad/id") `shouldBe` "session_id"
+                `shouldBe` Left (AuthValError (SessionIdTooLong (maxSessionIdLength + 1) maxSessionIdLength))
+            mkSessionId "bad/id" `shouldBe` Left (AuthValError (InvalidSessionIdChar "bad/id"))
+            mkSessionId "bad id" `shouldBe` Left (AuthValError (InvalidSessionIdChar "bad id"))
+            validationErrorField (AuthValError EmptySessionId) `shouldBe` "session_id"
+            validationErrorField (AuthValError (SessionIdTooLong 65 64)) `shouldBe` "session_id"
+            validationErrorField (AuthValError (InvalidSessionIdChar "bad/id")) `shouldBe` "session_id"
             sid <- either (fail . show) pure (mkSessionId "8f14e45f-ea9a-4a51-9a8d-7d972c3c0e11")
             toText sid `shouldBe` "8f14e45f-ea9a-4a51-9a8d-7d972c3c0e11"
             Aeson.decode (Aeson.encode sid) `shouldBe` Just sid
@@ -4324,39 +4377,39 @@ spec = do
 
     describe "M71 Phase 3 ShareToken, SharePasscode, and public sharing DTOs" $ do
         it "validates ShareToken boundaries and maps validationErrorField to token" $ do
-            mkShareToken "" `shouldBe` Left EmptyShareToken
+            mkShareToken "" `shouldBe` Left (ShareValError EmptyShareToken)
             mkShareToken (Txt.replicate (minShareTokenLength - 1) "a")
-                `shouldBe` Left (ShareTokenTooShort (minShareTokenLength - 1) minShareTokenLength)
+                `shouldBe` Left (ShareValError (ShareTokenTooShort (minShareTokenLength - 1) minShareTokenLength))
             mkShareToken (Txt.replicate (maxShareTokenLength + 1) "a")
-                `shouldBe` Left (ShareTokenTooLong (maxShareTokenLength + 1) maxShareTokenLength)
+                `shouldBe` Left (ShareValError (ShareTokenTooLong (maxShareTokenLength + 1) maxShareTokenLength))
             let badTok :: Text
                 badTok = Txt.replicate 32 "a" <> "/bad"
-            mkShareToken badTok `shouldBe` Left (InvalidShareTokenChar badTok)
-            validationErrorField EmptyShareToken `shouldBe` "token"
-            validationErrorField (ShareTokenTooShort 10 32) `shouldBe` "token"
-            validationErrorField (ShareTokenTooLong 129 128) `shouldBe` "token"
-            validationErrorField (InvalidShareTokenChar badTok) `shouldBe` "token"
+            mkShareToken badTok `shouldBe` Left (ShareValError (InvalidShareTokenChar badTok))
+            validationErrorField (ShareValError EmptyShareToken) `shouldBe` "token"
+            validationErrorField (ShareValError (ShareTokenTooShort 10 32)) `shouldBe` "token"
+            validationErrorField (ShareValError (ShareTokenTooLong 129 128)) `shouldBe` "token"
+            validationErrorField (ShareValError (InvalidShareTokenChar badTok)) `shouldBe` "token"
             tok <- either (fail . show) pure (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
             toText tok `shouldBe` "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd"
             Aeson.decode (Aeson.encode tok) `shouldBe` Just tok
 
         it "validates SharePasscode boundaries, redacts Show, and enforces validateUpsertDocumentShareRequest" $ do
-            mkSharePasscode "" `shouldBe` Left EmptySharePasscode
-            mkSharePasscode "ab\0cd" `shouldBe` Left SharePasscodeContainsNullChar
+            mkSharePasscode "" `shouldBe` Left (ShareValError EmptySharePasscode)
+            mkSharePasscode "ab\0cd" `shouldBe` Left (ShareValError SharePasscodeContainsNullChar)
             let overLongPc :: Text
                 overLongPc = Txt.replicate (maxSharePasscodeBytes + 1) "p"
-            mkSharePasscode overLongPc `shouldBe` Left (SharePasscodeTooLong (maxSharePasscodeBytes + 1) maxSharePasscodeBytes)
+            mkSharePasscode overLongPc `shouldBe` Left (ShareValError (SharePasscodeTooLong (maxSharePasscodeBytes + 1) maxSharePasscodeBytes))
             shortPc <- either (fail . show) pure (mkSharePasscode "abc")
-            validateNewSharePasscode shortPc `shouldBe` Left (SharePasscodeTooShort 3 minSharePasscodeLength)
+            validateNewSharePasscode shortPc `shouldBe` Left (ShareValError (SharePasscodeTooShort 3 minSharePasscodeLength))
             okPc <- either (fail . show) pure (mkSharePasscode "pass-2026")
-            validateNewSharePasscode okPc `shouldBe` Right okPc
+            fmap validatedSharePasscode (validateNewSharePasscode okPc) `shouldBe` Right okPc
             unsafeSharePasscodeText okPc `shouldBe` "pass-2026"
             show okPc `shouldBe` "<redacted>"
-            validationErrorField EmptySharePasscode `shouldBe` "passcode"
-            validationErrorField (SharePasscodeTooShort 3 4) `shouldBe` "passcode"
-            validationErrorField (SharePasscodeTooLong 129 128) `shouldBe` "passcode"
-            validationErrorField SharePasscodeContainsNullChar `shouldBe` "passcode"
-            validationErrorField ShareExpiryInPast `shouldBe` "expires_at"
+            validationErrorField (ShareValError EmptySharePasscode) `shouldBe` "passcode"
+            validationErrorField (ShareValError (SharePasscodeTooShort 3 4)) `shouldBe` "passcode"
+            validationErrorField (ShareValError (SharePasscodeTooLong 129 128)) `shouldBe` "passcode"
+            validationErrorField (ShareValError SharePasscodeContainsNullChar) `shouldBe` "passcode"
+            validationErrorField (ShareValError ShareExpiryInPast) `shouldBe` "expires_at"
 
             let now :: UTCTime
                 now = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 1000)
@@ -4366,28 +4419,31 @@ spec = do
                 future = UTCTime (fromGregorian 2026 12 14) (secondsToDiffTime 5000)
                 reqPast :: UpsertDocumentShareRequest
                 reqPast = UpsertDocumentShareRequest
-                    { expiresAt     = Just past
-                    , passcode      = Nothing
-                    , clearPasscode = False
-                    , rotateToken   = False
+                    { expiresAt      = Just past
+                    , passcodeUpdate = KeepPasscode
+                    , rotateToken    = False
                     }
                 reqShortPc :: UpsertDocumentShareRequest
                 reqShortPc = UpsertDocumentShareRequest
-                    { expiresAt     = Just future
-                    , passcode      = Just shortPc
-                    , clearPasscode = False
-                    , rotateToken   = False
+                    { expiresAt      = Just future
+                    , passcodeUpdate = SetPasscode shortPc
+                    , rotateToken    = False
                     }
                 reqValid :: UpsertDocumentShareRequest
                 reqValid = UpsertDocumentShareRequest
-                    { expiresAt     = Just future
-                    , passcode      = Just okPc
-                    , clearPasscode = False
-                    , rotateToken   = True
+                    { expiresAt      = Just future
+                    , passcodeUpdate = SetPasscode okPc
+                    , rotateToken    = True
                     }
-            validateUpsertDocumentShareRequest now reqPast `shouldBe` Left ShareExpiryInPast
-            validateUpsertDocumentShareRequest now reqShortPc `shouldBe` Left (SharePasscodeTooShort 3 minSharePasscodeLength)
-            validateUpsertDocumentShareRequest now reqValid `shouldBe` Right reqValid
+            validateUpsertDocumentShareRequest now reqPast `shouldBe` Left (ShareValError ShareExpiryInPast)
+            validateUpsertDocumentShareRequest now reqShortPc
+                `shouldBe` Left (ShareValError (SharePasscodeTooShort 3 minSharePasscodeLength))
+            case validateUpsertDocumentShareRequest now reqValid of
+                Left err -> fail ("Expected valid share upsert request, got: " <> show err)
+                Right validated -> do
+                    validated.expiresAt `shouldBe` Just future
+                    fmap validatedSharePasscode validated.passcodeUpdate `shouldBe` SetPasscode okPc
+                    validated.rotateToken `shouldBe` True
             Aeson.decode (Aeson.encode reqValid) `shouldBe` Just reqValid
             Txt.pack (show reqValid) `shouldSatisfy` (not . Txt.isInfixOf "pass-2026")
 
@@ -4410,7 +4466,7 @@ spec = do
                     , updatedAt   = t0
                     }
                 statusResp :: DocumentShareStatusResponse
-                statusResp = DocumentShareStatusResponse { shared = True, share = Just info }
+                statusResp = ShareActive info
                 pubDoc :: PublicSharedDocument
                 pubDoc = PublicSharedDocument
                     { title     = ttl
@@ -4420,11 +4476,7 @@ spec = do
                     , expiresAt = Just t1
                     }
                 pubResp :: PublicSharedDocumentResponse
-                pubResp = PublicSharedDocumentResponse
-                    { passcodeRequired = False
-                    , expiresAt        = Just t1
-                    , document         = Just pubDoc
-                    }
+                pubResp = ShareUnlocked pubDoc
                 unlockReq :: UnlockSharedDocumentRequest
                 unlockReq = UnlockSharedDocumentRequest { passcode = pc }
             Aeson.decode (Aeson.encode statusResp) `shouldBe` Just statusResp
@@ -4485,8 +4537,8 @@ spec = do
             case computeSearchMatchInfo pq "タイトル" body Nothing emptyTagSet of
                 Nothing -> fail "Expected SearchMatchInfo"
                 Just info -> do
-                    info.matchCount `shouldBe` maxSearchMatchCountCap
-                    info.firstHitLine `shouldBe` Just 2
+                    positiveIntValue info.matchCount `shouldBe` maxSearchMatchCountCap
+                    fmap positiveIntValue info.firstHitLine `shouldBe` Just 2
                     info.snippet `shouldSatisfy` Txt.isInfixOf "needleEarly"
                     info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
             matchesSearchFields (parseSearchQueryText "work") "無題" "本文" (either (const Nothing) Just (mkFolderPath "work/notes")) emptyTagSet
@@ -4673,21 +4725,26 @@ spec = do
             Right tplName <- pure (mkTemplateName "小説テンプレート")
             Right tplPat <- pure (mkTemplateTitlePattern "第{n}話")
             Right tplBody <- pure (mkTemplateBody "本文ひな形")
+            Right qMaxDocs <- pure (mkPositiveInt 100)
+            Right qMaxStorage <- pure (mkPositiveInt64 10000)
+            Right qMaxRevs <- pure (mkPositiveInt 50)
+            Right qRet30 <- pure (mkTrashRetentionDays 30)
             let now :: UTCTime
                 now = UTCTime (fromGregorian 2026 12 16) (secondsToDiffTime 0)
                 doc :: Document
                 doc = Document
-                    { id        = docId
-                    , title     = docTitle
-                    , body      = docBody
-                    , format    = FormatMarkdown
-                    , tags      = ts
-                    , folder    = Just fp
-                    , isPinned  = True
-                    , revision  = initialRevisionNumber
-                    , createdAt = now
-                    , updatedAt = now
-                    , deletedAt = Nothing
+                    { summary = DocumentSummary
+                        { id        = docId
+                        , title     = docTitle
+                        , format    = FormatMarkdown
+                        , tags      = ts
+                        , folder    = Just fp
+                        , lifecycle = DocActive True
+                        , revision  = initialRevisionNumber
+                        , createdAt = now
+                        , updatedAt = now
+                        }
+                    , body = docBody
                     }
                 savedSearch :: SavedSearch
                 savedSearch = SavedSearch
@@ -4715,9 +4772,9 @@ spec = do
                 profile :: UserProfile
                 profile = UserProfile uid uname (Just dname) now
                 revSummary :: RevisionSummary
-                revSummary = RevisionSummary revId docId initialRevisionNumber Nothing docTitle FormatMarkdown cHash now Nothing Nothing 2 1
+                revSummary = RevisionSummary revId docId initialRevisionNumber Nothing docTitle FormatMarkdown cHash now Nothing Nothing (clampNonNegativeInt 2) (clampNonNegativeInt 1)
                 revDetail :: RevisionDetail
-                revDetail = RevisionDetail revId docId initialRevisionNumber Nothing docTitle docBody FormatMarkdown (UnifiedDiff "") cHash now Nothing Nothing 2 1
+                revDetail = RevisionDetail revSummary docBody (UnifiedDiff "")
                 shareInfo :: DocumentShareInfo
                 shareInfo = DocumentShareInfo tok (Just now) True False now now
                 tpl :: DocumentTemplate
@@ -4725,9 +4782,9 @@ spec = do
 
             checkEncodingEq doc
             checkEncodingEq (toDocumentSummary doc)
-            checkEncodingEq (DocumentListResponse [toDocumentSummary doc] 1 (Map.singleton docId (SearchMatchInfo "hit" 1 (Just 1))))
-            checkEncodingEq (DocumentListResponse [] 0 Map.empty)
-            checkEncodingEq (SearchMatchInfo "hit" 1 Nothing)
+            checkEncodingEq (DocumentListResponse [toDocumentSummary doc] (clampNonNegativeInt 1) (Map.singleton docId (SearchMatchInfo "hit" onePositiveInt (Just onePositiveInt))))
+            checkEncodingEq (DocumentListResponse [] zeroNonNegativeInt Map.empty)
+            checkEncodingEq (SearchMatchInfo "hit" onePositiveInt Nothing)
             checkEncodingEq (ApiError ErrValidation "invalid" (Just "title"))
             checkEncodingEq (ApiError ErrNotFound "not found" Nothing)
             checkEncodingEq healthOk
@@ -4740,28 +4797,42 @@ spec = do
             checkEncodingEq (DocumentBatchRequest [docId] (BatchSetPinned True))
             checkEncodingEq (DocumentBatchRequest [docId] (BatchAddTags ts))
             checkEncodingEq (DocumentBatchRequest [docId] (BatchSetFolder (Just fp)))
-            checkEncodingEq (DocumentBatchResponse 1 [docId] [])
+            checkEncodingEq (DocumentBatchResponse [docId] [])
             checkEncodingEq profile
             checkEncodingEq (AuthSessionResponse profile csrf (Just now))
             checkEncodingEq (AuthSessionResponse profile csrf Nothing)
-            checkEncodingEq (StorageUsageResponse 10 2 100 500 100 50 650 10000 50 (Just 30))
+            checkEncodingEq
+                (StorageUsageResponse
+                    (clampNonNegativeInt 10)
+                    (clampNonNegativeInt 2)
+                    qMaxDocs
+                    (clampNonNegativeInt64 500)
+                    (clampNonNegativeInt64 100)
+                    (clampNonNegativeInt64 50)
+                    (clampNonNegativeInt64 650)
+                    qMaxStorage
+                    qMaxRevs
+                    (Just qRet30))
             checkEncodingEq (UnifiedDiff "diff")
-            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] 1)
-            checkEncodingEq (RevisionListResponse [revSummary] 1)
+            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] (clampNonNegativeInt 1))
+            checkEncodingEq (RevisionListResponse [revSummary] (clampNonNegativeInt 1))
             checkEncodingEq revDetail
-            checkEncodingEq (RevisionCompareResponse docId revSummary revSummary False False (UnifiedDiff ""))
+            checkEncodingEq (RevisionCompareResponse docId revSummary revSummary (UnifiedDiff ""))
             checkEncodingEq defaultRestoreRevisionRequest
-            checkEncodingEq (DocumentShareStatusResponse True (Just shareInfo))
-            checkEncodingEq (UpsertDocumentShareRequest (Just now) (Just pc) False True)
-            checkEncodingEq (PublicSharedDocumentResponse False (Just now) (Just (PublicSharedDocument docTitle docBody FormatMarkdown now (Just now))))
+            checkEncodingEq (ShareActive shareInfo)
+            checkEncodingEq ShareNotShared
+            checkEncodingEq (UpsertDocumentShareRequest (Just now) (SetPasscode pc) True)
+            checkEncodingEq (UpsertDocumentShareRequest Nothing ClearPasscode False)
+            checkEncodingEq (ShareUnlocked (PublicSharedDocument docTitle docBody FormatMarkdown now (Just now)))
+            checkEncodingEq (ShareLocked (Just now))
             checkEncodingEq (UnlockSharedDocumentRequest pc)
             checkEncodingEq (TemplateListResponse [tpl])
             checkEncodingEq (UpsertTemplateRequest tplName tplPat tplBody FormatMarkdown (Just fp) ts)
-            checkEncodingEq (UserPreferencesResponse 1 (Just now) prefsPayload)
-            checkEncodingEq (UserPreferencesResponse 0 Nothing emptyUserPreferencesPayload)
+            checkEncodingEq (UserPreferencesResponse (clampNonNegativeInt 1) (Just now) prefsPayload)
+            checkEncodingEq (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
             checkEncodingEq (UpdateUserPreferencesRequest (Just 1) prefsPayload)
             checkEncodingEq (CursorPositionsResponse [SyncedCursorPosition docId 10 20 now])
-            checkEncodingEq (BatchUpsertCursorsResponse 1 0)
+            checkEncodingEq (BatchUpsertCursorsResponse (clampNonNegativeInt 1) zeroNonNegativeInt)
 
             -- DocumentId ToJSONKey/FromJSONKey round-trip and invalid key rejection
             let goalMap :: Map.Map DocumentId Int
@@ -4875,3 +4946,151 @@ spec = do
 
             (Aeson.decode "{}" :: Maybe TemplateListResponse) `shouldSatisfy` isJust
             (Aeson.decode "{\"templates\":null}" :: Maybe TemplateListResponse) `shouldBe` Nothing
+
+    describe "M76 Phase 2A (RF-CMN-05): Bounded numerics, sum-type invariants, and structured ValidationError" $ do
+        it "validates Common.Quantity bounds and rejects out-of-range JSON values" $ do
+            mkNonNegativeInt (-1) `shouldSatisfy` isLeft
+            fmap nonNegativeIntValue (mkNonNegativeInt 0) `shouldBe` Right 0
+            fmap nonNegativeIntValue (mkNonNegativeInt 42) `shouldBe` Right 42
+            nonNegativeIntValue (clampNonNegativeInt (-10)) `shouldBe` 0
+            (Aeson.decode "-1" :: Maybe NonNegativeInt) `shouldBe` Nothing
+            fmap nonNegativeIntValue (Aeson.decode "0" :: Maybe NonNegativeInt) `shouldBe` Just 0
+
+            mkNonNegativeInt64 (-1) `shouldSatisfy` isLeft
+            fmap nonNegativeInt64Value (mkNonNegativeInt64 0) `shouldBe` Right 0
+            nonNegativeInt64Value (clampNonNegativeInt64 (-99)) `shouldBe` 0
+            nonNegativeInt64Value zeroNonNegativeInt64 `shouldBe` 0
+            (Aeson.decode "-1" :: Maybe NonNegativeInt64) `shouldBe` Nothing
+
+            mkPositiveInt 0 `shouldSatisfy` isLeft
+            mkPositiveInt (-3) `shouldSatisfy` isLeft
+            fmap positiveIntValue (mkPositiveInt 1) `shouldBe` Right 1
+            (Aeson.decode "0" :: Maybe PositiveInt) `shouldBe` Nothing
+            fmap positiveIntValue (Aeson.decode "7" :: Maybe PositiveInt) `shouldBe` Just 7
+
+            mkPositiveInt64 0 `shouldSatisfy` isLeft
+            fmap positiveInt64Value (mkPositiveInt64 100) `shouldBe` Right 100
+            (Aeson.decode "0" :: Maybe PositiveInt64) `shouldBe` Nothing
+
+            mkTrashRetentionDays 0 `shouldBe` Left (AuthValError (TrashRetentionDaysOutOfRange 0 minTrashRetentionDays maxTrashRetentionDays))
+            mkTrashRetentionDays (maxTrashRetentionDays + 1) `shouldSatisfy` isLeft
+            fmap trashRetentionDaysValue (mkTrashRetentionDays 30) `shouldBe` Right 30
+            (Aeson.decode "0" :: Maybe TrashRetentionDays) `shouldBe` Nothing
+            (Aeson.decode "3651" :: Maybe TrashRetentionDays) `shouldBe` Nothing
+            fmap trashRetentionDaysValue (Aeson.decode "30" :: Maybe TrashRetentionDays) `shouldBe` Just 30
+
+            mkWritingGoal (minWritingGoalChars - 1) `shouldSatisfy` isLeft
+            mkWritingGoal (maxWritingGoalChars + 1) `shouldSatisfy` isLeft
+            fmap writingGoalValue (mkWritingGoal 4000) `shouldBe` Right 4000
+            (Aeson.decode "0" :: Maybe WritingGoal) `shouldBe` Nothing
+
+            mkConflictIndex (-1) `shouldSatisfy` isLeft
+            conflictIndexValue zeroConflictIndex `shouldBe` 0
+            conflictIndexValue (nextConflictIndex zeroConflictIndex) `shouldBe` 1
+            fmap conflictIndexValue (mkConflictIndex 5) `shouldBe` Right 5
+            (Aeson.decode "-1" :: Maybe ConflictIndex) `shouldBe` Nothing
+
+        it "rejects contradictory DocumentLifecycle (pinned + trashed), Share, Batch, and RevisionCompare JSON" $ do
+            let now :: UTCTime
+                now = UTCTime (fromGregorian 2026 12 16) (secondsToDiffTime 0)
+            lifecycleFromFlags True Nothing `shouldBe` Right (DocActive True)
+            lifecycleFromFlags False (Just now) `shouldBe` Right (DocTrashed now)
+            lifecycleFromFlags True (Just now) `shouldSatisfy` isLeft
+
+            -- Document / DocumentSummary reject is_pinned: true with non-null deleted_at
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"is_pinned\":true,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":\"2026-12-16T00:00:00Z\"}" :: Maybe Document)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"is_pinned\":true,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":\"2026-12-16T00:00:00Z\"}" :: Maybe DocumentSummary)
+                `shouldBe` Nothing
+
+            -- DocumentShareStatusResponse rejects contradictory shared / share / is_expired combinations
+            (Aeson.decode "{\"shared\":true,\"share\":null}" :: Maybe DocumentShareStatusResponse) `shouldBe` Nothing
+            (Aeson.decode "{\"shared\":true,\"share\":{\"token\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd\",\"expires_at\":\"2026-12-15T00:00:00Z\",\"has_passcode\":false,\"is_expired\":true,\"created_at\":\"2026-12-14T00:00:00Z\",\"updated_at\":\"2026-12-14T00:00:00Z\"}}" :: Maybe DocumentShareStatusResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"shared\":false,\"share\":{\"token\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd\",\"expires_at\":null,\"has_passcode\":false,\"is_expired\":false,\"created_at\":\"2026-12-14T00:00:00Z\",\"updated_at\":\"2026-12-14T00:00:00Z\"}}" :: Maybe DocumentShareStatusResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"shared\":false,\"share\":{\"token\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd\",\"expires_at\":\"2026-12-15T00:00:00Z\",\"has_passcode\":false,\"is_expired\":true,\"created_at\":\"2026-12-14T00:00:00Z\",\"updated_at\":\"2026-12-14T00:00:00Z\"}}" :: Maybe DocumentShareStatusResponse)
+                `shouldSatisfy` isJust
+
+            -- UpsertDocumentShareRequest rejects passcode + clear_passcode: true
+            (Aeson.decode "{\"passcode\":\"secret12\",\"clear_passcode\":true}" :: Maybe UpsertDocumentShareRequest)
+                `shouldBe` Nothing
+
+            -- PublicSharedDocumentResponse rejects contradictory passcode_required / document / expires_at combinations
+            (Aeson.decode "{\"passcode_required\":false,\"expires_at\":null,\"document\":null}" :: Maybe PublicSharedDocumentResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"passcode_required\":true,\"expires_at\":null,\"document\":{\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"expires_at\":null}}" :: Maybe PublicSharedDocumentResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"passcode_required\":false,\"expires_at\":\"2026-12-20T00:00:00Z\",\"document\":{\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"expires_at\":null}}" :: Maybe PublicSharedDocumentResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"passcode_required\":false,\"expires_at\":null,\"document\":{\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"expires_at\":\"2026-12-20T00:00:00Z\"}}" :: Maybe PublicSharedDocumentResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"passcode_required\":false,\"expires_at\":\"2026-12-20T00:00:00Z\",\"document\":{\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"expires_at\":\"2026-12-20T00:00:00Z\"}}" :: Maybe PublicSharedDocumentResponse)
+                `shouldSatisfy` isJust
+            (Aeson.decode "{\"passcode_required\":false,\"document\":{\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"expires_at\":null}}" :: Maybe PublicSharedDocumentResponse)
+                `shouldSatisfy` isJust
+
+            -- DocumentBatchResponse rejects mismatched affected_count
+            (Aeson.decode "{\"affected_count\":2,\"affected_ids\":[\"doc-1\"],\"skipped_ids\":[]}" :: Maybe DocumentBatchResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"affected_count\":1,\"affected_ids\":[\"doc-1\"],\"skipped_ids\":[]}" :: Maybe DocumentBatchResponse)
+                `shouldSatisfy` isJust
+
+            -- RevisionCompareResponse rejects mismatched title_changed / format_changed (and accepts matching control)
+            let validHash :: Text
+                validHash = Txt.replicate 64 "a"
+                mkRevObj :: Text -> Text -> Text -> Aeson.Value
+                mkRevObj rid ttl fmt = Aeson.object
+                    [ "id"                 Aeson..= rid
+                    , "document_id"        Aeson..= ("doc-1" :: Text)
+                    , "revision"           Aeson..= (1 :: Int)
+                    , "parent_revision_id" Aeson..= Aeson.Null
+                    , "title"              Aeson..= ttl
+                    , "format"             Aeson..= fmt
+                    , "content_hash"       Aeson..= validHash
+                    , "created_at"         Aeson..= now
+                    ]
+                mkCompareObj :: Text -> Text -> Text -> Text -> Bool -> Bool -> Aeson.Value
+                mkCompareObj t1 f1 t2 f2 titleChg fmtChg = Aeson.object
+                    [ "document_id"    Aeson..= ("doc-1" :: Text)
+                    , "from_revision"  Aeson..= mkRevObj "rev-1" t1 f1
+                    , "to_revision"    Aeson..= mkRevObj "rev-2" t2 f2
+                    , "title_changed"  Aeson..= titleChg
+                    , "format_changed" Aeson..= fmtChg
+                    , "body_diff"      Aeson..= ("" :: Text)
+                    ]
+                goodCompare :: Aeson.Value
+                goodCompare = mkCompareObj "Old" "markdown" "New" "markdown" True False
+                badTitleCompare :: Aeson.Value
+                badTitleCompare = mkCompareObj "Old" "markdown" "New" "markdown" False False
+                badFormatCompare :: Aeson.Value
+                badFormatCompare = mkCompareObj "Same" "markdown" "Same" "plain_text" False False
+            (Aeson.decode (Aeson.encode goodCompare) :: Maybe RevisionCompareResponse) `shouldSatisfy` isJust
+            (Aeson.decode (Aeson.encode badTitleCompare) :: Maybe RevisionCompareResponse) `shouldBe` Nothing
+            (Aeson.decode (Aeson.encode badFormatCompare) :: Maybe RevisionCompareResponse) `shouldBe` Nothing
+
+        it "enforces SearchTerm non-empty smart constructor and structured PreferencesValError mapping" $ do
+            mkSearchTerm "" `shouldBe` Nothing
+            case mkSearchTerm "  Alpha設定  " of
+                Nothing -> expectationFailure "Expected valid SearchTerm"
+                Just term -> do
+                    searchTermRaw term `shouldBe` "  Alpha設定  "
+                    searchTermNormalized term `shouldBe` "  alpha設定  "
+
+            -- validateUserPreferencesPayloadV returns structured PreferencesValError mapped identically to ApiError
+            let tooManyExts :: UserPreferencesPayload
+                tooManyExts = emptyUserPreferencesPayload
+                    { enabledExtensions = [Txt.pack ("ext-" <> show i) | i <- [1 .. maxEnabledExtensionsCount + 1]]
+                    }
+            case validateUserPreferencesPayloadV tooManyExts of
+                Left err@(PreferencesValError (PreferencesFieldInvalid fld _)) -> do
+                    fld `shouldBe` "enabled_extensions"
+                    validationErrorField err `shouldBe` "enabled_extensions"
+                    (validationErrorToApiError err).code `shouldBe` ErrValidation
+                    (validationErrorToApiError err).field `shouldBe` Just "enabled_extensions"
+                other -> expectationFailure ("Expected PreferencesFieldInvalid, got: " <> show other)
+
+            let overErr :: ValidationError
+                overErr = PreferencesValError (PreferencesPayloadTooLarge 300000 maxUserPreferencesBytes)
+            (validationErrorToApiError overErr).code `shouldBe` ErrPayloadTooLarge
+            (validationErrorToApiError overErr).field `shouldBe` Just "preferences"

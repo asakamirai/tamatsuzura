@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -8,6 +9,8 @@ module TamaTsuzura.Common.Merge
       ConflictBlock(..)
     , MergeRegion(..)
     , MergeOutcome(..)
+    , mergeConflictCount
+    , mergeHasConflicts
     , ConflictChoice(..)
     , ConflictMarkerLabels(..)
     , defaultConflictMarkerLabels
@@ -19,27 +22,33 @@ module TamaTsuzura.Common.Merge
     , resolveConflictBlock
     ) where
 
-import           Data.Array               (Array)
-import qualified Data.Array               as Arr
-import           Data.Map.Strict          (Map)
-import qualified Data.Map.Strict          as Map
-import           Data.Text                (Text)
-import qualified Data.Text                as Txt
-import qualified Data.Text.Foreign        as TxtForeign
-import qualified Data.Text.Lazy           as TxtLazy
-import qualified Data.Text.Lazy.Builder   as TLB
+import           Data.Array                  (Array)
+import qualified Data.Array                  as Arr
+import           Data.Map.Strict             (Map)
+import qualified Data.Map.Strict             as Map
+import           Data.Text                   (Text)
+import qualified Data.Text                   as Txt
+import qualified Data.Text.Foreign           as TxtForeign
+import qualified Data.Text.Lazy              as TxtLazy
+import qualified Data.Text.Lazy.Builder      as TLB
+import           GHC.Records                 (HasField(..))
 import           TamaTsuzura.Common.Myers
     ( MyersEdit(..)
     , computeMyersDiffFallback
     , defaultLineMyersConfig
     , normalizeMyersBlocks
     )
+import           TamaTsuzura.Common.Quantity
+    ( ConflictIndex
+    , nextConflictIndex
+    , zeroConflictIndex
+    )
 
 -- | 3-way マージで自動統合できなかった 1 箇所分の競合ブロック。
 -- 各リストの要素は元の改行 (@\n@) を末尾に保持した行トークンであり、
 -- 'Txt.concat' で元テキスト断片と完全一致する。
 data ConflictBlock = ConflictBlock
-    { conflictIndex :: !Int
+    { conflictIndex :: !ConflictIndex
       -- ^ 0 始まりの競合識別インデックス
     , baseLines     :: ![Text]
       -- ^ 共通祖先 (@base@) 側の該当行群
@@ -58,14 +67,29 @@ data MergeRegion
     deriving (Eq, Show)
 
 -- | 3-way マージ全体の構造化結果。
-data MergeOutcome = MergeOutcome
-    { regions       :: ![MergeRegion]
+-- 冗長な競合件数・競合有無フィールドを持たず、'regions' から常に一貫した値を導出する。
+newtype MergeOutcome = MergeOutcome
+    { regions :: [MergeRegion]
       -- ^ 文書先頭から末尾へ並んだマージ領域列 (隣接する 'MergeClean' は統合済み)
-    , conflictCount :: !Int
-      -- ^ 検出された競合ブロックの総数 (0 以上)
-    , hasConflicts  :: !Bool
-      -- ^ 1 件以上の競合が存在するかどうか (@conflictCount > 0@ と同値)
     } deriving (Eq, Show)
+
+-- | 'MergeOutcome' に含まれる競合ブロックの総数を導出する。
+mergeConflictCount :: MergeOutcome -> Int
+mergeConflictCount outcome = length [() | MergeConflict{} <- outcome.regions]
+
+-- | 'MergeOutcome' に 1 件以上の競合ブロックが存在するかを導出する。
+mergeHasConflicts :: MergeOutcome -> Bool
+mergeHasConflicts outcome = any isConflict outcome.regions
+  where
+    isConflict :: MergeRegion -> Bool
+    isConflict MergeConflict{} = True
+    isConflict MergeClean{}    = False
+
+instance HasField "conflictCount" MergeOutcome Int where
+    getField = mergeConflictCount
+
+instance HasField "hasConflicts" MergeOutcome Bool where
+    getField = mergeHasConflicts
 
 -- | 競合ブロック 1 件に対するユーザーの手動解決方針。
 data ConflictChoice
@@ -154,26 +178,19 @@ mergeThreeWay baseText oursText theirsText
             theirsSpans = extractEditSpans baseLinesList theirsLinesList
 
             rawRegions :: [MergeRegion]
-            rawRegions = mergeSpanStreams baseArr baseLen 0 0 oursSpans theirsSpans
+            rawRegions = mergeSpanStreams baseArr baseLen 0 zeroConflictIndex oursSpans theirsSpans
 
             normalized :: [MergeRegion]
             normalized = coalesceCleanRegions rawRegions
-
-            conflicts :: Int
-            conflicts = length [ () | MergeConflict{} <- normalized ]
         in  MergeOutcome
-                { regions       = normalized
-                , conflictCount = conflicts
-                , hasConflicts  = conflicts > 0
+                { regions = normalized
                 }
   where
     cleanMergeOutcome :: Text -> MergeOutcome
     cleanMergeOutcome resultText = MergeOutcome
-        { regions       = case splitLinesPreserveNewlines resultText of
+        { regions = case splitLinesPreserveNewlines resultText of
               [] -> []
               ls -> [MergeClean ls]
-        , conflictCount = 0
-        , hasConflicts  = False
         }
 
 -- | 'MergeOutcome' を単一の 'Text' へレンダリングする。
@@ -231,11 +248,11 @@ resolveConflictBlockBuilder choice cb = case choice of
 -- 1 件でも未選択の競合ブロックが残っている場合は、最初の未解決競合インデックスを 'Left' で返す。
 -- また、後続に非空リージョンが続く位置で 'ChooseCustom' が末尾改行なしで与えられた場合、
 -- 直後のクリーン行と 1 行に結合破壊されるのを防ぐため自動的に @\\n@ を補完する。
-resolveMergeOutcome :: Map Int ConflictChoice -> MergeOutcome -> Either Int Text
+resolveMergeOutcome :: Map ConflictIndex ConflictChoice -> MergeOutcome -> Either ConflictIndex Text
 resolveMergeOutcome choices outcome =
     TxtLazy.toStrict . TLB.toLazyText . snd <$> go outcome.regions
   where
-    go :: [MergeRegion] -> Either Int (Bool, TLB.Builder)
+    go :: [MergeRegion] -> Either ConflictIndex (Bool, TLB.Builder)
     go [] = Right (False, mempty)
     go (region : rest) = do
         (hasFollowingContent, restBuilder) <- go rest
@@ -247,7 +264,7 @@ resolveMergeOutcome choices outcome =
     hasNonEmptyLine :: [Text] -> Bool
     hasNonEmptyLine = not . all Txt.null
 
-    resolveRegion :: Bool -> MergeRegion -> Either Int (Bool, TLB.Builder)
+    resolveRegion :: Bool -> MergeRegion -> Either ConflictIndex (Bool, TLB.Builder)
     resolveRegion _                   (MergeClean ls)    =
         Right (hasNonEmptyLine ls, foldMap TLB.fromText ls)
     resolveRegion hasFollowingContent (MergeConflict cb) = case Map.lookup cb.conflictIndex choices of
@@ -316,7 +333,7 @@ extractEditSpans baseLinesList sideLinesList =
         MyersRemove{} -> consumeBlock (remCnt + 1) revAdd rest
         MyersAdd line -> consumeBlock remCnt (line : revAdd) rest
 
-mergeSpanStreams :: Array Int Text -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
+mergeSpanStreams :: Array Int Text -> Int -> Int -> ConflictIndex -> [EditSpan] -> [EditSpan] -> [MergeRegion]
 mergeSpanStreams baseArr baseLen !pos !_ [] [] =
     emitCleanSlice baseArr pos baseLen []
 mergeSpanStreams baseArr baseLen !pos !nextIdx os ts =
@@ -352,7 +369,7 @@ mergeSpanStreams baseArr baseLen !pos !nextIdx os ts =
                         , oursLines     = oursResult
                         , theirsLines   = theirsResult
                         }
-                    , nextIdx + 1
+                    , nextConflictIndex nextIdx
                     )
     in  emitCleanSlice baseArr pos clusterStart
             (region : mergeSpanStreams baseArr baseLen clusterEnd nextConflictIdx osRest tsRest)

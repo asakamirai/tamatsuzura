@@ -8,12 +8,14 @@ module TamaTsuzura.Client.View.Modals
     ) where
 
 import           Data.List                    (find)
+import qualified Data.List.NonEmpty           as NE
 import qualified Data.Map.Strict              as Map
 import           Data.Maybe
     ( fromMaybe
     , isJust
     , isNothing
     )
+import           Data.Int                     (Int64)
 import qualified Data.Set                     as Set
 import           Data.Text                    (Text)
 import qualified Data.Text                    as Txt
@@ -151,11 +153,7 @@ import           TamaTsuzura.Client.I18n
     , formatStorageDocsRatio
     , formatStorageRevisionLimit
     , formatTrashRetentionCustomLabel
-    , localizeCommandDescription
-    , localizeCommandLabel
-    , localizeParamLabel
-    , localizeParamOptionLabel
-    , localizeParamPlaceholder
+    , localizeText
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
@@ -227,8 +225,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Diff       (ParsedDiff(..))
 import           TamaTsuzura.Common.Document
-    ( Document(..)
-    , DocumentBody
+    ( DocumentBody
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
@@ -249,9 +246,17 @@ import           TamaTsuzura.Common.Merge
     , resolveConflictBlock
     )
 import           TamaTsuzura.Common.Preferences (maxExtensionParamValueLength)
+import           TamaTsuzura.Common.Quantity
+    ( conflictIndexValue
+    , nonNegativeInt64Value
+    , nonNegativeIntValue
+    , positiveInt64Value
+    , positiveIntValue
+    , trashRetentionDaysValue
+    , zeroConflictIndex
+    )
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
-    , DocumentShareStatusResponse(..)
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -263,9 +268,10 @@ import           TamaTsuzura.Common.Validation (maxTemplatesPerUser)
 import           TamaTsuzura.ExtensionApi
     ( ExtensionCommandInfo(..)
     , ExtensionMetadata(..)
-    , ExtensionParamKind(..)
     , ExtensionParamOption(..)
     , ExtensionParamSpec(..)
+    , ExtensionParamType(..)
+    , paramDefaultValueText
     , parseBoolParam
     )
 
@@ -2195,26 +2201,41 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                     [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageOfflineHint) ] ]
                 | otherwise -> []
             Just usage ->
-                let totalDocs :: Int
-                    totalDocs = usage.activeDocuments + usage.trashedDocuments
+                let activeDocs :: Int
+                    activeDocs = nonNegativeIntValue usage.activeDocuments
+
+                    trashedDocs :: Int
+                    trashedDocs = nonNegativeIntValue usage.trashedDocuments
+
+                    maxDocs :: Int
+                    maxDocs = positiveIntValue usage.maxDocumentsPerUser
+
+                    totalDocs :: Int
+                    totalDocs = activeDocs + trashedDocs
 
                     docsPct :: Int
-                    docsPct = computeQuotaPercent (toInteger totalDocs) (toInteger usage.maxDocumentsPerUser)
+                    docsPct = computeQuotaPercent (toInteger totalDocs) (toInteger maxDocs)
+
+                    totalB :: Int64
+                    totalB = nonNegativeInt64Value usage.totalBytes
+
+                    maxTotalB :: Int64
+                    maxTotalB = positiveInt64Value usage.maxTotalStorageBytesPerUser
 
                     bytesPct :: Int
-                    bytesPct = computeQuotaPercent (toInteger usage.totalBytes) (toInteger usage.maxTotalStorageBytesPerUser)
+                    bytesPct = computeQuotaPercent (toInteger totalB) (toInteger maxTotalB)
 
                     peakPct :: Int
                     peakPct = max docsPct bytesPct
 
                     docsRatioText :: Text
-                    docsRatioText = formatStorageDocsRatio msgs usage.activeDocuments usage.trashedDocuments usage.maxDocumentsPerUser
+                    docsRatioText = formatStorageDocsRatio msgs activeDocs trashedDocs maxDocs
 
                     bytesRatioText :: Text
                     bytesRatioText =
-                        formatStorageBytes usage.totalBytes
+                        formatStorageBytes totalB
                             <> " / "
-                            <> formatStorageBytes usage.maxTotalStorageBytesPerUser
+                            <> formatStorageBytes maxTotalB
                             <> " ("
                             <> Txt.pack (show bytesPct)
                             <> "%)"
@@ -2259,12 +2280,12 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                                     ]
                                     []
                                 , H.p_ [ HP.class_ "tt-auth-hint tt-storage-breakdown" ]
-                                    [ text (ms (formatStorageBytesBreakdown msgs usage.activeBytes usage.trashedBytes usage.preferencesBytes)) ]
+                                    [ text (ms (formatStorageBytesBreakdown msgs (nonNegativeInt64Value usage.activeBytes) (nonNegativeInt64Value usage.trashedBytes) (nonNegativeInt64Value usage.preferencesBytes))) ]
                                 ]
                            , H.div_ [ HP.class_ "tt-storage-limit-row" ]
                                 [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageRevisionsLimitLabel) ]
                                 , H.span_ [ HP.class_ "tt-storage-metric-val" ]
-                                    [ text (ms (formatStorageRevisionLimit msgs usage.maxRevisionsPerDocument)) ]
+                                    [ text (ms (formatStorageRevisionLimit msgs (positiveIntValue usage.maxRevisionsPerDocument))) ]
                                 ]
                            ]
 
@@ -2350,7 +2371,7 @@ viewAccountTrashRetentionSection msgs state acc busy isOffline =
 
         currentSaved :: Maybe Int
         currentSaved = case acc.storageUsage of
-            Just usage -> usage.trashRetentionDays
+            Just usage -> fmap trashRetentionDaysValue usage.trashRetentionDays
             Nothing    -> state.trashRetentionDays
 
         presetBtn :: Maybe Int -> Text -> View () () ClientState ClientAction
@@ -2806,7 +2827,7 @@ viewConflictMergeModal msgs state mergeState =
             isActive :: Bool
             isActive =
                 mSess.activeConflictIdx == Just cb.conflictIndex
-                    || (isNothing mSess.activeConflictIdx && cb.conflictIndex == 0)
+                    || (isNothing mSess.activeConflictIdx && cb.conflictIndex == zeroConflictIndex)
 
             cardClass :: Text
             cardClass =
@@ -2922,7 +2943,7 @@ viewConflictMergeModal msgs state mergeState =
                             ]
                         ]
         in  H.div_
-                [ HP.id_ (ms ("tt-merge-conflict-" <> Txt.pack (show cb.conflictIndex)))
+                [ HP.id_ (ms ("tt-merge-conflict-" <> toText cb.conflictIndex))
                 , HP.class_ (ms cardClass)
                 ]
                 [ H.div_
@@ -2930,7 +2951,7 @@ viewConflictMergeModal msgs state mergeState =
                     , HE.onClick (DraftCenterMergeAct (FocusMergeConflict cb.conflictIndex))
                     ]
                     [ H.span_ [ HP.class_ "tt-merge-conflict-num" ]
-                        [ text (ms ("#" <> Txt.pack (show (cb.conflictIndex + 1)) <> " / " <> Txt.pack (show mSess.mergeOutcome.conflictCount))) ]
+                        [ text (ms ("#" <> Txt.pack (show (conflictIndexValue cb.conflictIndex + 1)) <> " / " <> Txt.pack (show mSess.mergeOutcome.conflictCount))) ]
                     , H.span_ [ HP.class_ "tt-merge-conflict-status" ]
                         [ text (if isJust mSelected then "✓" else "!") ]
                     ]
@@ -3688,10 +3709,10 @@ viewExtensionParamPromptModal msgs state pr =
                 eUi = msgs.editorToolsUi
 
                 cmdLbl :: Text
-                cmdLbl = localizeCommandLabel msgs pr.promptExtId cmd
+                cmdLbl = localizeText msgs cmd.label
 
                 cmdDesc :: Text
-                cmdDesc = localizeCommandDescription msgs pr.promptExtId cmd
+                cmdDesc = localizeText msgs cmd.description
             in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "labelledby" "tt-ext-param-modal-title" ]
                     [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CancelExtensionParamPrompt ] []
                     , H.div_ [ HP.class_ "tt-modal-card tt-ext-param-modal" ]
@@ -3700,7 +3721,7 @@ viewExtensionParamPromptModal msgs state pr =
                         , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms cmdDesc) ]
                         , H.form_ [ HE.onSubmit ConfirmExtensionParamPrompt ]
                             [ H.div_ [ HP.class_ "tt-ext-param-modal-fields" ]
-                                (map (renderField cmd) cmd.paramSpecs)
+                                (map renderField cmd.paramSpecs)
                             , H.div_ [ HP.class_ "tt-modal-actions" ]
                                 [ H.button_
                                     [ HP.type_ "button"
@@ -3724,24 +3745,24 @@ viewExtensionParamPromptModal msgs state pr =
         entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.extRuntime.extensionCatalog
         find (\ c -> c.commandId == pr.promptCmdId) entry.commands
 
-    renderField :: ExtensionCommandInfo -> ExtensionParamSpec -> View () () ClientState ClientAction
-    renderField cmd spec =
+    renderField :: ExtensionParamSpec -> View () () ClientState ClientAction
+    renderField spec =
         let curVal :: Text
-            curVal = Map.findWithDefault spec.defaultValue spec.paramKey pr.promptValues
+            curVal = Map.findWithDefault (paramDefaultValueText spec.paramType) spec.paramKey pr.promptValues
 
             lbl :: Text
-            lbl = localizeParamLabel msgs pr.promptExtId cmd.commandId spec
-        in  case spec.paramKind of
-                ParamKindBool ->
+            lbl = localizeText msgs spec.label
+        in  case spec.paramType of
+                ParamBool defVal ->
                     H.label_ [ HP.class_ "tt-ext-param-bool" ]
                         [ H.input_
                             [ HP.type_ "checkbox"
-                            , HP.checked_ (parseBoolParam False curVal)
+                            , HP.checked_ (parseBoolParam defVal curVal)
                             , HE.onChecked (\ (Checked c) -> UpdateExtensionParamPromptValue spec.paramKey (if c then "true" else "false"))
                             ]
                         , H.span_ [] [ text (ms lbl) ]
                         ]
-                ParamKindInt mMin mMax ->
+                ParamInt mMin mMax _ ->
                     H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
                         [ H.span_ [] [ text (ms lbl) ]
                         , H.input_
@@ -3754,20 +3775,22 @@ viewExtensionParamPromptModal msgs state pr =
                                 <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
                             )
                         ]
-                ParamKindText mPh ->
-                    H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
-                        [ H.span_ [] [ text (ms lbl) ]
-                        , H.input_
-                            ( [ HP.type_ "text"
-                              , HP.class_ "tt-input"
-                              , textProp "maxlength" (ms (Txt.pack (show maxExtensionParamValueLength)))
-                              , HP.value_ (ms curVal)
-                              , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
-                              ]
-                                <> maybe [] (\ ph -> [HP.placeholder_ (ms ph)]) (localizeParamPlaceholder msgs pr.promptExtId cmd.commandId spec.paramKey mPh)
-                            )
-                        ]
-                ParamKindSelect ->
+                ParamText _ maxLen mPh ->
+                    let effectiveMaxLen :: Int
+                        effectiveMaxLen = min maxExtensionParamValueLength maxLen
+                    in  H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
+                            [ H.span_ [] [ text (ms lbl) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.class_ "tt-input"
+                                  , textProp "maxlength" (ms (Txt.pack (show effectiveMaxLen)))
+                                  , HP.value_ (ms curVal)
+                                  , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                                  ]
+                                    <> maybe [] (\ ph -> [HP.placeholder_ (ms (localizeText msgs ph))]) mPh
+                                )
+                            ]
+                ParamSelect opts _ ->
                     H.label_ [ HP.class_ "tt-ext-param-modal-field" ]
                         [ H.span_ [] [ text (ms lbl) ]
                         , H.select_
@@ -3779,8 +3802,8 @@ viewExtensionParamPromptModal msgs state pr =
                                 [ HP.value_ (ms opt.value)
                                 , HP.selected_ (opt.value == curVal)
                                 ]
-                                [ text (ms (localizeParamOptionLabel msgs pr.promptExtId cmd.commandId spec.paramKey opt)) ]
-                            | opt <- spec.options
+                                [ text (ms (localizeText msgs opt.label)) ]
+                            | opt <- NE.toList opts
                             ]
                         ]
 

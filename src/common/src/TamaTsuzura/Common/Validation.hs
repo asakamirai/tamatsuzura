@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | 共通ドメイン制約定数およびドメイン別に構造化されたバリデーションエラー型。
 module TamaTsuzura.Common.Validation
     ( -- * ドメイン制約定数
       maxDocumentIdLength
@@ -41,7 +42,14 @@ module TamaTsuzura.Common.Validation
     , maxShareTokenLength
     , minSharePasscodeLength
     , maxSharePasscodeBytes
-      -- * バリデーションエラー型
+      -- * ドメイン別バリデーションエラー型
+    , DocumentValidationError(..)
+    , QueryValidationError(..)
+    , AuthValidationError(..)
+    , RevisionValidationError(..)
+    , TemplateValidationError(..)
+    , ShareValidationError(..)
+    , PreferencesValidationError(..)
     , ValidationError(..)
     , validationErrorField
     ) where
@@ -210,9 +218,8 @@ minSharePasscodeLength = 4
 maxSharePasscodeBytes :: Int
 maxSharePasscodeBytes = 128
 
--- | 共通ドメイン型および API 入力パラメータの検証失敗理由。
--- 例外ではなく戻り値 ('Either') として扱うため、呼び出し側が機械的にエラー分類できる ADT として定義する。
-data ValidationError
+-- | 文書エンティティ (ID・タイトル・本文・フォーマット・タグ・フォルダ) に関する検証失敗理由。
+data DocumentValidationError
     = EmptyDocumentId
       -- ^ 文書 ID が空文字列である
     | DocumentIdTooLong !Int !Int
@@ -243,7 +250,46 @@ data ValidationError
       -- ^ フォルダ階層の深さが上限を超えている (実際値, 上限)
     | InvalidFolderPathSegment !Text
       -- ^ フォルダパスに禁止文字 (制御文字・バックスラッシュ) や不正セグメント (空・"."・".."・前後空白) が含まれている
-    | InvalidDocumentStatusFilter !Text
+    deriving (Eq)
+
+instance ToText DocumentValidationError where
+    toText EmptyDocumentId =
+        "Document ID must not be empty"
+    toText (DocumentIdTooLong actual limit) =
+        "Document ID length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (InvalidDocumentIdChar raw) =
+        "Document ID contains invalid characters: " <> raw
+    toText (TitleTooLong actual limit) =
+        "Document title length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText TitleContainsControlChar =
+        "Document title must not contain control characters"
+    toText (BodyTooLarge actual limit) =
+        "Document body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
+    toText (InvalidDocumentFormat raw) =
+        "Invalid document format: " <> raw <> " (expected \"markdown\" or \"plain_text\")"
+    toText EmptyTag =
+        "Tag must not be empty"
+    toText (TagTooLong actual limit) =
+        "Tag length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (TagContainsControlChar raw) =
+        "Tag must not contain control characters: " <> raw
+    toText (TooManyTags actual limit) =
+        "Tag count " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText EmptyFolderPath =
+        "Folder path must not be empty (use null for root)"
+    toText (FolderPathTooLong actual limit) =
+        "Folder path length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (FolderPathTooDeep actual limit) =
+        "Folder depth " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText (InvalidFolderPathSegment raw) =
+        "Invalid folder path: " <> raw
+
+instance Show DocumentValidationError where
+    show = Txt.unpack . toText
+
+-- | 文書一覧クエリ・一括整理・フォルダ／タグリネームに関する検証失敗理由。
+data QueryValidationError
+    = InvalidDocumentStatusFilter !Text
       -- ^ 未知のステータスフィルタ識別子が指定された
     | InvalidDocumentSortOrder !Text
       -- ^ 未知のソート順識別子が指定された
@@ -257,7 +303,54 @@ data ValidationError
       -- ^ 一覧取得件数上限が許容範囲外である (実際値, 下限, 上限)
     | NegativeListOffset !Int
       -- ^ 一覧取得オフセットが負数である
-    | EmptyUserId
+    | EmptyBatchDocuments
+      -- ^ 文書一括操作の対象文書 ID リストが空である
+    | TooManyBatchDocuments !Int !Int
+      -- ^ 文書一括操作の対象文書 ID 件数が上限を超えている (実際値, 上限)
+    | EmptyBatchTags
+      -- ^ 文書一括タグ操作の対象タグ集合が空である
+    | FolderRenameSamePath !Text
+      -- ^ フォルダリネームの変更前と変更後が同一パスである
+    | FolderRenameIntoDescendant !Text !Text
+      -- ^ フォルダを自身の配下 (子孫パス) へリネームしようとした (変更前, 変更後)
+    | TagRenameSameName !Text
+      -- ^ タグリネームの変更前と変更後が同一タグ名である
+    deriving (Eq)
+
+instance ToText QueryValidationError where
+    toText (InvalidDocumentStatusFilter raw) =
+        "Invalid status filter: " <> raw <> " (expected \"active\", \"trashed\", or \"all\")"
+    toText (InvalidDocumentSortOrder raw) =
+        "Invalid sort order: " <> raw <> " (expected \"updated_desc\", \"updated_asc\", \"created_desc\", \"created_asc\", \"title_asc\", \"title_desc\", \"deleted_desc\", or \"deleted_asc\")"
+    toText (InvalidTagFilterMode raw) =
+        "Invalid tag filter mode: " <> raw <> " (expected \"and\" or \"or\")"
+    toText (SearchQueryTooLong actual limit) =
+        "Search query length " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText SearchQueryContainsControlChar =
+        "Search query must not contain control characters"
+    toText (ListLimitOutOfRange actual low high) =
+        "List limit " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
+    toText (NegativeListOffset actual) =
+        "List offset must be non-negative, got " <> showInt actual
+    toText EmptyBatchDocuments =
+        "Batch document_ids must not be empty"
+    toText (TooManyBatchDocuments actual limit) =
+        "Batch document_ids count " <> showInt actual <> " exceeds maximum " <> showInt limit
+    toText EmptyBatchTags =
+        "Batch tags must not be empty"
+    toText (FolderRenameSamePath path) =
+        "Folder rename source and destination are identical: " <> path
+    toText (FolderRenameIntoDescendant src dst) =
+        "Cannot rename folder \"" <> src <> "\" into its own descendant \"" <> dst <> "\""
+    toText (TagRenameSameName name) =
+        "Tag rename source and destination are identical: " <> name
+
+instance Show QueryValidationError where
+    show = Txt.unpack . toText
+
+-- | 認証・ユーザーアカウント・セッション・ゴミ箱保持設定に関する検証失敗理由。
+data AuthValidationError
+    = EmptyUserId
       -- ^ ユーザー ID が空文字列である
     | UserIdTooLong !Int !Int
       -- ^ ユーザー ID が上限文字数を超えている (実際値, 上限)
@@ -291,125 +384,11 @@ data ValidationError
       -- ^ パスワードに NUL 文字が含まれている
     | InvalidCsrfToken
       -- ^ CSRF トークンの書式または長さが不正である
-    | EmptyRevisionId
-      -- ^ リビジョン ID が空文字列である
-    | RevisionIdTooLong !Int !Int
-      -- ^ リビジョン ID が上限文字数を超えている (実際値, 上限)
-    | InvalidRevisionIdChar !Text
-      -- ^ リビジョン ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
-    | InvalidRevisionNumber !Int
-      -- ^ リビジョン番号が 1 未満である (実際値)
-    | EmptyRevisionNote
-      -- ^ 前後空白除去後のリビジョンメモが空である (未設定は 'Nothing' で表現する)
-    | RevisionNoteTooLong !Int !Int
-      -- ^ リビジョンメモが上限文字数を超えている (実際値, 上限)
-    | RevisionNoteContainsControlChar
-      -- ^ リビジョンメモに改行・タブ・NUL などの制御文字が含まれている
-    | EmptySnapshotLabel
-      -- ^ 前後空白除去後の名前付きスナップショットラベルが空である (未設定は 'Nothing' で表現する)
-    | SnapshotLabelTooLong !Int !Int
-      -- ^ 名前付きスナップショットラベルが上限文字数を超えている (実際値, 上限)
-    | SnapshotLabelContainsControlChar
-      -- ^ 名前付きスナップショットラベルに改行・タブ・NUL などの制御文字が含まれている
-    | InvalidContentHash !Text
-      -- ^ コンテンツハッシュが 64 文字の小文字 16 進文字列 (SHA-256) ではない
-    | EmptyBatchDocuments
-      -- ^ 文書一括操作の対象文書 ID リストが空である
-    | TooManyBatchDocuments !Int !Int
-      -- ^ 文書一括操作の対象文書 ID 件数が上限を超えている (実際値, 上限)
-    | EmptyBatchTags
-      -- ^ 文書一括タグ操作の対象タグ集合が空である
-    | FolderRenameSamePath !Text
-      -- ^ フォルダリネームの変更前と変更後が同一パスである
-    | FolderRenameIntoDescendant !Text !Text
-      -- ^ フォルダを自身の配下 (子孫パス) へリネームしようとした (変更前, 変更後)
-    | TagRenameSameName !Text
-      -- ^ タグリネームの変更前と変更後が同一タグ名である
-    | EmptyTemplateId
-      -- ^ テンプレート ID が空文字列である
-    | TemplateIdTooLong !Int !Int
-      -- ^ テンプレート ID が上限文字数を超えている (実際値, 上限)
-    | InvalidTemplateIdChar !Text
-      -- ^ テンプレート ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外が含まれている
-    | EmptyTemplateName
-      -- ^ テンプレート名が空文字列または空白のみである
-    | TemplateNameTooLong !Int !Int
-      -- ^ テンプレート名が上限文字数を超えている (実際値, 上限)
-    | TemplateNameContainsControlChar
-      -- ^ テンプレート名に制御文字が含まれている
-    | TemplateTitleTooLong !Int !Int
-      -- ^ テンプレートのタイトル雛形が上限文字数を超えている (実際値, 上限)
-    | TemplateTitleContainsControlChar
-      -- ^ テンプレートのタイトル雛形に制御文字が含まれている
-    | TemplateBodyTooLarge !Int !Int
-      -- ^ テンプレートの本文雛形が上限バイト数を超えている (実際値, 上限)
     | TrashRetentionDaysOutOfRange !Int !Int !Int
       -- ^ ゴミ箱の自動期限削除保持日数が許容範囲外である (実際値, 下限, 上限)
-    | EmptyShareToken
-      -- ^ 公開共有トークンが空文字列である
-    | ShareTokenTooShort !Int !Int
-      -- ^ 公開共有トークンが下限文字数未満である (実際値, 下限)
-    | ShareTokenTooLong !Int !Int
-      -- ^ 公開共有トークンが上限文字数を超えている (実際値, 上限)
-    | InvalidShareTokenChar !Text
-      -- ^ 公開共有トークンに URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
-    | EmptySharePasscode
-      -- ^ 公開共有パスコードが空文字列である
-    | SharePasscodeTooShort !Int !Int
-      -- ^ 公開共有パスコードが下限文字数未満である (実際値, 下限)
-    | SharePasscodeTooLong !Int !Int
-      -- ^ 公開共有パスコードの UTF-8 バイト長が上限を超えている (実際値, 上限)
-    | SharePasscodeContainsNullChar
-      -- ^ 公開共有パスコードに NUL 文字が含まれている
-    | ShareExpiryInPast
-      -- ^ 公開共有リンクの有効期限が現在時刻以前である
     deriving (Eq)
 
-instance ToText ValidationError where
-    toText EmptyDocumentId =
-        "Document ID must not be empty"
-    toText (DocumentIdTooLong actual limit) =
-        "Document ID length " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText (InvalidDocumentIdChar raw) =
-        "Document ID contains invalid characters: " <> raw
-    toText (TitleTooLong actual limit) =
-        "Document title length " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText TitleContainsControlChar =
-        "Document title must not contain control characters"
-    toText (BodyTooLarge actual limit) =
-        "Document body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
-    toText (InvalidDocumentFormat raw) =
-        "Invalid document format: " <> raw <> " (expected \"markdown\" or \"plain_text\")"
-    toText EmptyTag =
-        "Tag must not be empty"
-    toText (TagTooLong actual limit) =
-        "Tag length " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText (TagContainsControlChar raw) =
-        "Tag must not contain control characters: " <> raw
-    toText (TooManyTags actual limit) =
-        "Tag count " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText EmptyFolderPath =
-        "Folder path must not be empty (use null for root)"
-    toText (FolderPathTooLong actual limit) =
-        "Folder path length " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText (FolderPathTooDeep actual limit) =
-        "Folder depth " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText (InvalidFolderPathSegment raw) =
-        "Invalid folder path: " <> raw
-    toText (InvalidDocumentStatusFilter raw) =
-        "Invalid status filter: " <> raw <> " (expected \"active\", \"trashed\", or \"all\")"
-    toText (InvalidDocumentSortOrder raw) =
-        "Invalid sort order: " <> raw <> " (expected \"updated_desc\", \"updated_asc\", \"created_desc\", \"created_asc\", \"title_asc\", \"title_desc\", \"deleted_desc\", or \"deleted_asc\")"
-    toText (InvalidTagFilterMode raw) =
-        "Invalid tag filter mode: " <> raw <> " (expected \"and\" or \"or\")"
-    toText (SearchQueryTooLong actual limit) =
-        "Search query length " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText SearchQueryContainsControlChar =
-        "Search query must not contain control characters"
-    toText (ListLimitOutOfRange actual low high) =
-        "List limit " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
-    toText (NegativeListOffset actual) =
-        "List offset must be non-negative, got " <> showInt actual
+instance ToText AuthValidationError where
     toText EmptyUserId =
         "User ID must not be empty"
     toText (UserIdTooLong actual limit) =
@@ -444,6 +423,39 @@ instance ToText ValidationError where
         "Password must not contain NUL characters"
     toText InvalidCsrfToken =
         "CSRF token is malformed"
+    toText (TrashRetentionDaysOutOfRange actual low high) =
+        "Trash retention days " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
+
+instance Show AuthValidationError where
+    show = Txt.unpack . toText
+
+-- | リビジョン履歴・スナップショットラベル・ハッシュに関する検証失敗理由。
+data RevisionValidationError
+    = EmptyRevisionId
+      -- ^ リビジョン ID が空文字列である
+    | RevisionIdTooLong !Int !Int
+      -- ^ リビジョン ID が上限文字数を超えている (実際値, 上限)
+    | InvalidRevisionIdChar !Text
+      -- ^ リビジョン ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
+    | InvalidRevisionNumber !Int
+      -- ^ リビジョン番号が 1 未満である (実際値)
+    | EmptyRevisionNote
+      -- ^ 前後空白除去後のリビジョンメモが空である (未設定は 'Nothing' で表現する)
+    | RevisionNoteTooLong !Int !Int
+      -- ^ リビジョンメモが上限文字数を超えている (実際値, 上限)
+    | RevisionNoteContainsControlChar
+      -- ^ リビジョンメモに改行・タブ・NUL などの制御文字が含まれている
+    | EmptySnapshotLabel
+      -- ^ 前後空白除去後の名前付きスナップショットラベルが空である (未設定は 'Nothing' で表現する)
+    | SnapshotLabelTooLong !Int !Int
+      -- ^ 名前付きスナップショットラベルが上限文字数を超えている (実際値, 上限)
+    | SnapshotLabelContainsControlChar
+      -- ^ 名前付きスナップショットラベルに改行・タブ・NUL などの制御文字が含まれている
+    | InvalidContentHash !Text
+      -- ^ コンテンツハッシュが 64 文字の小文字 16 進文字列 (SHA-256) ではない
+    deriving (Eq)
+
+instance ToText RevisionValidationError where
     toText EmptyRevisionId =
         "Revision ID must not be empty"
     toText (RevisionIdTooLong actual limit) =
@@ -466,18 +478,33 @@ instance ToText ValidationError where
         "Snapshot label must not contain control characters"
     toText (InvalidContentHash raw) =
         "Content hash must be a " <> showInt contentHashHexLength <> "-character lowercase hexadecimal SHA-256 digest: " <> raw
-    toText EmptyBatchDocuments =
-        "Batch document_ids must not be empty"
-    toText (TooManyBatchDocuments actual limit) =
-        "Batch document_ids count " <> showInt actual <> " exceeds maximum " <> showInt limit
-    toText EmptyBatchTags =
-        "Batch tags must not be empty"
-    toText (FolderRenameSamePath path) =
-        "Folder rename source and destination are identical: " <> path
-    toText (FolderRenameIntoDescendant src dst) =
-        "Cannot rename folder \"" <> src <> "\" into its own descendant \"" <> dst <> "\""
-    toText (TagRenameSameName name) =
-        "Tag rename source and destination are identical: " <> name
+
+instance Show RevisionValidationError where
+    show = Txt.unpack . toText
+
+-- | 文書テンプレートに関する検証失敗理由。
+data TemplateValidationError
+    = EmptyTemplateId
+      -- ^ テンプレート ID が空文字列である
+    | TemplateIdTooLong !Int !Int
+      -- ^ テンプレート ID が上限文字数を超えている (実際値, 上限)
+    | InvalidTemplateIdChar !Text
+      -- ^ テンプレート ID に URL セーフな ASCII 英数字・ハイフン・アンダースコア以外が含まれている
+    | EmptyTemplateName
+      -- ^ テンプレート名が空文字列または空白のみである
+    | TemplateNameTooLong !Int !Int
+      -- ^ テンプレート名が上限文字数を超えている (実際値, 上限)
+    | TemplateNameContainsControlChar
+      -- ^ テンプレート名に制御文字が含まれている
+    | TemplateTitleTooLong !Int !Int
+      -- ^ テンプレートのタイトル雛形が上限文字数を超えている (実際値, 上限)
+    | TemplateTitleContainsControlChar
+      -- ^ テンプレートのタイトル雛形に制御文字が含まれている
+    | TemplateBodyTooLarge !Int !Int
+      -- ^ テンプレートの本文雛形が上限バイト数を超えている (実際値, 上限)
+    deriving (Eq)
+
+instance ToText TemplateValidationError where
     toText EmptyTemplateId =
         "Template ID must not be empty"
     toText (TemplateIdTooLong actual limit) =
@@ -496,8 +523,33 @@ instance ToText ValidationError where
         "Template title pattern must not contain control characters"
     toText (TemplateBodyTooLarge actual limit) =
         "Template body size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
-    toText (TrashRetentionDaysOutOfRange actual low high) =
-        "Trash retention days " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
+
+instance Show TemplateValidationError where
+    show = Txt.unpack . toText
+
+-- | 公開共有リンク・パスコードに関する検証失敗理由。
+data ShareValidationError
+    = EmptyShareToken
+      -- ^ 公開共有トークンが空文字列である
+    | ShareTokenTooShort !Int !Int
+      -- ^ 公開共有トークンが下限文字数未満である (実際値, 下限)
+    | ShareTokenTooLong !Int !Int
+      -- ^ 公開共有トークンが上限文字数を超えている (実際値, 上限)
+    | InvalidShareTokenChar !Text
+      -- ^ 公開共有トークンに URL セーフな ASCII 英数字・ハイフン・アンダースコア以外の文字が含まれている
+    | EmptySharePasscode
+      -- ^ 公開共有パスコードが空文字列である
+    | SharePasscodeTooShort !Int !Int
+      -- ^ 公開共有パスコードが下限文字数未満である (実際値, 下限)
+    | SharePasscodeTooLong !Int !Int
+      -- ^ 公開共有パスコードの UTF-8 バイト長が上限を超えている (実際値, 上限)
+    | SharePasscodeContainsNullChar
+      -- ^ 公開共有パスコードに NUL 文字が含まれている
+    | ShareExpiryInPast
+      -- ^ 公開共有リンクの有効期限が現在時刻以前である
+    deriving (Eq)
+
+instance ToText ShareValidationError where
     toText EmptyShareToken =
         "Share token must not be empty"
     toText (ShareTokenTooShort actual minLen) =
@@ -517,6 +569,54 @@ instance ToText ValidationError where
     toText ShareExpiryInPast =
         "Share expiration timestamp must be in the future"
 
+instance Show ShareValidationError where
+    show = Txt.unpack . toText
+
+-- | ユーザー設定・カーソル同期に関する検証失敗理由。
+data PreferencesValidationError
+    = PreferencesPayloadTooLarge !Int !Int
+      -- ^ 正規化済み設定 JSON がバイト数上限を超えている (実際値, 上限)
+    | PreferencesFieldInvalid !Text !Text
+      -- ^ フィールド別設定検証エラー (API フィールド名, 詳細理由)
+    deriving (Eq)
+
+instance ToText PreferencesValidationError where
+    toText (PreferencesPayloadTooLarge actual limit) =
+        "Preferences payload size " <> showInt actual <> " bytes exceeds maximum " <> showInt limit <> " bytes"
+    toText (PreferencesFieldInvalid _ detail) =
+        detail
+
+instance Show PreferencesValidationError where
+    show = Txt.unpack . toText
+
+-- | 共通ドメイン型および API 入力パラメータの検証失敗理由。
+-- ドメイン別サブ ADT へ構造化することで、見通しとパターン網羅性検査を両立する。
+data ValidationError
+    = DocumentValError !DocumentValidationError
+      -- ^ 文書エンティティ検証エラー
+    | QueryValError !QueryValidationError
+      -- ^ 一覧クエリ・整理操作検証エラー
+    | AuthValError !AuthValidationError
+      -- ^ 認証・アカウント・ゴミ箱保持期間検証エラー
+    | RevisionValError !RevisionValidationError
+      -- ^ リビジョン履歴検証エラー
+    | TemplateValError !TemplateValidationError
+      -- ^ 文書テンプレート検証エラー
+    | ShareValError !ShareValidationError
+      -- ^ 公開共有リンク検証エラー
+    | PreferencesValError !PreferencesValidationError
+      -- ^ ユーザー設定・カーソル同期検証エラー
+    deriving (Eq)
+
+instance ToText ValidationError where
+    toText (DocumentValError e)    = toText e
+    toText (QueryValError e)       = toText e
+    toText (AuthValError e)        = toText e
+    toText (RevisionValError e)    = toText e
+    toText (TemplateValError e)    = toText e
+    toText (ShareValError e)       = toText e
+    toText (PreferencesValError e) = toText e
+
 instance Show ValidationError where
     show = Txt.unpack . toText
 
@@ -525,81 +625,104 @@ instance Show ValidationError where
 -- 単数形クエリパラメータ (@GET /api/documents?tag=...@) の検証時に利用する場合は
 -- 呼び出し側で @field@ を @"tag"@ へ上書きすること。
 validationErrorField :: ValidationError -> Text
-validationErrorField EmptyDocumentId                  = "id"
-validationErrorField DocumentIdTooLong{}              = "id"
-validationErrorField InvalidDocumentIdChar{}          = "id"
-validationErrorField TitleTooLong{}                   = "title"
-validationErrorField TitleContainsControlChar         = "title"
-validationErrorField BodyTooLarge{}                   = "body"
-validationErrorField InvalidDocumentFormat{}          = "format"
-validationErrorField EmptyTag                         = "tags"
-validationErrorField TagTooLong{}                     = "tags"
-validationErrorField TagContainsControlChar{}         = "tags"
-validationErrorField TooManyTags{}                    = "tags"
-validationErrorField EmptyFolderPath                  = "folder"
-validationErrorField FolderPathTooLong{}              = "folder"
-validationErrorField FolderPathTooDeep{}              = "folder"
-validationErrorField InvalidFolderPathSegment{}       = "folder"
-validationErrorField InvalidDocumentStatusFilter{}    = "status"
-validationErrorField InvalidDocumentSortOrder{}       = "sort"
-validationErrorField InvalidTagFilterMode{}           = "tag_mode"
-validationErrorField SearchQueryTooLong{}             = "q"
-validationErrorField SearchQueryContainsControlChar   = "q"
-validationErrorField ListLimitOutOfRange{}            = "limit"
-validationErrorField NegativeListOffset{}             = "offset"
-validationErrorField EmptyUserId                      = "user_id"
-validationErrorField UserIdTooLong{}                  = "user_id"
-validationErrorField InvalidUserIdChar{}              = "user_id"
-validationErrorField EmptySessionId                   = "session_id"
-validationErrorField SessionIdTooLong{}               = "session_id"
-validationErrorField InvalidSessionIdChar{}           = "session_id"
-validationErrorField UsernameTooShort{}               = "username"
-validationErrorField UsernameTooLong{}                = "username"
-validationErrorField InvalidUsernameFormat{}          = "username"
-validationErrorField EmptyDisplayName                 = "display_name"
-validationErrorField DisplayNameTooLong{}             = "display_name"
-validationErrorField DisplayNameContainsControlChar   = "display_name"
-validationErrorField EmptyPassword                    = "password"
-validationErrorField PasswordTooShort{}               = "password"
-validationErrorField PasswordTooLong{}                = "password"
-validationErrorField PasswordContainsNullChar         = "password"
-validationErrorField InvalidCsrfToken                 = "csrf_token"
-validationErrorField EmptyRevisionId                  = "revision_id"
-validationErrorField RevisionIdTooLong{}              = "revision_id"
-validationErrorField InvalidRevisionIdChar{}          = "revision_id"
-validationErrorField InvalidRevisionNumber{}          = "revision"
-validationErrorField EmptyRevisionNote                = "revision_note"
-validationErrorField RevisionNoteTooLong{}            = "revision_note"
-validationErrorField RevisionNoteContainsControlChar  = "revision_note"
-validationErrorField EmptySnapshotLabel               = "snapshot_label"
-validationErrorField SnapshotLabelTooLong{}           = "snapshot_label"
-validationErrorField SnapshotLabelContainsControlChar = "snapshot_label"
-validationErrorField InvalidContentHash{}             = "content_hash"
-validationErrorField EmptyBatchDocuments              = "document_ids"
-validationErrorField TooManyBatchDocuments{}          = "document_ids"
-validationErrorField EmptyBatchTags                   = "tags"
-validationErrorField FolderRenameSamePath{}           = "to_folder"
-validationErrorField FolderRenameIntoDescendant{}     = "to_folder"
-validationErrorField TagRenameSameName{}              = "to_tag"
-validationErrorField EmptyTemplateId                  = "id"
-validationErrorField TemplateIdTooLong{}              = "id"
-validationErrorField InvalidTemplateIdChar{}          = "id"
-validationErrorField EmptyTemplateName                = "name"
-validationErrorField TemplateNameTooLong{}            = "name"
-validationErrorField TemplateNameContainsControlChar  = "name"
-validationErrorField TemplateTitleTooLong{}           = "title_template"
-validationErrorField TemplateTitleContainsControlChar = "title_template"
-validationErrorField TemplateBodyTooLarge{}           = "body_template"
-validationErrorField TrashRetentionDaysOutOfRange{}   = "trash_retention_days"
-validationErrorField EmptyShareToken                  = "token"
-validationErrorField ShareTokenTooShort{}             = "token"
-validationErrorField ShareTokenTooLong{}              = "token"
-validationErrorField InvalidShareTokenChar{}          = "token"
-validationErrorField EmptySharePasscode               = "passcode"
-validationErrorField SharePasscodeTooShort{}          = "passcode"
-validationErrorField SharePasscodeTooLong{}           = "passcode"
-validationErrorField SharePasscodeContainsNullChar    = "passcode"
-validationErrorField ShareExpiryInPast                = "expires_at"
+validationErrorField (DocumentValError e)    = documentErrorField e
+validationErrorField (QueryValError e)       = queryErrorField e
+validationErrorField (AuthValError e)        = authErrorField e
+validationErrorField (RevisionValError e)    = revisionErrorField e
+validationErrorField (TemplateValError e)    = templateErrorField e
+validationErrorField (ShareValError e)       = shareErrorField e
+validationErrorField (PreferencesValError e) = preferencesErrorField e
+
+documentErrorField :: DocumentValidationError -> Text
+documentErrorField EmptyDocumentId            = "id"
+documentErrorField DocumentIdTooLong{}        = "id"
+documentErrorField InvalidDocumentIdChar{}    = "id"
+documentErrorField TitleTooLong{}             = "title"
+documentErrorField TitleContainsControlChar   = "title"
+documentErrorField BodyTooLarge{}             = "body"
+documentErrorField InvalidDocumentFormat{}    = "format"
+documentErrorField EmptyTag                   = "tags"
+documentErrorField TagTooLong{}               = "tags"
+documentErrorField TagContainsControlChar{}   = "tags"
+documentErrorField TooManyTags{}              = "tags"
+documentErrorField EmptyFolderPath            = "folder"
+documentErrorField FolderPathTooLong{}        = "folder"
+documentErrorField FolderPathTooDeep{}        = "folder"
+documentErrorField InvalidFolderPathSegment{} = "folder"
+
+queryErrorField :: QueryValidationError -> Text
+queryErrorField InvalidDocumentStatusFilter{} = "status"
+queryErrorField InvalidDocumentSortOrder{}    = "sort"
+queryErrorField InvalidTagFilterMode{}        = "tag_mode"
+queryErrorField SearchQueryTooLong{}          = "q"
+queryErrorField SearchQueryContainsControlChar = "q"
+queryErrorField ListLimitOutOfRange{}         = "limit"
+queryErrorField NegativeListOffset{}          = "offset"
+queryErrorField EmptyBatchDocuments           = "document_ids"
+queryErrorField TooManyBatchDocuments{}       = "document_ids"
+queryErrorField EmptyBatchTags                = "tags"
+queryErrorField FolderRenameSamePath{}        = "to_folder"
+queryErrorField FolderRenameIntoDescendant{}  = "to_folder"
+queryErrorField TagRenameSameName{}           = "to_tag"
+
+authErrorField :: AuthValidationError -> Text
+authErrorField EmptyUserId                    = "user_id"
+authErrorField UserIdTooLong{}                = "user_id"
+authErrorField InvalidUserIdChar{}            = "user_id"
+authErrorField EmptySessionId                 = "session_id"
+authErrorField SessionIdTooLong{}             = "session_id"
+authErrorField InvalidSessionIdChar{}         = "session_id"
+authErrorField UsernameTooShort{}             = "username"
+authErrorField UsernameTooLong{}              = "username"
+authErrorField InvalidUsernameFormat{}        = "username"
+authErrorField EmptyDisplayName               = "display_name"
+authErrorField DisplayNameTooLong{}           = "display_name"
+authErrorField DisplayNameContainsControlChar = "display_name"
+authErrorField EmptyPassword                  = "password"
+authErrorField PasswordTooShort{}             = "password"
+authErrorField PasswordTooLong{}              = "password"
+authErrorField PasswordContainsNullChar       = "password"
+authErrorField InvalidCsrfToken               = "csrf_token"
+authErrorField TrashRetentionDaysOutOfRange{} = "trash_retention_days"
+
+revisionErrorField :: RevisionValidationError -> Text
+revisionErrorField EmptyRevisionId                  = "revision_id"
+revisionErrorField RevisionIdTooLong{}              = "revision_id"
+revisionErrorField InvalidRevisionIdChar{}          = "revision_id"
+revisionErrorField InvalidRevisionNumber{}          = "revision"
+revisionErrorField EmptyRevisionNote                = "revision_note"
+revisionErrorField RevisionNoteTooLong{}            = "revision_note"
+revisionErrorField RevisionNoteContainsControlChar  = "revision_note"
+revisionErrorField EmptySnapshotLabel               = "snapshot_label"
+revisionErrorField SnapshotLabelTooLong{}           = "snapshot_label"
+revisionErrorField SnapshotLabelContainsControlChar = "snapshot_label"
+revisionErrorField InvalidContentHash{}             = "content_hash"
+
+templateErrorField :: TemplateValidationError -> Text
+templateErrorField EmptyTemplateId                  = "id"
+templateErrorField TemplateIdTooLong{}              = "id"
+templateErrorField InvalidTemplateIdChar{}          = "id"
+templateErrorField EmptyTemplateName                = "name"
+templateErrorField TemplateNameTooLong{}            = "name"
+templateErrorField TemplateNameContainsControlChar  = "name"
+templateErrorField TemplateTitleTooLong{}           = "title_template"
+templateErrorField TemplateTitleContainsControlChar = "title_template"
+templateErrorField TemplateBodyTooLarge{}           = "body_template"
+
+shareErrorField :: ShareValidationError -> Text
+shareErrorField EmptyShareToken               = "token"
+shareErrorField ShareTokenTooShort{}          = "token"
+shareErrorField ShareTokenTooLong{}           = "token"
+shareErrorField InvalidShareTokenChar{}       = "token"
+shareErrorField EmptySharePasscode            = "passcode"
+shareErrorField SharePasscodeTooShort{}       = "passcode"
+shareErrorField SharePasscodeTooLong{}        = "passcode"
+shareErrorField SharePasscodeContainsNullChar = "passcode"
+shareErrorField ShareExpiryInPast             = "expires_at"
+
+preferencesErrorField :: PreferencesValidationError -> Text
+preferencesErrorField PreferencesPayloadTooLarge{}     = "preferences"
+preferencesErrorField (PreferencesFieldInvalid fld _)  = fld
 
 showInt :: Int -> Text
 showInt = Txt.pack . show

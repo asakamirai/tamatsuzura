@@ -14,6 +14,7 @@ module TamaTsuzura.Extensions.RubyTools
     , stripRubyBody
     ) where
 
+import           Data.List.NonEmpty          (NonEmpty(..))
 import qualified Data.Map.Strict             as Map
 import           Data.Text                   (Text)
 import           TamaTsuzura.Common.Document (DocumentBody(..))
@@ -21,66 +22,71 @@ import           TamaTsuzura.Common.Ruby
     ( BoutenConvertMode(..)
     , RubyConvertOptions(..)
     , RubyStyle(..)
-    , defaultRubyConvertOptions
     , normalizeRubyTextInUtf16Range
     , stripRubyTextInUtf16Range
     )
-import           TamaTsuzura.Common.ToText       (ToText(..))
+import           TamaTsuzura.Common.ToText   (ToText(..))
 import           TamaTsuzura.ExtensionApi
-    ( CommandId(..)
-    , CommandName(..)
+    ( CommandFormatScope(..)
+    , CommandId(..)
     , Extension(..)
     , ExtensionCategory(..)
     , ExtensionContext(..)
     , ExtensionId(..)
     , ExtensionMetadata(..)
-    , ExtensionName(..)
     , ExtensionParamOption(..)
     , ExtensionResult(..)
+    , LocalizedText
     , TextSelection(..)
     , defaultExtensionCommand
     , defaultExtensionResult
     , defaultExtensionVersion
+    , jaEnText
     , mkSelectParam
     , selectionRange
     )
-import           TamaTsuzura.Extensions.Internal (isEnglishLocale)
 
 -- | ルビ・傍点記法の統一変換および一括除去を提供する同梱拡張。
 rubyToolsExtension :: Extension
 rubyToolsExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "ruby-tools"
-        , name           = ExtensionName "ルビ・傍点変換"
-        , description    = "ルビ・傍点記法の統一変換や一括除去を行います（コードブロック保護・選択範囲対応）。"
+        , name           = jaEnText "ルビ・傍点変換" "Ruby & Emphasis Dots"
+        , description    = jaEnText
+            "ルビ・傍点記法の統一変換や一括除去を行います（コードブロック保護・選択範囲対応）。"
+            "Normalizes or strips Japanese ruby and emphasis-dot markup (code blocks protected, selection-aware)."
         , version        = defaultExtensionVersion
         , category       = CategoryTextTransform
         , defaultEnabled = True
         }
     , commands =
-        [ defaultExtensionCommand
+        defaultExtensionCommand
             (CommandId "normalize-ruby")
-            (CommandName "ルビ・傍点記法を統一")
-            "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
-            False
+            (jaEnText "ルビ・傍点記法を統一" "Normalize ruby & dots")
+            (jaEnText
+                "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
+                "Unifies ruby and emphasis-dot syntax to the chosen style (code protected).")
+            AnyFormat
             [ mkSelectParam
                 "ruby_style"
-                "ルビ記法"
+                (jaEnText "ルビ記法" "Ruby syntax")
                 "aozora_auto"
-                [ ExtensionParamOption "aozora_auto"      "青空標準（漢字省略）"
-                , ExtensionParamOption "aozora_explicit"  "青空明示（常に｜）"
-                , ExtensionParamOption "half_pipe_aozora" "半角パイプ（|親《ルビ》）"
-                , ExtensionParamOption "markdown_brace"   "Markdown拡張（{親|ルビ}）"
-                ]
+                ( ExtensionParamOption "aozora_auto"      (jaEnText "青空標準（漢字省略）"       "Aozora standard (auto kanji)")
+                :| [ ExtensionParamOption "aozora_explicit"  (jaEnText "青空明示（常に｜）"         "Aozora explicit (always ｜)")
+                   , ExtensionParamOption "half_pipe_aozora" (jaEnText "半角パイプ（|親《ルビ》）"   "Halfwidth pipe (|base《ruby》)")
+                   , ExtensionParamOption "markdown_brace"   (jaEnText "Markdown 拡張（{親|ルビ}）" "Markdown brace ({base|ruby})")
+                   ]
+                )
             , mkSelectParam
                 "bouten_mode"
-                "傍点の変換"
+                (jaEnText "傍点の変換" "Emphasis dots")
                 "keep_kakuyomu"
-                [ ExtensionParamOption "keep_kakuyomu" "カクヨム形式を維持（《《》》）"
-                , ExtensionParamOption "ruby_dots"     "1文字ずつルビ化（・）"
-                , ExtensionParamOption "aozora_note"   "青空文庫注記へ変換"
-                , ExtensionParamOption "strip"         "傍点を除去"
-                ]
+                ( ExtensionParamOption "keep_kakuyomu" (jaEnText "カクヨム形式を維持（《《》》）" "Keep Kakuyomu (《《》》)")
+                :| [ ExtensionParamOption "ruby_dots"     (jaEnText "1文字ずつルビ化（・）"         "Per-character ruby dots (・)")
+                   , ExtensionParamOption "aozora_note"   (jaEnText "青空文庫注記へ変換"            "Aozora Bunko note")
+                   , ExtensionParamOption "strip"         (jaEnText "傍点を除去"                   "Strip emphasis dots")
+                   ]
+                )
             ]
             (\ ctx ->
                 let style :: RubyStyle
@@ -98,39 +104,38 @@ rubyToolsExtension = Extension
 
                     (nextBody', nextSel) = normalizeRubyBody opts ctx.selection ctx.body
                 in  Right (defaultExtensionResult nextBody')
-                        { summary       = Just (if isEnglishLocale ctx.locale then "Normalized ruby and emphasis dot notation." else "ルビ・傍点記法を統一しました。")
+                        { summary       = Just (jaEnText "ルビ・傍点記法を統一しました。" "Normalized ruby and emphasis dot notation.")
                         , nextSelection = nextSel
                         })
-        , defaultExtensionCommand
-            (CommandId "strip-ruby")
-            (CommandName "ルビを一括除去")
-            "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
-            False
-            [ mkSelectParam
-                "strip_bouten"
-                "傍点も除去"
-                "false"
-                [ ExtensionParamOption "false" "傍点は維持する"
-                , ExtensionParamOption "true"  "傍点も除去する"
+        :| [ defaultExtensionCommand
+                (CommandId "strip-ruby")
+                (jaEnText "ルビを一括除去" "Strip ruby annotations")
+                (jaEnText
+                    "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
+                    "Removes ruby readings leaving base text (optionally strips emphasis dots; code protected).")
+                AnyFormat
+                [ mkSelectParam
+                    "strip_bouten"
+                    (jaEnText "傍点も除去" "Also strip emphasis dots")
+                    "false"
+                    ( ExtensionParamOption "false" (jaEnText "傍点は維持する" "Keep emphasis dots")
+                    :| [ ExtensionParamOption "true"  (jaEnText "傍点も除去する" "Strip emphasis dots too") ]
+                    )
                 ]
-            ]
-            (\ ctx ->
-                let stripBouten :: Bool
-                    stripBouten = Map.lookup "strip_bouten" ctx.params == Just "true"
+                (\ ctx ->
+                    let stripBouten :: Bool
+                        stripBouten = Map.lookup "strip_bouten" ctx.params == Just "true"
 
-                    (nextBody', nextSel) = stripRubyBody stripBouten ctx.selection ctx.body
-                    summaryTxt :: Text
-                    summaryTxt
-                        | isEnglishLocale ctx.locale =
-                            if stripBouten then "Stripped ruby and emphasis dots." else "Stripped ruby annotations."
-                        | otherwise =
-                            if stripBouten then "ルビと傍点を除去しました。" else "ルビを除去しました。"
-                in  Right (defaultExtensionResult nextBody')
-                        { summary       = Just summaryTxt
-                        , nextSelection = nextSel
-                        })
-        ]
-    , transformBuffer = fst . normalizeRubyBody defaultRubyConvertOptions Nothing
+                        (nextBody', nextSel) = stripRubyBody stripBouten ctx.selection ctx.body
+                        summaryTxt :: LocalizedText
+                        summaryTxt
+                            | stripBouten = jaEnText "ルビと傍点を除去しました。" "Stripped ruby and emphasis dots."
+                            | otherwise   = jaEnText "ルビを除去しました。" "Stripped ruby annotations."
+                    in  Right (defaultExtensionResult nextBody')
+                            { summary       = Just summaryTxt
+                            , nextSelection = nextSel
+                            })
+           ]
     }
 
 -- | パラメータ文字列から 'RubyStyle' を解決する (未知値は 'RubyAozoraAuto' へフォールバック)。
