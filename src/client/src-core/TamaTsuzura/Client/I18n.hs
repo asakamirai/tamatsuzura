@@ -92,6 +92,11 @@ import           TamaTsuzura.Client.FileTransfer
     , FileImportError(..)
     )
 import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Display
+    ( ResolvedLocale(..)
+    , localeCode
+    , parseBrowserLocale
+    )
 import           TamaTsuzura.Common.Document     (DocumentFormat(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (ValidationError(..))
@@ -105,29 +110,6 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionParamOption(..)
     , ExtensionParamSpec(..)
     )
-
--- | 解決済みの UI 表示ロケール (M70 Phase 3)。
-data ResolvedLocale
-    = ResolvedLocaleJa
-      -- ^ 日本語 UI
-    | ResolvedLocaleEn
-      -- ^ 英語 UI
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
--- | 解決済みロケールを BCP 47 言語コード (@"ja"@ / @"en"@) へ変換する。
-localeCode :: ResolvedLocale -> Text
-localeCode ResolvedLocaleJa = "ja"
-localeCode ResolvedLocaleEn = "en"
-
--- | ブラウザから取得したロケール文字列（例: @"en-US"@, @"ja-JP"@）を 'ResolvedLocale' へ正規化する。
--- 日本語優先設計のため、@"en"@ / @"en-*"@ 以外は 'ResolvedLocaleJa' へフォールバックする。
-parseBrowserLocale :: Text -> ResolvedLocale
-parseBrowserLocale raw =
-    let norm :: Text
-        norm = Txt.toLower (Txt.strip raw)
-    in  if norm == "en" || Txt.isPrefixOf "en-" norm || Txt.isPrefixOf "en_" norm
-            then ResolvedLocaleEn
-            else ResolvedLocaleJa
 
 -- | 'UiMessages' が英語ロケールカタログかを判定する。
 isEnglishMessages :: UiMessages -> Bool

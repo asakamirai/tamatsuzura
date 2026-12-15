@@ -223,7 +223,6 @@ import           TamaTsuzura.Client.Macro
     , MacroStep(..)
     , MacroStore(..)
     , defaultMacroStore
-    , encodeMacroStoreValue
     , findMacroSlot
     , maxMacroSlots
     , quickSlotId
@@ -2408,8 +2407,8 @@ spec = do
                     }
                 remoteSynced :: Prefs.SyncedDisplaySettings
                 remoteSynced = Prefs.defaultSyncedDisplaySettings
-                    { Prefs.theme      = Prefs.SyncedThemeDark
-                    , Prefs.fontFamily = Prefs.SyncedFontSerif
+                    { Prefs.theme      = ThemeDark
+                    , Prefs.fontFamily = FontFamilySerif
                     }
                 applied :: DisplaySettings
                 applied = applySyncedDisplaySettings remoteSynced customDeviceLocal
@@ -2484,8 +2483,8 @@ spec = do
             authBase <- mkAuthenticatedState
             let remoteDisp :: Prefs.SyncedDisplaySettings
                 remoteDisp = Prefs.defaultSyncedDisplaySettings
-                    { Prefs.theme      = Prefs.SyncedThemeDark
-                    , Prefs.fontFamily = Prefs.SyncedFontSerif
+                    { Prefs.theme      = ThemeDark
+                    , Prefs.fontFamily = FontFamilySerif
                     }
                 remotePayloadV2 :: Prefs.UserPreferencesPayload
                 remotePayloadV2 = Prefs.UserPreferencesPayload
@@ -2493,7 +2492,7 @@ spec = do
                     , Prefs.enabledExtensions = ["ruby-tools", "markdown-formatter"]
                     , Prefs.extensionParams   = Map.empty
                     , Prefs.customShortcuts   = Map.singleton "builtin:bold" (Just "Mod+Shift+B")
-                    , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "srv"] defaultMacroStore))
+                    , Prefs.keyboardMacros    = Just (upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "srv"] defaultMacroStore)
                     , Prefs.writingGoals      = Map.singleton doc1.id 4000
                     , Prefs.savedSearches     = []
                     , Prefs.quickBarCommands  = Nothing
@@ -2590,7 +2589,7 @@ spec = do
                     , Prefs.enabledExtensions = ["ruby-tools", "markdown-formatter"]
                     , Prefs.extensionParams   = Map.empty
                     , Prefs.customShortcuts   = Map.empty
-                    , Prefs.keyboardMacros    = Just (encodeMacroStoreValue defaultMacroStore)
+                    , Prefs.keyboardMacros    = Just defaultMacroStore
                     , Prefs.writingGoals      = Map.empty
                     , Prefs.savedSearches     = []
                     , Prefs.quickBarCommands  = Nothing
@@ -2618,7 +2617,7 @@ spec = do
                     { Prefs.version     = 2
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
-                        { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark })
+                        { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
                         , Prefs.enabledExtensions = basePayloadV1.enabledExtensions
                         , Prefs.extensionParams   = basePayloadV1.extensionParams
                         , Prefs.customShortcuts   = Map.singleton "builtin:italic" (Just "Mod+Shift+I")
@@ -2750,7 +2749,7 @@ spec = do
                         , prefsServerLoaded      = True
                         , prefsVersion           = 1
                         , prefsLastSyncedPayload = Just Prefs.emptyUserPreferencesPayload
-                        { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark })
+                        { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
                         }
                         }
                     , displaySettings        = defaultDisplaySettings { theme = ThemeDark }
@@ -2794,7 +2793,7 @@ spec = do
                     }
             (stOptOutPulled, _) <- runActionQueue env
                 [ ServerUserPreferencesLoaded 1 uidAlice (Right (Prefs.UserPreferencesResponse 4 (Just sampleLaterUtcTime)
-                    Prefs.emptyUserPreferencesPayload { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark }) }))
+                    Prefs.emptyUserPreferencesPayload { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark }) }))
                 ]
                 stOptOut
             -- Local theme remains Light despite remote Dark
@@ -2807,7 +2806,7 @@ spec = do
                 [putReq] ->
                     case putReq.body >>= Aeson.decodeStrict' of
                         Just (decoded :: Prefs.UpdateUserPreferencesRequest) ->
-                            fmap (.theme) decoded.preferences.display `shouldBe` Just Prefs.SyncedThemeDark
+                            fmap (.theme) decoded.preferences.display `shouldBe` Just ThemeDark
                         Nothing -> expectationFailure "Expected valid UpdateUserPreferencesRequest body"
                 other -> expectationFailure ("Expected 1 preferences PUT, got " <> show (length other))
 
@@ -2928,13 +2927,13 @@ spec = do
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
                         { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
-                            { Prefs.theme      = Prefs.SyncedThemeDark
-                            , Prefs.fontFamily = Prefs.SyncedFontSerif
+                            { Prefs.theme      = ThemeDark
+                            , Prefs.fontFamily = FontFamilySerif
                             })
                         , Prefs.enabledExtensions = []
                         , Prefs.extensionParams   = Map.empty
                         , Prefs.customShortcuts   = Map.empty
-                        , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
+                        , Prefs.keyboardMacros    = Just (defaultMacroStore { lastRepeatCount = 7 })
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
                         , Prefs.quickBarCommands  = Nothing
@@ -3101,7 +3100,7 @@ spec = do
                     , saveHookCommands    = []
                     , savedRecentDocIds = []
                     , cachedTemplates   = []
-                    , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
+                    , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = FontFamilySerif })
                     , prefsVersion      = 3
                     , prefsDirty        = False
                     , lastSyncedPayload = Nothing
@@ -3144,13 +3143,13 @@ spec = do
                     , Prefs.updatedAt   = Just sampleLaterUtcTime
                     , Prefs.preferences = Prefs.UserPreferencesPayload
                         { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
-                            { Prefs.theme      = Prefs.SyncedThemeDark
-                            , Prefs.fontFamily = Prefs.SyncedFontSerif
+                            { Prefs.theme      = ThemeDark
+                            , Prefs.fontFamily = FontFamilySerif
                             })
                         , Prefs.enabledExtensions = []
                         , Prefs.extensionParams   = Map.empty
                         , Prefs.customShortcuts   = Map.empty
-                        , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
+                        , Prefs.keyboardMacros    = Just (defaultMacroStore { lastRepeatCount = 7 })
                         , Prefs.writingGoals      = Map.empty
                         , Prefs.savedSearches     = []
                         , Prefs.quickBarCommands  = Nothing
@@ -3258,7 +3257,7 @@ spec = do
             case optInPutReqs of
                 [put2] -> case put2.body >>= Aeson.decodeStrict' of
                     Just (decodedPut2 :: Prefs.UpdateUserPreferencesRequest) ->
-                        fmap (.theme) decodedPut2.preferences.display `shouldBe` Just Prefs.SyncedThemeDark
+                        fmap (.theme) decodedPut2.preferences.display `shouldBe` Just ThemeDark
                     Nothing -> expectationFailure "Expected UpdateUserPreferencesRequest body on coalesced PUT #2"
                 _ -> expectationFailure "Expected exactly 1 coalesced preferences PUT"
 

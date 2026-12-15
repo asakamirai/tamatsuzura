@@ -33,17 +33,11 @@ module TamaTsuzura.Common.InlineDiff
     , computeConflictInline
     ) where
 
-import           Control.Monad.ST        (ST, runST)
 import           Data.Array              (Array)
 import qualified Data.Array              as Arr
-import           Data.Array.ST           (STUArray)
-import qualified Data.Array.ST           as STArr
-import           Data.Array.Unboxed      (UArray)
-import qualified Data.Array.Unboxed      as UArr
 import qualified Data.Char               as Char
 import           Data.Map.Strict         (Map)
 import qualified Data.Map.Strict         as Map
-import           Data.STRef              (STRef, newSTRef, readSTRef, writeSTRef)
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
 import           TamaTsuzura.Common.Diff
@@ -53,6 +47,11 @@ import           TamaTsuzura.Common.Diff
     , ParsedDiff(..)
     , TextLine(..)
     , generateDiffFromLinesWithContext
+    )
+import           TamaTsuzura.Common.Myers
+    ( MyersConfig(..)
+    , MyersEdit(..)
+    , computeMyersDiffStrict
     )
 
 -- | 単一行のインライン差分計算を許容する最大文字数。
@@ -979,402 +978,28 @@ smartPairBlock rLen aLen removed added =
                 else 0
 
 -- ---------------------------------------------------------------------------
--- 内部実装: 有界線形空間 Myers トークン差分エンジン
+-- 内部実装: 有界線形空間 Myers トークン差分エンジン ('Common.Myers' 委譲)
 -- ---------------------------------------------------------------------------
 
-data TokenEdit
-    = TokEqual !Text
-    | TokRemove !Text
-    | TokAdd !Text
-
-data TokenMiddleSplit = TokenMiddleSplit
-    { leftOldEnd    :: !Int
-    , leftNewEnd    :: !Int
-    , snakeStartOld :: !Int
-    , snakeStartNew :: !Int
-    , snakeEndOld   :: !Int
-    , snakeEndNew   :: !Int
-    , rightOldStart :: !Int
-    , rightNewStart :: !Int
-    , editBefore    :: !(Maybe TokenEdit)
-    , editAfter     :: !(Maybe TokenEdit)
+inlineMyersConfig :: MyersConfig
+inlineMyersConfig = MyersConfig
+    { maxHalfDistance = maxInlineHalfDistance
+    , maxWorkSteps    = maxInlineWorkSteps
     }
 
-computeTokenEditScript :: [Text] -> [Text] -> Maybe [TokenEdit]
-computeTokenEditScript oldTokens newTokens =
-    let (revPrefix, oldAfterPrefix, newAfterPrefix) = stripCommonPrefix [] oldTokens newTokens
-        (oldMid, newMid, suffixTokens) = stripCommonSuffix oldAfterPrefix newAfterPrefix
-        suffixOps :: [TokenEdit]
-        suffixOps = map TokEqual suffixTokens
+computeTokenEditScript :: [Text] -> [Text] -> Maybe [MyersEdit Text]
+computeTokenEditScript = computeMyersDiffStrict inlineMyersConfig
 
-        mMidAndSuffix :: Maybe [TokenEdit]
-        mMidAndSuffix
-            | null oldMid && null newMid = Just suffixOps
-            | null oldMid                = Just (foldr ((:) . TokAdd) suffixOps newMid)
-            | null newMid                = Just (foldr ((:) . TokRemove) suffixOps oldMid)
-            | otherwise                  =
-                let (n, m, oldArr, newArr, oldIds, newIds) = internTokens oldMid newMid
-                    maxHalf :: Int
-                    maxHalf = min maxInlineHalfDistance ((n + m + 1) `div` 2)
-
-                    offset :: Int
-                    offset = maxHalf + 1
-
-                    bufLen :: Int
-                    bufLen = 2 * maxHalf + 3
-                in  runST $ do
-                        vFwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
-                        vBwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
-                        budgetRef <- newSTRef maxInlineWorkSteps
-                        diffTokenRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef 0 n 0 m suffixOps
-    in  fmap (prependRevEqual revPrefix) mMidAndSuffix
-  where
-    stripCommonPrefix :: [Text] -> [Text] -> [Text] -> ([Text], [Text], [Text])
-    stripCommonPrefix acc (o : os) (n : ns)
-        | o == n    = stripCommonPrefix (o : acc) os ns
-    stripCommonPrefix acc os ns = (acc, os, ns)
-
-    stripCommonSuffix :: [Text] -> [Text] -> ([Text], [Text], [Text])
-    stripCommonSuffix [] ns = ([], ns, [])
-    stripCommonSuffix os [] = (os, [], [])
-    stripCommonSuffix os ns = goSuffix [] (reverse os) (reverse ns)
-
-    goSuffix :: [Text] -> [Text] -> [Text] -> ([Text], [Text], [Text])
-    goSuffix acc (o : os) (n : ns)
-        | o == n    = goSuffix (o : acc) os ns
-    goSuffix acc os ns = (reverse os, reverse ns, acc)
-
-    prependRevEqual :: [Text] -> [TokenEdit] -> [TokenEdit]
-    prependRevEqual revPrefix tailOps =
-        foldl' (\ acc tok -> TokEqual tok : acc) tailOps revPrefix
-
-internTokens ::
-       [Text]
-    -> [Text]
-    -> (Int, Int, Array Int Text, Array Int Text, UArray Int Int, UArray Int Int)
-internTokens oldTokens newTokens =
-    let n :: Int
-        n = length oldTokens
-
-        m :: Int
-        m = length newTokens
-
-        (oldRevIds, dict1, nextId1) = assignIds Map.empty 0 [] oldTokens
-        (newRevIds, _,     _)       = assignIds dict1 nextId1 [] newTokens
-
-        oldArr :: Array Int Text
-        oldArr = Arr.listArray (0, n - 1) oldTokens
-
-        newArr :: Array Int Text
-        newArr = Arr.listArray (0, m - 1) newTokens
-
-        oldIds :: UArray Int Int
-        oldIds = UArr.listArray (0, n - 1) (reverse oldRevIds)
-
-        newIds :: UArray Int Int
-        newIds = UArr.listArray (0, m - 1) (reverse newRevIds)
-    in  (n, m, oldArr, newArr, oldIds, newIds)
-  where
-    assignIds :: Map Text Int -> Int -> [Int] -> [Text] -> ([Int], Map Text Int, Int)
-    assignIds dict !nextId acc [] = (acc, dict, nextId)
-    assignIds dict !nextId acc (tok : rest) = case Map.lookup tok dict of
-        Just existingId -> assignIds dict nextId (existingId : acc) rest
-        Nothing         -> assignIds (Map.insert tok nextId dict) (nextId + 1) (nextId : acc) rest
-
-diffTokenRange ::
-       Array Int Text
-    -> Array Int Text
-    -> UArray Int Int
-    -> UArray Int Int
-    -> STUArray s Int Int
-    -> STUArray s Int Int
-    -> Int
-    -> Int
-    -> STRef s Int
-    -> Int
-    -> Int
-    -> Int
-    -> Int
-    -> [TokenEdit]
-    -> ST s (Maybe [TokenEdit])
-diffTokenRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef !a0 !n !b0 !m tailOps = do
-    let prefixLen :: Int
-        prefixLen = countPrefix a0 b0 0 (min n m)
-
-        a1 :: Int
-        a1 = a0 + prefixLen
-
-        b1 :: Int
-        b1 = b0 + prefixLen
-
-        n1 :: Int
-        n1 = n - prefixLen
-
-        m1 :: Int
-        m1 = m - prefixLen
-
-        suffixLen :: Int
-        suffixLen = countSuffix (a1 + n1) (b1 + m1) 0 (min n1 m1)
-
-        n2 :: Int
-        n2 = n1 - suffixLen
-
-        m2 :: Int
-        m2 = m1 - suffixLen
-
-        afterSuffix :: [TokenEdit]
-        afterSuffix = prependEqualSlice (a1 + n2) (a1 + n1) tailOps
-    mMidOps <-
-        if n2 == 0 && m2 == 0
-            then pure (Just afterSuffix)
-            else if n2 == 0
-                then pure (Just (prependAddSlice b1 (b1 + m2) afterSuffix))
-                else if m2 == 0
-                    then pure (Just (prependRemoveSlice a1 (a1 + n2) afterSuffix))
-                    else do
-                        mSplit <- findTokenMiddleSnake oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef a1 n2 b1 m2
-                        case mSplit of
-                            Nothing -> pure Nothing
-                            Just sp -> do
-                                mRightOps <- diffTokenRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef
-                                    (a1 + sp.rightOldStart) (n2 - sp.rightOldStart)
-                                    (b1 + sp.rightNewStart) (m2 - sp.rightNewStart)
-                                    afterSuffix
-                                case mRightOps of
-                                    Nothing -> pure Nothing
-                                    Just rightOps -> do
-                                        let afterEditOps :: [TokenEdit]
-                                            afterEditOps = maybe rightOps (: rightOps) sp.editAfter
-
-                                            snakeOps :: [TokenEdit]
-                                            snakeOps = prependEqualSlice (a1 + sp.snakeStartOld) (a1 + sp.snakeEndOld) afterEditOps
-
-                                            beforeEditOps :: [TokenEdit]
-                                            beforeEditOps = maybe snakeOps (: snakeOps) sp.editBefore
-                                        diffTokenRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef
-                                            a1 sp.leftOldEnd
-                                            b1 sp.leftNewEnd
-                                            beforeEditOps
-    pure (fmap (prependEqualSlice a0 a1) mMidOps)
-  where
-    countPrefix :: Int -> Int -> Int -> Int -> Int
-    countPrefix !ai !bi !matched !lim
-        | matched >= lim = matched
-        | oldIds UArr.! (ai + matched) == newIds UArr.! (bi + matched) =
-            countPrefix ai bi (matched + 1) lim
-        | otherwise = matched
-
-    countSuffix :: Int -> Int -> Int -> Int -> Int
-    countSuffix !aEnd !bEnd !matched !lim
-        | matched >= lim = matched
-        | oldIds UArr.! (aEnd - 1 - matched) == newIds UArr.! (bEnd - 1 - matched) =
-            countSuffix aEnd bEnd (matched + 1) lim
-        | otherwise = matched
-
-    prependEqualSlice :: Int -> Int -> [TokenEdit] -> [TokenEdit]
-    prependEqualSlice !fromIdx !toIdx = go (toIdx - 1)
-      where
-        go :: Int -> [TokenEdit] -> [TokenEdit]
-        go !i !rest
-            | i < fromIdx = rest
-            | otherwise   = go (i - 1) (TokEqual (oldArr Arr.! i) : rest)
-
-    prependRemoveSlice :: Int -> Int -> [TokenEdit] -> [TokenEdit]
-    prependRemoveSlice !fromIdx !toIdx = go (toIdx - 1)
-      where
-        go :: Int -> [TokenEdit] -> [TokenEdit]
-        go !i !rest
-            | i < fromIdx = rest
-            | otherwise   = go (i - 1) (TokRemove (oldArr Arr.! i) : rest)
-
-    prependAddSlice :: Int -> Int -> [TokenEdit] -> [TokenEdit]
-    prependAddSlice !fromIdx !toIdx = go (toIdx - 1)
-      where
-        go :: Int -> [TokenEdit] -> [TokenEdit]
-        go !i !rest
-            | i < fromIdx = rest
-            | otherwise   = go (i - 1) (TokAdd (newArr Arr.! i) : rest)
-
-findTokenMiddleSnake ::
-       forall s.
-       Array Int Text
-    -> Array Int Text
-    -> UArray Int Int
-    -> UArray Int Int
-    -> STUArray s Int Int
-    -> STUArray s Int Int
-    -> Int
-    -> Int
-    -> STRef s Int
-    -> Int
-    -> Int
-    -> Int
-    -> Int
-    -> ST s (Maybe TokenMiddleSplit)
-findTokenMiddleSnake oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef !a0 !n !b0 !m = do
-    let delta :: Int
-        delta = n - m
-
-        oddDelta :: Bool
-        oddDelta = odd delta
-
-        limitD :: Int
-        limitD = min maxHalf ((n + m + 1) `div` 2)
-
-        (!fwd0X, _) = extendFwd 0 0
-        (!bwd0X, _) = extendBwd n m
-    STArr.writeArray vFwd offset fwd0X
-    STArr.writeArray vBwd offset bwd0X
-    searchD delta oddDelta limitD 1
-  where
-    extendFwd :: Int -> Int -> (Int, Int)
-    extendFwd !x !y
-        | x < n && y < m && oldIds UArr.! (a0 + x) == newIds UArr.! (b0 + y) =
-            extendFwd (x + 1) (y + 1)
-        | otherwise = (x, y)
-
-    extendBwd :: Int -> Int -> (Int, Int)
-    extendBwd !x !y
-        | x > 0 && y > 0 && oldIds UArr.! (a0 + x - 1) == newIds UArr.! (b0 + y - 1) =
-            extendBwd (x - 1) (y - 1)
-        | otherwise = (x, y)
-
-    searchD :: Int -> Bool -> Int -> Int -> ST s (Maybe TokenMiddleSplit)
-    searchD !delta !oddDelta !limitD !d
-        | d > limitD = pure Nothing
-        | otherwise  = do
-            remBudget <- readSTRef budgetRef
-            let stepCost :: Int
-                stepCost = 2 * d + 2
-            if remBudget < stepCost
-                then pure Nothing
-                else do
-                    writeSTRef budgetRef (remBudget - stepCost)
-                    mFwd <- scanFwd delta oddDelta d (-d)
-                    case mFwd of
-                        Just sp -> pure (Just sp)
-                        Nothing -> do
-                            mBwd <- scanBwd delta oddDelta d (-d)
-                            case mBwd of
-                                Just sp -> pure (Just sp)
-                                Nothing -> searchD delta oddDelta limitD (d + 1)
-
-    scanFwd :: Int -> Bool -> Int -> Int -> ST s (Maybe TokenMiddleSplit)
-    scanFwd !delta !oddDelta !d !k
-        | k > d     = pure Nothing
-        | otherwise = do
-            vLeft  <- if k == -d then pure (-1) else STArr.readArray vFwd (offset + k - 1)
-            vRight <- if k == d  then pure (-1) else STArr.readArray vFwd (offset + k + 1)
-            let goDown :: Bool
-                goDown = k == -d || (k /= d && vLeft < vRight)
-
-                prevX :: Int
-                prevX = if goDown then vRight else vLeft
-
-                x0 :: Int
-                x0 = if goDown then prevX else prevX + 1
-
-                y0 :: Int
-                y0 = x0 - k
-
-                inBounds :: Bool
-                inBounds = x0 >= 0 && y0 >= 0 && x0 <= n && y0 <= m
-
-                (!x1, !y1) = if inBounds then extendFwd x0 y0 else (x0, y0)
-            STArr.writeArray vFwd (offset + k) x1
-            let c :: Int
-                c = k - delta
-
-                prevY :: Int
-                prevY = if goDown then y0 - 1 else y0
-            if oddDelta && c >= -(d - 1) && c <= (d - 1) && inBounds && prevX >= 0 && prevY >= 0
-                then do
-                    bwdX <- STArr.readArray vBwd (offset + c)
-                    if x1 >= bwdX
-                        then
-                            let midEdit :: TokenEdit
-                                midEdit =
-                                    if goDown
-                                        then TokAdd (newArr Arr.! (b0 + prevY))
-                                        else TokRemove (oldArr Arr.! (a0 + prevX))
-                            in  pure $ Just TokenMiddleSplit
-                                    { leftOldEnd    = prevX
-                                    , leftNewEnd    = prevY
-                                    , snakeStartOld = x0
-                                    , snakeStartNew = y0
-                                    , snakeEndOld   = x1
-                                    , snakeEndNew   = y1
-                                    , rightOldStart = x1
-                                    , rightNewStart = y1
-                                    , editBefore    = Just midEdit
-                                    , editAfter     = Nothing
-                                    }
-                        else scanFwd delta oddDelta d (k + 2)
-                else scanFwd delta oddDelta d (k + 2)
-
-    scanBwd :: Int -> Bool -> Int -> Int -> ST s (Maybe TokenMiddleSplit)
-    scanBwd !delta !oddDelta !d !c
-        | c > d     = pure Nothing
-        | otherwise = do
-            vLeft  <- if c == -d then pure (n + 1) else STArr.readArray vBwd (offset + c - 1)
-            vRight <- if c == d  then pure (n + 1) else STArr.readArray vBwd (offset + c + 1)
-            let goUp :: Bool
-                goUp = c == d || (c /= -d && vLeft < vRight)
-
-                nextX :: Int
-                nextX = if goUp then vLeft else vRight
-
-                x1 :: Int
-                x1 = if goUp then nextX else nextX - 1
-
-                k :: Int
-                k = c + delta
-
-                y1 :: Int
-                y1 = x1 - k
-
-                inBounds :: Bool
-                inBounds = x1 >= 0 && y1 >= 0 && x1 <= n && y1 <= m
-
-                (!x0, !y0) = if inBounds then extendBwd x1 y1 else (x1, y1)
-            STArr.writeArray vBwd (offset + c) x0
-            let nextY :: Int
-                nextY = if goUp then y1 + 1 else y1
-            if not oddDelta && k >= -d && k <= d && inBounds && nextX <= n && nextY <= m
-                then do
-                    fwdX <- STArr.readArray vFwd (offset + k)
-                    if fwdX >= x0
-                        then
-                            let midEdit :: TokenEdit
-                                midEdit =
-                                    if goUp
-                                        then TokAdd (newArr Arr.! (b0 + y1))
-                                        else TokRemove (oldArr Arr.! (a0 + x1))
-                            in  pure $ Just TokenMiddleSplit
-                                    { leftOldEnd    = x0
-                                    , leftNewEnd    = y0
-                                    , snakeStartOld = x0
-                                    , snakeStartNew = y0
-                                    , snakeEndOld   = x1
-                                    , snakeEndNew   = y1
-                                    , rightOldStart = nextX
-                                    , rightNewStart = nextY
-                                    , editBefore    = Nothing
-                                    , editAfter     = Just midEdit
-                                    }
-                        else scanBwd delta oddDelta d (c + 2)
-                else scanBwd delta oddDelta d (c + 2)
-
-editsToSegments :: [TokenEdit] -> ([InlineSegment], [InlineSegment])
+editsToSegments :: [MyersEdit Text] -> ([InlineSegment], [InlineSegment])
 editsToSegments edits =
     let (revOld, revNew) = foldl' step ([], []) edits
     in  (coalesceSegments (reverse revOld), coalesceSegments (reverse revNew))
   where
-    step :: ([InlineSegment], [InlineSegment]) -> TokenEdit -> ([InlineSegment], [InlineSegment])
+    step :: ([InlineSegment], [InlineSegment]) -> MyersEdit Text -> ([InlineSegment], [InlineSegment])
     step (oAcc, nAcc) edit = case edit of
-        TokEqual t  -> (InlineSegment InlineEqual t : oAcc, InlineSegment InlineEqual t : nAcc)
-        TokRemove t -> (InlineSegment InlineChanged t : oAcc, nAcc)
-        TokAdd t    -> (oAcc, InlineSegment InlineChanged t : nAcc)
+        MyersEqual t  -> (InlineSegment InlineEqual t : oAcc, InlineSegment InlineEqual t : nAcc)
+        MyersRemove t -> (InlineSegment InlineChanged t : oAcc, nAcc)
+        MyersAdd t    -> (oAcc, InlineSegment InlineChanged t : nAcc)
 
 coalesceSegments :: [InlineSegment] -> [InlineSegment]
 coalesceSegments = go

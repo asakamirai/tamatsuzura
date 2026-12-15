@@ -47,8 +47,9 @@ module TamaTsuzura.Common.Document
     , isSummaryTrashed
     ) where
 
-import           Data.Aeson                    (FromJSON(..), ToJSON(..))
+import           Data.Aeson                    (FromJSON(..), FromJSONKey(..), ToJSON(..), ToJSONKey(..))
 import qualified Data.Aeson                    as Aeson
+import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.Char                     as Char
 import qualified Data.Foldable                 as Foldable
 import           Data.List.NonEmpty            (NonEmpty(..))
@@ -85,10 +86,18 @@ instance Show DocumentId where
 
 instance ToJSON DocumentId where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DocumentId where
     parseJSON v = do
         raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (mkDocumentId raw)
+
+instance ToJSONKey DocumentId where
+    toJSONKey = AesonTypes.toJSONKeyText toText
+
+instance FromJSONKey DocumentId where
+    fromJSONKey = AesonTypes.FromJSONKeyTextParser $ \ raw ->
         either (fail . Txt.unpack . toText) pure (mkDocumentId raw)
 
 -- | 文字列を検証して 'DocumentId' を構築するスマートコンストラクタ。
@@ -117,6 +126,7 @@ instance Show DocumentTitle where
 
 instance ToJSON DocumentTitle where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DocumentTitle where
     parseJSON v = do
@@ -154,6 +164,7 @@ instance Show DocumentBody where
 
 instance ToJSON DocumentBody where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 -- | JSON デコード段階ではサイズ上限を強制せず、API リクエスト検証層で 'validateDocumentBody' を適用する。
 -- これによりサーバ側で 400 Bad Request ではなく 413 Payload Too Large を明確に返却できる。
@@ -203,6 +214,7 @@ instance Show DocumentFormat where
 
 instance ToJSON DocumentFormat where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DocumentFormat where
     parseJSON v = do
@@ -229,6 +241,7 @@ instance Show RevisionNumber where
 
 instance ToJSON RevisionNumber where
     toJSON rev = toJSON rev.unWrap
+    toEncoding rev = toEncoding rev.unWrap
 
 instance FromJSON RevisionNumber where
     parseJSON v = do
@@ -263,6 +276,7 @@ instance Show Tag where
 
 instance ToJSON Tag where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON Tag where
     parseJSON v = do
@@ -297,6 +311,7 @@ instance Show TagSet where
 
 instance ToJSON TagSet where
     toJSON = toJSON . tagSetToList
+    toEncoding = toEncoding . tagSetToList
 
 instance FromJSON TagSet where
     parseJSON = Aeson.withArray "TagSet" $ \ arr ->
@@ -351,6 +366,7 @@ instance Show FolderPath where
 
 instance ToJSON FolderPath where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON FolderPath where
     parseJSON v = do
@@ -454,6 +470,19 @@ instance ToJSON DocumentSummary where
         , "deleted_at" Aeson..= summary.deletedAt
         ]
 
+    toEncoding summary = Aeson.pairs
+        (  "id"         Aeson..= summary.id
+        <> "title"      Aeson..= summary.title
+        <> "format"     Aeson..= summary.format
+        <> "folder"     Aeson..= summary.folder
+        <> "tags"       Aeson..= summary.tags
+        <> "is_pinned"  Aeson..= summary.isPinned
+        <> "revision"   Aeson..= summary.revision
+        <> "created_at" Aeson..= summary.createdAt
+        <> "updated_at" Aeson..= summary.updatedAt
+        <> "deleted_at" Aeson..= summary.deletedAt
+        )
+
 instance FromJSON DocumentSummary where
     parseJSON = Aeson.withObject "DocumentSummary" $ \ obj ->
         DocumentSummary
@@ -462,7 +491,7 @@ instance FromJSON DocumentSummary where
             <*> obj Aeson..:  "format"
             <*> obj Aeson..:  "folder"
             <*> obj Aeson..:  "tags"
-            <*> obj Aeson..:? "is_pinned" Aeson..!= False
+            <*> obj Aeson..:! "is_pinned" Aeson..!= False
             <*> obj Aeson..:  "revision"
             <*> obj Aeson..:  "created_at"
             <*> obj Aeson..:  "updated_at"
@@ -512,6 +541,20 @@ instance ToJSON Document where
         , "deleted_at" Aeson..= doc.deletedAt
         ]
 
+    toEncoding doc = Aeson.pairs
+        (  "id"         Aeson..= doc.id
+        <> "title"      Aeson..= doc.title
+        <> "body"       Aeson..= doc.body
+        <> "format"     Aeson..= doc.format
+        <> "folder"     Aeson..= doc.folder
+        <> "tags"       Aeson..= doc.tags
+        <> "is_pinned"  Aeson..= doc.isPinned
+        <> "revision"   Aeson..= doc.revision
+        <> "created_at" Aeson..= doc.createdAt
+        <> "updated_at" Aeson..= doc.updatedAt
+        <> "deleted_at" Aeson..= doc.deletedAt
+        )
+
 instance FromJSON Document where
     parseJSON = Aeson.withObject "Document" $ \ obj ->
         Document
@@ -521,7 +564,7 @@ instance FromJSON Document where
             <*> obj Aeson..:  "format"
             <*> obj Aeson..:  "folder"
             <*> obj Aeson..:  "tags"
-            <*> obj Aeson..:? "is_pinned" Aeson..!= False
+            <*> obj Aeson..:! "is_pinned" Aeson..!= False
             <*> obj Aeson..:  "revision"
             <*> obj Aeson..:  "created_at"
             <*> obj Aeson..:  "updated_at"

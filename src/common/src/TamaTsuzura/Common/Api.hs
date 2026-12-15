@@ -77,8 +77,6 @@ module TamaTsuzura.Common.Api
 
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
-import qualified Data.Aeson.Key                as AesonKey
-import qualified Data.Aeson.KeyMap             as AesonKeyMap
 import           Data.Aeson.Types              (Pair)
 import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.Char                     as Char
@@ -105,7 +103,6 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentTitle
     , emptyTagSet
     , memberTag
-    , mkDocumentId
     , tagSetSize
     , tagSetToList
     , validateDocumentBody
@@ -144,11 +141,16 @@ instance ToJSON HealthStatus where
         , "registration_enabled" Aeson..= health.registrationEnabled
         ]
 
+    toEncoding health = Aeson.pairs
+        (  "status"               Aeson..= health.status
+        <> "registration_enabled" Aeson..= health.registrationEnabled
+        )
+
 instance FromJSON HealthStatus where
     parseJSON = Aeson.withObject "HealthStatus" $ \ obj ->
         HealthStatus
             <$> obj Aeson..:  "status"
-            <*> obj Aeson..:? "registration_enabled" Aeson..!= True
+            <*> obj Aeson..:! "registration_enabled" Aeson..!= True
 
 -- | 正常稼働時の標準ヘルスチェック値 (新規登録許可)。
 healthOk :: HealthStatus
@@ -178,6 +180,13 @@ instance ToJSON SystemVersionInfo where
         , "built_at"    Aeson..= info.builtAt
         , "deployed_at" Aeson..= info.deployedAt
         ]
+
+    toEncoding info = Aeson.pairs
+        (  "commit"      Aeson..= info.commit
+        <> "commit_date" Aeson..= info.commitDate
+        <> "built_at"    Aeson..= info.builtAt
+        <> "deployed_at" Aeson..= info.deployedAt
+        )
 
 instance FromJSON SystemVersionInfo where
     parseJSON = Aeson.withObject "SystemVersionInfo" $ \ obj ->
@@ -220,6 +229,7 @@ instance Show DocumentStatusFilter where
 
 instance ToJSON DocumentStatusFilter where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DocumentStatusFilter where
     parseJSON v = do
@@ -278,6 +288,7 @@ instance Show DocumentSortOrder where
 
 instance ToJSON DocumentSortOrder where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DocumentSortOrder where
     parseJSON v = do
@@ -306,6 +317,14 @@ instance Show SearchQuery where
 
 instance ToJSON SearchQuery where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
+
+instance FromJSON SearchQuery where
+    parseJSON = Aeson.withText "SearchQuery" $ \ raw ->
+        case mkSearchQuery raw of
+            Left err       -> fail (Txt.unpack (toText err))
+            Right Nothing  -> fail "SearchQuery must not be empty"
+            Right (Just q) -> pure q
 
 -- | 検索クエリ文字列を検証・正規化する。
 -- 空白のみの入力は「検索フィルタなし」として @Right Nothing@ を返す。
@@ -336,6 +355,7 @@ instance Show ListLimit where
 
 instance ToJSON ListLimit where
     toJSON limit = toJSON limit.unWrap
+    toEncoding limit = toEncoding limit.unWrap
 
 instance FromJSON ListLimit where
     parseJSON v = do
@@ -370,6 +390,7 @@ instance Show ListOffset where
 
 instance ToJSON ListOffset where
     toJSON offset = toJSON offset.unWrap
+    toEncoding offset = toEncoding offset.unWrap
 
 instance FromJSON ListOffset where
     parseJSON v = do
@@ -422,6 +443,7 @@ instance Show TagFilterMode where
 
 instance ToJSON TagFilterMode where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON TagFilterMode where
     parseJSON v = do
@@ -556,6 +578,17 @@ instance ToJSON CreateDocumentRequest where
             Nothing -> []
             Just l  -> ["snapshot_label" Aeson..= l]
 
+    toEncoding req = Aeson.pairs
+        (  "title"     Aeson..= req.title
+        <> "body"      Aeson..= req.body
+        <> "format"    Aeson..= req.format
+        <> "folder"    Aeson..= req.folder
+        <> "tags"      Aeson..= req.tags
+        <> "is_pinned" Aeson..= req.isPinned
+        <> maybe mempty ("revision_note" Aeson..=) req.revisionNote
+        <> maybe mempty ("snapshot_label" Aeson..=) req.snapshotLabel
+        )
+
 instance FromJSON CreateDocumentRequest where
     parseJSON = Aeson.withObject "CreateDocumentRequest" $ \ obj ->
         CreateDocumentRequest
@@ -641,6 +674,19 @@ instance ToJSON UpdateDocumentRequest where
             Nothing -> []
             Just l  -> ["snapshot_label" Aeson..= l]
 
+    toEncoding req = Aeson.pairs
+        (  "title"  Aeson..= req.title
+        <> "body"   Aeson..= req.body
+        <> "format" Aeson..= req.format
+        <> "folder" Aeson..= req.folder
+        <> "tags"   Aeson..= req.tags
+        <> maybe mempty ("is_pinned" Aeson..=) req.isPinned
+        <> maybe mempty ("base_revision" Aeson..=) req.baseRevision
+        <> maybe mempty ("base_updated_at" Aeson..=) req.baseUpdatedAt
+        <> maybe mempty ("revision_note" Aeson..=) req.revisionNote
+        <> maybe mempty ("snapshot_label" Aeson..=) req.snapshotLabel
+        )
+
 instance FromJSON UpdateDocumentRequest where
     parseJSON = Aeson.withObject "UpdateDocumentRequest" $ \ obj ->
         UpdateDocumentRequest
@@ -672,6 +718,9 @@ instance ToJSON UpdateDocumentPinRequest where
     toJSON req = Aeson.object
         [ "is_pinned" Aeson..= req.isPinned
         ]
+
+    toEncoding req = Aeson.pairs
+        ("is_pinned" Aeson..= req.isPinned)
 
 instance FromJSON UpdateDocumentPinRequest where
     parseJSON = Aeson.withObject "UpdateDocumentPinRequest" $ \ obj ->
@@ -708,26 +757,21 @@ instance ToJSON DocumentListResponse where
     toJSON res = Aeson.object $
         [ "documents" Aeson..= res.documents
         , "total"     Aeson..= res.total
-        ] <> searchMatchesPair
-      where
-        searchMatchesPair :: [Pair]
-        searchMatchesPair
-            | Map.null res.searchMatches = []
-            | otherwise =
-                [ "search_matches" Aeson..= Aeson.Object
-                    ( AesonKeyMap.fromList
-                        [ (AesonKey.fromText (toText did), Aeson.toJSON info)
-                        | (did, info) <- Map.toList res.searchMatches
-                        ]
-                    )
-                ]
+        ] <> [ "search_matches" Aeson..= res.searchMatches | not (Map.null res.searchMatches) ]
+
+    toEncoding res = Aeson.pairs
+        (  "documents" Aeson..= res.documents
+        <> "total"     Aeson..= res.total
+        <> if Map.null res.searchMatches
+               then mempty
+               else "search_matches" Aeson..= res.searchMatches
+        )
 
 instance FromJSON DocumentListResponse where
     parseJSON = Aeson.withObject "DocumentListResponse" $ \ obj -> do
-        docs       <- obj Aeson..:  "documents"
-        tot        <- obj Aeson..:  "total"
-        rawMatches <- obj Aeson..:! "search_matches" Aeson..!= (Map.empty :: Map Text SearchMatchInfo)
-        matches    <- parseMatchMap rawMatches
+        docs    <- obj Aeson..:  "documents"
+        tot     <- obj Aeson..:  "total"
+        matches <- obj Aeson..:! "search_matches" Aeson..!= Map.empty
         if tot < 0
             then fail "total must be non-negative"
             else pure DocumentListResponse
@@ -735,15 +779,6 @@ instance FromJSON DocumentListResponse where
                 , total         = tot
                 , searchMatches = matches
                 }
-      where
-        parseMatchMap :: Map Text SearchMatchInfo -> AesonTypes.Parser (Map DocumentId SearchMatchInfo)
-        parseMatchMap rawMap =
-            Map.fromList <$> traverse parseMatchEntry (Map.toList rawMap)
-
-        parseMatchEntry :: (Text, SearchMatchInfo) -> AesonTypes.Parser (DocumentId, SearchMatchInfo)
-        parseMatchEntry (rawId, info) = case mkDocumentId rawId of
-            Left err  -> fail ("Invalid document_id in search_matches: " <> Txt.unpack (toText err))
-            Right did -> pure (did, info)
 
 -- | タグごとの所属文書件数エントリ (M66)。
 data TagCountEntry = TagCountEntry
@@ -758,6 +793,11 @@ instance ToJSON TagCountEntry where
         [ "tag"   Aeson..= entry.tag
         , "count" Aeson..= entry.count
         ]
+
+    toEncoding entry = Aeson.pairs
+        (  "tag"   Aeson..= entry.tag
+        <> "count" Aeson..= entry.count
+        )
 
 instance FromJSON TagCountEntry where
     parseJSON = Aeson.withObject "TagCountEntry" $ \ obj -> do
@@ -805,11 +845,16 @@ instance ToJSON TagListResponse where
         , "tag_counts" Aeson..= res.tagCounts
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "tags"       Aeson..= res.tags
+        <> "tag_counts" Aeson..= res.tagCounts
+        )
+
 instance FromJSON TagListResponse where
     parseJSON = Aeson.withObject "TagListResponse" $ \ obj ->
         TagListResponse
             <$> obj Aeson..:  "tags"
-            <*> obj Aeson..:? "tag_counts" Aeson..!= []
+            <*> obj Aeson..:! "tag_counts" Aeson..!= []
 
 -- | フォルダごとの直接所属文書件数エントリ。
 -- 親フォルダ配下の合算件数はクライアント側のフォルダ階層ツリー構築時に集計する。
@@ -825,6 +870,11 @@ instance ToJSON FolderCountEntry where
         [ "folder" Aeson..= entry.folder
         , "count"  Aeson..= entry.count
         ]
+
+    toEncoding entry = Aeson.pairs
+        (  "folder" Aeson..= entry.folder
+        <> "count"  Aeson..= entry.count
+        )
 
 instance FromJSON FolderCountEntry where
     parseJSON = Aeson.withObject "FolderCountEntry" $ \ obj -> do
@@ -883,12 +933,19 @@ instance ToJSON FolderListResponse where
         , "total_count"   Aeson..= res.totalCount
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "folders"       Aeson..= res.folders
+        <> "folder_counts" Aeson..= res.folderCounts
+        <> "root_count"    Aeson..= res.rootCount
+        <> "total_count"   Aeson..= res.totalCount
+        )
+
 instance FromJSON FolderListResponse where
     parseJSON = Aeson.withObject "FolderListResponse" $ \ obj -> do
         fps  <- obj Aeson..:  "folders"
-        cnts <- obj Aeson..:? "folder_counts" Aeson..!= []
-        rCnt <- obj Aeson..:? "root_count"    Aeson..!= 0
-        tCnt <- obj Aeson..:? "total_count"   Aeson..!= 0
+        cnts <- obj Aeson..:! "folder_counts" Aeson..!= []
+        rCnt <- obj Aeson..:! "root_count"    Aeson..!= 0
+        tCnt <- obj Aeson..:! "total_count"   Aeson..!= 0
         if rCnt < 0 || tCnt < 0
             then fail "folder response counts must be non-negative"
             else pure FolderListResponse
@@ -953,14 +1010,36 @@ instance ToJSON DocumentBatchRequest where
             BatchPermanentDelete ->
                 [ "action" Aeson..= ("permanent_delete" :: Text) ]
 
+    toEncoding req = Aeson.pairs
+        (  "document_ids" Aeson..= req.documentIds
+        <> case req.action of
+            BatchSetFolder mFolder ->
+                "action" Aeson..= ("set_folder" :: Text)
+                    <> "folder" Aeson..= mFolder
+            BatchAddTags ts ->
+                "action" Aeson..= ("add_tags" :: Text)
+                    <> "tags" Aeson..= ts
+            BatchRemoveTags ts ->
+                "action" Aeson..= ("remove_tags" :: Text)
+                    <> "tags" Aeson..= ts
+            BatchSetPinned pinned ->
+                "action" Aeson..= ("set_pinned" :: Text)
+                    <> "is_pinned" Aeson..= pinned
+            BatchSoftDelete ->
+                "action" Aeson..= ("soft_delete" :: Text)
+            BatchRestore ->
+                "action" Aeson..= ("restore" :: Text)
+            BatchPermanentDelete ->
+                "action" Aeson..= ("permanent_delete" :: Text)
+        )
+
 instance FromJSON DocumentBatchRequest where
     parseJSON = Aeson.withObject "DocumentBatchRequest" $ \ obj -> do
         ids <- obj Aeson..: "document_ids"
         actName <- obj Aeson..: "action" :: AesonTypes.Parser Text
         act <- case actName of
-            "set_folder" -> do
-                mFolder <- obj Aeson..:? "folder" Aeson..!= Nothing
-                pure (BatchSetFolder mFolder)
+            "set_folder" ->
+                BatchSetFolder <$> obj Aeson..:? "folder"
             "add_tags" ->
                 BatchAddTags <$> obj Aeson..: "tags"
             "remove_tags" ->
@@ -1023,6 +1102,12 @@ instance ToJSON DocumentBatchResponse where
         , "skipped_ids"    Aeson..= res.skippedIds
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "affected_count" Aeson..= res.affectedCount
+        <> "affected_ids"   Aeson..= res.affectedIds
+        <> "skipped_ids"    Aeson..= res.skippedIds
+        )
+
 instance FromJSON DocumentBatchResponse where
     parseJSON = Aeson.withObject "DocumentBatchResponse" $ \ obj -> do
         cnt <- obj Aeson..: "affected_count"
@@ -1049,6 +1134,11 @@ instance ToJSON RenameFolderRequest where
         [ "from_folder" Aeson..= req.fromFolder
         , "to_folder"   Aeson..= req.toFolder
         ]
+
+    toEncoding req = Aeson.pairs
+        (  "from_folder" Aeson..= req.fromFolder
+        <> "to_folder"   Aeson..= req.toFolder
+        )
 
 instance FromJSON RenameFolderRequest where
     parseJSON = Aeson.withObject "RenameFolderRequest" $ \ obj ->
@@ -1088,6 +1178,7 @@ instance Show FolderDeleteMode where
 
 instance ToJSON FolderDeleteMode where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON FolderDeleteMode where
     parseJSON v = do
@@ -1115,6 +1206,11 @@ instance ToJSON DeleteFolderRequest where
         , "mode"   Aeson..= req.mode
         ]
 
+    toEncoding req = Aeson.pairs
+        (  "folder" Aeson..= req.folder
+        <> "mode"   Aeson..= req.mode
+        )
+
 instance FromJSON DeleteFolderRequest where
     parseJSON = Aeson.withObject "DeleteFolderRequest" $ \ obj ->
         DeleteFolderRequest
@@ -1131,6 +1227,9 @@ instance ToJSON FolderMutationResponse where
     toJSON res = Aeson.object
         [ "affected_count" Aeson..= res.affectedCount
         ]
+
+    toEncoding res = Aeson.pairs
+        ("affected_count" Aeson..= res.affectedCount)
 
 instance FromJSON FolderMutationResponse where
     parseJSON = Aeson.withObject "FolderMutationResponse" $ \ obj -> do
@@ -1152,6 +1251,11 @@ instance ToJSON RenameTagRequest where
         [ "from_tag" Aeson..= req.fromTag
         , "to_tag"   Aeson..= req.toTag
         ]
+
+    toEncoding req = Aeson.pairs
+        (  "from_tag" Aeson..= req.fromTag
+        <> "to_tag"   Aeson..= req.toTag
+        )
 
 instance FromJSON RenameTagRequest where
     parseJSON = Aeson.withObject "RenameTagRequest" $ \ obj ->
@@ -1175,6 +1279,9 @@ instance ToJSON TagMutationResponse where
     toJSON res = Aeson.object
         [ "affected_count" Aeson..= res.affectedCount
         ]
+
+    toEncoding res = Aeson.pairs
+        ("affected_count" Aeson..= res.affectedCount)
 
 instance FromJSON TagMutationResponse where
     parseJSON = Aeson.withObject "TagMutationResponse" $ \ obj -> do
@@ -1224,6 +1331,7 @@ instance Show ApiErrorCode where
 
 instance ToJSON ApiErrorCode where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON ApiErrorCode where
     parseJSON v = do
@@ -1274,6 +1382,12 @@ instance ToJSON ApiError where
         fieldPair = case err.field of
             Nothing -> []
             Just f  -> ["field" Aeson..= f]
+
+    toEncoding err = Aeson.pairs
+        (  "error"   Aeson..= err.code
+        <> "message" Aeson..= err.message
+        <> maybe mempty ("field" Aeson..=) err.field
+        )
 
 instance FromJSON ApiError where
     parseJSON = Aeson.withObject "ApiError" $ \ obj ->

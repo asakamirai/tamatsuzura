@@ -347,12 +347,14 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , SearchQuery
     , SystemVersionInfo(..)
     , TagFilter(..)
     , TagFilterMode(..)
     , defaultDocumentSortOrder
     , defaultTagFilterMode
     , emptyFolderListResponse
+    , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -388,9 +390,9 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , defaultDocumentFormat
     , emptyDocumentBody
-    , mkFolderPath
-    , mkTag
     , mkTagSet
+    , tagSetSize
+    , tagSetToList
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Merge
@@ -1137,10 +1139,16 @@ filterStateToFolderFilter flt = folderSelectionToFilter flt.folderSelection flt.
 -- | 現在の 'FilterState' から保存済み検索 ('SavedSearch') スナップショットを構築する。
 filterStateToSavedSearch :: Text -> Text -> FilterState -> SavedSearch
 filterStateToSavedSearch sid sname flt =
-    let (mFolderTxt, isUnfoldered) = case flt.folderSelection of
-            FolderSelectAll       -> (Nothing, False)
-            FolderSelectRoot      -> (Nothing, True)
-            FolderSelectPath fp   -> (Just (toText fp), False)
+    let folderFlt :: FolderFilter
+        folderFlt = filterStateToFolderFilter flt
+
+        tagFlt :: TagFilter
+        tagFlt
+            | flt.untaggedOnly = TagFilterUntagged
+            | otherwise = case mkTagSet (take maxTagsPerDocument flt.selectedTags) of
+                Right ts | tagSetSize ts > 0 -> TagFilterTags ts flt.tagFilterMode
+                _                            -> TagFilterAll
+
         savedSort :: Maybe DocumentSortOrder
         savedSort
             | flt.sortOrder == defaultDocumentSortOrder = Nothing
@@ -1149,37 +1157,35 @@ filterStateToSavedSearch sid sname flt =
 
         sanitizeControl :: Text -> Text
         sanitizeControl = Txt.strip . Txt.filter (not . Char.isControl)
+
+        parsedQuery :: Maybe SearchQuery
+        parsedQuery = case mkSearchQuery (Txt.take maxSearchQueryLength (sanitizeControl flt.searchInput)) of
+            Right mq -> mq
+            Left _   -> Nothing
     in  SavedSearch
-            { ssId                = Txt.take maxSavedSearchIdLength (sanitizeControl sid)
-            , ssName              = Txt.take maxSavedSearchNameLength (sanitizeControl sname)
-            , ssQuery             = Txt.take maxSearchQueryLength (sanitizeControl flt.searchInput)
-            , ssTags              = if flt.untaggedOnly then [] else take maxTagsPerDocument (map toText flt.selectedTags)
-            , ssTagMode           = flt.tagFilterMode
-            , ssUntagged          = flt.untaggedOnly
-            , ssFolder            = mFolderTxt
-            , ssUnfoldered        = isUnfoldered
-            , ssIncludeSubfolders = flt.includeSubfolders
-            , ssFormat            = flt.selectedFormat
-            , ssPinned            = flt.onlyPinned
-            , ssSort              = savedSort
+            { ssId           = Txt.take maxSavedSearchIdLength (sanitizeControl sid)
+            , ssName         = Txt.take maxSavedSearchNameLength (sanitizeControl sname)
+            , ssQuery        = parsedQuery
+            , ssTagFilter    = tagFlt
+            , ssFolderFilter = folderFlt
+            , ssFormat       = flt.selectedFormat
+            , ssPinned       = flt.onlyPinned
+            , ssSort         = savedSort
             }
 
 -- | 保存済み検索 ('SavedSearch') を現在の 'FilterState' へ適用する。
 -- タブ状態 ('status') は維持し、ゴミ箱以外では削除日時ソートを既定ソートへ丸める。
 applySavedSearchToFilterState :: SavedSearch -> FilterState -> FilterState
 applySavedSearchToFilterState ss curFlt =
-    let parsedTags :: [Tag]
-        parsedTags =
-            if ss.ssUntagged
-                then []
-                else [ tg | rawT <- ss.ssTags, Right tg <- [mkTag rawT] ]
+    let (parsedTags, tagMode, isUntagged) = case ss.ssTagFilter of
+            TagFilterAll            -> ([], defaultTagFilterMode, False)
+            TagFilterUntagged       -> ([], defaultTagFilterMode, True)
+            TagFilterTags ts mode   -> (tagSetToList ts, mode, False)
 
-        parsedFolderSel :: FolderSelection
-        parsedFolderSel
-            | ss.ssUnfoldered = FolderSelectRoot
-            | otherwise = case ss.ssFolder of
-                Just rawFp | Right fp <- mkFolderPath rawFp -> FolderSelectPath fp
-                _                                           -> FolderSelectAll
+        (parsedFolderSel, incSub) = case ss.ssFolderFilter of
+            FolderFilterAll              -> (FolderSelectAll, True)
+            FolderFilterRoot             -> (FolderSelectRoot, True)
+            FolderFilterPath fp inclSub  -> (FolderSelectPath fp, inclSub)
 
         rawNextSort :: DocumentSortOrder
         rawNextSort = fromMaybe defaultDocumentSortOrder ss.ssSort
@@ -1192,14 +1198,14 @@ applySavedSearchToFilterState ss curFlt =
             (_, ord)             -> ord
     in  FilterState
             { status            = curFlt.status
-            , searchInput       = ss.ssQuery
+            , searchInput       = maybe "" toText ss.ssQuery
             , selectedTags      = parsedTags
-            , tagFilterMode     = ss.ssTagMode
-            , untaggedOnly      = ss.ssUntagged
+            , tagFilterMode     = tagMode
+            , untaggedOnly      = isUntagged
             , selectedFormat    = ss.ssFormat
             , onlyPinned        = ss.ssPinned
             , folderSelection   = parsedFolderSel
-            , includeSubfolders = ss.ssIncludeSubfolders
+            , includeSubfolders = incSub
             , sortOrder         = nextSort
             }
 

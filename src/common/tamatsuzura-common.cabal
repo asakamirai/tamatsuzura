@@ -24,14 +24,18 @@ library
     TamaTsuzura.Common.Api
     TamaTsuzura.Common.Auth
     TamaTsuzura.Common.Diff
+    TamaTsuzura.Common.Display
     TamaTsuzura.Common.DocLink
     TamaTsuzura.Common.Document
+    TamaTsuzura.Common.ExtensionKey
     TamaTsuzura.Common.InlineDiff
+    TamaTsuzura.Common.Macro
     TamaTsuzura.Common.Markdown.Frontmatter
     TamaTsuzura.Common.Markdown.Inline
     TamaTsuzura.Common.Markdown.Slug
     TamaTsuzura.Common.Markdown.Syntax
     TamaTsuzura.Common.Merge
+    TamaTsuzura.Common.Myers
     TamaTsuzura.Common.Preferences
     TamaTsuzura.Common.Revision
     TamaTsuzura.Common.Ruby

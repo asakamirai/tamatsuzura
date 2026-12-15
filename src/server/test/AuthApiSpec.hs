@@ -36,12 +36,15 @@ import           TamaTsuzura.Common.Api
     , ApiErrorCode(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
     , emptySystemVersionInfo
+    , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -55,7 +58,20 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
-import           TamaTsuzura.Common.Document       (Document(..), DocumentFormat(..), DocumentSummary(..))
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentFormat(..)
+    , DocumentSummary(..)
+    , mkFolderPath
+    , mkTag
+    , mkTagSet
+    )
+import           TamaTsuzura.Common.Macro
+    ( MacroSlot(..)
+    , MacroSlotId(..)
+    , MacroStep(..)
+    , MacroStore(..)
+    )
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
@@ -66,17 +82,16 @@ import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
+    , EditorFontFamily(..)
     , SavedSearch(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
-    , SyncedFontFamily(..)
-    , SyncedThemeMode(..)
+    , ThemeMode(..)
     , UpdateUserPreferencesRequest(..)
     , UserPreferencesPayload(..)
     , UserPreferencesResponse(..)
     , defaultSyncedDisplaySettings
     , emptyUserPreferencesPayload
-    , maxUserPreferencesBytes
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication, mkWarpApplicationWithAuthAndVersion)
@@ -1433,28 +1448,28 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             pref0.updatedAt `shouldBe` Nothing
 
             -- PUT without CSRF returns 403
+            Right sqActive <- pure (mkSearchQuery "第一章 -没")
+            Right tagNovel <- pure (mkTag "novel")
+            Right tsNovel  <- pure (mkTagSet [tagNovel])
+            Right fpNovels <- pure (mkFolderPath "novels")
             let sampleSavedSearch :: SavedSearch
                 sampleSavedSearch = SavedSearch
-                    { ssId                = "ss-active-novels"
-                    , ssName              = "執筆中の長編"
-                    , ssQuery             = "第一章 -没"
-                    , ssTags              = ["novel"]
-                    , ssTagMode           = TagModeAnd
-                    , ssUntagged          = False
-                    , ssFolder            = Just "novels"
-                    , ssUnfoldered        = False
-                    , ssIncludeSubfolders = True
-                    , ssFormat            = Just FormatMarkdown
-                    , ssPinned            = True
-                    , ssSort              = Just SortUpdatedDesc
+                    { ssId           = "ss-active-novels"
+                    , ssName         = "執筆中の長編"
+                    , ssQuery        = sqActive
+                    , ssTagFilter    = TagFilterTags tsNovel TagModeAnd
+                    , ssFolderFilter = FolderFilterPath fpNovels True
+                    , ssFormat       = Just FormatMarkdown
+                    , ssPinned       = True
+                    , ssSort         = Just SortUpdatedDesc
                     }
                 req1 :: UpdateUserPreferencesRequest
                 req1 = UpdateUserPreferencesRequest
                     { baseVersion = Just 0
                     , preferences = emptyUserPreferencesPayload
                         { display           = Just defaultSyncedDisplaySettings
-                            { theme      = SyncedThemeDark
-                            , fontFamily = SyncedFontSerif
+                            { theme      = ThemeDark
+                            , fontFamily = FontFamilySerif
                             }
                         , enabledExtensions = ["ruby-tools", "markdown-formatter"]
                         , savedSearches     = [sampleSavedSearch]
@@ -1492,18 +1507,18 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                 mediumPayload = UpdateUserPreferencesRequest
                     { baseVersion = Just 1
                     , preferences = req1.preferences
-                        { keyboardMacros = Just $ Aeson.object
-                            [ "activeSlotId"       Aeson..= ("slot-med" :: Text)
-                            , "slots"              Aeson..=
-                                [ Aeson.object
-                                    [ "slotId" Aeson..= ("slot-med" :: Text)
-                                    , "name"   Aeson..= ("中規模マクロ" :: Text)
-                                    , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate 24000 "m"]]
-                                    ]
+                        { keyboardMacros = Just MacroStore
+                            { activeSlotId       = MacroSlotId "slot-med"
+                            , slots              =
+                                [ MacroSlot
+                                    { slotId = MacroSlotId "slot-med"
+                                    , name   = "中規模マクロ"
+                                    , steps  = replicate 8 (MacroInsertText (Txt.replicate 3000 "m"))
+                                    }
                                 ]
-                            , "lastRepeatCount"    Aeson..= (2 :: Int)
-                            , "lastRepeatUntilEnd" Aeson..= False
-                            ]
+                            , lastRepeatCount    = 2
+                            , lastRepeatUntilEnd = False
+                            }
                         }
                     }
             resMedium <- sendRequest app Http.methodPut "/api/auth/preferences"
@@ -1518,16 +1533,18 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                 bigPayload = UpdateUserPreferencesRequest
                     { baseVersion = Just 2
                     , preferences = emptyUserPreferencesPayload
-                        { keyboardMacros = Just $ Aeson.object
-                            [ "activeSlotId" Aeson..= ("quick" :: Text)
-                            , "slots"        Aeson..=
-                                [ Aeson.object
-                                    [ "slotId" Aeson..= ("x" :: Text)
-                                    , "name"   Aeson..= ("Big" :: Text)
-                                    , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate (maxUserPreferencesBytes + 512) "a"]]
-                                    ]
+                        { keyboardMacros = Just MacroStore
+                            { activeSlotId       = MacroSlotId "quick"
+                            , slots              =
+                                [ MacroSlot
+                                    { slotId = MacroSlotId "x"
+                                    , name   = "Big"
+                                    , steps  = replicate 80 (MacroInsertText (Txt.replicate 4000 "a"))
+                                    }
                                 ]
-                            ]
+                            , lastRepeatCount    = 1
+                            , lastRepeatUntilEnd = False
+                            }
                         }
                     }
             resBig <- sendRequest app Http.methodPut "/api/auth/preferences"

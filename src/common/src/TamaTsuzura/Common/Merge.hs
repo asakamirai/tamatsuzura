@@ -19,20 +19,20 @@ module TamaTsuzura.Common.Merge
     , resolveConflictBlock
     ) where
 
-import           Data.Array              (Array)
-import qualified Data.Array              as Arr
-import           Data.Map.Strict         (Map)
-import qualified Data.Map.Strict         as Map
-import           Data.Text               (Text)
-import qualified Data.Text               as Txt
-import           TamaTsuzura.Common.Diff
-    ( DiffHunk(..)
-    , DiffLine(..)
-    , DiffLineKind(..)
-    , ParsedDiff(..)
-    , TextLine(..)
-    , generateDiffFromLinesWithContext
-    , splitTextLines
+import           Data.Array               (Array)
+import qualified Data.Array               as Arr
+import           Data.Map.Strict          (Map)
+import qualified Data.Map.Strict          as Map
+import           Data.Text                (Text)
+import qualified Data.Text                as Txt
+import qualified Data.Text.Foreign        as TxtForeign
+import qualified Data.Text.Lazy           as TxtLazy
+import qualified Data.Text.Lazy.Builder   as TLB
+import           TamaTsuzura.Common.Myers
+    ( MyersEdit(..)
+    , computeMyersDiffFallback
+    , defaultLineMyersConfig
+    , normalizeMyersBlocks
     )
 
 -- | 3-way マージで自動統合できなかった 1 箇所分の競合ブロック。
@@ -103,6 +103,8 @@ defaultConflictMarkerLabels = ConflictMarkerLabels
 
 -- | テキストを末尾の @\n@ を保持した行トークン列へ分解する全単射関数。
 -- 任意の 'Text' に対して @Txt.concat (splitLinesPreserveNewlines t) == t@ を満たす。
+-- 'TxtForeign.takeWord8' / 'TxtForeign.dropWord8' により @\n@ (1 UTF-8 バイト) を含めて
+-- 元バッファのゼロコピースライスとして切り出し、数 MB 文書での毎行コピーを回避する。
 splitLinesPreserveNewlines :: Text -> [Text]
 splitLinesPreserveNewlines raw
     | Txt.null raw = []
@@ -113,10 +115,13 @@ splitLinesPreserveNewlines raw
         | Txt.null remaining = []
         | otherwise =
             let (lineBody, rest) = Txt.breakOn "\n" remaining
-            in  case Txt.uncons rest of
-                    Nothing           -> [lineBody]
-                    Just ('\n', rem') -> (lineBody <> "\n") : go rem'
-                    Just _            -> [remaining]
+            in  if Txt.null rest
+                    then [remaining]
+                    else
+                        let !nBytes = TxtForeign.lengthWord8 lineBody + 1
+                            !lineWithNl = TxtForeign.takeWord8 (fromIntegral nBytes) remaining
+                            !rem' = TxtForeign.dropWord8 (fromIntegral nBytes) remaining
+                        in  lineWithNl : go rem'
 
 -- | 共通祖先 @base@、ローカル @ours@、サーバ @theirs@ に対して行単位の純粋な 3-way マージ (diff3) を実行する。
 -- 片側のみの変更および両側で同一内容へ収束した変更は自動でクリーン統合し、
@@ -127,19 +132,19 @@ mergeThreeWay baseText oursText theirsText
     | baseText == oursText   = cleanMergeOutcome theirsText
     | baseText == theirsText = cleanMergeOutcome oursText
     | otherwise              =
-        let baseLinesList :: [TextLine]
-            baseLinesList = splitTextLines baseText
+        let baseLinesList :: [Text]
+            baseLinesList = splitLinesPreserveNewlines baseText
 
-            oursLinesList :: [TextLine]
-            oursLinesList = splitTextLines oursText
+            oursLinesList :: [Text]
+            oursLinesList = splitLinesPreserveNewlines oursText
 
-            theirsLinesList :: [TextLine]
-            theirsLinesList = splitTextLines theirsText
+            theirsLinesList :: [Text]
+            theirsLinesList = splitLinesPreserveNewlines theirsText
 
             baseLen :: Int
             baseLen = length baseLinesList
 
-            baseArr :: Array Int TextLine
+            baseArr :: Array Int Text
             baseArr = Arr.listArray (0, baseLen - 1) baseLinesList
 
             oursSpans :: [EditSpan]
@@ -176,48 +181,51 @@ mergeThreeWay baseText oursText theirsText
 -- @<<<<<<<@ / @=======@ / @>>>>>>>@ のコンフリクトマーカーを挿入する。
 renderMergedText :: ConflictMarkerLabels -> MergeOutcome -> Text
 renderMergedText labels outcome =
-    Txt.concat (map renderRegion outcome.regions)
+    TxtLazy.toStrict (TLB.toLazyText (foldMap renderRegion outcome.regions))
   where
-    renderRegion :: MergeRegion -> Text
-    renderRegion (MergeClean ls)    = Txt.concat ls
+    renderRegion :: MergeRegion -> TLB.Builder
+    renderRegion (MergeClean ls)    = foldMap TLB.fromText ls
     renderRegion (MergeConflict cb) =
-        let oursTxt :: Text
-            oursTxt = ensureTrailingNewlineIfNonEmpty (Txt.concat cb.oursLines)
+        TLB.fromText "<<<<<<< "
+            <> TLB.fromText labels.oursLabel
+            <> TLB.singleton '\n'
+            <> buildSideWithTrailingNewline cb.oursLines
+            <> TLB.fromText "=======\n"
+            <> buildSideWithTrailingNewline cb.theirsLines
+            <> TLB.fromText ">>>>>>> "
+            <> TLB.fromText labels.theirsLabel
+            <> TLB.singleton '\n'
 
-            theirsTxt :: Text
-            theirsTxt = ensureTrailingNewlineIfNonEmpty (Txt.concat cb.theirsLines)
-        in  "<<<<<<< " <> labels.oursLabel <> "\n"
-                <> oursTxt
-                <> "=======\n"
-                <> theirsTxt
-                <> ">>>>>>> " <> labels.theirsLabel <> "\n"
-
-    ensureTrailingNewlineIfNonEmpty :: Text -> Text
-    ensureTrailingNewlineIfNonEmpty t
-        | Txt.null t               = ""
-        | Txt.isSuffixOf "\n" t    = t
-        | otherwise                = t <> "\n"
+    buildSideWithTrailingNewline :: [Text] -> TLB.Builder
+    buildSideWithTrailingNewline ls
+        | all Txt.null ls            = mempty
+        | endsWithNewline ls         = foldMap TLB.fromText ls
+        | otherwise                  = foldMap TLB.fromText ls <> TLB.singleton '\n'
 
 -- | 単一の 'ConflictBlock' に選択済み 'ConflictChoice' を適用してテキスト断片を得る。
 resolveConflictBlock :: ConflictChoice -> ConflictBlock -> Text
-resolveConflictBlock choice cb = case choice of
-    ChooseOurs            -> Txt.concat cb.oursLines
-    ChooseTheirs          -> Txt.concat cb.theirsLines
-    ChooseBothOursFirst   -> joinSides cb.oursLines cb.theirsLines
-    ChooseBothTheirsFirst -> joinSides cb.theirsLines cb.oursLines
-    ChooseBase            -> Txt.concat cb.baseLines
-    ChooseCustom custom   -> custom
-  where
-    joinSides :: [Text] -> [Text] -> Text
-    joinSides firstLines secondLines =
-        let firstTxt :: Text
-            firstTxt = Txt.concat firstLines
+resolveConflictBlock choice cb =
+    TxtLazy.toStrict (TLB.toLazyText (resolveConflictBlockBuilder choice cb))
 
-            secondTxt :: Text
-            secondTxt = Txt.concat secondLines
-        in  if Txt.null firstTxt || Txt.null secondTxt || Txt.isSuffixOf "\n" firstTxt
-                then firstTxt <> secondTxt
-                else firstTxt <> "\n" <> secondTxt
+resolveConflictBlockBuilder :: ConflictChoice -> ConflictBlock -> TLB.Builder
+resolveConflictBlockBuilder choice cb = case choice of
+    ChooseOurs            -> foldMap TLB.fromText cb.oursLines
+    ChooseTheirs          -> foldMap TLB.fromText cb.theirsLines
+    ChooseBothOursFirst   -> joinSidesBuilder cb.oursLines cb.theirsLines
+    ChooseBothTheirsFirst -> joinSidesBuilder cb.theirsLines cb.oursLines
+    ChooseBase            -> foldMap TLB.fromText cb.baseLines
+    ChooseCustom custom   -> TLB.fromText custom
+  where
+    joinSidesBuilder :: [Text] -> [Text] -> TLB.Builder
+    joinSidesBuilder firstLines secondLines =
+        let firstEmpty :: Bool
+            firstEmpty = all Txt.null firstLines
+
+            secondEmpty :: Bool
+            secondEmpty = all Txt.null secondLines
+        in  if firstEmpty || secondEmpty || endsWithNewline firstLines
+                then foldMap TLB.fromText firstLines <> foldMap TLB.fromText secondLines
+                else foldMap TLB.fromText firstLines <> TLB.singleton '\n' <> foldMap TLB.fromText secondLines
 
 -- | 競合ブロックごとの選択マップを用いて 'MergeOutcome' 全体を最終テキストへ解決する。
 -- 1 件でも未選択の競合ブロックが残っている場合は、最初の未解決競合インデックスを 'Left' で返す。
@@ -225,34 +233,56 @@ resolveConflictBlock choice cb = case choice of
 -- 直後のクリーン行と 1 行に結合破壊されるのを防ぐため自動的に @\\n@ を補完する。
 resolveMergeOutcome :: Map Int ConflictChoice -> MergeOutcome -> Either Int Text
 resolveMergeOutcome choices outcome =
-    Txt.concat . snd <$> go outcome.regions
+    TxtLazy.toStrict . TLB.toLazyText . snd <$> go outcome.regions
   where
-    go :: [MergeRegion] -> Either Int (Bool, [Text])
-    go [] = Right (False, [])
+    go :: [MergeRegion] -> Either Int (Bool, TLB.Builder)
+    go [] = Right (False, mempty)
     go (region : rest) = do
-        (hasFollowingContent, restChunks) <- go rest
-        chunk <- resolveRegion hasFollowingContent region
+        (hasFollowingContent, restBuilder) <- go rest
+        (isRegionNonEmpty, regionBuilder) <- resolveRegion hasFollowingContent region
         let hasAny :: Bool
-            hasAny = not (Txt.null chunk) || hasFollowingContent
-        Right (hasAny, chunk : restChunks)
+            hasAny = isRegionNonEmpty || hasFollowingContent
+        Right (hasAny, regionBuilder <> restBuilder)
 
-    resolveRegion :: Bool -> MergeRegion -> Either Int Text
-    resolveRegion _                   (MergeClean ls)    = Right (Txt.concat ls)
+    hasNonEmptyLine :: [Text] -> Bool
+    hasNonEmptyLine = not . all Txt.null
+
+    resolveRegion :: Bool -> MergeRegion -> Either Int (Bool, TLB.Builder)
+    resolveRegion _                   (MergeClean ls)    =
+        Right (hasNonEmptyLine ls, foldMap TLB.fromText ls)
     resolveRegion hasFollowingContent (MergeConflict cb) = case Map.lookup cb.conflictIndex choices of
         Nothing     -> Left cb.conflictIndex
-        Just choice ->
-            let raw :: Text
-                raw = resolveConflictBlock choice cb
+        Just choice -> case choice of
+            ChooseCustom custom ->
+                let nonEmpty :: Bool
+                    nonEmpty = not (Txt.null custom)
 
-                adjusted :: Text
-                adjusted = case choice of
-                    ChooseCustom _
-                        | hasFollowingContent
-                            && not (Txt.null raw)
-                            && not (Txt.isSuffixOf "\n" raw) ->
-                            raw <> "\n"
-                    _ -> raw
-            in  Right adjusted
+                    builder :: TLB.Builder
+                    builder
+                        | hasFollowingContent && nonEmpty && not (Txt.isSuffixOf "\n" custom) =
+                            TLB.fromText custom <> TLB.singleton '\n'
+                        | otherwise =
+                            TLB.fromText custom
+                in  Right (nonEmpty, builder)
+            ChooseOurs ->
+                Right (hasNonEmptyLine cb.oursLines, resolveConflictBlockBuilder choice cb)
+            ChooseTheirs ->
+                Right (hasNonEmptyLine cb.theirsLines, resolveConflictBlockBuilder choice cb)
+            ChooseBothOursFirst ->
+                Right (hasNonEmptyLine cb.oursLines || hasNonEmptyLine cb.theirsLines, resolveConflictBlockBuilder choice cb)
+            ChooseBothTheirsFirst ->
+                Right (hasNonEmptyLine cb.theirsLines || hasNonEmptyLine cb.oursLines, resolveConflictBlockBuilder choice cb)
+            ChooseBase ->
+                Right (hasNonEmptyLine cb.baseLines, resolveConflictBlockBuilder choice cb)
+
+endsWithNewline :: [Text] -> Bool
+endsWithNewline = go False
+  where
+    go :: Bool -> [Text] -> Bool
+    go !lastHasNl [] = lastHasNl
+    go !lastHasNl (t : rest)
+        | Txt.null t = go lastHasNl rest
+        | otherwise  = go (Txt.isSuffixOf "\n" t) rest
 
 -- | @base@ 上の 0 始まり半開区間 @[baseStart, baseEnd)@ に対する置換スパン。
 data EditSpan = EditSpan
@@ -261,41 +291,32 @@ data EditSpan = EditSpan
     , replacement :: ![Text]
     } deriving (Eq, Show)
 
-extractEditSpans :: [TextLine] -> [TextLine] -> [EditSpan]
+extractEditSpans :: [Text] -> [Text] -> [EditSpan]
 extractEditSpans baseLinesList sideLinesList =
-    let parsed :: ParsedDiff
-        parsed = generateDiffFromLinesWithContext 0 baseLinesList sideLinesList
-    in  map hunkToSpan parsed.hunks
+    let editOps :: [MyersEdit Text]
+        editOps = normalizeMyersBlocks (computeMyersDiffFallback defaultLineMyersConfig baseLinesList sideLinesList)
+    in  collectSpans 0 editOps
   where
-    hunkToSpan :: DiffHunk -> EditSpan
-    hunkToSpan hunk =
-        let start0 :: Int
-            start0 =
-                if hunk.oldCount == 0
-                    then hunk.oldStart
-                    else hunk.oldStart - 1
-
-            end0 :: Int
-            end0 = start0 + hunk.oldCount
-
-            added :: [Text]
-            added =
-                [ diffLineToToken dl
-                | dl <- hunk.lines
-                , dl.kind == AddedLine
-                ]
+    collectSpans :: Int -> [MyersEdit Text] -> [EditSpan]
+    collectSpans !_ [] = []
+    collectSpans !basePos (MyersEqual{} : rest) =
+        collectSpans (basePos + 1) rest
+    collectSpans !basePos ops =
+        let (removedCnt, revAdded, after) = consumeBlock 0 [] ops
         in  EditSpan
-                { baseStart   = start0
-                , baseEnd     = end0
-                , replacement = added
-                }
+                { baseStart   = basePos
+                , baseEnd     = basePos + removedCnt
+                , replacement = reverse revAdded
+                } : collectSpans (basePos + removedCnt) after
 
-    diffLineToToken :: DiffLine -> Text
-    diffLineToToken dl
-        | dl.hasNewline = dl.content <> "\n"
-        | otherwise     = dl.content
+    consumeBlock :: Int -> [Text] -> [MyersEdit Text] -> (Int, [Text], [MyersEdit Text])
+    consumeBlock !remCnt revAdd [] = (remCnt, revAdd, [])
+    consumeBlock !remCnt revAdd remaining@(op : rest) = case op of
+        MyersEqual{}  -> (remCnt, revAdd, remaining)
+        MyersRemove{} -> consumeBlock (remCnt + 1) revAdd rest
+        MyersAdd line -> consumeBlock remCnt (line : revAdd) rest
 
-mergeSpanStreams :: Array Int TextLine -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
+mergeSpanStreams :: Array Int Text -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
 mergeSpanStreams baseArr baseLen !pos !_ [] [] =
     emitCleanSlice baseArr pos baseLen []
 mergeSpanStreams baseArr baseLen !pos !nextIdx os ts =
@@ -373,7 +394,7 @@ collectCluster cStart cEnd = go cEnd [] []
         | sp.baseStart == sp.baseEnd = sp.baseStart >= startBound && sp.baseStart <= endBound
         | otherwise                  = sp.baseStart < endBound
 
-applyClusterSpans :: Array Int TextLine -> Int -> Int -> [EditSpan] -> [Text]
+applyClusterSpans :: Array Int Text -> Int -> Int -> [EditSpan] -> [Text]
 applyClusterSpans baseArr startPos endPos = go startPos
   where
     go :: Int -> [EditSpan] -> [Text]
@@ -383,17 +404,12 @@ applyClusterSpans baseArr startPos endPos = go startPos
             <> sp.replacement
             <> go sp.baseEnd rest
 
-sliceArr :: Array Int TextLine -> Int -> Int -> [Text]
+sliceArr :: Array Int Text -> Int -> Int -> [Text]
 sliceArr arr fromIdx toIdx
     | toIdx <= fromIdx = []
-    | otherwise        = [textLineToToken (arr Arr.! i) | i <- [fromIdx .. toIdx - 1]]
+    | otherwise        = [arr Arr.! i | i <- [fromIdx .. toIdx - 1]]
 
-textLineToToken :: TextLine -> Text
-textLineToToken tl
-    | tl.hasNewline = tl.content <> "\n"
-    | otherwise     = tl.content
-
-emitCleanSlice :: Array Int TextLine -> Int -> Int -> [MergeRegion] -> [MergeRegion]
+emitCleanSlice :: Array Int Text -> Int -> Int -> [MergeRegion] -> [MergeRegion]
 emitCleanSlice baseArr fromIdx toIdx rest =
     case sliceArr baseArr fromIdx toIdx of
         [] -> rest

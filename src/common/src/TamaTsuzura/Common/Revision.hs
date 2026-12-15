@@ -73,6 +73,7 @@ instance Show RevisionId where
 
 instance ToJSON RevisionId where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON RevisionId where
     parseJSON v = do
@@ -104,6 +105,7 @@ instance Show RevisionNote where
 
 instance ToJSON RevisionNote where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON RevisionNote where
     parseJSON v = do
@@ -141,6 +143,7 @@ instance Show SnapshotLabel where
 
 instance ToJSON SnapshotLabel where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON SnapshotLabel where
     parseJSON v = do
@@ -178,6 +181,7 @@ instance Show ContentHash where
 
 instance ToJSON ContentHash where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON ContentHash where
     parseJSON v = do
@@ -270,6 +274,21 @@ instance ToJSON RevisionSummary where
         , "removed_lines"      Aeson..= summary.removedLines
         ]
 
+    toEncoding summary = Aeson.pairs
+        (  "id"                 Aeson..= summary.id
+        <> "document_id"        Aeson..= summary.documentId
+        <> "revision"           Aeson..= summary.revision
+        <> "parent_revision_id" Aeson..= summary.parentRevisionId
+        <> "title"              Aeson..= summary.title
+        <> "format"             Aeson..= summary.format
+        <> "content_hash"       Aeson..= summary.contentHash
+        <> "created_at"         Aeson..= summary.createdAt
+        <> "note"               Aeson..= summary.note
+        <> "snapshot_label"     Aeson..= summary.snapshotLabel
+        <> "added_lines"        Aeson..= summary.addedLines
+        <> "removed_lines"      Aeson..= summary.removedLines
+        )
+
 instance FromJSON RevisionSummary where
     parseJSON = Aeson.withObject "RevisionSummary" $ \ obj -> do
         revId     <- obj Aeson..:  "id"
@@ -282,8 +301,8 @@ instance FromJSON RevisionSummary where
         created   <- obj Aeson..:  "created_at"
         mNote     <- obj Aeson..:? "note"
         mLabel    <- obj Aeson..:? "snapshot_label"
-        added     <- obj Aeson..:? "added_lines"   Aeson..!= 0
-        removed   <- obj Aeson..:? "removed_lines" Aeson..!= 0
+        added     <- obj Aeson..:! "added_lines"   Aeson..!= 0
+        removed   <- obj Aeson..:! "removed_lines" Aeson..!= 0
         if added < 0 || removed < 0
             then fail "added_lines and removed_lines must be non-negative"
             else pure RevisionSummary
@@ -355,6 +374,23 @@ instance ToJSON RevisionDetail where
         , "removed_lines"      Aeson..= detail.removedLines
         ]
 
+    toEncoding detail = Aeson.pairs
+        (  "id"                 Aeson..= detail.id
+        <> "document_id"        Aeson..= detail.documentId
+        <> "revision"           Aeson..= detail.revision
+        <> "parent_revision_id" Aeson..= detail.parentRevisionId
+        <> "title"              Aeson..= detail.title
+        <> "body"               Aeson..= detail.body
+        <> "format"             Aeson..= detail.format
+        <> "diff"               Aeson..= detail.diff
+        <> "content_hash"       Aeson..= detail.contentHash
+        <> "created_at"         Aeson..= detail.createdAt
+        <> "note"               Aeson..= detail.note
+        <> "snapshot_label"     Aeson..= detail.snapshotLabel
+        <> "added_lines"        Aeson..= detail.addedLines
+        <> "removed_lines"      Aeson..= detail.removedLines
+        )
+
 instance FromJSON RevisionDetail where
     parseJSON = Aeson.withObject "RevisionDetail" $ \ obj -> do
         revId     <- obj Aeson..:  "id"
@@ -369,8 +405,8 @@ instance FromJSON RevisionDetail where
         created   <- obj Aeson..:  "created_at"
         mNote     <- obj Aeson..:? "note"
         mLabel    <- obj Aeson..:? "snapshot_label"
-        added     <- obj Aeson..:? "added_lines"   Aeson..!= 0
-        removed   <- obj Aeson..:? "removed_lines" Aeson..!= 0
+        added     <- obj Aeson..:! "added_lines"   Aeson..!= 0
+        removed   <- obj Aeson..:! "removed_lines" Aeson..!= 0
         if added < 0 || removed < 0
             then fail "added_lines and removed_lines must be non-negative"
             else pure RevisionDetail
@@ -429,6 +465,11 @@ instance ToJSON RevisionListResponse where
         , "total"     Aeson..= res.total
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "revisions" Aeson..= res.revisions
+        <> "total"     Aeson..= res.total
+        )
+
 instance FromJSON RevisionListResponse where
     parseJSON = Aeson.withObject "RevisionListResponse" $ \ obj -> do
         revs <- obj Aeson..: "revisions"
@@ -475,6 +516,15 @@ instance ToJSON RevisionCompareResponse where
         , "body_diff"      Aeson..= res.bodyDiff
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "document_id"    Aeson..= res.documentId
+        <> "from_revision"  Aeson..= res.fromRevision
+        <> "to_revision"    Aeson..= res.toRevision
+        <> "title_changed"  Aeson..= res.titleChanged
+        <> "format_changed" Aeson..= res.formatChanged
+        <> "body_diff"      Aeson..= res.bodyDiff
+        )
+
 instance FromJSON RevisionCompareResponse where
     parseJSON = Aeson.withObject "RevisionCompareResponse" $ \ obj ->
         RevisionCompareResponse
@@ -512,6 +562,9 @@ instance ToJSON RestoreRevisionRequest where
             Nothing  -> []
             Just rev -> ["base_revision" Aeson..= rev]
 
+    toEncoding req = Aeson.pairs
+        (maybe mempty ("base_revision" Aeson..=) req.baseRevision)
+
 instance FromJSON RestoreRevisionRequest where
     parseJSON = Aeson.withObject "RestoreRevisionRequest" $ \ obj ->
         RestoreRevisionRequest <$> obj Aeson..:? "base_revision"
@@ -539,6 +592,11 @@ instance ToJSON UpdateRevisionMetadataRequest where
         [ "note"           Aeson..= req.note
         , "snapshot_label" Aeson..= req.snapshotLabel
         ]
+
+    toEncoding req = Aeson.pairs
+        (  "note"           Aeson..= req.note
+        <> "snapshot_label" Aeson..= req.snapshotLabel
+        )
 
 instance FromJSON UpdateRevisionMetadataRequest where
     parseJSON = Aeson.withObject "UpdateRevisionMetadataRequest" $ \ obj ->

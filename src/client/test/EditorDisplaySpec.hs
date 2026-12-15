@@ -10,6 +10,7 @@ module EditorDisplaySpec
     ) where
 
 import           Control.Monad                        (forM_)
+import qualified Data.Aeson                           as Aeson
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef
     ( atomicModifyIORef'
@@ -2063,6 +2064,13 @@ spec = do
             -- Invalid/legacy JSON falls back cleanly to safe defaults
             decodeDisplaySettingsJson "{\"fontFamily\":\"unknown\",\"lineHeight\":\"huge\",\"contentWidth\":\"tiny\"}"
                 `shouldBe` defaultDisplaySettings
+            -- Lenient enum fallback preserves valid sibling fields while rejecting wrong JSON types
+            (Aeson.decode "{\"theme\":\"neon\",\"fontSize\":\"large\"}" :: Maybe DisplaySettings)
+                `shouldBe` Just (defaultDisplaySettings { fontSize = FontLarge })
+            (Aeson.decode "{\"theme\":123,\"fontSize\":\"large\"}" :: Maybe DisplaySettings)
+                `shouldBe` Nothing
+            Aeson.decode (Aeson.encode defaultDisplaySettings)
+                `shouldBe` Just (Aeson.toJSON defaultDisplaySettings)
             decodeDisplaySettingsJson "{\"showLineNumbers\":false,\"lineWrapping\":false,\"typewriterScroll\":true}"
                 `shouldBe` defaultDisplaySettings
                     { showLineNumbers  = False
@@ -4073,10 +4081,10 @@ spec = do
                 syncedSepia = extractSyncedDisplaySettings sepiaXl
                 syncedHc :: Prefs.SyncedDisplaySettings
                 syncedHc = extractSyncedDisplaySettings hcXl
-            syncedSepia.theme `shouldBe` Prefs.SyncedThemeSepia
-            syncedSepia.fontSize `shouldBe` Prefs.SyncedFontXLarge
-            syncedHc.theme `shouldBe` Prefs.SyncedThemeHighContrast
-            syncedHc.fontSize `shouldBe` Prefs.SyncedFontXLarge
+            syncedSepia.theme `shouldBe` ThemeSepia
+            syncedSepia.fontSize `shouldBe` FontXLarge
+            syncedHc.theme `shouldBe` ThemeHighContrast
+            syncedHc.fontSize `shouldBe` FontXLarge
             applySyncedDisplaySettings syncedSepia defaultDisplaySettings `shouldBe` sepiaXl
             applySyncedDisplaySettings syncedHc defaultDisplaySettings `shouldBe` hcXl
 
@@ -4144,9 +4152,9 @@ spec = do
             enJson `shouldSatisfy` Txt.isInfixOf "\"locale\":\"en\""
             decodeDisplaySettingsJson enJson `shouldBe` enSettings
             decodeDisplaySettingsJson "{\"theme\":\"light\"}" `shouldBe` defaultDisplaySettings { theme = ThemeLight, locale = LocaleAuto }
-            (extractSyncedDisplaySettings enSettings).locale `shouldBe` Prefs.SyncedLocaleEn
-            (extractSyncedDisplaySettings jaSettings).locale `shouldBe` Prefs.SyncedLocaleJa
-            (extractSyncedDisplaySettings defaultDisplaySettings).locale `shouldBe` Prefs.SyncedLocaleAuto
+            (extractSyncedDisplaySettings enSettings).locale `shouldBe` LocaleEn
+            (extractSyncedDisplaySettings jaSettings).locale `shouldBe` LocaleJa
+            (extractSyncedDisplaySettings defaultDisplaySettings).locale `shouldBe` LocaleAuto
             applySyncedDisplaySettings (extractSyncedDisplaySettings enSettings) defaultDisplaySettings `shouldBe` enSettings
 
             -- 3. Dynamic updateClient switching (BrowserLocaleDetected, SetUiLocale, AppCmdCycleLocale) + CodeMirror re-sync

@@ -2796,10 +2796,10 @@ spec = do
                     expectationFailure ("Expected 1 saved search, got: " <> show other)
                     fail "unreachable"
             savedEntry.ssName `shouldBe` "執筆中ピン留め"
-            savedEntry.ssQuery `shouldBe` "第一章 -没"
-            savedEntry.ssTags `shouldBe` ["novel"]
-            savedEntry.ssFolder `shouldBe` Just "works/arc1"
-            savedEntry.ssIncludeSubfolders `shouldBe` False
+            fmap toText savedEntry.ssQuery `shouldBe` Just "第一章 -没"
+            Right tsNovel <- pure (mkTagSet [tNovel])
+            savedEntry.ssTagFilter `shouldBe` TagFilterTags tsNovel TagModeAnd
+            savedEntry.ssFolderFilter `shouldBe` FolderFilterPath fpArc False
             savedEntry.ssFormat `shouldBe` Just FormatMarkdown
             savedEntry.ssPinned `shouldBe` True
             savedEntry.ssSort `shouldBe` Just SortTitleAsc
@@ -2963,7 +2963,7 @@ spec = do
             case stSavedLong.savedSearch.savedSearches of
                 [ssLong] ->
                     doesFilterMatchSavedSearch
-                        (stLongSearch.filterState { searchInput = ssLong.ssQuery, selectedTags = [tB, tA] })
+                        (stLongSearch.filterState { searchInput = maybe "" toText ssLong.ssQuery, selectedTags = [tB, tA] })
                         ssLong
                         `shouldBe` True
                 other -> expectationFailure ("Expected 1 saved search, got: " <> show other)

@@ -77,6 +77,7 @@ instance Show UserId where
 
 instance ToJSON UserId where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON UserId where
     parseJSON v = do
@@ -105,6 +106,7 @@ instance Show SessionId where
 
 instance ToJSON SessionId where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON SessionId where
     parseJSON v = do
@@ -134,6 +136,7 @@ instance Show Username where
 
 instance ToJSON Username where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON Username where
     parseJSON v = do
@@ -186,6 +189,7 @@ instance Show DisplayName where
 
 instance ToJSON DisplayName where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON DisplayName where
     parseJSON v = do
@@ -220,6 +224,7 @@ instance Show Password where
 
 instance ToJSON Password where
     toJSON (Password raw) = toJSON raw
+    toEncoding (Password raw) = toEncoding raw
 
 instance FromJSON Password where
     parseJSON v = do
@@ -276,6 +281,7 @@ instance Show CsrfToken where
 
 instance ToJSON CsrfToken where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON CsrfToken where
     parseJSON v = do
@@ -318,6 +324,13 @@ instance ToJSON UserProfile where
         , "created_at"   Aeson..= profile.createdAt
         ]
 
+    toEncoding profile = Aeson.pairs
+        (  "id"           Aeson..= profile.id
+        <> "username"     Aeson..= profile.username
+        <> "display_name" Aeson..= profile.displayName
+        <> "created_at"   Aeson..= profile.createdAt
+        )
+
 instance FromJSON UserProfile where
     parseJSON = Aeson.withObject "UserProfile" $ \ obj ->
         UserProfile
@@ -342,6 +355,12 @@ instance ToJSON RegisterRequest where
         , "display_name" Aeson..= req.displayName
         , "password"     Aeson..= req.password
         ]
+
+    toEncoding req = Aeson.pairs
+        (  "username"     Aeson..= req.username
+        <> "display_name" Aeson..= req.displayName
+        <> "password"     Aeson..= req.password
+        )
 
 instance FromJSON RegisterRequest where
     parseJSON = Aeson.withObject "RegisterRequest" $ \ obj ->
@@ -370,6 +389,11 @@ instance ToJSON LoginRequest where
         , "password" Aeson..= req.password
         ]
 
+    toEncoding req = Aeson.pairs
+        (  "username" Aeson..= req.username
+        <> "password" Aeson..= req.password
+        )
+
 instance FromJSON LoginRequest where
     parseJSON = Aeson.withObject "LoginRequest" $ \ obj ->
         LoginRequest
@@ -397,6 +421,12 @@ instance ToJSON AuthSessionResponse where
         , "csrf_token" Aeson..= res.csrfToken
         ] <> maybe [] (\ expAt -> ["session_expires_at" Aeson..= expAt]) res.sessionExpiresAt
 
+    toEncoding res = Aeson.pairs
+        (  "user"       Aeson..= res.user
+        <> "csrf_token" Aeson..= res.csrfToken
+        <> maybe mempty ("session_expires_at" Aeson..=) res.sessionExpiresAt
+        )
+
 instance FromJSON AuthSessionResponse where
     parseJSON = Aeson.withObject "AuthSessionResponse" $ \ obj ->
         AuthSessionResponse
@@ -416,6 +446,9 @@ instance ToJSON UpdateProfileRequest where
         [ "display_name" Aeson..= req.displayName
         ]
 
+    toEncoding req = Aeson.pairs
+        ("display_name" Aeson..= req.displayName)
+
 instance FromJSON UpdateProfileRequest where
     parseJSON = Aeson.withObject "UpdateProfileRequest" $ \ obj ->
         UpdateProfileRequest
@@ -434,6 +467,11 @@ instance ToJSON ChangePasswordRequest where
         [ "current_password" Aeson..= req.currentPassword
         , "new_password"     Aeson..= req.newPassword
         ]
+
+    toEncoding req = Aeson.pairs
+        (  "current_password" Aeson..= req.currentPassword
+        <> "new_password"     Aeson..= req.newPassword
+        )
 
 instance FromJSON ChangePasswordRequest where
     parseJSON = Aeson.withObject "ChangePasswordRequest" $ \ obj ->
@@ -458,6 +496,9 @@ instance ToJSON DeleteAccountRequest where
     toJSON req = Aeson.object
         [ "current_password" Aeson..= req.currentPassword
         ]
+
+    toEncoding req = Aeson.pairs
+        ("current_password" Aeson..= req.currentPassword)
 
 instance FromJSON DeleteAccountRequest where
     parseJSON = Aeson.withObject "DeleteAccountRequest" $ \ obj ->
@@ -497,6 +538,17 @@ instance ToJSON ActiveSessionInfo where
         , "is_current"         Aeson..= info.isCurrent
         ]
 
+    toEncoding info = Aeson.pairs
+        (  "session_id"         Aeson..= info.sessionId
+        <> "created_at"         Aeson..= info.createdAt
+        <> "last_accessed_at"   Aeson..= info.lastAccessedAt
+        <> "expires_at"         Aeson..= info.expiresAt
+        <> "user_agent_summary" Aeson..= info.userAgentSummary
+        <> "created_ip"         Aeson..= info.createdIp
+        <> "last_seen_ip"       Aeson..= info.lastSeenIp
+        <> "is_current"         Aeson..= info.isCurrent
+        )
+
 instance FromJSON ActiveSessionInfo where
     parseJSON = Aeson.withObject "ActiveSessionInfo" $ \ obj ->
         ActiveSessionInfo
@@ -520,6 +572,9 @@ instance ToJSON ActiveSessionListResponse where
         [ "sessions" Aeson..= res.sessions
         ]
 
+    toEncoding res = Aeson.pairs
+        ("sessions" Aeson..= res.sessions)
+
 instance FromJSON ActiveSessionListResponse where
     parseJSON = Aeson.withObject "ActiveSessionListResponse" $ \ obj ->
         ActiveSessionListResponse
@@ -535,6 +590,9 @@ instance ToJSON RevokeSessionsResponse where
     toJSON res = Aeson.object
         [ "revoked_count" Aeson..= res.revokedCount
         ]
+
+    toEncoding res = Aeson.pairs
+        ("revoked_count" Aeson..= res.revokedCount)
 
 instance FromJSON RevokeSessionsResponse where
     parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj -> do
@@ -592,6 +650,19 @@ instance ToJSON StorageUsageResponse where
         , "trash_retention_days"             Aeson..= res.trashRetentionDays
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "active_documents"                 Aeson..= res.activeDocuments
+        <> "trashed_documents"                Aeson..= res.trashedDocuments
+        <> "max_documents_per_user"           Aeson..= res.maxDocumentsPerUser
+        <> "active_bytes"                     Aeson..= res.activeBytes
+        <> "trashed_bytes"                    Aeson..= res.trashedBytes
+        <> "preferences_bytes"                Aeson..= res.preferencesBytes
+        <> "total_bytes"                      Aeson..= res.totalBytes
+        <> "max_total_storage_bytes_per_user" Aeson..= res.maxTotalStorageBytesPerUser
+        <> "max_revisions_per_document"       Aeson..= res.maxRevisionsPerDocument
+        <> "trash_retention_days"             Aeson..= res.trashRetentionDays
+        )
+
 instance FromJSON StorageUsageResponse where
     parseJSON = Aeson.withObject "StorageUsageResponse" $ \ obj -> do
         activeDocs  <- obj Aeson..:  "active_documents"
@@ -634,6 +705,9 @@ instance ToJSON UpdateTrashRetentionRequest where
     toJSON req = Aeson.object
         [ "trash_retention_days" Aeson..= req.trashRetentionDays
         ]
+
+    toEncoding req = Aeson.pairs
+        ("trash_retention_days" Aeson..= req.trashRetentionDays)
 
 instance FromJSON UpdateTrashRetentionRequest where
     parseJSON = Aeson.withObject "UpdateTrashRetentionRequest" $ \ obj ->

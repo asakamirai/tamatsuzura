@@ -197,8 +197,13 @@ import           TamaTsuzura.Client.FileTransfer
     ( ExportConversionOptions
     , defaultExportConversionOptions
     )
-import           TamaTsuzura.Client.I18n         (ResolvedLocale(..))
-import           TamaTsuzura.Client.Macro        (MacroStore, defaultMacroStore, encodeMacroStoreValue, parseMacroStoreValue)
+import           TamaTsuzura.Client.Macro
+    ( MacroStore
+    , defaultMacroStore
+    , encodeMacroStoreValue
+    , parseMacroStoreValue
+    , sanitizeMacroStore
+    )
 import           TamaTsuzura.Client.QuickPalette (maxRecentDocuments)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
@@ -223,6 +228,23 @@ import           TamaTsuzura.Common.Api
     , matchesTagFilter
     )
 import           TamaTsuzura.Common.Auth       (UserId, UserProfile)
+import           TamaTsuzura.Common.Display
+    ( EditorContentWidth(..)
+    , EditorFontFamily(..)
+    , EditorFontSize(..)
+    , EditorLineHeight(..)
+    , PreviewWritingDirection(..)
+    , ThemeMode(..)
+    , UiLocale(..)
+    , parseEditorContentWidth
+    , parseEditorFontFamily
+    , parseEditorFontSize
+    , parseEditorLineHeight
+    , parsePreviewWritingDirection
+    , parseThemeMode
+    , parseUiLocale
+    , resolveUiLocale
+    )
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
     , BacklinksResponse(..)
@@ -247,9 +269,8 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , mkDocumentId
     , mkDocumentTitle
-    , mkFolderPath
-    , mkTag
     , mkTagSet
+    , tagSetSize
     , tagSetToList
     , toDocumentSummary
     , validateDocumentBody
@@ -268,15 +289,8 @@ import           TamaTsuzura.Common.Search
     )
 import           TamaTsuzura.Common.Preferences
     ( SavedSearch(..)
-    , SyncedContentWidth(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
-    , SyncedFontFamily(..)
-    , SyncedFontSize(..)
-    , SyncedLineHeight(..)
-    , SyncedThemeMode(..)
-    , SyncedUiLocale(..)
-    , SyncedWritingDirection(..)
     , UserPreferencesPayload(..)
     , maxCursorOffsetValue
     , maxExtensionParamValueLength
@@ -292,8 +306,6 @@ import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError
     , maxDocumentTitleLength
-    , maxSearchQueryLength
-    , maxTagsPerDocument
     , maxTemplatesPerUser
     )
 import           TamaTsuzura.ExtensionApi      (CommandId(..), ExtensionId(..))
@@ -792,90 +804,6 @@ encodeTabSyncEventJson =
 decodeTabSyncEventJson :: Text -> Maybe TabSyncEvent
 decodeTabSyncEventJson = Aeson.decodeStrict' . TxtEnc.encodeUtf8
 
--- | UI の配色テーマ設定。
-data ThemeMode
-    = ThemeSystem
-      -- ^ OS・ブラウザの配色設定に追従する
-    | ThemeLight
-      -- ^ 常にライトテーマで表示する
-    | ThemeDark
-      -- ^ 常にダークテーマで表示する
-    | ThemeSepia
-      -- ^ 常にセピア（和紙調）テーマで表示する (M70 Phase 2)
-    | ThemeHighContrast
-      -- ^ 常にハイコントラストテーマで表示する (M70 Phase 2)
-    deriving (Eq)
-
-instance ToJSON ThemeMode where
-    toJSON ThemeSystem       = Aeson.String "system"
-    toJSON ThemeLight        = Aeson.String "light"
-    toJSON ThemeDark         = Aeson.String "dark"
-    toJSON ThemeSepia        = Aeson.String "sepia"
-    toJSON ThemeHighContrast = Aeson.String "high-contrast"
-
-instance FromJSON ThemeMode where
-    parseJSON = Aeson.withText "ThemeMode" $ \case
-        "system"        -> pure ThemeSystem
-        "light"         -> pure ThemeLight
-        "dark"          -> pure ThemeDark
-        "sepia"         -> pure ThemeSepia
-        "high-contrast" -> pure ThemeHighContrast
-        _               -> pure ThemeSystem
-
--- | UI 表示言語設定 (自動 / 日本語 / 英語) (M70 Phase 3)。
-data UiLocale
-    = LocaleAuto
-      -- ^ ブラウザの言語設定に従う（日本語／英語以外は日本語）
-    | LocaleJa
-      -- ^ 日本語 UI 固定
-    | LocaleEn
-      -- ^ 英語 UI 固定
-    deriving (Eq)
-
--- | ユーザー選択 ('UiLocale') とブラウザ検出ロケールから解決済みロケールを算出する。
-resolveUiLocale :: UiLocale -> ResolvedLocale -> ResolvedLocale
-resolveUiLocale LocaleAuto browserLoc = browserLoc
-resolveUiLocale LocaleJa   _          = ResolvedLocaleJa
-resolveUiLocale LocaleEn   _          = ResolvedLocaleEn
-
-instance ToJSON UiLocale where
-    toJSON LocaleAuto = Aeson.String "auto"
-    toJSON LocaleJa   = Aeson.String "ja"
-    toJSON LocaleEn   = Aeson.String "en"
-
-instance FromJSON UiLocale where
-    parseJSON = Aeson.withText "UiLocale" $ \case
-        "auto" -> pure LocaleAuto
-        "ja"   -> pure LocaleJa
-        "en"   -> pure LocaleEn
-        _      -> pure LocaleAuto
-
--- | エディタ本文の文字サイズ設定。
-data EditorFontSize
-    = FontSmall
-      -- ^ 小サイズ (14px)
-    | FontMedium
-      -- ^ 標準サイズ (16px)
-    | FontLarge
-      -- ^ 大サイズ (18px)
-    | FontXLarge
-      -- ^ 特大サイズ XL (20px) (M70 Phase 2)
-    deriving (Eq)
-
-instance ToJSON EditorFontSize where
-    toJSON FontSmall  = Aeson.String "small"
-    toJSON FontMedium = Aeson.String "medium"
-    toJSON FontLarge  = Aeson.String "large"
-    toJSON FontXLarge = Aeson.String "xlarge"
-
-instance FromJSON EditorFontSize where
-    parseJSON = Aeson.withText "EditorFontSize" $ \case
-        "small"  -> pure FontSmall
-        "medium" -> pure FontMedium
-        "large"  -> pure FontLarge
-        "xlarge" -> pure FontXLarge
-        _        -> pure FontMedium
-
 -- | UI レイアウト密度設定 (小型画面向け上部メニューのコンパクト化制御)。
 data LayoutDensity
     = DensityAuto
@@ -941,86 +869,6 @@ instance FromJSON MobileToolbarPosition where
         "bottom-right" -> pure ToolbarBottomRight
         "bottom-left"  -> pure ToolbarBottomLeft
         _              -> pure ToolbarTop
-
--- | エディタおよびプレビューの書体設定。
-data EditorFontFamily
-    = FontFamilyMono
-      -- ^ 等幅フォント (既定、Markdown・コード執筆向け)
-    | FontFamilySans
-      -- ^ ゴシック体 (メモ・一般文書向け)
-    | FontFamilySerif
-      -- ^ 明朝体 (小説・日本語長文執筆向け)
-    deriving (Eq, Ord, Enum, Bounded)
-
-instance ToJSON EditorFontFamily where
-    toJSON FontFamilyMono  = Aeson.String "mono"
-    toJSON FontFamilySans  = Aeson.String "sans"
-    toJSON FontFamilySerif = Aeson.String "serif"
-
-instance FromJSON EditorFontFamily where
-    parseJSON = Aeson.withText "EditorFontFamily" $ \case
-        "mono"  -> pure FontFamilyMono
-        "sans"  -> pure FontFamilySans
-        "serif" -> pure FontFamilySerif
-        _       -> pure FontFamilyMono
-
--- | エディタおよびプレビューの行間設定。
-data EditorLineHeight
-    = LineHeightTight
-      -- ^ 狭め (1.45)
-    | LineHeightNormal
-      -- ^ 標準 (1.7、既定)
-    | LineHeightRelaxed
-      -- ^ 広め (2.0)
-    deriving (Eq, Ord, Enum, Bounded)
-
-instance ToJSON EditorLineHeight where
-    toJSON LineHeightTight   = Aeson.String "tight"
-    toJSON LineHeightNormal  = Aeson.String "normal"
-    toJSON LineHeightRelaxed = Aeson.String "relaxed"
-
-instance FromJSON EditorLineHeight where
-    parseJSON = Aeson.withText "EditorLineHeight" $ \case
-        "tight"   -> pure LineHeightTight
-        "normal"  -> pure LineHeightNormal
-        "relaxed" -> pure LineHeightRelaxed
-        _         -> pure LineHeightNormal
-
--- | エディタおよびプレビューの本文最大幅設定。
-data EditorContentWidth
-    = ContentWidthFull
-      -- ^ ペイン全幅表示 (既定)
-    | ContentWidthReadable
-      -- ^ 中央寄せ読書幅 (最大 46rem)
-    deriving (Eq, Ord, Enum, Bounded)
-
-instance ToJSON EditorContentWidth where
-    toJSON ContentWidthFull     = Aeson.String "full"
-    toJSON ContentWidthReadable = Aeson.String "readable"
-
-instance FromJSON EditorContentWidth where
-    parseJSON = Aeson.withText "EditorContentWidth" $ \case
-        "full"     -> pure ContentWidthFull
-        "readable" -> pure ContentWidthReadable
-        _          -> pure ContentWidthFull
-
--- | Markdown プレビューの書字方向設定。
-data PreviewWritingDirection
-    = WritingHorizontal
-      -- ^ 横書き (既定)
-    | WritingVertical
-      -- ^ 縦書き (@writing-mode: vertical-rl@・小説・日本語文芸向け)
-    deriving (Eq, Ord, Enum, Bounded)
-
-instance ToJSON PreviewWritingDirection where
-    toJSON WritingHorizontal = Aeson.String "horizontal"
-    toJSON WritingVertical   = Aeson.String "vertical"
-
-instance FromJSON PreviewWritingDirection where
-    parseJSON = Aeson.withText "PreviewWritingDirection" $ \case
-        "horizontal" -> pure WritingHorizontal
-        "vertical"   -> pure WritingVertical
-        _            -> pure WritingHorizontal
 
 -- | 分割ペイン幅比率 (%) の最小値。
 minSplitRatioPercent :: Int
@@ -1166,68 +1014,29 @@ defaultDisplaySettings = DisplaySettings
 -- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶・読了速度・エクスポート設定等の端末固有項目は含めない。
 extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
 extractSyncedDisplaySettings ds = SyncedDisplaySettings
-    { theme = case ds.theme of
-        ThemeSystem       -> SyncedThemeSystem
-        ThemeLight        -> SyncedThemeLight
-        ThemeDark         -> SyncedThemeDark
-        ThemeSepia        -> SyncedThemeSepia
-        ThemeHighContrast -> SyncedThemeHighContrast
-    , fontSize = case ds.fontSize of
-        FontSmall  -> SyncedFontSmall
-        FontMedium -> SyncedFontMedium
-        FontLarge  -> SyncedFontLarge
-        FontXLarge -> SyncedFontXLarge
-    , fontFamily = case ds.fontFamily of
-        FontFamilyMono  -> SyncedFontMono
-        FontFamilySans  -> SyncedFontSans
-        FontFamilySerif -> SyncedFontSerif
-    , lineHeight = case ds.lineHeight of
-        LineHeightTight   -> SyncedLineTight
-        LineHeightNormal  -> SyncedLineNormal
-        LineHeightRelaxed -> SyncedLineRelaxed
-    , contentWidth = case ds.contentWidth of
-        ContentWidthFull     -> SyncedWidthFull
-        ContentWidthReadable -> SyncedWidthReadable
+    { theme                   = ds.theme
+    , fontSize                = ds.fontSize
+    , fontFamily              = ds.fontFamily
+    , lineHeight              = ds.lineHeight
+    , contentWidth            = ds.contentWidth
     , showLineNumbers         = ds.showLineNumbers
     , lineWrapping            = ds.lineWrapping
     , typewriterScroll        = ds.typewriterScroll
     , showInvisibles          = ds.showInvisibles
     , scrollSyncEnabled       = ds.scrollSyncEnabled
-    , previewWritingDirection = case ds.previewWritingDirection of
-        WritingHorizontal -> SyncedWritingHorizontal
-        WritingVertical   -> SyncedWritingVertical
-    , locale = case ds.locale of
-        LocaleAuto -> SyncedLocaleAuto
-        LocaleJa   -> SyncedLocaleJa
-        LocaleEn   -> SyncedLocaleEn
+    , previewWritingDirection = ds.previewWritingDirection
+    , locale                  = ds.locale
     }
 
 -- | サーバまたはユーザー別 IndexedDB の端末共通 12 項目 ('SyncedDisplaySettings') を
 -- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動項目は一切変更しない。
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
 applySyncedDisplaySettings sd ds = DisplaySettings
-    { theme = case sd.theme of
-        SyncedThemeSystem       -> ThemeSystem
-        SyncedThemeLight        -> ThemeLight
-        SyncedThemeDark         -> ThemeDark
-        SyncedThemeSepia        -> ThemeSepia
-        SyncedThemeHighContrast -> ThemeHighContrast
-    , fontSize = case sd.fontSize of
-        SyncedFontSmall  -> FontSmall
-        SyncedFontMedium -> FontMedium
-        SyncedFontLarge  -> FontLarge
-        SyncedFontXLarge -> FontXLarge
-    , fontFamily = case sd.fontFamily of
-        SyncedFontMono  -> FontFamilyMono
-        SyncedFontSans  -> FontFamilySans
-        SyncedFontSerif -> FontFamilySerif
-    , lineHeight = case sd.lineHeight of
-        SyncedLineTight   -> LineHeightTight
-        SyncedLineNormal  -> LineHeightNormal
-        SyncedLineRelaxed -> LineHeightRelaxed
-    , contentWidth = case sd.contentWidth of
-        SyncedWidthFull     -> ContentWidthFull
-        SyncedWidthReadable -> ContentWidthReadable
+    { theme                   = sd.theme
+    , fontSize                = sd.fontSize
+    , fontFamily              = sd.fontFamily
+    , lineHeight              = sd.lineHeight
+    , contentWidth            = sd.contentWidth
     , showLineNumbers         = sd.showLineNumbers
     , lineWrapping            = sd.lineWrapping
     , typewriterScroll        = sd.typewriterScroll
@@ -1239,9 +1048,7 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , sidebarCollapsed        = ds.sidebarCollapsed
     , splitRatioPercent       = ds.splitRatioPercent
     , scrollSyncEnabled       = sd.scrollSyncEnabled
-    , previewWritingDirection = case sd.previewWritingDirection of
-        SyncedWritingHorizontal -> WritingHorizontal
-        SyncedWritingVertical   -> WritingVertical
+    , previewWritingDirection = sd.previewWritingDirection
     , syncDisplaySettings     = ds.syncDisplaySettings
     , rememberDocViewMode     = ds.rememberDocViewMode
     , markdownGfmBreaks       = ds.markdownGfmBreaks
@@ -1249,10 +1056,7 @@ applySyncedDisplaySettings sd ds = DisplaySettings
     , readingSpeedCpm         = ds.readingSpeedCpm
     , lastExportOptions       = ds.lastExportOptions
     , idleAutoSaveInterval    = ds.idleAutoSaveInterval
-    , locale = case sd.locale of
-        SyncedLocaleAuto -> LocaleAuto
-        SyncedLocaleJa   -> LocaleJa
-        SyncedLocaleEn   -> LocaleEn
+    , locale                  = sd.locale
     }
 
 -- | ログアウト・アカウント切替・401 失効時に、端末固有項目を保持したまま
@@ -1290,14 +1094,42 @@ instance ToJSON DisplaySettings where
         , "locale"                  Aeson..= ds.locale
         ]
 
+    toEncoding ds = Aeson.pairs
+        (  "theme"                   Aeson..= ds.theme
+        <> "fontSize"                Aeson..= ds.fontSize
+        <> "fontFamily"              Aeson..= ds.fontFamily
+        <> "lineHeight"              Aeson..= ds.lineHeight
+        <> "contentWidth"            Aeson..= ds.contentWidth
+        <> "showLineNumbers"         Aeson..= ds.showLineNumbers
+        <> "lineWrapping"            Aeson..= ds.lineWrapping
+        <> "typewriterScroll"        Aeson..= ds.typewriterScroll
+        <> "layoutDensity"           Aeson..= ds.layoutDensity
+        <> "mdHelperCollapsed"       Aeson..= ds.mdHelperCollapsed
+        <> "extQuickBarMode"         Aeson..= ds.extQuickBarMode
+        <> "mobileToolbarPosition"   Aeson..= ds.mobileToolbarPosition
+        <> "showInvisibles"          Aeson..= ds.showInvisibles
+        <> "sidebarCollapsed"        Aeson..= ds.sidebarCollapsed
+        <> "splitRatioPercent"       Aeson..= clampSplitRatioPercent ds.splitRatioPercent
+        <> "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
+        <> "previewWritingDirection" Aeson..= ds.previewWritingDirection
+        <> "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
+        <> "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
+        <> "markdownGfmBreaks"       Aeson..= ds.markdownGfmBreaks
+        <> "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
+        <> "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
+        <> "lastExportOptions"       Aeson..= ds.lastExportOptions
+        <> "idleAutoSaveInterval"    Aeson..= ds.idleAutoSaveInterval
+        <> "locale"                  Aeson..= ds.locale
+        )
+
 instance FromJSON DisplaySettings where
     parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
         DisplaySettings
-            <$> obj Aeson..:? "theme"                   Aeson..!= ThemeSystem
-            <*> obj Aeson..:? "fontSize"                Aeson..!= FontMedium
-            <*> obj Aeson..:? "fontFamily"              Aeson..!= FontFamilyMono
-            <*> obj Aeson..:? "lineHeight"              Aeson..!= LineHeightNormal
-            <*> obj Aeson..:? "contentWidth"            Aeson..!= ContentWidthFull
+            <$> parseEnumField obj "theme"                   parseThemeMode               ThemeSystem
+            <*> parseEnumField obj "fontSize"                parseEditorFontSize          FontMedium
+            <*> parseEnumField obj "fontFamily"              parseEditorFontFamily        FontFamilyMono
+            <*> parseEnumField obj "lineHeight"              parseEditorLineHeight        LineHeightNormal
+            <*> parseEnumField obj "contentWidth"            parseEditorContentWidth      ContentWidthFull
             <*> obj Aeson..:? "showLineNumbers"         Aeson..!= True
             <*> obj Aeson..:? "lineWrapping"            Aeson..!= True
             <*> obj Aeson..:? "typewriterScroll"        Aeson..!= False
@@ -1309,7 +1141,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "sidebarCollapsed"        Aeson..!= False
             <*> (clampSplitRatioPercent <$> (obj Aeson..:? "splitRatioPercent" Aeson..!= defaultSplitRatioPercent))
             <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
-            <*> obj Aeson..:? "previewWritingDirection" Aeson..!= WritingHorizontal
+            <*> parseEnumField obj "previewWritingDirection" parsePreviewWritingDirection WritingHorizontal
             <*> obj Aeson..:? "syncDisplaySettings"     Aeson..!= True
             <*> obj Aeson..:? "rememberDocViewMode"     Aeson..!= True
             <*> obj Aeson..:? "markdownGfmBreaks"       Aeson..!= False
@@ -1317,7 +1149,12 @@ instance FromJSON DisplaySettings where
             <*> (sanitizeReadingSpeedCpm <$> (obj Aeson..:? "readingSpeedCpm" Aeson..!= defaultReadingSpeedCpm))
             <*> obj Aeson..:? "lastExportOptions"       Aeson..!= defaultExportConversionOptions
             <*> obj Aeson..:? "idleAutoSaveInterval"    Aeson..!= IdleAutoSaveOff
-            <*> obj Aeson..:? "locale"                  Aeson..!= LocaleAuto
+            <*> parseEnumField obj "locale"                  parseUiLocale                LocaleAuto
+      where
+        parseEnumField :: Aeson.Object -> AesonKey.Key -> (Text -> Maybe a) -> a -> AesonTypes.Parser a
+        parseEnumField obj key parser defVal = do
+            mRaw <- obj Aeson..:? key
+            pure (maybe defVal (fromMaybe defVal . parser) mRaw)
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1402,7 +1239,7 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
         | (target, ov) <- Map.toList prefs.customShortcuts
         , Just val <- [encodeOverrideMaybe target ov]
         ]
-    , keyboardMacros    = Just (encodeMacroStoreValue prefs.keyboardMacros)
+    , keyboardMacros    = Just (sanitizeMacroStore prefs.keyboardMacros)
     , writingGoals      = sanitizeWritingGoalsMap
         (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) prefs.writingGoals)
     , savedSearches     = sanitizeSavedSearches prefs.savedSearches
@@ -1443,7 +1280,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
                 , Just target <- [parseShortcutTarget rawTarget]
                 , Just ov <- [decodeMaybeChord target mChord]
                 ]
-            , keyboardMacros    = parseMacroStoreValue payload.keyboardMacros
+            , keyboardMacros    = maybe defaultMacroStore sanitizeMacroStore payload.keyboardMacros
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
             , pinnedQuickCommands = fmap decodeQuickBarKeys payload.quickBarCommands
@@ -1516,7 +1353,7 @@ decodeCmdPairKeys = go Set.empty
                 _ -> go seen rest
 
 -- | 保存済み検索一覧の重複 ID を排除し、サーバ検証 ('validateUserPreferencesPayload') と同一の不変条件
--- （ID/名前/クエリ長・非制御文字・タグ/フォルダ妥当性・上限件数 'maxSavedSearchesCount'）へ安全に正規化する。
+-- （ID/名前長・非制御文字・上限件数 'maxSavedSearchesCount'）へ安全に正規化する。
 sanitizeSavedSearches :: [SavedSearch] -> [SavedSearch]
 sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
   where
@@ -1529,48 +1366,25 @@ sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
             cleanName :: Text
             cleanName = Txt.take maxSavedSearchNameLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssName))
 
-            cleanQuery :: Text
-            cleanQuery = Txt.take maxSearchQueryLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssQuery))
-
-            cleanTags :: [Text]
-            cleanTags
-                | ss.ssUntagged = []
-                | otherwise = take maxTagsPerDocument (dedupTexts [ toText tg | rawT <- ss.ssTags, Right tg <- [mkTag rawT] ])
-
-            cleanFolder :: Maybe Text
-            cleanFolder
-                | ss.ssUnfoldered = Nothing
-                | otherwise = case ss.ssFolder of
-                    Just rawFp | Right fp <- mkFolderPath rawFp -> Just (toText fp)
-                    _                                           -> Nothing
+            normTagFilter :: TagFilter
+            normTagFilter = case ss.ssTagFilter of
+                TagFilterTags ts _ | tagSetSize ts == 0 -> TagFilterAll
+                other                                   -> other
         in  if Txt.null cleanId || Txt.null cleanName || Set.member cleanId seen
                 then go seen rest
                 else
                     let normalized :: SavedSearch
                         normalized = SavedSearch
-                            { ssId                = cleanId
-                            , ssName              = cleanName
-                            , ssQuery             = cleanQuery
-                            , ssTags              = cleanTags
-                            , ssTagMode           = ss.ssTagMode
-                            , ssUntagged          = ss.ssUntagged
-                            , ssFolder            = cleanFolder
-                            , ssUnfoldered        = ss.ssUnfoldered
-                            , ssIncludeSubfolders = ss.ssIncludeSubfolders
-                            , ssFormat            = ss.ssFormat
-                            , ssPinned            = ss.ssPinned
-                            , ssSort              = ss.ssSort
+                            { ssId           = cleanId
+                            , ssName         = cleanName
+                            , ssQuery        = ss.ssQuery
+                            , ssTagFilter    = normTagFilter
+                            , ssFolderFilter = ss.ssFolderFilter
+                            , ssFormat       = ss.ssFormat
+                            , ssPinned       = ss.ssPinned
+                            , ssSort         = ss.ssSort
                             }
                     in  normalized : go (Set.insert cleanId seen) rest
-
-    dedupTexts :: [Text] -> [Text]
-    dedupTexts = loop Set.empty
-      where
-        loop :: Set Text -> [Text] -> [Text]
-        loop _ [] = []
-        loop seen (x : xs)
-            | Set.member x seen = loop seen xs
-            | otherwise         = x : loop (Set.insert x seen) xs
 
 -- | 最近開いた文書 ID 履歴 (MRU) の重複を順序保持で排除し、上限件数 ('maxRecentDocuments') 内へ正規化する。
 sanitizeRecentDocIds :: [DocumentId] -> [DocumentId]
@@ -1632,7 +1446,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "extensionParams"   Aeson..= encodedParams
         , "customShortcuts"   Aeson..= encodedShortcuts
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
-        , "writingGoals"      Aeson..= encodedGoals
+        , "writingGoals"      Aeson..= sanitizeWritingGoalsMap prefs.writingGoals
         , "savedSearches"     Aeson..= sanitizeSavedSearches prefs.savedSearches
         , "recentDocIds"      Aeson..= map toText (sanitizeRecentDocIds prefs.savedRecentDocIds)
         , "cachedTemplates"   Aeson..= take maxTemplatesPerUser prefs.cachedTemplates
@@ -1658,12 +1472,6 @@ encodeUserExtensionPrefsJson uid prefs =
         [ (AesonKey.fromText (encodeShortcutTarget target), val)
         | (target, ov) <- Map.toList prefs.customShortcuts
         , Just val <- [encodeOverride target ov]
-        ]
-
-    encodedGoals :: Aeson.Value
-    encodedGoals = Aeson.Object $ AesonKeyMap.fromList
-        [ (AesonKey.fromText (toText did), Aeson.toJSON goalVal)
-        | (did, goalVal) <- Map.toList (sanitizeWritingGoalsMap prefs.writingGoals)
         ]
 
     encodeOverride :: ShortcutTarget -> ShortcutOverride -> Maybe Aeson.Value
@@ -4042,16 +3850,9 @@ deriving instance Show SyncStatus
 deriving instance Show TabDeleteKind
 deriving instance Show TabSyncEvent
 deriving instance Show EditorViewMode
-deriving instance Show ThemeMode
-deriving instance Show UiLocale
-deriving instance Show EditorFontSize
 deriving instance Show LayoutDensity
 deriving instance Show ExtQuickBarMode
 deriving instance Show MobileToolbarPosition
-deriving instance Show EditorFontFamily
-deriving instance Show EditorLineHeight
-deriving instance Show EditorContentWidth
-deriving instance Show PreviewWritingDirection
 deriving instance Show IdleAutoSaveInterval
 deriving instance Show DisplaySettings
 deriving instance Show UserExtensionPrefs

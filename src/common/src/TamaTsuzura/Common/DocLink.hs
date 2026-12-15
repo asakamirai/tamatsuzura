@@ -25,7 +25,7 @@ module TamaTsuzura.Common.DocLink
     , extractDocumentLinksWithSnippets
     ) where
 
-import           Data.Aeson                              (FromJSON(..), ToJSON(..), (.!=), (.:), (.:?), (.=))
+import           Data.Aeson                              (FromJSON(..), ToJSON(..), (.!=), (.:), (.:!), (.=))
 import qualified Data.Aeson                              as Aeson
 import qualified Data.Char                               as Char
 import qualified Data.IntMap.Strict                      as IntMap
@@ -99,6 +99,15 @@ instance ToJSON BacklinkItem where
         , "snippet"    .= item.snippet
         ]
 
+    toEncoding item = Aeson.pairs
+        (  "id"         .= item.id
+        <> "title"      .= item.title
+        <> "folder"     .= item.folder
+        <> "format"     .= item.format
+        <> "updated_at" .= item.updatedAt
+        <> "snippet"    .= item.snippet
+        )
+
 instance FromJSON BacklinkItem where
     parseJSON = Aeson.withObject "BacklinkItem" $ \ obj ->
         BacklinkItem
@@ -107,7 +116,7 @@ instance FromJSON BacklinkItem where
             <*> obj .:  "folder"
             <*> obj .:  "format"
             <*> obj .:  "updated_at"
-            <*> obj .:? "snippet" .!= ""
+            <*> obj .:! "snippet" .!= ""
 
 -- | @GET /api/documents/{id}/backlinks@ のレスポンス本体。
 data BacklinksResponse = BacklinksResponse
@@ -122,6 +131,11 @@ instance ToJSON BacklinksResponse where
         [ "backlinks" .= res.backlinks
         , "total"     .= res.total
         ]
+
+    toEncoding res = Aeson.pairs
+        (  "backlinks" .= res.backlinks
+        <> "total"     .= res.total
+        )
 
 instance FromJSON BacklinksResponse where
     parseJSON = Aeson.withObject "BacklinksResponse" $ \ obj -> do

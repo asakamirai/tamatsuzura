@@ -15,6 +15,7 @@ module TamaTsuzura.ExtensionApi
     , ExtensionVersion(..)
     , ExtensionCategory(..)
     , CommandId(..)
+    , ExtensionCommandKey(..)
     , CommandName(..)
       -- * コマンド実行入出力・メタデータ・診断・パラメータ・エラー型
     , TextSelection(..)
@@ -57,27 +58,19 @@ module TamaTsuzura.ExtensionApi
     , validateExtensionRegistry
     ) where
 
-import           Data.List                   (find)
-import           Data.Map.Strict             (Map)
-import qualified Data.Map.Strict             as Map
-import           Data.Maybe                  (fromMaybe, isJust)
-import           Data.Set                    (Set)
-import qualified Data.Set                    as Set
-import           Data.String                 (IsString)
-import           Data.Text                   (Text)
-import qualified Data.Text                   as Txt
-import           Text.Read                   (readMaybe)
-import           TamaTsuzura.Common.Document (DocumentBody, DocumentFormat(..))
-import           TamaTsuzura.Common.ToText   (ToText(..))
-
--- | 拡張機能を一意に識別する ID。
-newtype ExtensionId = ExtensionId
-    { unWrap :: Text
-      -- ^ 拡張 ID 文字列 (例: @"trim-trailing-spaces"@)
-    } deriving (Eq, Ord, IsString, ToText)
-
-instance Show ExtensionId where
-    show = Txt.unpack . toText
+import           Data.List                       (find)
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.String                     (IsString)
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Text.Read                       (readMaybe)
+import           TamaTsuzura.Common.Document     (DocumentBody, DocumentFormat(..))
+import           TamaTsuzura.Common.ExtensionKey (CommandId(..), ExtensionCommandKey(..), ExtensionId(..))
+import           TamaTsuzura.Common.ToText       (ToText(..))
 
 -- | UI 上に表示する拡張機能の名称。
 newtype ExtensionName = ExtensionName
@@ -120,15 +113,6 @@ instance ToText ExtensionCategory where
     toText CategoryLint          = "lint"
 
 instance Show ExtensionCategory where
-    show = Txt.unpack . toText
-
--- | 単一拡張内でコマンドを一意に識別する ID。
-newtype CommandId = CommandId
-    { unWrap :: Text
-      -- ^ コマンド ID 文字列 (例: @"format-markdown"@)
-    } deriving (Eq, Ord, IsString, ToText)
-
-instance Show CommandId where
     show = Txt.unpack . toText
 
 -- | UI 上に表示する拡張コマンドのラベル。

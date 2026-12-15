@@ -74,6 +74,7 @@ instance Show TemplateId where
 
 instance ToJSON TemplateId where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON TemplateId where
     parseJSON = Aeson.withText "TemplateId" $ \ raw ->
@@ -104,6 +105,7 @@ instance Show TemplateName where
 
 instance ToJSON TemplateName where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON TemplateName where
     parseJSON = Aeson.withText "TemplateName" $ \ raw ->
@@ -137,6 +139,7 @@ instance Show TemplateTitlePattern where
 
 instance ToJSON TemplateTitlePattern where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON TemplateTitlePattern where
     parseJSON = Aeson.withText "TemplateTitlePattern" $ \ raw ->
@@ -172,6 +175,7 @@ instance Show TemplateBody where
 
 instance ToJSON TemplateBody where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 -- | JSON デコード段階ではサイズ上限を強制せず、API リクエスト検証層で 'validateTemplateBody' を適用する。
 -- これによりサーバ側で 400 Bad Request ではなく 413 Payload Too Large を明確に返却できる。
@@ -230,16 +234,28 @@ instance ToJSON DocumentTemplate where
         , "updated_at"     .= tpl.tplUpdatedAt
         ]
 
+    toEncoding tpl = Aeson.pairs
+        (  "id"             .= tpl.tplId
+        <> "name"           .= tpl.tplName
+        <> "title_template" .= tpl.tplTitleTemplate
+        <> "body_template"  .= tpl.tplBodyTemplate
+        <> "format"         .= tpl.tplFormat
+        <> "folder"         .= tpl.tplFolder
+        <> "tags"           .= tpl.tplTags
+        <> "created_at"     .= tpl.tplCreatedAt
+        <> "updated_at"     .= tpl.tplUpdatedAt
+        )
+
 instance FromJSON DocumentTemplate where
     parseJSON = Aeson.withObject "DocumentTemplate" $ \ obj ->
         DocumentTemplate
             <$> obj Aeson..:  "id"
             <*> obj Aeson..:  "name"
-            <*> obj Aeson..:? "title_template" Aeson..!= emptyTemplateTitlePattern
-            <*> obj Aeson..:? "body_template"  Aeson..!= emptyTemplateBody
-            <*> obj Aeson..:? "format"         Aeson..!= FormatMarkdown
+            <*> obj Aeson..:! "title_template" Aeson..!= emptyTemplateTitlePattern
+            <*> obj Aeson..:! "body_template"  Aeson..!= emptyTemplateBody
+            <*> obj Aeson..:! "format"         Aeson..!= FormatMarkdown
             <*> obj Aeson..:? "folder"
-            <*> obj Aeson..:? "tags"           Aeson..!= emptyTagSet
+            <*> obj Aeson..:! "tags"           Aeson..!= emptyTagSet
             <*> obj Aeson..:  "created_at"
             <*> obj Aeson..:  "updated_at"
 
@@ -269,15 +285,24 @@ instance ToJSON UpsertTemplateRequest where
         , "tags"           .= req.reqTplTags
         ]
 
+    toEncoding req = Aeson.pairs
+        (  "name"           .= req.reqTplName
+        <> "title_template" .= req.reqTplTitleTemplate
+        <> "body_template"  .= req.reqTplBodyTemplate
+        <> "format"         .= req.reqTplFormat
+        <> "folder"         .= req.reqTplFolder
+        <> "tags"           .= req.reqTplTags
+        )
+
 instance FromJSON UpsertTemplateRequest where
     parseJSON = Aeson.withObject "UpsertTemplateRequest" $ \ obj ->
         UpsertTemplateRequest
             <$> obj Aeson..:  "name"
-            <*> obj Aeson..:? "title_template" Aeson..!= emptyTemplateTitlePattern
-            <*> obj Aeson..:? "body_template"  Aeson..!= emptyTemplateBody
-            <*> obj Aeson..:? "format"         Aeson..!= FormatMarkdown
+            <*> obj Aeson..:! "title_template" Aeson..!= emptyTemplateTitlePattern
+            <*> obj Aeson..:! "body_template"  Aeson..!= emptyTemplateBody
+            <*> obj Aeson..:! "format"         Aeson..!= FormatMarkdown
             <*> obj Aeson..:? "folder"
-            <*> obj Aeson..:? "tags"           Aeson..!= emptyTagSet
+            <*> obj Aeson..:! "tags"           Aeson..!= emptyTagSet
 
 -- | 'UpsertTemplateRequest' のドメイン制約 (本文バイト上限等) を検証する。
 validateUpsertTemplateRequest :: UpsertTemplateRequest -> Either ValidationError UpsertTemplateRequest
@@ -298,10 +323,13 @@ instance ToJSON TemplateListResponse where
         [ "templates" .= res.tplItems
         ]
 
+    toEncoding res = Aeson.pairs
+        ("templates" .= res.tplItems)
+
 instance FromJSON TemplateListResponse where
     parseJSON = Aeson.withObject "TemplateListResponse" $ \ obj ->
         TemplateListResponse
-            <$> obj Aeson..:? "templates" Aeson..!= []
+            <$> obj Aeson..:! "templates" Aeson..!= []
 
 -- | テンプレート文字列に @{{title}}@ プレースホルダ (大文字小文字・内側空白不問) が含まれているか判定する。
 hasTitlePlaceholder :: Text -> Bool

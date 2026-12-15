@@ -99,7 +99,7 @@ import           Data.Function                   ((&))
 import           Data.List                       (find, sortOn)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
+import           Data.Maybe                      (isJust, isNothing, listToMaybe, maybeToList)
 import           Data.Ord                        (Down(..))
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
@@ -188,10 +188,12 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderDeleteMode(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , FolderMutationResponse(..)
     , RenameFolderRequest(..)
     , RenameTagRequest(..)
+    , TagFilter(..)
     , TagFilterMode(..)
     , TagListResponse(..)
     , TagMutationResponse(..)
@@ -704,15 +706,25 @@ handleSaveCurrentSearch env = do
   where
     generateUniqueSavedSearchId :: Set Text -> SavedSearch -> Text
     generateUniqueSavedSearchId existing ss =
-        let seed :: Text
+        let (tagsTxt, tagModeTxt, untaggedFlag) = case ss.ssTagFilter of
+                TagFilterAll       -> ("", toText TagModeAnd, "0")
+                TagFilterUntagged  -> ("", toText TagModeAnd, "1")
+                TagFilterTags ts m -> (Txt.intercalate "," (map toText (tagSetToList ts)), toText m, "0")
+
+            (folderTxt, unfolderedFlag) = case ss.ssFolderFilter of
+                FolderFilterAll       -> ("", "0")
+                FolderFilterRoot      -> ("", "1")
+                FolderFilterPath fp _ -> (toText fp, "0")
+
+            seed :: Text
             seed = Txt.intercalate "|"
                 [ ss.ssName
-                , ss.ssQuery
-                , Txt.intercalate "," ss.ssTags
-                , toText ss.ssTagMode
-                , if ss.ssUntagged then "1" else "0"
-                , fromMaybe "" ss.ssFolder
-                , if ss.ssUnfoldered then "1" else "0"
+                , maybe "" toText ss.ssQuery
+                , tagsTxt
+                , tagModeTxt
+                , untaggedFlag
+                , folderTxt
+                , unfolderedFlag
                 , maybe "" toText ss.ssFormat
                 , if ss.ssPinned then "1" else "0"
                 , maybe "" toText ss.ssSort

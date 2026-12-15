@@ -57,6 +57,7 @@ instance Show ShareToken where
 
 instance ToJSON ShareToken where
     toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
 
 instance FromJSON ShareToken where
     parseJSON v = do
@@ -90,6 +91,7 @@ instance Show SharePasscode where
 
 instance ToJSON SharePasscode where
     toJSON (SharePasscode raw) = toJSON raw
+    toEncoding (SharePasscode raw) = toEncoding raw
 
 instance FromJSON SharePasscode where
     parseJSON v = do
@@ -157,6 +159,15 @@ instance ToJSON DocumentShareInfo where
         , "updated_at"   Aeson..= info.updatedAt
         ]
 
+    toEncoding info = Aeson.pairs
+        (  "token"        Aeson..= info.token
+        <> "expires_at"   Aeson..= info.expiresAt
+        <> "has_passcode" Aeson..= info.hasPasscode
+        <> "is_expired"   Aeson..= info.isExpired
+        <> "created_at"   Aeson..= info.createdAt
+        <> "updated_at"   Aeson..= info.updatedAt
+        )
+
 instance FromJSON DocumentShareInfo where
     parseJSON = Aeson.withObject "DocumentShareInfo" $ \ obj ->
         DocumentShareInfo
@@ -182,6 +193,11 @@ instance ToJSON DocumentShareStatusResponse where
         [ "shared" Aeson..= res.shared
         , "share"  Aeson..= res.share
         ]
+
+    toEncoding res = Aeson.pairs
+        (  "shared" Aeson..= res.shared
+        <> "share"  Aeson..= res.share
+        )
 
 instance FromJSON DocumentShareStatusResponse where
     parseJSON = Aeson.withObject "DocumentShareStatusResponse" $ \ obj ->
@@ -210,13 +226,20 @@ instance ToJSON UpsertDocumentShareRequest where
         , "rotate_token"   Aeson..= req.rotateToken
         ]
 
+    toEncoding req = Aeson.pairs
+        (  "expires_at"     Aeson..= req.expiresAt
+        <> "passcode"       Aeson..= req.passcode
+        <> "clear_passcode" Aeson..= req.clearPasscode
+        <> "rotate_token"   Aeson..= req.rotateToken
+        )
+
 instance FromJSON UpsertDocumentShareRequest where
     parseJSON = Aeson.withObject "UpsertDocumentShareRequest" $ \ obj ->
         UpsertDocumentShareRequest
             <$> obj Aeson..:? "expires_at"
             <*> obj Aeson..:? "passcode"
-            <*> obj Aeson..:? "clear_passcode" Aeson..!= False
-            <*> obj Aeson..:? "rotate_token"   Aeson..!= False
+            <*> obj Aeson..:! "clear_passcode" Aeson..!= False
+            <*> obj Aeson..:! "rotate_token"   Aeson..!= False
 
 -- | 共有リンク作成・更新リクエストの業務ルール (将来時刻の有効期限および新規パスコード最小文字数) を検証する。
 validateUpsertDocumentShareRequest
@@ -259,6 +282,14 @@ instance ToJSON PublicSharedDocument where
         , "expires_at" Aeson..= doc.expiresAt
         ]
 
+    toEncoding doc = Aeson.pairs
+        (  "title"      Aeson..= doc.title
+        <> "body"       Aeson..= doc.body
+        <> "format"     Aeson..= doc.format
+        <> "updated_at" Aeson..= doc.updatedAt
+        <> "expires_at" Aeson..= doc.expiresAt
+        )
+
 instance FromJSON PublicSharedDocument where
     parseJSON = Aeson.withObject "PublicSharedDocument" $ \ obj ->
         PublicSharedDocument
@@ -287,6 +318,12 @@ instance ToJSON PublicSharedDocumentResponse where
         , "document"          Aeson..= res.document
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "passcode_required" Aeson..= res.passcodeRequired
+        <> "expires_at"        Aeson..= res.expiresAt
+        <> "document"          Aeson..= res.document
+        )
+
 instance FromJSON PublicSharedDocumentResponse where
     parseJSON = Aeson.withObject "PublicSharedDocumentResponse" $ \ obj ->
         PublicSharedDocumentResponse
@@ -305,6 +342,9 @@ instance ToJSON UnlockSharedDocumentRequest where
     toJSON req = Aeson.object
         [ "passcode" Aeson..= req.passcode
         ]
+
+    toEncoding req = Aeson.pairs
+        ("passcode" Aeson..= req.passcode)
 
 instance FromJSON UnlockSharedDocumentRequest where
     parseJSON = Aeson.withObject "UnlockSharedDocumentRequest" $ \ obj ->

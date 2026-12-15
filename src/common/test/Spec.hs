@@ -8,10 +8,10 @@ module Main
 
 import qualified Data.Aeson                    as Aeson
 import qualified Data.Char                     as Char
-import           Data.Either                   (isLeft)
+import           Data.Either                   (fromRight, isLeft)
 import qualified Data.List.NonEmpty            as NE
 import qualified Data.Map.Strict               as Map
-import           Data.Maybe                    (isNothing)
+import           Data.Maybe                    (isJust, isNothing)
 import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
@@ -38,6 +38,7 @@ import           TamaTsuzura.Common.Api
     , RenameFolderRequest(..)
     , RenameTagRequest(..)
     , SystemVersionInfo(..)
+    , SearchQuery
     , TagCountEntry(..)
     , TagFilter(..)
     , TagFilterMode(..)
@@ -106,6 +107,48 @@ import           TamaTsuzura.Common.Auth
     , validateRegisterRequest
     , validateTrashRetentionDays
     , validateUpdateTrashRetentionRequest
+    )
+import           TamaTsuzura.Common.Display
+    ( EditorContentWidth(..)
+    , EditorFontFamily(..)
+    , EditorFontSize(..)
+    , EditorLineHeight(..)
+    , PreviewWritingDirection(..)
+    , ResolvedLocale(..)
+    , ThemeMode(..)
+    , UiLocale(..)
+    , localeCode
+    , parseBrowserLocale
+    , resolveUiLocale
+    )
+import           TamaTsuzura.Common.ExtensionKey
+    ( CommandId(..)
+    , ExtensionCommandKey(..)
+    , ExtensionId(..)
+    , parseExtensionCommandKey
+    )
+import           TamaTsuzura.Common.Macro
+    ( MacroMarkdownAction(..)
+    , MacroSearchSnapshot(..)
+    , MacroSlot(..)
+    , MacroSlotId(..)
+    , MacroStep(..)
+    , MacroStore(..)
+    , defaultMacroStore
+    , encodeMacroStoreValue
+    , maxMacroNameLength
+    , parseMacroStoreValue
+    , quickSlotId
+    , sanitizeMacroStore
+    , validateMacroStore
+    )
+import           TamaTsuzura.Common.Myers
+    ( MyersConfig(..)
+    , MyersEdit(..)
+    , computeMyersDiffFallback
+    , computeMyersDiffStrict
+    , defaultLineMyersConfig
+    , normalizeMyersBlocks
     )
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
@@ -237,15 +280,8 @@ import           TamaTsuzura.Common.Preferences
     , BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
     , SavedSearch(..)
-    , SyncedContentWidth(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
-    , SyncedFontFamily(..)
-    , SyncedFontSize(..)
-    , SyncedLineHeight(..)
-    , SyncedThemeMode(..)
-    , SyncedUiLocale(..)
-    , SyncedWritingDirection(..)
     , UpdateUserPreferencesRequest(..)
     , UserPreferencesPayload(..)
     , UserPreferencesResponse(..)
@@ -383,7 +419,7 @@ import           TamaTsuzura.Common.Validation
     , minUsernameLength
     , validationErrorField
     )
-import           Test.Hspec                    (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
+import           Test.Hspec                    (Expectation, Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
 import           Test.QuickCheck               (Gen, arbitrary, chooseInt, counterexample, elements, forAll, listOf, listOf1, oneof, property, sublistOf, vectorOf, withMaxSuccess)
 
 main :: IO ()
@@ -3260,29 +3296,29 @@ spec = do
         it "round-trips SyncedDisplaySettings, UserPreferencesResponse, and cursor DTOs through JSON and rejects invalid enums" $ do
             let disp :: SyncedDisplaySettings
                 disp = defaultSyncedDisplaySettings
-                    { theme                   = SyncedThemeDark
-                    , fontSize                = SyncedFontLarge
-                    , fontFamily              = SyncedFontSerif
-                    , lineHeight              = SyncedLineRelaxed
-                    , contentWidth            = SyncedWidthReadable
+                    { theme                   = ThemeDark
+                    , fontSize                = FontLarge
+                    , fontFamily              = FontFamilySerif
+                    , lineHeight              = LineHeightRelaxed
+                    , contentWidth            = ContentWidthReadable
                     , showLineNumbers         = False
                     , lineWrapping            = False
                     , typewriterScroll        = True
                     , showInvisibles          = True
                     , scrollSyncEnabled       = False
-                    , previewWritingDirection = SyncedWritingVertical
+                    , previewWritingDirection = WritingVertical
                     }
             Aeson.decode (Aeson.encode disp) `shouldBe` Just disp
             -- M70 Phase 2: Sepia / High-Contrast themes & XL font size round-trip and wire names
             let sepiaXl :: SyncedDisplaySettings
                 sepiaXl = defaultSyncedDisplaySettings
-                    { theme    = SyncedThemeSepia
-                    , fontSize = SyncedFontXLarge
+                    { theme    = ThemeSepia
+                    , fontSize = FontXLarge
                     }
                 highContrast :: SyncedDisplaySettings
                 highContrast = defaultSyncedDisplaySettings
-                    { theme    = SyncedThemeHighContrast
-                    , fontSize = SyncedFontXLarge
+                    { theme    = ThemeHighContrast
+                    , fontSize = FontXLarge
                     }
             Aeson.decode (Aeson.encode sepiaXl) `shouldBe` Just sepiaXl
             Aeson.decode (Aeson.encode highContrast) `shouldBe` Just highContrast
@@ -3293,15 +3329,15 @@ spec = do
             let mergedM70 :: SyncedDisplaySettings
                 mergedM70 = mergeSyncedDisplaySettings
                     (Just defaultSyncedDisplaySettings)
-                    (defaultSyncedDisplaySettings { fontSize = SyncedFontXLarge })
-                    (defaultSyncedDisplaySettings { theme = SyncedThemeHighContrast })
-            mergedM70.theme `shouldBe` SyncedThemeHighContrast
-            mergedM70.fontSize `shouldBe` SyncedFontXLarge
+                    (defaultSyncedDisplaySettings { fontSize = FontXLarge })
+                    (defaultSyncedDisplaySettings { theme = ThemeHighContrast })
+            mergedM70.theme `shouldBe` ThemeHighContrast
+            mergedM70.fontSize `shouldBe` FontXLarge
             -- M70 Phase 3: UI locale round-trip, validation, and 3-way merge
             let enDisp :: SyncedDisplaySettings
-                enDisp = defaultSyncedDisplaySettings { locale = SyncedLocaleEn }
+                enDisp = defaultSyncedDisplaySettings { locale = LocaleEn }
                 jaDisp :: SyncedDisplaySettings
-                jaDisp = defaultSyncedDisplaySettings { locale = SyncedLocaleJa }
+                jaDisp = defaultSyncedDisplaySettings { locale = LocaleJa }
             Aeson.decode (Aeson.encode enDisp) `shouldBe` Just enDisp
             Aeson.decode (Aeson.encode jaDisp) `shouldBe` Just jaDisp
             (Aeson.decode "{\"locale\":\"en\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Just enDisp
@@ -3310,10 +3346,10 @@ spec = do
             let mergedLoc :: SyncedDisplaySettings
                 mergedLoc = mergeSyncedDisplaySettings
                     (Just defaultSyncedDisplaySettings)
-                    (defaultSyncedDisplaySettings { locale = SyncedLocaleEn })
-                    (defaultSyncedDisplaySettings { theme = SyncedThemeSepia })
-            mergedLoc.locale `shouldBe` SyncedLocaleEn
-            mergedLoc.theme `shouldBe` SyncedThemeSepia
+                    (defaultSyncedDisplaySettings { locale = LocaleEn })
+                    (defaultSyncedDisplaySettings { theme = ThemeSepia })
+            mergedLoc.locale `shouldBe` LocaleEn
+            mergedLoc.theme `shouldBe` ThemeSepia
             (Aeson.decode "{\"theme\":\"neon\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"font_size\":\"giant\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
             (Aeson.decode "{\"preview_writing_direction\":\"diagonal\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
@@ -3330,29 +3366,28 @@ spec = do
                 `shouldBe` Just emptyUserPreferencesPayload
 
             Right doc1 <- pure (mkDocumentId "doc-m54-1")
+            Right sqM54 <- pure (mkSearchQuery "第一章 -没")
+            Right tsM54 <- pure (mkTagSetFromTexts ["novel", "active"])
+            Right fpM54 <- pure (mkFolderPath "novels/arc1")
             let ts :: UTCTime
                 ts = UTCTime (fromGregorian 2026 12 8) (secondsToDiffTime 3600)
-                macroJson :: Aeson.Value
-                macroJson = Aeson.object
-                    [ "activeSlotId"       Aeson..= ("slot-a" :: Text)
-                    , "slots"              Aeson..= [Aeson.object ["slotId" Aeson..= ("slot-a" :: Text), "name" Aeson..= ("挨拶" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]]
-                    , "lastRepeatCount"    Aeson..= (3 :: Int)
-                    , "lastRepeatUntilEnd" Aeson..= False
-                    ]
+                macroStoreSample :: MacroStore
+                macroStoreSample = MacroStore
+                    { activeSlotId       = MacroSlotId "slot-a"
+                    , slots              = [MacroSlot { slotId = MacroSlotId "slot-a", name = "挨拶", steps = [] }]
+                    , lastRepeatCount    = 3
+                    , lastRepeatUntilEnd = False
+                    }
                 sampleSaved :: SavedSearch
                 sampleSaved = SavedSearch
-                    { ssId                = "ss-novels"
-                    , ssName              = "執筆中の小説"
-                    , ssQuery             = "第一章 -没"
-                    , ssTags              = ["novel", "active"]
-                    , ssTagMode           = TagModeAnd
-                    , ssUntagged          = False
-                    , ssFolder            = Just "novels/arc1"
-                    , ssUnfoldered        = False
-                    , ssIncludeSubfolders = True
-                    , ssFormat            = Just FormatMarkdown
-                    , ssPinned            = True
-                    , ssSort              = Just SortUpdatedDesc
+                    { ssId           = "ss-novels"
+                    , ssName         = "執筆中の小説"
+                    , ssQuery        = sqM54
+                    , ssTagFilter    = TagFilterTags tsM54 TagModeAnd
+                    , ssFolderFilter = FolderFilterPath fpM54 True
+                    , ssFormat       = Just FormatMarkdown
+                    , ssPinned       = True
+                    , ssSort         = Just SortUpdatedDesc
                     }
                 payload :: UserPreferencesPayload
                 payload = UserPreferencesPayload
@@ -3360,7 +3395,7 @@ spec = do
                     , enabledExtensions = ["markdown-formatter", "ruby-tools"]
                     , extensionParams   = Map.singleton "markdown-formatter/normalize" (Map.singleton "mode" "safe")
                     , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-Shift-KeyB"), ("builtin:italic", Nothing)]
-                    , keyboardMacros    = Just macroJson
+                    , keyboardMacros    = Just macroStoreSample
                     , writingGoals      = Map.singleton doc1 4000
                     , savedSearches     = [sampleSaved]
                     , quickBarCommands  = Just ["markdown-formatter/insert-toc", "ruby-tools/normalize-ruby"]
@@ -3401,12 +3436,12 @@ spec = do
                         , ("ext/empty", Map.empty)
                         ]
                     , customShortcuts   = Map.singleton "builtin:bold" (Just " Mod-Shift-KeyB ")
-                    , keyboardMacros    = Just $ Aeson.object
-                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
-                        , "slots"              Aeson..= [Aeson.object ["slotId" Aeson..= ("slot-1" :: Text), "name" Aeson..= ("M1" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]]
-                        , "lastRepeatCount"    Aeson..= (5 :: Int)
-                        , "lastRepeatUntilEnd" Aeson..= True
-                        ]
+                    , keyboardMacros    = Just MacroStore
+                        { activeSlotId       = quickSlotId
+                        , slots              = [MacroSlot (MacroSlotId "slot-1") "M1" []]
+                        , lastRepeatCount    = 5
+                        , lastRepeatUntilEnd = True
+                        }
                     , writingGoals      = Map.singleton doc1 2500
                     }
             case validateUpdateUserPreferencesRequest (UpdateUserPreferencesRequest (Just 0) raw) of
@@ -3434,44 +3469,54 @@ spec = do
 
             let tooManySlots :: UserPreferencesPayload
                 tooManySlots = emptyUserPreferencesPayload
-                    { keyboardMacros = Just $ Aeson.object
-                        [ "slots" Aeson..= [Aeson.object ["slotId" Aeson..= Txt.pack ("s" <> show i)] | i <- [1 .. maxMacroSlotsCount + 1]]
-                        ]
+                    { keyboardMacros = Just defaultMacroStore
+                        { slots = [MacroSlot (MacroSlotId (Txt.pack ("s" <> show i))) "" [] | i <- [1 .. maxMacroSlotsCount + 1]]
+                        }
                     }
             validateUserPreferencesPayload tooManySlots `shouldSatisfy` isLeft
 
-            -- Malformed macro payloads (non-object slot, missing/duplicate/control slotId, invalid repeat count/flag/activeSlotId)
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [1 :: Int]]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["name" Aeson..= ("no-id" :: Text)]]]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["slotId" Aeson..= ("dup" :: Text)], Aeson.object ["slotId" Aeson..= ("dup" :: Text)]]]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["slotId" Aeson..= ("bad\nid" :: Text)]]]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["lastRepeatCount" Aeson..= (0 :: Int)]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["lastRepeatUntilEnd" Aeson..= ("yes" :: Text)]) })
-                `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["activeSlotId" Aeson..= (123 :: Int)]) })
-                `shouldSatisfy` isLeft
+            -- Malformed macro JSON (non-object slot, missing slotId, wrong field types) rejected at FromJSON boundary
+            (Aeson.decode "{\"keyboard_macros\":{\"slots\":[1]}}" :: Maybe UserPreferencesPayload)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"keyboard_macros\":{\"slots\":[{\"name\":\"no-id\"}]}}" :: Maybe UserPreferencesPayload)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"keyboard_macros\":{\"lastRepeatUntilEnd\":\"yes\"}}" :: Maybe UserPreferencesPayload)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"keyboard_macros\":{\"activeSlotId\":123}}" :: Maybe UserPreferencesPayload)
+                `shouldBe` Nothing
+            -- Domain-level MacroStore validation rejects duplicate/control slotIds, invalid repeat count, >64 char slot names
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { keyboardMacros = Just defaultMacroStore
+                    { slots = [MacroSlot (MacroSlotId "dup") "" [], MacroSlot (MacroSlotId "dup") "" []]
+                    }
+                }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { keyboardMacros = Just defaultMacroStore
+                    { slots = [MacroSlot (MacroSlotId "bad\nid") "" []]
+                    }
+                }) `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { keyboardMacros = Just defaultMacroStore { lastRepeatCount = 0 }
+                }) `shouldSatisfy` isLeft
 
             let badGoal :: UserPreferencesPayload
                 badGoal = emptyUserPreferencesPayload { writingGoals = Map.singleton doc1 0 }
             validateUserPreferencesPayload badGoal `shouldSatisfy` isLeft
 
             -- Oversized payload (> 256 KiB) rejected with ErrPayloadTooLarge
-            let oversizedMacros :: Aeson.Value
-                oversizedMacros = Aeson.object
-                    [ "activeSlotId" Aeson..= ("quick" :: Text)
-                    , "slots"        Aeson..=
-                        [ Aeson.object
-                            [ "slotId" Aeson..= ("big" :: Text)
-                            , "name"   Aeson..= ("Big" :: Text)
-                            , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate (maxUserPreferencesBytes + 1024) "a"]]
-                            ]
+            let oversizedMacros :: MacroStore
+                oversizedMacros = MacroStore
+                    { activeSlotId       = quickSlotId
+                    , slots              =
+                        [ MacroSlot
+                            { slotId = MacroSlotId "big"
+                            , name   = "Big"
+                            , steps  = replicate 80 (MacroInsertText (Txt.replicate 4000 "a"))
+                            }
                         ]
-                    ]
+                    , lastRepeatCount    = 1
+                    , lastRepeatUntilEnd = False
+                    }
                 oversized :: UserPreferencesPayload
                 oversized = emptyUserPreferencesPayload { keyboardMacros = Just oversizedMacros }
             case validateUserPreferencesPayload oversized of
@@ -3511,24 +3556,24 @@ spec = do
         it "performs lossless 3-way merge across concurrent display, nested extension params, shortcuts, goals, and real MacroStore JSON" $ do
             Right doc1 <- pure (mkDocumentId "doc-m-1")
             Right doc2 <- pure (mkDocumentId "doc-m-2")
-            let slotA :: Aeson.Value
-                slotA = Aeson.object ["slotId" Aeson..= ("slot-a" :: Text), "name" Aeson..= ("共通" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
-                slotB :: Aeson.Value
-                slotB = Aeson.object ["slotId" Aeson..= ("slot-b" :: Text), "name" Aeson..= ("端末B追加" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
-                slotC :: Aeson.Value
-                slotC = Aeson.object ["slotId" Aeson..= ("slot-c" :: Text), "name" Aeson..= ("端末A追加" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
+            let slotA :: MacroSlot
+                slotA = MacroSlot { slotId = MacroSlotId "slot-a", name = "共通", steps = [] }
+                slotB :: MacroSlot
+                slotB = MacroSlot { slotId = MacroSlotId "slot-b", name = "端末B追加", steps = [] }
+                slotC :: MacroSlot
+                slotC = MacroSlot { slotId = MacroSlotId "slot-c", name = "端末A追加", steps = [] }
                 baseP :: UserPreferencesPayload
                 baseP = UserPreferencesPayload
                     { display           = Just defaultSyncedDisplaySettings
                     , enabledExtensions = ["markdown-formatter"]
                     , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "1"), ("k2", "2")])
                     , customShortcuts   = Map.singleton "builtin:bold" (Just "Mod-KeyB")
-                    , keyboardMacros    = Just $ Aeson.object
-                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
-                        , "slots"              Aeson..= [slotA]
-                        , "lastRepeatCount"    Aeson..= (1 :: Int)
-                        , "lastRepeatUntilEnd" Aeson..= False
-                        ]
+                    , keyboardMacros    = Just MacroStore
+                        { activeSlotId       = quickSlotId
+                        , slots              = [slotA]
+                        , lastRepeatCount    = 1
+                        , lastRepeatUntilEnd = False
+                        }
                     , writingGoals      = Map.singleton doc1 1000
                     , savedSearches     = []
                     , quickBarCommands  = Nothing
@@ -3536,37 +3581,37 @@ spec = do
                     }
                 serverP :: UserPreferencesPayload
                 serverP = baseP
-                    { display           = Just defaultSyncedDisplaySettings { fontFamily = SyncedFontSerif }
+                    { display           = Just defaultSyncedDisplaySettings { fontFamily = FontFamilySerif }
                     , enabledExtensions = ["markdown-formatter", "ruby-tools"]
                     , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "1"), ("k2", "server-2")])
                     , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-KeyB"), ("builtin:italic", Just "Mod-Shift-KeyI")]
-                    , keyboardMacros    = Just $ Aeson.object
-                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
-                        , "slots"              Aeson..= [slotA, slotB]
-                        , "lastRepeatCount"    Aeson..= (7 :: Int)
-                        , "lastRepeatUntilEnd" Aeson..= False
-                        ]
+                    , keyboardMacros    = Just MacroStore
+                        { activeSlotId       = quickSlotId
+                        , slots              = [slotA, slotB]
+                        , lastRepeatCount    = 7
+                        , lastRepeatUntilEnd = False
+                        }
                     , writingGoals      = Map.fromList [(doc1, 1000), (doc2, 2000)]
                     }
                 localP :: UserPreferencesPayload
                 localP = baseP
-                    { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                    { display           = Just defaultSyncedDisplaySettings { theme = ThemeDark }
                     , enabledExtensions = ["markdown-formatter", "text-stats"]
                     , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "local-1"), ("k2", "2")])
                     , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-Shift-KeyB")]
-                    , keyboardMacros    = Just $ Aeson.object
-                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
-                        , "slots"              Aeson..= [slotA, slotC]
-                        , "lastRepeatCount"    Aeson..= (1 :: Int)
-                        , "lastRepeatUntilEnd" Aeson..= True
-                        ]
+                    , keyboardMacros    = Just MacroStore
+                        { activeSlotId       = quickSlotId
+                        , slots              = [slotA, slotC]
+                        , lastRepeatCount    = 1
+                        , lastRepeatUntilEnd = True
+                        }
                     , writingGoals      = Map.singleton doc1 3000
                     }
                 merged :: UserPreferencesPayload
                 merged = mergeUserPreferencesPayload (Just baseP) serverP localP
             merged.display `shouldBe` Just defaultSyncedDisplaySettings
-                { theme      = SyncedThemeDark
-                , fontFamily = SyncedFontSerif
+                { theme      = ThemeDark
+                , fontFamily = FontFamilySerif
                 }
             merged.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools", "text-stats"]
             -- Nested extensionParams merge preserves both local k1 and server k2 edits
@@ -3577,12 +3622,12 @@ spec = do
                 ]
             merged.writingGoals `shouldBe` Map.fromList [(doc1, 3000), (doc2, 2000)]
             -- MacroStore preserves all 3 slots, "quick" activeSlotId (even though absent from slots), server lastRepeatCount=7, and local lastRepeatUntilEnd=True
-            merged.keyboardMacros `shouldBe` Just (Aeson.object
-                [ "activeSlotId"       Aeson..= ("quick" :: Text)
-                , "slots"              Aeson..= [slotA, slotB, slotC]
-                , "lastRepeatCount"    Aeson..= (7 :: Int)
-                , "lastRepeatUntilEnd" Aeson..= True
-                ])
+            merged.keyboardMacros `shouldBe` Just MacroStore
+                { activeSlotId       = quickSlotId
+                , slots              = [slotA, slotB, slotC]
+                , lastRepeatCount    = 7
+                , lastRepeatUntilEnd = True
+                }
 
         it "satisfies 3-way merge idempotency, single-side preservation, and cap invariants over arbitrary payloads (QuickCheck)" $
             let genDisp :: Gen SyncedDisplaySettings
@@ -3616,20 +3661,20 @@ spec = do
                     ((,) <$> elements ["builtin:bold", "builtin:italic", "ext:ruby-tools/strip"]
                          <*> elements [Nothing, Just "Mod-Shift-KeyB", Just "Mod-Alt-KeyR"])
 
-                genMacros :: Gen (Maybe Aeson.Value)
+                genMacros :: Gen (Maybe MacroStore)
                 genMacros = do
                     slotIds <- Set.toAscList . Set.fromList <$> listOf (elements (["slot-1", "slot-2", "slot-3"] :: [Text]))
-                    let slotsJson :: [Aeson.Value]
-                        slotsJson = [Aeson.object ["slotId" Aeson..= sid, "name" Aeson..= sid, "steps" Aeson..= ([] :: [Aeson.Value])] | sid <- slotIds]
+                    let slotVals :: [MacroSlot]
+                        slotVals = [MacroSlot (MacroSlotId sid) sid [] | sid <- slotIds]
                     activeSid <- elements ("quick" : slotIds)
                     repCnt <- elements [1 :: Int, 3, 10]
                     untilEnd <- arbitrary :: Gen Bool
-                    pure $ Just $ Aeson.object
-                        [ "activeSlotId"       Aeson..= activeSid
-                        , "slots"              Aeson..= slotsJson
-                        , "lastRepeatCount"    Aeson..= repCnt
-                        , "lastRepeatUntilEnd" Aeson..= untilEnd
-                        ]
+                    pure $ Just MacroStore
+                        { activeSlotId       = MacroSlotId activeSid
+                        , slots              = slotVals
+                        , lastRepeatCount    = repCnt
+                        , lastRepeatUntilEnd = untilEnd
+                        }
 
                 genGoals :: Gen (Map.Map DocumentId Int)
                 genGoals = do
@@ -3639,24 +3684,22 @@ spec = do
 
                 genSavedSearches :: Gen [SavedSearch]
                 genSavedSearches = do
+                    let queries :: [Maybe SearchQuery]
+                        queries = Nothing : [sq | rawQ <- ["小説", "alpha -beta"], Right sq <- [mkSearchQuery rawQ]]
                     sids <- Set.toAscList . Set.fromList <$> listOf (elements (["ss-1", "ss-2", "ss-3"] :: [Text]))
                     mapM (\ sid -> do
                         nm <- elements ["執筆中", "メモ", "ピン留め"]
-                        q  <- elements ["", "小説", "alpha -beta"]
+                        q  <- elements queries
                         pin <- arbitrary
                         pure SavedSearch
-                            { ssId                = sid
-                            , ssName              = nm
-                            , ssQuery             = q
-                            , ssTags              = []
-                            , ssTagMode           = TagModeAnd
-                            , ssUntagged          = False
-                            , ssFolder            = Nothing
-                            , ssUnfoldered        = False
-                            , ssIncludeSubfolders = True
-                            , ssFormat            = Nothing
-                            , ssPinned            = pin
-                            , ssSort              = Nothing
+                            { ssId           = sid
+                            , ssName         = nm
+                            , ssQuery        = q
+                            , ssTagFilter    = TagFilterAll
+                            , ssFolderFilter = FolderFilterAll
+                            , ssFormat       = Nothing
+                            , ssPinned       = pin
+                            , ssSort         = Nothing
                             }) sids
 
                 genQuickBar :: Gen (Maybe [Text])
@@ -3872,22 +3915,21 @@ spec = do
                         && not (any (Txt.null . snd) segs)
 
         it "validates, normalizes, and 3-way merges SavedSearch entries in UserPreferencesPayload" $ do
+            Right sqNovel <- pure (mkSearchQuery "  小説  ")
+            Right tsTag1  <- pure (mkTagSetFromTexts ["tag1", "tag1"])
+            Right fpCh1   <- pure (mkFolderPath "novel/ch1")
             let mkSS :: Text -> Text -> SavedSearch
                 mkSS sid nm = SavedSearch
-                    { ssId                = sid
-                    , ssName              = nm
-                    , ssQuery             = "  小説  "
-                    , ssTags              = ["tag1", "tag1"]
-                    , ssTagMode           = TagModeOr
-                    , ssUntagged          = False
-                    , ssFolder            = Just "novel/ch1"
-                    , ssUnfoldered        = False
-                    , ssIncludeSubfolders = True
-                    , ssFormat            = Just FormatMarkdown
-                    , ssPinned            = True
-                    , ssSort              = Just SortTitleAsc
+                    { ssId           = sid
+                    , ssName         = nm
+                    , ssQuery        = sqNovel
+                    , ssTagFilter    = TagFilterTags tsTag1 TagModeOr
+                    , ssFolderFilter = FolderFilterPath fpCh1 True
+                    , ssFormat       = Just FormatMarkdown
+                    , ssPinned       = True
+                    , ssSort         = Just SortTitleAsc
                     }
-            -- Normalization trims name/query and deduplicates tags
+            -- Normalization trims name and keeps validated SearchQuery / TagFilter / FolderFilter
             case validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-1" "  お気に入り  "] }) of
                 Left err -> fail ("Expected valid saved search, got: " <> show err)
                 Right (norm, _, _) ->
@@ -3895,12 +3937,12 @@ spec = do
                         [ss] -> do
                             ss.ssId `shouldBe` "ss-1"
                             ss.ssName `shouldBe` "お気に入り"
-                            ss.ssQuery `shouldBe` "小説"
-                            ss.ssTags `shouldBe` ["tag1"]
+                            fmap toText ss.ssQuery `shouldBe` Just "小説"
+                            ss.ssTagFilter `shouldBe` TagFilterTags tsTag1 TagModeOr
                         other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
 
-            -- Reject whitespace in ID, empty name, duplicate IDs, > maxSavedSearchesCount, invalid folder path;
-            -- normalize unfoldered=True -> folder=Nothing and untagged=True -> tags=[]
+            -- Reject whitespace in ID, empty name, duplicate IDs, > maxSavedSearchesCount;
+            -- JSON boundary rejects invalid folder paths and normalizes contradictory unfoldered/untagged JSON wire flags
             validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS " ss-1 " "A"] })
                 `shouldSatisfy` isLeft
             validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-1" "   "] })
@@ -3909,16 +3951,13 @@ spec = do
                 `shouldSatisfy` isLeft
             validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS (Txt.pack ("ss-" <> show i)) (Txt.pack ("N" <> show i)) | i <- [1 .. maxSavedSearchesCount + 1]] })
                 `shouldSatisfy` isLeft
-            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [(mkSS "ss-bad" "Bad") { ssFolder = Just "../escape" }] })
-                `shouldSatisfy` isLeft
-            case validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [(mkSS "ss-norm" "Norm") { ssUnfoldered = True, ssUntagged = True }] }) of
-                Left err -> fail ("Expected normalized saved search, got: " <> show err)
-                Right (norm, _, _) ->
-                    case norm.savedSearches of
-                        [ss] -> do
-                            ss.ssFolder `shouldBe` Nothing
-                            ss.ssTags `shouldBe` []
-                        other -> expectationFailure ("Expected 1 normalized saved search, got: " <> show other)
+            (Aeson.decode "{\"id\":\"ss-bad\",\"name\":\"Bad\",\"folder\":\"../escape\"}" :: Maybe SavedSearch)
+                `shouldBe` Nothing
+            case (Aeson.decode "{\"id\":\"ss-norm\",\"name\":\"Norm\",\"tags\":[\"tag1\"],\"untagged\":true,\"folder\":\"novel/ch1\",\"unfoldered\":true}" :: Maybe SavedSearch) of
+                Nothing -> expectationFailure "Expected contradictory untagged/unfoldered SavedSearch JSON to normalize"
+                Just ss -> do
+                    ss.ssFolderFilter `shouldBe` FolderFilterRoot
+                    ss.ssTagFilter `shouldBe` TagFilterUntagged
 
             -- 3-way merge: concurrent add + delete preserves both edits
             let ssCommon = mkSS "ss-common" "共通"
@@ -4452,3 +4491,387 @@ spec = do
                     info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
             matchesSearchFields (parseSearchQueryText "work") "無題" "本文" (either (const Nothing) Just (mkFolderPath "work/notes")) emptyTagSet
                 `shouldBe` True
+
+    describe "M76 Phase 1: Common.Myers, Common.Display/Macro/ExtensionKey, and RF-API-07 JSON consistency" $ do
+        it "satisfies Myers diff round-trip invariants for both fallback and strict modes (QuickCheck)" $
+            let applyEdit :: MyersEdit Char -> [Char]
+                applyEdit (MyersEqual x)  = [x]
+                applyEdit (MyersRemove _) = []
+                applyEdit (MyersAdd x)    = [x]
+
+                recoverEdit :: MyersEdit Char -> [Char]
+                recoverEdit (MyersEqual x)  = [x]
+                recoverEdit (MyersRemove x) = [x]
+                recoverEdit (MyersAdd _)    = []
+
+                applyEdits :: [MyersEdit Char] -> [Char]
+                applyEdits = concatMap applyEdit
+
+                recoverSource :: [MyersEdit Char] -> [Char]
+                recoverSource = concatMap recoverEdit
+
+                genSmall :: Gen [Char]
+                genSmall = listOf (elements ['a', 'b', 'c', 'd'])
+            in  forAll ((,) <$> genSmall <*> genSmall) $ \ (xs, ys) ->
+                    let fallbackEdits :: [MyersEdit Char]
+                        fallbackEdits = normalizeMyersBlocks (computeMyersDiffFallback defaultLineMyersConfig xs ys)
+                        strictEdits :: Maybe [MyersEdit Char]
+                        strictEdits = computeMyersDiffStrict defaultLineMyersConfig xs ys
+                    in  recoverSource fallbackEdits == xs
+                            && applyEdits fallbackEdits == ys
+                            && case strictEdits of
+                                Nothing -> False
+                                Just se -> recoverSource se == xs && applyEdits se == ys
+
+        it "respects MyersConfig budget overflow in strict vs fallback modes and zero-copy splitLinesPreserveNewlines" $ do
+            let tinyCfg :: MyersConfig
+                tinyCfg = MyersConfig { maxHalfDistance = 1, maxWorkSteps = 4 }
+                xs :: [Int]
+                xs = [1 .. 10]
+                ys :: [Int]
+                ys = [11 .. 20]
+            computeMyersDiffStrict tinyCfg xs ys `shouldBe` Nothing
+            let fb :: [MyersEdit Int]
+                fb = computeMyersDiffFallback tinyCfg xs ys
+            [x | MyersRemove x <- fb] `shouldBe` xs
+            [y | MyersAdd y <- fb] `shouldBe` ys
+            -- Zero-copy UTF-8 splitLinesPreserveNewlines round-trips ASCII, Japanese, emoji, CRLF, and no trailing newline
+            let samples :: [Text]
+                samples =
+                    [ ""
+                    , "\n"
+                    , "single line"
+                    , "日本語\n絵文字😀🎉\r\n最終行"
+                    , "\n\n中間\n"
+                    ]
+            mapM_ (\ s -> Txt.concat (splitLinesPreserveNewlines s) `shouldBe` s) samples
+
+        it "enforces unified 64-char macro slot name limit on validation while decoding legacy >64-char DB JSON cleanly" $ do
+            let legacyLongName :: Text
+                legacyLongName = Txt.replicate (maxMacroNameLength + 20) "あ"
+                legacyStore :: MacroStore
+                legacyStore = defaultMacroStore
+                    { slots = [MacroSlot (MacroSlotId "legacy-1") legacyLongName [MacroInsertText "hello"]]
+                    }
+            -- FromJSON decodes legacy 84-char slot name cleanly (no GET crash on existing DB rows)
+            Aeson.decode (Aeson.encode legacyStore) `shouldBe` Just legacyStore
+            -- PUT validation enforces unified 64-char limit (maxMacroNameLength)
+            validateMacroStore legacyStore `shouldSatisfy` isLeft
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just legacyStore }) of
+                Left err -> do
+                    err.code `shouldBe` ErrValidation
+                    err.field `shouldBe` Just "keyboard_macros"
+                Right _ -> expectationFailure "Expected >64-char macro slot name to fail validation"
+            -- Sanitize / defensive parseMacroStoreValue clamps raw >64-char legacy JSON to 64 chars
+            let rawLegacyJson :: Aeson.Value
+                rawLegacyJson = Aeson.toJSON legacyStore
+                clamped :: MacroStore
+                clamped = parseMacroStoreValue (Just rawLegacyJson)
+            map (Txt.length . (.name)) clamped.slots `shouldBe` [maxMacroNameLength]
+            sanitizeMacroStore legacyStore `shouldBe` clamped
+            encodeMacroStoreValue legacyStore `shouldBe` Aeson.toJSON clamped
+            -- FromJSON MacroSlot skips unknown future step types alongside valid steps,
+            -- and FromJSON MacroStore treats explicit activeSlotId: null as quickSlotId
+            let futureJson :: Aeson.Value
+                futureJson = Aeson.object
+                    [ "activeSlotId" Aeson..= Aeson.Null
+                    , "slots"        Aeson..=
+                        [ Aeson.object
+                            [ "slotId" Aeson..= ("slot-future" :: Text)
+                            , "name"   Aeson..= ("Future" :: Text)
+                            , "steps"  Aeson..=
+                                [ Aeson.object ["type" Aeson..= ("insertText" :: Text), "text" Aeson..= ("ok" :: Text)]
+                                , Aeson.object ["type" Aeson..= ("futureUnknownStep" :: Text), "payload" Aeson..= (42 :: Int)]
+                                ]
+                            ]
+                        ]
+                    ]
+            Aeson.decode (Aeson.encode futureJson) `shouldBe` Just MacroStore
+                { activeSlotId       = quickSlotId
+                , slots              = [MacroSlot (MacroSlotId "slot-future") "Future" [MacroInsertText "ok"]]
+                , lastRepeatCount    = 1
+                , lastRepeatUntilEnd = False
+                }
+            -- FromJSON MacroStep extensionCmd rejects control characters (even leading/trailing) and internal whitespace
+            (Aeson.decode "{\"type\":\"extensionCmd\",\"extensionId\":\"\\nruby-tools\\t\",\"commandId\":\"strip-ruby\"}" :: Maybe MacroStep)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"type\":\"extensionCmd\",\"extensionId\":\"ruby tools\",\"commandId\":\"strip-ruby\"}" :: Maybe MacroStep)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"type\":\"extensionCmd\",\"extensionId\":\"ruby-tools\",\"commandId\":\"strip/ruby\"}" :: Maybe MacroStep)
+                `shouldBe` Nothing
+            -- All MacroStep & MacroMarkdownAction variants round-trip through ToJSON/toEncoding/FromJSON
+            let richSteps :: [MacroStep]
+                richSteps =
+                    [ MacroInsertText "テキスト"
+                    , MacroEditorCmd "deleteCharBackward"
+                    , MacroSearchMove True (Just (MacroSearchSnapshot "探す" True False False))
+                    , MacroSearchMove False Nothing
+                    , MacroSearchReplace (MacroSearchSnapshot "探す" False True False) "置換" False
+                    , MacroMarkdownCmd (MacroInlineFormat "bold")
+                    , MacroMarkdownCmd (MacroHeading 2)
+                    , MacroMarkdownCmd (MacroListFormat "bullet")
+                    , MacroMarkdownCmd MacroToggleBlockquote
+                    , MacroMarkdownCmd MacroToggleTaskDone
+                    , MacroMarkdownCmd MacroInsertLink
+                    , MacroMarkdownCmd (MacroInsertRuby "｜" "《" "》")
+                    , MacroMarkdownCmd (MacroInsertSnippet "「" "」" False)
+                    , MacroMarkdownCmd (MacroWrapSelection "(" ")")
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") (Just (Map.singleton "mode" "all"))
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing
+                    ]
+                richStore :: MacroStore
+                richStore = MacroStore (MacroSlotId "rich") [MacroSlot (MacroSlotId "rich") "リッチ" richSteps] 4 True
+            Aeson.decode (Aeson.encode richStore) `shouldBe` Just richStore
+            Aeson.decode (Aeson.encode richStore) `shouldBe` Just (Aeson.toJSON richStore)
+
+        it "unifies ExtensionCommandKey validation across extension_params, quick_bar_commands, and save_hook_commands" $ do
+            parseExtensionCommandKey "ruby-tools/strip-ruby"
+                `shouldBe` Right (ExtensionCommandKey (ExtensionId "ruby-tools") (CommandId "strip-ruby"))
+            parseExtensionCommandKey "missing-slash" `shouldSatisfy` isLeft
+            parseExtensionCommandKey "a/b/c" `shouldSatisfy` isLeft
+            parseExtensionCommandKey "ext / cmd" `shouldSatisfy` isLeft
+            parseExtensionCommandKey "ext/\ncmd" `shouldSatisfy` isLeft
+            -- extension_params and enabled_extensions now enforce the same ExtensionKey validation
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { enabledExtensions = ["bad/ext"] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { enabledExtensions = ["bad ext"] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { extensionParams = Map.singleton "missing-slash" (Map.singleton "k" "v") })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload
+                { extensionParams = Map.singleton "a/b/c" (Map.singleton "k" "v") })
+                `shouldSatisfy` isLeft
+            -- Display locale helpers work in Common.Display
+            resolveUiLocale LocaleAuto ResolvedLocaleEn `shouldBe` ResolvedLocaleEn
+            resolveUiLocale LocaleEn ResolvedLocaleJa `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "en-US" `shouldBe` ResolvedLocaleEn
+            parseBrowserLocale "ja-JP" `shouldBe` ResolvedLocaleJa
+            localeCode ResolvedLocaleEn `shouldBe` "en"
+
+        it "guarantees toEncoding == toJSON structural equivalence, DocumentId JSON keys, SearchQuery FromJSON, and non-null defaults (RF-API-07)" $ do
+            let checkEncodingEq :: Aeson.ToJSON a => a -> Expectation
+                checkEncodingEq x = Aeson.decode (Aeson.encode x) `shouldBe` Just (Aeson.toJSON x)
+
+            Right docId <- pure (mkDocumentId "doc-api07-1")
+            Right docTitle <- pure (mkDocumentTitle "テスト文書")
+            Right docBody <- pure (mkDocumentBody "本文")
+            Right fp <- pure (mkFolderPath "works/arc1")
+            Right ts <- pure (mkTagSetFromTexts ["tag-a", "tag-b"])
+            Right uid <- pure (mkUserId "user-api07")
+            Right uname <- pure (mkUsername "alice")
+            Right dname <- pure (mkDisplayName "Alice")
+            Right csrf <- pure (mkCsrfToken (Txt.replicate 32 "c"))
+            Right revId <- pure (mkRevisionId "rev-1")
+            Right cHash <- pure (mkContentHash (Txt.replicate 64 "a"))
+            Right sq <- pure (mkSearchQuery "検索語")
+            Right tok <- pure (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd")
+            Right pc <- pure (mkSharePasscode "secret-pass")
+            Right tplId <- pure (mkTemplateId "tpl-1")
+            Right tplName <- pure (mkTemplateName "小説テンプレート")
+            Right tplPat <- pure (mkTemplateTitlePattern "第{n}話")
+            Right tplBody <- pure (mkTemplateBody "本文ひな形")
+            let now :: UTCTime
+                now = UTCTime (fromGregorian 2026 12 16) (secondsToDiffTime 0)
+                doc :: Document
+                doc = Document
+                    { id        = docId
+                    , title     = docTitle
+                    , body      = docBody
+                    , format    = FormatMarkdown
+                    , tags      = ts
+                    , folder    = Just fp
+                    , isPinned  = True
+                    , revision  = initialRevisionNumber
+                    , createdAt = now
+                    , updatedAt = now
+                    , deletedAt = Nothing
+                    }
+                savedSearch :: SavedSearch
+                savedSearch = SavedSearch
+                    { ssId           = "ss-1"
+                    , ssName         = "保存"
+                    , ssQuery        = sq
+                    , ssTagFilter    = TagFilterTags ts TagModeAnd
+                    , ssFolderFilter = FolderFilterPath fp True
+                    , ssFormat       = Just FormatMarkdown
+                    , ssPinned       = True
+                    , ssSort         = Just SortUpdatedDesc
+                    }
+                prefsPayload :: UserPreferencesPayload
+                prefsPayload = UserPreferencesPayload
+                    { display           = Just defaultSyncedDisplaySettings
+                    , enabledExtensions = ["ruby-tools"]
+                    , extensionParams   = Map.singleton "ruby-tools/strip" (Map.singleton "k" "v")
+                    , customShortcuts   = Map.singleton "builtin:bold" (Just "Mod-KeyB")
+                    , keyboardMacros    = Just defaultMacroStore
+                    , writingGoals      = Map.singleton docId 2000
+                    , savedSearches     = [savedSearch]
+                    , quickBarCommands  = Just ["ruby-tools/strip"]
+                    , saveHookCommands  = ["trim-trailing-spaces/trim"]
+                    }
+                profile :: UserProfile
+                profile = UserProfile uid uname (Just dname) now
+                revSummary :: RevisionSummary
+                revSummary = RevisionSummary revId docId initialRevisionNumber Nothing docTitle FormatMarkdown cHash now Nothing Nothing 2 1
+                revDetail :: RevisionDetail
+                revDetail = RevisionDetail revId docId initialRevisionNumber Nothing docTitle docBody FormatMarkdown (UnifiedDiff "") cHash now Nothing Nothing 2 1
+                shareInfo :: DocumentShareInfo
+                shareInfo = DocumentShareInfo tok (Just now) True False now now
+                tpl :: DocumentTemplate
+                tpl = DocumentTemplate tplId tplName tplPat tplBody FormatMarkdown (Just fp) ts now now
+
+            checkEncodingEq doc
+            checkEncodingEq (toDocumentSummary doc)
+            checkEncodingEq (DocumentListResponse [toDocumentSummary doc] 1 (Map.singleton docId (SearchMatchInfo "hit" 1 (Just 1))))
+            checkEncodingEq (DocumentListResponse [] 0 Map.empty)
+            checkEncodingEq (SearchMatchInfo "hit" 1 Nothing)
+            checkEncodingEq (ApiError ErrValidation "invalid" (Just "title"))
+            checkEncodingEq (ApiError ErrNotFound "not found" Nothing)
+            checkEncodingEq healthOk
+            checkEncodingEq emptySystemVersionInfo
+            checkEncodingEq (mkSimpleTagListResponse (tagSetToList ts))
+            checkEncodingEq (mkSimpleFolderListResponse [fp])
+            checkEncodingEq defaultCreateDocumentRequest
+            checkEncodingEq (UpdateDocumentRequest docTitle docBody FormatMarkdown (Just fp) ts (Just True) (Just initialRevisionNumber) (Just now) Nothing Nothing)
+            checkEncodingEq (UpdateDocumentRequest docTitle docBody FormatMarkdown Nothing emptyTagSet Nothing Nothing Nothing Nothing Nothing)
+            checkEncodingEq (DocumentBatchRequest [docId] (BatchSetPinned True))
+            checkEncodingEq (DocumentBatchRequest [docId] (BatchAddTags ts))
+            checkEncodingEq (DocumentBatchRequest [docId] (BatchSetFolder (Just fp)))
+            checkEncodingEq (DocumentBatchResponse 1 [docId] [])
+            checkEncodingEq profile
+            checkEncodingEq (AuthSessionResponse profile csrf (Just now))
+            checkEncodingEq (AuthSessionResponse profile csrf Nothing)
+            checkEncodingEq (StorageUsageResponse 10 2 100 500 100 50 650 10000 50 (Just 30))
+            checkEncodingEq (UnifiedDiff "diff")
+            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] 1)
+            checkEncodingEq (RevisionListResponse [revSummary] 1)
+            checkEncodingEq revDetail
+            checkEncodingEq (RevisionCompareResponse docId revSummary revSummary False False (UnifiedDiff ""))
+            checkEncodingEq defaultRestoreRevisionRequest
+            checkEncodingEq (DocumentShareStatusResponse True (Just shareInfo))
+            checkEncodingEq (UpsertDocumentShareRequest (Just now) (Just pc) False True)
+            checkEncodingEq (PublicSharedDocumentResponse False (Just now) (Just (PublicSharedDocument docTitle docBody FormatMarkdown now (Just now))))
+            checkEncodingEq (UnlockSharedDocumentRequest pc)
+            checkEncodingEq (TemplateListResponse [tpl])
+            checkEncodingEq (UpsertTemplateRequest tplName tplPat tplBody FormatMarkdown (Just fp) ts)
+            checkEncodingEq (UserPreferencesResponse 1 (Just now) prefsPayload)
+            checkEncodingEq (UserPreferencesResponse 0 Nothing emptyUserPreferencesPayload)
+            checkEncodingEq (UpdateUserPreferencesRequest (Just 1) prefsPayload)
+            checkEncodingEq (CursorPositionsResponse [SyncedCursorPosition docId 10 20 now])
+            checkEncodingEq (BatchUpsertCursorsResponse 1 0)
+
+            -- DocumentId ToJSONKey/FromJSONKey round-trip and invalid key rejection
+            let goalMap :: Map.Map DocumentId Int
+                goalMap = Map.singleton docId 1234
+            Aeson.decode (Aeson.encode goalMap) `shouldBe` Just goalMap
+            (Aeson.decode "{\"bad id with spaces\":100}" :: Maybe (Map.Map DocumentId Int)) `shouldBe` Nothing
+
+            -- FromJSON SearchQuery validates, trims, and rejects empty/control/overlong strings
+            (Aeson.decode (Aeson.encode ("  検索クエリ  " :: Text)) :: Maybe SearchQuery) `shouldBe` fromRight Nothing (mkSearchQuery "検索クエリ")
+            (Aeson.decode "\"   \"" :: Maybe SearchQuery) `shouldBe` Nothing
+            (Aeson.decode "\"bad\\nquery\"" :: Maybe SearchQuery) `shouldBe` Nothing
+            (Aeson.decode (Aeson.encode (Txt.replicate 201 "a")) :: Maybe SearchQuery) `shouldBe` Nothing
+
+            -- Unified .:! policy: positive baseline (omitted key defaults) vs explicit JSON null rejection
+            (Aeson.decode "{\"status\":\"ok\",\"version\":\"0.1.0\"}" :: Maybe HealthStatus) `shouldSatisfy` isJust
+            (Aeson.decode "{\"status\":\"ok\",\"version\":\"0.1.0\",\"registration_enabled\":null}" :: Maybe HealthStatus) `shouldBe` Nothing
+
+            (Aeson.decode "{\"tags\":[]}" :: Maybe TagListResponse) `shouldSatisfy` isJust
+            (Aeson.decode "{\"tags\":[],\"tag_counts\":null}" :: Maybe TagListResponse) `shouldBe` Nothing
+
+            (Aeson.decode "{\"folders\":[]}" :: Maybe FolderListResponse) `shouldSatisfy` isJust
+            (Aeson.decode "{\"folders\":[],\"folder_counts\":null}" :: Maybe FolderListResponse) `shouldBe` Nothing
+
+            (Aeson.decode "{}" :: Maybe UpsertDocumentShareRequest) `shouldSatisfy` isJust
+            (Aeson.decode "{\"clear_passcode\":null}" :: Maybe UpsertDocumentShareRequest) `shouldBe` Nothing
+            (Aeson.decode "{\"rotate_token\":null}" :: Maybe UpsertDocumentShareRequest) `shouldBe` Nothing
+
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":null}" :: Maybe Document)
+                `shouldSatisfy` isJust
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"body\":\"B\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"is_pinned\":null,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":null}" :: Maybe Document)
+                `shouldBe` Nothing
+
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":null}" :: Maybe DocumentSummary)
+                `shouldSatisfy` isJust
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"tags\":[],\"folder\":null,\"is_pinned\":null,\"revision\":1,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"deleted_at\":null}" :: Maybe DocumentSummary)
+                `shouldBe` Nothing
+
+            (Aeson.decode "{\"match_count\":1}" :: Maybe SearchMatchInfo) `shouldSatisfy` isJust
+            (Aeson.decode "{\"snippet\":null,\"match_count\":1}" :: Maybe SearchMatchInfo) `shouldBe` Nothing
+
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"folder\":null,\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\"}" :: Maybe BacklinkItem)
+                `shouldSatisfy` isJust
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"folder\":null,\"format\":\"markdown\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"snippet\":null}" :: Maybe BacklinkItem)
+                `shouldBe` Nothing
+
+            let validHash :: Text
+                validHash = Txt.replicate 64 "a"
+                revSumBase :: Aeson.Value
+                revSumBase = Aeson.object
+                    [ "id"                 Aeson..= ("rev-1" :: Text)
+                    , "document_id"        Aeson..= ("doc-1" :: Text)
+                    , "revision"           Aeson..= (1 :: Int)
+                    , "parent_revision_id" Aeson..= Aeson.Null
+                    , "title"              Aeson..= ("T" :: Text)
+                    , "format"             Aeson..= ("markdown" :: Text)
+                    , "content_hash"       Aeson..= validHash
+                    , "created_at"         Aeson..= now
+                    ]
+                revSumNullAdded :: Aeson.Value
+                revSumNullAdded = Aeson.object
+                    [ "id"                 Aeson..= ("rev-1" :: Text)
+                    , "document_id"        Aeson..= ("doc-1" :: Text)
+                    , "revision"           Aeson..= (1 :: Int)
+                    , "parent_revision_id" Aeson..= Aeson.Null
+                    , "title"              Aeson..= ("T" :: Text)
+                    , "format"             Aeson..= ("markdown" :: Text)
+                    , "content_hash"       Aeson..= validHash
+                    , "created_at"         Aeson..= now
+                    , "added_lines"        Aeson..= Aeson.Null
+                    ]
+            (Aeson.decode (Aeson.encode revSumBase) :: Maybe RevisionSummary) `shouldSatisfy` isJust
+            (Aeson.decode (Aeson.encode revSumNullAdded) :: Maybe RevisionSummary) `shouldBe` Nothing
+
+            let revDetBase :: Aeson.Value
+                revDetBase = Aeson.object
+                    [ "id"                 Aeson..= ("rev-1" :: Text)
+                    , "document_id"        Aeson..= ("doc-1" :: Text)
+                    , "revision"           Aeson..= (1 :: Int)
+                    , "parent_revision_id" Aeson..= Aeson.Null
+                    , "title"              Aeson..= ("T" :: Text)
+                    , "body"               Aeson..= ("B" :: Text)
+                    , "format"             Aeson..= ("markdown" :: Text)
+                    , "diff"               Aeson..= ("" :: Text)
+                    , "content_hash"       Aeson..= validHash
+                    , "created_at"         Aeson..= now
+                    ]
+                revDetNullRemoved :: Aeson.Value
+                revDetNullRemoved = Aeson.object
+                    [ "id"                 Aeson..= ("rev-1" :: Text)
+                    , "document_id"        Aeson..= ("doc-1" :: Text)
+                    , "revision"           Aeson..= (1 :: Int)
+                    , "parent_revision_id" Aeson..= Aeson.Null
+                    , "title"              Aeson..= ("T" :: Text)
+                    , "body"               Aeson..= ("B" :: Text)
+                    , "format"             Aeson..= ("markdown" :: Text)
+                    , "diff"               Aeson..= ("" :: Text)
+                    , "content_hash"       Aeson..= validHash
+                    , "created_at"         Aeson..= now
+                    , "removed_lines"      Aeson..= Aeson.Null
+                    ]
+            (Aeson.decode (Aeson.encode revDetBase) :: Maybe RevisionDetail) `shouldSatisfy` isJust
+            (Aeson.decode (Aeson.encode revDetNullRemoved) :: Maybe RevisionDetail) `shouldBe` Nothing
+
+            (Aeson.decode "{\"id\":\"tpl-1\",\"name\":\"N\",\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\"}" :: Maybe DocumentTemplate)
+                `shouldSatisfy` isJust
+            (Aeson.decode "{\"id\":\"tpl-1\",\"name\":\"N\",\"format\":null,\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\"}" :: Maybe DocumentTemplate)
+                `shouldBe` Nothing
+
+            (Aeson.decode "{\"name\":\"N\"}" :: Maybe UpsertTemplateRequest) `shouldSatisfy` isJust
+            (Aeson.decode "{\"name\":\"N\",\"tags\":null}" :: Maybe UpsertTemplateRequest) `shouldBe` Nothing
+
+            (Aeson.decode "{}" :: Maybe TemplateListResponse) `shouldSatisfy` isJust
+            (Aeson.decode "{\"templates\":null}" :: Maybe TemplateListResponse) `shouldBe` Nothing

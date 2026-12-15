@@ -1,5 +1,4 @@
 {-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -7,14 +6,7 @@
 
 module TamaTsuzura.Common.Preferences
     ( -- * 同期対象表示設定型 (端末共通 12 項目)
-      SyncedThemeMode(..)
-    , SyncedFontSize(..)
-    , SyncedFontFamily(..)
-    , SyncedLineHeight(..)
-    , SyncedContentWidth(..)
-    , SyncedWritingDirection(..)
-    , SyncedUiLocale(..)
-    , SyncedDisplaySettings(..)
+      SyncedDisplaySettings(..)
     , defaultSyncedDisplaySettings
       -- * ユーザー設定同期 DTO
     , SavedSearch(..)
@@ -58,220 +50,96 @@ module TamaTsuzura.Common.Preferences
     , validateBatchUpsertCursorsRequest
     , mergeSyncedDisplaySettings
     , mergeUserPreferencesPayload
+      -- re-export
+    , ThemeMode(..)
+    , EditorFontSize(..)
+    , EditorFontFamily(..)
+    , EditorLineHeight(..)
+    , EditorContentWidth(..)
+    , PreviewWritingDirection(..)
+    , UiLocale(..)
+    , MacroStore(..)
     ) where
 
-import           Control.Applicative         ((<|>))
-import           Control.Monad               (when)
-import           Data.Aeson                  (FromJSON(..), ToJSON(..))
-import qualified Data.Aeson                  as Aeson
-import qualified Data.Aeson.Key              as AesonKey
-import qualified Data.Aeson.KeyMap           as AesonKeyMap
-import qualified Data.Aeson.Text             as AesonText
-import           Data.Aeson.Types            (Pair)
-import qualified Data.Aeson.Types            as AesonTypes
-import qualified Data.Char                   as Char
-import           Data.Map.Strict             (Map)
-import qualified Data.Map.Strict             as Map
-import           Data.Maybe                  (fromMaybe, isJust, mapMaybe)
-import           Data.Set                    (Set)
-import qualified Data.Set                    as Set
-import           Data.Text                   (Text)
-import qualified Data.Text                   as Txt
-import qualified Data.Text.Foreign           as TxtForeign
-import qualified Data.Text.Lazy              as TxtLazy
-import           Data.Time.Clock             (UTCTime)
+import           Control.Applicative             ((<|>))
+import           Control.Monad                   (when)
+import           Data.Aeson                      (FromJSON(..), ToJSON(..))
+import qualified Data.Aeson                      as Aeson
+import qualified Data.Aeson.Text                 as AesonText
+import           Data.Aeson.Types                (Pair)
+import qualified Data.Aeson.Types                as AesonTypes
+import qualified Data.Char                       as Char
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust, mapMaybe)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import qualified Data.Text.Foreign               as TxtForeign
+import qualified Data.Text.Lazy                  as TxtLazy
+import           Data.Time.Clock                 (UTCTime)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , DocumentSortOrder
+    , FolderFilter(..)
+    , SearchQuery
+    , TagFilter(..)
     , TagFilterMode(..)
     , defaultTagFilterMode
+    , mkSearchQuery
+    )
+import           TamaTsuzura.Common.Display
+    ( EditorContentWidth(..)
+    , EditorFontFamily(..)
+    , EditorFontSize(..)
+    , EditorLineHeight(..)
+    , PreviewWritingDirection(..)
+    , ThemeMode(..)
+    , UiLocale(..)
     )
 import           TamaTsuzura.Common.Document
     ( DocumentFormat
     , DocumentId
-    , mkDocumentId
+    , FolderPath
+    , TagSet
+    , emptyTagSet
     , mkFolderPath
     , mkTag
+    , mkTagSet
+    , tagSetSize
     )
-import           TamaTsuzura.Common.ToText   (ToText(..))
-import           TamaTsuzura.Common.Validation
-    ( maxSearchQueryLength
-    , maxTagsPerDocument
+import           TamaTsuzura.Common.ExtensionKey
+    ( maxExtensionIdLength
+    , maxExtensionParamKeyLength
+    , maxExtensionParamValueLength
+    , maxExtensionParamsPerCommand
+    , mkExtensionId
+    , parseExtensionCommandKey
     )
-
--- | 端末間で同期する配色テーマ設定。
-data SyncedThemeMode
-    = SyncedThemeSystem
-      -- ^ OS・ブラウザ配色へ追従
-    | SyncedThemeLight
-      -- ^ ライトテーマ固定
-    | SyncedThemeDark
-      -- ^ ダークテーマ固定
-    | SyncedThemeSepia
-      -- ^ セピア（和紙調）テーマ固定 (M70 Phase 2)
-    | SyncedThemeHighContrast
-      -- ^ ハイコントラストテーマ固定 (M70 Phase 2)
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedThemeMode where
-    toJSON SyncedThemeSystem       = Aeson.String "system"
-    toJSON SyncedThemeLight        = Aeson.String "light"
-    toJSON SyncedThemeDark         = Aeson.String "dark"
-    toJSON SyncedThemeSepia        = Aeson.String "sepia"
-    toJSON SyncedThemeHighContrast = Aeson.String "high-contrast"
-
-instance FromJSON SyncedThemeMode where
-    parseJSON = Aeson.withText "SyncedThemeMode" $ \case
-        "system"        -> pure SyncedThemeSystem
-        "light"         -> pure SyncedThemeLight
-        "dark"          -> pure SyncedThemeDark
-        "sepia"         -> pure SyncedThemeSepia
-        "high-contrast" -> pure SyncedThemeHighContrast
-        other           -> fail ("Invalid theme value: " <> Txt.unpack other)
-
--- | 端末間で同期するエディタ・プレビュー連動文字サイズ設定。
-data SyncedFontSize
-    = SyncedFontSmall
-      -- ^ 小サイズ (14px)
-    | SyncedFontMedium
-      -- ^ 標準サイズ (16px)
-    | SyncedFontLarge
-      -- ^ 大サイズ (18px)
-    | SyncedFontXLarge
-      -- ^ 特大サイズ XL (20px) (M70 Phase 2)
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedFontSize where
-    toJSON SyncedFontSmall  = Aeson.String "small"
-    toJSON SyncedFontMedium = Aeson.String "medium"
-    toJSON SyncedFontLarge  = Aeson.String "large"
-    toJSON SyncedFontXLarge = Aeson.String "xlarge"
-
-instance FromJSON SyncedFontSize where
-    parseJSON = Aeson.withText "SyncedFontSize" $ \case
-        "small"  -> pure SyncedFontSmall
-        "medium" -> pure SyncedFontMedium
-        "large"  -> pure SyncedFontLarge
-        "xlarge" -> pure SyncedFontXLarge
-        other    -> fail ("Invalid font_size value: " <> Txt.unpack other)
-
--- | 端末間で同期する書体設定。
-data SyncedFontFamily
-    = SyncedFontMono
-      -- ^ 等幅フォント
-    | SyncedFontSans
-      -- ^ ゴシック体
-    | SyncedFontSerif
-      -- ^ 明朝体
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedFontFamily where
-    toJSON SyncedFontMono  = Aeson.String "mono"
-    toJSON SyncedFontSans  = Aeson.String "sans"
-    toJSON SyncedFontSerif = Aeson.String "serif"
-
-instance FromJSON SyncedFontFamily where
-    parseJSON = Aeson.withText "SyncedFontFamily" $ \case
-        "mono"  -> pure SyncedFontMono
-        "sans"  -> pure SyncedFontSans
-        "serif" -> pure SyncedFontSerif
-        other   -> fail ("Invalid font_family value: " <> Txt.unpack other)
-
--- | 端末間で同期する行間設定。
-data SyncedLineHeight
-    = SyncedLineTight
-      -- ^ 狭め (1.45)
-    | SyncedLineNormal
-      -- ^ 標準 (1.7)
-    | SyncedLineRelaxed
-      -- ^ 広め (2.0)
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedLineHeight where
-    toJSON SyncedLineTight   = Aeson.String "tight"
-    toJSON SyncedLineNormal  = Aeson.String "normal"
-    toJSON SyncedLineRelaxed = Aeson.String "relaxed"
-
-instance FromJSON SyncedLineHeight where
-    parseJSON = Aeson.withText "SyncedLineHeight" $ \case
-        "tight"   -> pure SyncedLineTight
-        "normal"  -> pure SyncedLineNormal
-        "relaxed" -> pure SyncedLineRelaxed
-        other     -> fail ("Invalid line_height value: " <> Txt.unpack other)
-
--- | 端末間で同期する本文最大幅設定。
-data SyncedContentWidth
-    = SyncedWidthFull
-      -- ^ ペイン全幅表示
-    | SyncedWidthReadable
-      -- ^ 中央寄せ読書幅 (最大 46rem)
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedContentWidth where
-    toJSON SyncedWidthFull     = Aeson.String "full"
-    toJSON SyncedWidthReadable = Aeson.String "readable"
-
-instance FromJSON SyncedContentWidth where
-    parseJSON = Aeson.withText "SyncedContentWidth" $ \case
-        "full"     -> pure SyncedWidthFull
-        "readable" -> pure SyncedWidthReadable
-        other      -> fail ("Invalid content_width value: " <> Txt.unpack other)
-
--- | 端末間で同期する Markdown プレビューの書字方向設定。
-data SyncedWritingDirection
-    = SyncedWritingHorizontal
-      -- ^ 横書き
-    | SyncedWritingVertical
-      -- ^ 縦書き (@vertical-rl@)
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedWritingDirection where
-    toJSON SyncedWritingHorizontal = Aeson.String "horizontal"
-    toJSON SyncedWritingVertical   = Aeson.String "vertical"
-
-instance FromJSON SyncedWritingDirection where
-    parseJSON = Aeson.withText "SyncedWritingDirection" $ \case
-        "horizontal" -> pure SyncedWritingHorizontal
-        "vertical"   -> pure SyncedWritingVertical
-        other        -> fail ("Invalid preview_writing_direction value: " <> Txt.unpack other)
-
--- | 端末間で同期する UI 表示言語設定 (M70 Phase 3)。
-data SyncedUiLocale
-    = SyncedLocaleAuto
-      -- ^ ブラウザ言語設定に従う（未一致時は日本語）
-    | SyncedLocaleJa
-      -- ^ 日本語固定
-    | SyncedLocaleEn
-      -- ^ 英語固定
-    deriving (Eq, Ord, Enum, Bounded, Show)
-
-instance ToJSON SyncedUiLocale where
-    toJSON SyncedLocaleAuto = Aeson.String "auto"
-    toJSON SyncedLocaleJa   = Aeson.String "ja"
-    toJSON SyncedLocaleEn   = Aeson.String "en"
-
-instance FromJSON SyncedUiLocale where
-    parseJSON = Aeson.withText "SyncedUiLocale" $ \case
-        "auto" -> pure SyncedLocaleAuto
-        "ja"   -> pure SyncedLocaleJa
-        "en"   -> pure SyncedLocaleEn
-        other  -> fail ("Invalid locale value: " <> Txt.unpack other)
+import           TamaTsuzura.Common.Macro
+    ( MacroStore(..)
+    , maxMacroSlots
+    , mergeMacroStore
+    , validateMacroStore
+    )
+import           TamaTsuzura.Common.ToText       (ToText(..))
 
 -- | マルチ端末間で共有する端末共通の表示設定 (12 項目)。
 -- スマートフォン／PC 間で誤波及してはならない端末固有レイアウト項目
 -- (@layoutDensity@, @mdHelperCollapsed@, @extQuickBarMode@, @mobileToolbarPosition@,
 -- @sidebarCollapsed@, @splitRatioPercent@) は意識的に本型から除外する。
 data SyncedDisplaySettings = SyncedDisplaySettings
-    { theme                   :: !SyncedThemeMode
+    { theme                   :: !ThemeMode
       -- ^ 配色テーマ
-    , fontSize                :: !SyncedFontSize
+    , fontSize                :: !EditorFontSize
       -- ^ エディタ・プレビュー連動文字サイズ
-    , fontFamily              :: !SyncedFontFamily
+    , fontFamily              :: !EditorFontFamily
       -- ^ 書体
-    , lineHeight              :: !SyncedLineHeight
+    , lineHeight              :: !EditorLineHeight
       -- ^ 行間
-    , contentWidth            :: !SyncedContentWidth
+    , contentWidth            :: !EditorContentWidth
       -- ^ 本文最大幅
     , showLineNumbers         :: !Bool
       -- ^ エディタ行番号ガター表示
@@ -283,27 +151,27 @@ data SyncedDisplaySettings = SyncedDisplaySettings
       -- ^ 不可視文字可視化
     , scrollSyncEnabled       :: !Bool
       -- ^ 分割表示時の双方向スクロール同期
-    , previewWritingDirection :: !SyncedWritingDirection
+    , previewWritingDirection :: !PreviewWritingDirection
       -- ^ プレビュー書字方向 (横書き / 縦書き)
-    , locale                  :: !SyncedUiLocale
+    , locale                  :: !UiLocale
       -- ^ UI 表示言語 (自動 / 日本語 / 英語) (M70 Phase 3)
     } deriving (Eq, Show)
 
 -- | 既定の端末共通表示設定。
 defaultSyncedDisplaySettings :: SyncedDisplaySettings
 defaultSyncedDisplaySettings = SyncedDisplaySettings
-    { theme                   = SyncedThemeSystem
-    , fontSize                = SyncedFontMedium
-    , fontFamily              = SyncedFontMono
-    , lineHeight              = SyncedLineNormal
-    , contentWidth            = SyncedWidthFull
+    { theme                   = ThemeSystem
+    , fontSize                = FontMedium
+    , fontFamily              = FontFamilyMono
+    , lineHeight              = LineHeightNormal
+    , contentWidth            = ContentWidthFull
     , showLineNumbers         = True
     , lineWrapping            = True
     , typewriterScroll        = False
     , showInvisibles          = False
     , scrollSyncEnabled       = True
-    , previewWritingDirection = SyncedWritingHorizontal
-    , locale                  = SyncedLocaleAuto
+    , previewWritingDirection = WritingHorizontal
+    , locale                  = LocaleAuto
     }
 
 instance ToJSON SyncedDisplaySettings where
@@ -322,82 +190,149 @@ instance ToJSON SyncedDisplaySettings where
         , "locale"                    Aeson..= ds.locale
         ]
 
+    toEncoding ds = Aeson.pairs
+        (  "theme"                     Aeson..= ds.theme
+        <> "font_size"                 Aeson..= ds.fontSize
+        <> "font_family"               Aeson..= ds.fontFamily
+        <> "line_height"               Aeson..= ds.lineHeight
+        <> "content_width"             Aeson..= ds.contentWidth
+        <> "show_line_numbers"         Aeson..= ds.showLineNumbers
+        <> "line_wrapping"             Aeson..= ds.lineWrapping
+        <> "typewriter_scroll"         Aeson..= ds.typewriterScroll
+        <> "show_invisibles"           Aeson..= ds.showInvisibles
+        <> "scroll_sync_enabled"       Aeson..= ds.scrollSyncEnabled
+        <> "preview_writing_direction" Aeson..= ds.previewWritingDirection
+        <> "locale"                    Aeson..= ds.locale
+        )
+
 instance FromJSON SyncedDisplaySettings where
     parseJSON = Aeson.withObject "SyncedDisplaySettings" $ \ obj ->
         SyncedDisplaySettings
-            <$> obj Aeson..:! "theme"                     Aeson..!= SyncedThemeSystem
-            <*> obj Aeson..:! "font_size"                 Aeson..!= SyncedFontMedium
-            <*> obj Aeson..:! "font_family"               Aeson..!= SyncedFontMono
-            <*> obj Aeson..:! "line_height"               Aeson..!= SyncedLineNormal
-            <*> obj Aeson..:! "content_width"             Aeson..!= SyncedWidthFull
+            <$> obj Aeson..:! "theme"                     Aeson..!= ThemeSystem
+            <*> obj Aeson..:! "font_size"                 Aeson..!= FontMedium
+            <*> obj Aeson..:! "font_family"               Aeson..!= FontFamilyMono
+            <*> obj Aeson..:! "line_height"               Aeson..!= LineHeightNormal
+            <*> obj Aeson..:! "content_width"             Aeson..!= ContentWidthFull
             <*> obj Aeson..:! "show_line_numbers"         Aeson..!= True
             <*> obj Aeson..:! "line_wrapping"             Aeson..!= True
             <*> obj Aeson..:! "typewriter_scroll"         Aeson..!= False
             <*> obj Aeson..:! "show_invisibles"           Aeson..!= False
             <*> obj Aeson..:! "scroll_sync_enabled"       Aeson..!= True
-            <*> obj Aeson..:! "preview_writing_direction" Aeson..!= SyncedWritingHorizontal
-            <*> obj Aeson..:! "locale"                    Aeson..!= SyncedLocaleAuto
+            <*> obj Aeson..:! "preview_writing_direction" Aeson..!= WritingHorizontal
+            <*> obj Aeson..:! "locale"                    Aeson..!= LocaleAuto
 
 -- | 頻用する複合フィルタ・検索条件を保存して 1 クリックで再適用できる保存済み検索（スマートビュー）。
+-- 'TagFilter'・'FolderFilter'・'SearchQuery' を再利用することで、
+-- @untagged=true@ とタグ指定の矛盾や @unfoldered=true@ とフォルダ指定の矛盾を型レベルで排除する。
 -- M54 の 'UserPreferencesPayload' 経由でマルチ端末同期および IndexedDB 永続化の対象となる。
 data SavedSearch = SavedSearch
-    { ssId                :: !Text
+    { ssId           :: !Text
       -- ^ 一意な識別子 (1..64 文字、制御文字不可。3-way マージキー)
-    , ssName              :: !Text
+    , ssName         :: !Text
       -- ^ ユーザー表示名 (1..64 文字、制御文字不可)
-    , ssQuery             :: !Text
-      -- ^ 検索クエリ文字列 (0..200 文字、制御文字不可)
-    , ssTags              :: ![Text]
-      -- ^ 絞り込み対象タグ名一覧 ('ssUntagged' が 'True' のときは空へ正規化)
-    , ssTagMode           :: !TagFilterMode
-      -- ^ 複数タグ結合モード ('TagModeAnd' / 'TagModeOr')
-    , ssUntagged          :: !Bool
-      -- ^ タグなし文書のみへ絞り込むか
-    , ssFolder            :: !(Maybe Text)
-      -- ^ 絞り込み対象フォルダパス ('ssUnfoldered' が 'True' のときは 'Nothing' へ正規化)
-    , ssUnfoldered        :: !Bool
-      -- ^ ルート直下（未分類フォルダなし）文書のみへ絞り込むか
-    , ssIncludeSubfolders :: !Bool
-      -- ^ フォルダ指定時にサブフォルダを含めるか
-    , ssFormat            :: !(Maybe DocumentFormat)
+    , ssQuery        :: !(Maybe SearchQuery)
+      -- ^ 検証済み検索クエリ ('Nothing' はクエリ指定なし、JSON では空文字 @""@ として表現)
+    , ssTagFilter    :: !TagFilter
+      -- ^ タグ絞り込み条件 (なし / タグなし / 指定タグ AND・OR)
+    , ssFolderFilter :: !FolderFilter
+      -- ^ フォルダ絞り込み条件 (なし / ルート直下 / 指定フォルダ＋サブフォルダ有無)
+    , ssFormat       :: !(Maybe DocumentFormat)
       -- ^ 文書フォーマット絞り込み ('Nothing' で全形式)
-    , ssPinned            :: !Bool
+    , ssPinned       :: !Bool
       -- ^ ピン留め文書のみへ絞り込むか
-    , ssSort              :: !(Maybe DocumentSortOrder)
+    , ssSort         :: !(Maybe DocumentSortOrder)
       -- ^ 並び順 ('Nothing' は現在の並び順または既定を維持)
     } deriving (Eq, Show)
 
+savedSearchTagWire :: TagFilter -> (TagSet, TagFilterMode, Bool)
+savedSearchTagWire TagFilterAll             = (emptyTagSet, defaultTagFilterMode, False)
+savedSearchTagWire TagFilterUntagged        = (emptyTagSet, defaultTagFilterMode, True)
+savedSearchTagWire (TagFilterTags ts mode)  = (ts, mode, False)
+
+savedSearchFolderWire :: FolderFilter -> (Maybe FolderPath, Bool, Bool)
+savedSearchFolderWire FolderFilterAll              = (Nothing, False, True)
+savedSearchFolderWire FolderFilterRoot             = (Nothing, True, True)
+savedSearchFolderWire (FolderFilterPath fp incSub) = (Just fp, False, incSub)
+
 instance ToJSON SavedSearch where
-    toJSON ss = Aeson.object
-        [ "id"                 Aeson..= ss.ssId
-        , "name"               Aeson..= ss.ssName
-        , "query"              Aeson..= ss.ssQuery
-        , "tags"               Aeson..= ss.ssTags
-        , "tag_mode"           Aeson..= ss.ssTagMode
-        , "untagged"           Aeson..= ss.ssUntagged
-        , "folder"             Aeson..= ss.ssFolder
-        , "unfoldered"         Aeson..= ss.ssUnfoldered
-        , "include_subfolders" Aeson..= ss.ssIncludeSubfolders
-        , "format"             Aeson..= ss.ssFormat
-        , "pinned"             Aeson..= ss.ssPinned
-        , "sort"               Aeson..= ss.ssSort
-        ]
+    toJSON ss =
+        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.ssTagFilter
+            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.ssFolderFilter
+        in  Aeson.object
+                [ "id"                 Aeson..= ss.ssId
+                , "name"               Aeson..= ss.ssName
+                , "query"              Aeson..= maybe "" toText ss.ssQuery
+                , "tags"               Aeson..= ts
+                , "tag_mode"           Aeson..= tagMode
+                , "untagged"           Aeson..= untaggedFlag
+                , "folder"             Aeson..= mFolder
+                , "unfoldered"         Aeson..= unfolderedFlag
+                , "include_subfolders" Aeson..= incS
+                , "format"             Aeson..= ss.ssFormat
+                , "pinned"             Aeson..= ss.ssPinned
+                , "sort"               Aeson..= ss.ssSort
+                ]
+
+    toEncoding ss =
+        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.ssTagFilter
+            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.ssFolderFilter
+        in  Aeson.pairs
+                (  "id"                 Aeson..= ss.ssId
+                <> "name"               Aeson..= ss.ssName
+                <> "query"              Aeson..= maybe "" toText ss.ssQuery
+                <> "tags"               Aeson..= ts
+                <> "tag_mode"           Aeson..= tagMode
+                <> "untagged"           Aeson..= untaggedFlag
+                <> "folder"             Aeson..= mFolder
+                <> "unfoldered"         Aeson..= unfolderedFlag
+                <> "include_subfolders" Aeson..= incS
+                <> "format"             Aeson..= ss.ssFormat
+                <> "pinned"             Aeson..= ss.ssPinned
+                <> "sort"               Aeson..= ss.ssSort
+                )
 
 instance FromJSON SavedSearch where
-    parseJSON = Aeson.withObject "SavedSearch" $ \ obj ->
-        SavedSearch
-            <$> obj Aeson..:  "id"
-            <*> obj Aeson..:  "name"
-            <*> obj Aeson..:! "query"              Aeson..!= ""
-            <*> obj Aeson..:! "tags"               Aeson..!= []
-            <*> obj Aeson..:! "tag_mode"           Aeson..!= defaultTagFilterMode
-            <*> obj Aeson..:! "untagged"           Aeson..!= False
-            <*> obj Aeson..:? "folder"
-            <*> obj Aeson..:! "unfoldered"         Aeson..!= False
-            <*> obj Aeson..:! "include_subfolders" Aeson..!= True
-            <*> obj Aeson..:? "format"
-            <*> obj Aeson..:! "pinned"             Aeson..!= False
-            <*> obj Aeson..:? "sort"
+    parseJSON = Aeson.withObject "SavedSearch" $ \ obj -> do
+        sid            <- obj Aeson..:  "id"
+        sname          <- obj Aeson..:  "name"
+        rawQuery       <- obj Aeson..:! "query"              Aeson..!= ""
+        parsedQuery    <- either (fail . Txt.unpack . toText) pure (mkSearchQuery rawQuery)
+        rawTags        <- obj Aeson..:! "tags"               Aeson..!= ([] :: [Text])
+        tagMode        <- obj Aeson..:! "tag_mode"           Aeson..!= defaultTagFilterMode
+        untaggedFlag   <- obj Aeson..:! "untagged"           Aeson..!= False
+        tagFlt         <- parseSavedTagFilter untaggedFlag tagMode rawTags
+        mRawFolder     <- obj Aeson..:? "folder"             :: AesonTypes.Parser (Maybe Text)
+        unfolderedFlag <- obj Aeson..:! "unfoldered"         Aeson..!= False
+        incSub         <- obj Aeson..:! "include_subfolders" Aeson..!= True
+        folderFlt      <- parseSavedFolderFilter unfolderedFlag incSub mRawFolder
+        mFmt           <- obj Aeson..:? "format"
+        pinnedFlag     <- obj Aeson..:! "pinned"             Aeson..!= False
+        mSort          <- obj Aeson..:? "sort"
+        pure SavedSearch
+            { ssId           = sid
+            , ssName         = sname
+            , ssQuery        = parsedQuery
+            , ssTagFilter    = tagFlt
+            , ssFolderFilter = folderFlt
+            , ssFormat       = mFmt
+            , ssPinned       = pinnedFlag
+            , ssSort         = mSort
+            }
+      where
+        parseSavedTagFilter :: Bool -> TagFilterMode -> [Text] -> AesonTypes.Parser TagFilter
+        parseSavedTagFilter True _ _ = pure TagFilterUntagged
+        parseSavedTagFilter False mode rawTags = do
+            parsedTags <- traverse (either (fail . Txt.unpack . toText) pure . mkTag) rawTags
+            ts <- either (fail . Txt.unpack . toText) pure (mkTagSet (dedupPreserveOrder parsedTags))
+            if tagSetSize ts == 0
+                then pure TagFilterAll
+                else pure (TagFilterTags ts mode)
+
+        parseSavedFolderFilter :: Bool -> Bool -> Maybe Text -> AesonTypes.Parser FolderFilter
+        parseSavedFolderFilter True _ _ = pure FolderFilterRoot
+        parseSavedFolderFilter False _ Nothing = pure FolderFilterAll
+        parseSavedFolderFilter False incSub (Just rawFp) =
+            either (fail . Txt.unpack . toText) (pure . (`FolderFilterPath` incSub)) (mkFolderPath rawFp)
 
 -- | サーバ同期するユーザー別設定ペイロード全体。
 -- 端末共通表示設定・拡張設定・カスタムショートカット・キーボードマクロ・文書別目標文字数・保存済み検索を保持する。
@@ -410,8 +345,8 @@ data UserPreferencesPayload = UserPreferencesPayload
       -- ^ コマンド別パラメータ設定 (@"<extId>/<cmdId>" -> paramName -> value@)
     , customShortcuts   :: !(Map Text (Maybe Text))
       -- ^ カスタムショートカットマップ (@target -> Just chord@ / 既定キー無効化は @Nothing@)
-    , keyboardMacros    :: !(Maybe Aeson.Value)
-      -- ^ 複数スロットのキーボードマクロ JSON オブジェクト (未設定時は 'Nothing')
+    , keyboardMacros    :: !(Maybe MacroStore)
+      -- ^ 複数スロットのキーボードマクロ設定 (未設定時は 'Nothing')
     , writingGoals      :: !(Map DocumentId Int)
       -- ^ 文書別目標文字数マップ (@1..maxWritingGoalValue@、最大 'maxWritingGoalsCount' 件)
     , savedSearches     :: ![SavedSearch]
@@ -443,15 +378,9 @@ instance ToJSON UserPreferencesPayload where
         , "extension_params"   Aeson..= p.extensionParams
         , "custom_shortcuts"   Aeson..= p.customShortcuts
         , "keyboard_macros"    Aeson..= p.keyboardMacros
-        , "writing_goals"      Aeson..= encodedGoals
+        , "writing_goals"      Aeson..= p.writingGoals
         ] <> savedSearchesPair <> quickBarPair <> saveHooksPair
       where
-        encodedGoals :: Aeson.Value
-        encodedGoals = Aeson.Object $ AesonKeyMap.fromList
-            [ (AesonKey.fromText (toText did), Aeson.toJSON goal)
-            | (did, goal) <- Map.toList p.writingGoals
-            ]
-
         savedSearchesPair :: [Pair]
         savedSearchesPair
             | null p.savedSearches = []
@@ -467,38 +396,30 @@ instance ToJSON UserPreferencesPayload where
             | null p.saveHookCommands = []
             | otherwise               = ["save_hook_commands" Aeson..= p.saveHookCommands]
 
-instance FromJSON UserPreferencesPayload where
-    parseJSON = Aeson.withObject "UserPreferencesPayload" $ \ obj -> do
-        mDisp    <- obj Aeson..:? "display"
-        exts     <- obj Aeson..:! "enabled_extensions" Aeson..!= []
-        params   <- obj Aeson..:! "extension_params"   Aeson..!= Map.empty
-        shorts   <- obj Aeson..:! "custom_shortcuts"   Aeson..!= Map.empty
-        mMacros  <- obj Aeson..:? "keyboard_macros"
-        rawGoals <- obj Aeson..:! "writing_goals"      Aeson..!= (Map.empty :: Map Text Int)
-        goals    <- parseGoalsMap rawGoals
-        saved    <- obj Aeson..:! "saved_searches"     Aeson..!= []
-        mQb      <- obj Aeson..:? "quick_bar_commands"
-        hooks    <- obj Aeson..:! "save_hook_commands" Aeson..!= []
-        pure UserPreferencesPayload
-            { display           = mDisp
-            , enabledExtensions = exts
-            , extensionParams   = params
-            , customShortcuts   = shorts
-            , keyboardMacros    = mMacros
-            , writingGoals      = goals
-            , savedSearches     = saved
-            , quickBarCommands  = mQb
-            , saveHookCommands  = hooks
-            }
-      where
-        parseGoalsMap :: Map Text Int -> AesonTypes.Parser (Map DocumentId Int)
-        parseGoalsMap rawMap =
-            Map.fromList <$> traverse parseEntry (Map.toList rawMap)
+    toEncoding p = Aeson.pairs
+        (  "display"            Aeson..= p.display
+        <> "enabled_extensions" Aeson..= p.enabledExtensions
+        <> "extension_params"   Aeson..= p.extensionParams
+        <> "custom_shortcuts"   Aeson..= p.customShortcuts
+        <> "keyboard_macros"    Aeson..= p.keyboardMacros
+        <> "writing_goals"      Aeson..= p.writingGoals
+        <> (if null p.savedSearches then mempty else "saved_searches" Aeson..= p.savedSearches)
+        <> maybe mempty ("quick_bar_commands" Aeson..=) p.quickBarCommands
+        <> (if null p.saveHookCommands then mempty else "save_hook_commands" Aeson..= p.saveHookCommands)
+        )
 
-        parseEntry :: (Text, Int) -> AesonTypes.Parser (DocumentId, Int)
-        parseEntry (rawId, goalVal) = case mkDocumentId rawId of
-            Left err  -> fail ("Invalid document_id in writing_goals: " <> Txt.unpack (toText err))
-            Right did -> pure (did, goalVal)
+instance FromJSON UserPreferencesPayload where
+    parseJSON = Aeson.withObject "UserPreferencesPayload" $ \ obj ->
+        UserPreferencesPayload
+            <$> obj Aeson..:? "display"
+            <*> obj Aeson..:! "enabled_extensions" Aeson..!= []
+            <*> obj Aeson..:! "extension_params"   Aeson..!= Map.empty
+            <*> obj Aeson..:! "custom_shortcuts"   Aeson..!= Map.empty
+            <*> obj Aeson..:? "keyboard_macros"
+            <*> obj Aeson..:! "writing_goals"      Aeson..!= Map.empty
+            <*> obj Aeson..:! "saved_searches"     Aeson..!= []
+            <*> obj Aeson..:? "quick_bar_commands"
+            <*> obj Aeson..:! "save_hook_commands" Aeson..!= []
 
 -- | @GET /api/auth/preferences@ および @PUT /api/auth/preferences@ のレスポンス DTO。
 -- 未保存ユーザーでは @version = 0@ かつ @updatedAt = Nothing@ を返す。
@@ -517,6 +438,12 @@ instance ToJSON UserPreferencesResponse where
         , "updated_at"  Aeson..= res.updatedAt
         , "preferences" Aeson..= res.preferences
         ]
+
+    toEncoding res = Aeson.pairs
+        (  "version"     Aeson..= res.version
+        <> "updated_at"  Aeson..= res.updatedAt
+        <> "preferences" Aeson..= res.preferences
+        )
 
 instance FromJSON UserPreferencesResponse where
     parseJSON = Aeson.withObject "UserPreferencesResponse" $ \ obj -> do
@@ -539,6 +466,11 @@ instance ToJSON UpdateUserPreferencesRequest where
     toJSON req = Aeson.object $
         [ "preferences" Aeson..= req.preferences
         ] <> maybe [] (\ v -> ["base_version" Aeson..= v]) req.baseVersion
+
+    toEncoding req = Aeson.pairs
+        (  "preferences" Aeson..= req.preferences
+        <> maybe mempty ("base_version" Aeson..=) req.baseVersion
+        )
 
 instance FromJSON UpdateUserPreferencesRequest where
     parseJSON = Aeson.withObject "UpdateUserPreferencesRequest" $ \ obj ->
@@ -566,6 +498,13 @@ instance ToJSON SyncedCursorPosition where
         , "updated_at"    Aeson..= pos.updatedAt
         ]
 
+    toEncoding pos = Aeson.pairs
+        (  "document_id"   Aeson..= pos.documentId
+        <> "cursor_offset" Aeson..= pos.cursorOffset
+        <> "scroll_top"    Aeson..= pos.scrollTop
+        <> "updated_at"    Aeson..= pos.updatedAt
+        )
+
 instance FromJSON SyncedCursorPosition where
     parseJSON = Aeson.withObject "SyncedCursorPosition" $ \ obj ->
         SyncedCursorPosition
@@ -585,6 +524,9 @@ instance ToJSON CursorPositionsResponse where
         [ "cursors" Aeson..= res.cursors
         ]
 
+    toEncoding res = Aeson.pairs
+        ("cursors" Aeson..= res.cursors)
+
 instance FromJSON CursorPositionsResponse where
     parseJSON = Aeson.withObject "CursorPositionsResponse" $ \ obj ->
         CursorPositionsResponse <$> obj Aeson..: "cursors"
@@ -599,6 +541,9 @@ instance ToJSON BatchUpsertCursorsRequest where
     toJSON req = Aeson.object
         [ "cursors" Aeson..= req.cursors
         ]
+
+    toEncoding req = Aeson.pairs
+        ("cursors" Aeson..= req.cursors)
 
 instance FromJSON BatchUpsertCursorsRequest where
     parseJSON = Aeson.withObject "BatchUpsertCursorsRequest" $ \ obj ->
@@ -618,6 +563,11 @@ instance ToJSON BatchUpsertCursorsResponse where
         , "skipped_count" Aeson..= res.skippedCount
         ]
 
+    toEncoding res = Aeson.pairs
+        (  "applied_count" Aeson..= res.appliedCount
+        <> "skipped_count" Aeson..= res.skippedCount
+        )
+
 instance FromJSON BatchUpsertCursorsResponse where
     parseJSON = Aeson.withObject "BatchUpsertCursorsResponse" $ \ obj ->
         BatchUpsertCursorsResponse
@@ -634,25 +584,9 @@ maxUserPreferencesBytes = 256 * 1024
 maxEnabledExtensionsCount :: Int
 maxEnabledExtensionsCount = 64
 
--- | 単一拡張 ID の最大文字数。
-maxExtensionIdLength :: Int
-maxExtensionIdLength = 64
-
 -- | 拡張コマンド別パラメータマップの最大コマンドキー数。
 maxExtensionParamCommands :: Int
 maxExtensionParamCommands = 64
-
--- | 単一拡張コマンドあたりの最大パラメータキー数。
-maxExtensionParamsPerCommand :: Int
-maxExtensionParamsPerCommand = 32
-
--- | 拡張パラメータキー名の最大文字数。
-maxExtensionParamKeyLength :: Int
-maxExtensionParamKeyLength = 64
-
--- | 拡張パラメータ値の最大文字数。
-maxExtensionParamValueLength :: Int
-maxExtensionParamValueLength = 1024
 
 -- | カスタムショートカットエントリの最大件数。
 maxCustomShortcutsCount :: Int
@@ -666,9 +600,9 @@ maxShortcutTargetLength = 128
 maxShortcutChordLength :: Int
 maxShortcutChordLength = 64
 
--- | キーボードマクロスロットの最大件数 (クライアント側 @Macro.hs@ と一致)。
+-- | キーボードマクロスロットの最大件数 ('maxMacroSlots' と単一真実源で一致)。
 maxMacroSlotsCount :: Int
-maxMacroSlotsCount = 32
+maxMacroSlotsCount = maxMacroSlots
 
 -- | 文書別目標文字数の最大保存件数 (クライアント側 @EditorBridge.hs@ と一致)。
 maxWritingGoalsCount :: Int
@@ -777,36 +711,12 @@ validateUserPreferencesPayload raw = do
             Right (Set.toAscList (Set.fromList validated))
 
     validateExtId :: Text -> Either ApiError Text
-    validateExtId eid
-        | Txt.null stripped || Txt.length stripped > maxExtensionIdLength =
-            Left (validationErr "enabled_extensions" "Extension ID must be 1..64 characters")
-        | Txt.any Char.isControl eid =
-            Left (validationErr "enabled_extensions" "Extension ID must not contain control characters")
-        | otherwise = Right stripped
-      where
-        stripped :: Text
-        stripped = Txt.strip eid
+    validateExtId eid =
+        either (Left . validationErr "enabled_extensions") (Right . toText) (mkExtensionId eid)
 
     validateCommandKeyText :: Text -> Text -> Either ApiError Text
-    validateCommandKeyText fieldName rawKey
-        | Txt.any Char.isControl rawKey =
-            Left (validationErr fieldName "Extension command key must not contain control characters")
-        | otherwise =
-            let strippedKey :: Text
-                strippedKey = Txt.strip rawKey
-                (extPart, rest) = Txt.breakOn "/" strippedKey
-            in  if Txt.any Char.isSpace strippedKey
-                    then Left (validationErr fieldName "Extension command key must not contain whitespace")
-                    else case Txt.stripPrefix "/" rest of
-                        Just cmdPart
-                            | not (Txt.null extPart)
-                                && Txt.length extPart <= maxExtensionIdLength
-                                && not (Txt.null cmdPart)
-                                && Txt.length cmdPart <= maxExtensionIdLength
-                                && not (Txt.isInfixOf "/" cmdPart) ->
-                                    Right (extPart <> "/" <> cmdPart)
-                        _ ->
-                            Left (validationErr fieldName "Extension command key must have '<extId>/<cmdId>' format")
+    validateCommandKeyText fieldName rawKey =
+        either (Left . validationErr fieldName) (Right . toText) (parseExtensionCommandKey rawKey)
 
     validateQuickBarCommands :: Maybe [Text] -> Either ApiError (Maybe [Text])
     validateQuickBarCommands Nothing = Right Nothing
@@ -833,16 +743,12 @@ validateUserPreferencesPayload raw = do
             Right (Map.fromList (filter (\ (_, m) -> not (Map.null m)) entries))
 
     validateCommandEntry :: (Text, Map Text Text) -> Either ApiError (Text, Map Text Text)
-    validateCommandEntry (cmdKey, innerMap)
-        | Txt.null (Txt.strip cmdKey) || Txt.length cmdKey > (maxExtensionIdLength * 2 + 1) =
-            Left (validationErr "extension_params" "Invalid extension command key length")
-        | Txt.any Char.isControl cmdKey =
-            Left (validationErr "extension_params" "Extension command key must not contain control characters")
-        | Map.size innerMap > maxExtensionParamsPerCommand =
+    validateCommandEntry (cmdKey, innerMap) = do
+        validKey <- validateCommandKeyText "extension_params" cmdKey
+        when (Map.size innerMap > maxExtensionParamsPerCommand) $
             Left (validationErr "extension_params" ("Too many parameters for one extension command (max " <> showInt maxExtensionParamsPerCommand <> ")"))
-        | otherwise = do
-            innerEntries <- traverse validateParamPair (Map.toList innerMap)
-            Right (cmdKey, Map.fromList innerEntries)
+        innerEntries <- traverse validateParamPair (Map.toList innerMap)
+        Right (validKey, Map.fromList innerEntries)
 
     validateParamPair :: (Text, Text) -> Either ApiError (Text, Text)
     validateParamPair (k, v)
@@ -871,80 +777,10 @@ validateUserPreferencesPayload raw = do
                     Left (validationErr "custom_shortcuts" "Invalid shortcut chord string")
                 | otherwise -> Right (target, Just (Txt.strip chord))
 
-    validateKeyboardMacros :: Maybe Aeson.Value -> Either ApiError (Maybe Aeson.Value)
+    validateKeyboardMacros :: Maybe MacroStore -> Either ApiError (Maybe MacroStore)
     validateKeyboardMacros Nothing = Right Nothing
-    validateKeyboardMacros (Just val) = case val of
-        Aeson.Object km -> do
-            validateActiveSlotId (AesonKeyMap.lookup "activeSlotId" km)
-            validateRepeatCount (AesonKeyMap.lookup "lastRepeatCount" km)
-            validateRepeatUntilEnd (AesonKeyMap.lookup "lastRepeatUntilEnd" km)
-            validateMacroSlots (AesonKeyMap.lookup "slots" km)
-            Right (Just val)
-        _ -> Left (validationErr "keyboard_macros" "keyboard_macros must be a JSON object or null")
-
-    validateActiveSlotId :: Maybe Aeson.Value -> Either ApiError ()
-    validateActiveSlotId Nothing           = Right ()
-    validateActiveSlotId (Just Aeson.Null) = Right ()
-    validateActiveSlotId (Just (Aeson.String sid))
-        | isValidSlotIdText sid = Right ()
-        | otherwise             = Left (validationErr "keyboard_macros" "Invalid keyboard_macros.activeSlotId")
-    validateActiveSlotId (Just _) =
-        Left (validationErr "keyboard_macros" "keyboard_macros.activeSlotId must be a string or null")
-
-    validateRepeatCount :: Maybe Aeson.Value -> Either ApiError ()
-    validateRepeatCount Nothing = Right ()
-    validateRepeatCount (Just v) = case AesonTypes.parseMaybe parseJSON v :: Maybe Int of
-        Just n | n >= 1 && n <= 10000 -> Right ()
-        _                             -> Left (validationErr "keyboard_macros" "keyboard_macros.lastRepeatCount must be an integer between 1 and 10000")
-
-    validateRepeatUntilEnd :: Maybe Aeson.Value -> Either ApiError ()
-    validateRepeatUntilEnd Nothing              = Right ()
-    validateRepeatUntilEnd (Just (Aeson.Bool _)) = Right ()
-    validateRepeatUntilEnd (Just _) =
-        Left (validationErr "keyboard_macros" "keyboard_macros.lastRepeatUntilEnd must be a boolean")
-
-    validateMacroSlots :: Maybe Aeson.Value -> Either ApiError ()
-    validateMacroSlots Nothing = Right ()
-    validateMacroSlots (Just slotsVal) = case AesonTypes.parseMaybe parseJSON slotsVal :: Maybe [Aeson.Value] of
-        Nothing ->
-            Left (validationErr "keyboard_macros" "keyboard_macros.slots must be an array")
-        Just slotsList
-            | length slotsList > maxMacroSlotsCount ->
-                Left (validationErr "keyboard_macros" ("Too many keyboard macro slots (max " <> showInt maxMacroSlotsCount <> ")"))
-            | otherwise -> do
-                slotIds <- traverse validateMacroSlotObj slotsList
-                if Set.size (Set.fromList slotIds) /= length slotIds
-                    then Left (validationErr "keyboard_macros" "keyboard_macros.slots contains duplicate slotId values")
-                    else Right ()
-
-    validateMacroSlotObj :: Aeson.Value -> Either ApiError Text
-    validateMacroSlotObj (Aeson.Object skm) = do
-        sid <- case AesonKeyMap.lookup "slotId" skm of
-            Just (Aeson.String s) | isValidSlotIdText s -> Right s
-            _ -> Left (validationErr "keyboard_macros" "Each macro slot must contain a valid string slotId")
-        case AesonKeyMap.lookup "name" skm of
-            Nothing -> Right ()
-            Just (Aeson.String n)
-                | Txt.length n <= 128 && not (Txt.any (== '\0') n) -> Right ()
-                | otherwise -> Left (validationErr "keyboard_macros" "Invalid macro slot name")
-            Just _ -> Left (validationErr "keyboard_macros" "Macro slot name must be a string")
-        case AesonKeyMap.lookup "steps" skm of
-            Nothing -> Right ()
-            Just stepsVal -> case AesonTypes.parseMaybe parseJSON stepsVal :: Maybe [Aeson.Value] of
-                Just _  -> Right ()
-                Nothing -> Left (validationErr "keyboard_macros" "Macro slot steps must be an array")
-        Right sid
-    validateMacroSlotObj _ =
-        Left (validationErr "keyboard_macros" "Each entry in keyboard_macros.slots must be a JSON object")
-
-    isValidSlotIdText :: Text -> Bool
-    isValidSlotIdText sid =
-        let stripped :: Text
-            stripped = Txt.strip sid
-        in  not (Txt.null stripped)
-                && stripped == sid
-                && Txt.length sid <= maxExtensionIdLength
-                && not (Txt.any Char.isControl sid)
+    validateKeyboardMacros (Just store) =
+        either (Left . validationErr "keyboard_macros") (Right . Just) (validateMacroStore store)
 
     validateWritingGoals :: Map DocumentId Int -> Either ApiError (Map DocumentId Int)
     validateWritingGoals goalsMap
@@ -978,47 +814,24 @@ validateUserPreferencesPayload raw = do
             cleanId = Txt.strip ss.ssId
             cleanName :: Text
             cleanName = Txt.strip ss.ssName
-            cleanQuery :: Text
-            cleanQuery = Txt.strip ss.ssQuery
+            normTagFilter :: TagFilter
+            normTagFilter = case ss.ssTagFilter of
+                TagFilterTags ts _ | tagSetSize ts == 0 -> TagFilterAll
+                other                                   -> other
         when (Txt.null cleanId || cleanId /= ss.ssId || Txt.length cleanId > maxSavedSearchIdLength || Txt.any Char.isControl cleanId) $
             Left (validationErr "saved_searches" "Saved search id must be 1..64 non-control characters")
         when (Txt.null cleanName || Txt.length cleanName > maxSavedSearchNameLength || Txt.any Char.isControl ss.ssName) $
             Left (validationErr "saved_searches" "Saved search name must be 1..64 non-control characters")
-        when (Txt.length cleanQuery > maxSearchQueryLength || Txt.any Char.isControl ss.ssQuery) $
-            Left (validationErr "saved_searches" "Saved search query is too long or contains control characters")
-        normTags <- if ss.ssUntagged
-            then Right []
-            else validateSavedTags ss.ssTags
-        normFolder <- if ss.ssUnfoldered
-            then Right Nothing
-            else case ss.ssFolder of
-                Nothing -> Right Nothing
-                Just rawFp -> case mkFolderPath rawFp of
-                    Left _   -> Left (validationErr "saved_searches" "Saved search contains an invalid folder path")
-                    Right fp -> Right (Just (toText fp))
         Right SavedSearch
-            { ssId                = cleanId
-            , ssName              = cleanName
-            , ssQuery             = cleanQuery
-            , ssTags              = normTags
-            , ssTagMode           = ss.ssTagMode
-            , ssUntagged          = ss.ssUntagged
-            , ssFolder            = normFolder
-            , ssUnfoldered        = ss.ssUnfoldered
-            , ssIncludeSubfolders = ss.ssIncludeSubfolders
-            , ssFormat            = ss.ssFormat
-            , ssPinned            = ss.ssPinned
-            , ssSort              = ss.ssSort
+            { ssId           = cleanId
+            , ssName         = cleanName
+            , ssQuery        = ss.ssQuery
+            , ssTagFilter    = normTagFilter
+            , ssFolderFilter = ss.ssFolderFilter
+            , ssFormat       = ss.ssFormat
+            , ssPinned       = ss.ssPinned
+            , ssSort         = ss.ssSort
             }
-
-    validateSavedTags :: [Text] -> Either ApiError [Text]
-    validateSavedTags rawTags = do
-        parsed <- traverse (either (const (Left (validationErr "saved_searches" "Saved search contains an invalid tag"))) (Right . toText) . mkTag) rawTags
-        let deduped :: [Text]
-            deduped = dedupPreserveOrder parsed
-        if length deduped > maxTagsPerDocument
-            then Left (validationErr "saved_searches" ("Too many tags in saved search (max " <> showInt maxTagsPerDocument <> ")"))
-            else Right deduped
 
 dedupPreserveOrder :: Ord a => [a] -> [a]
 dedupPreserveOrder = go Set.empty
@@ -1127,7 +940,7 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
     , enabledExtensions = mergeStringSet (fmap (.enabledExtensions) mBase) serverP.enabledExtensions localP.enabledExtensions
     , extensionParams   = mergeNestedParams (fmap (.extensionParams) mBase) serverP.extensionParams localP.extensionParams
     , customShortcuts   = clampMap maxCustomShortcutsCount (mergeMap3Way (fmap (.customShortcuts) mBase) serverP.customShortcuts localP.customShortcuts)
-    , keyboardMacros    = mergeMacrosValue (mBase >>= (.keyboardMacros)) serverP.keyboardMacros localP.keyboardMacros
+    , keyboardMacros    = mergeMacros (mBase >>= (.keyboardMacros)) serverP.keyboardMacros localP.keyboardMacros
     , writingGoals      = clampMap maxWritingGoalsCount (mergeMap3Way (fmap (.writingGoals) mBase) serverP.writingGoals localP.writingGoals)
     , savedSearches     = mergeSavedSearches (fmap (.savedSearches) mBase) serverP.savedSearches localP.savedSearches
     , quickBarCommands  = mergeQuickBarCommands (fmap (.quickBarCommands) mBase) serverP.quickBarCommands localP.quickBarCommands
@@ -1147,6 +960,7 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
                 in  take maxSaveHookCommandsCount (dedupPreserveOrder (loc <> srvAdded))
         Nothing ->
             take maxSaveHookCommandsCount (dedupPreserveOrder (loc <> srv))
+
     mergeQuickBarCommands :: Maybe (Maybe [Text]) -> Maybe [Text] -> Maybe [Text] -> Maybe [Text]
     mergeQuickBarCommands mB srv loc = case mB of
         Just base
@@ -1168,6 +982,7 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
                 | otherwise        -> Just s
             (Nothing, Just l)  -> Just l
             (Nothing, Nothing) -> Nothing
+
     clampMap :: Int -> Map k v -> Map k v
     clampMap maxCount m
         | Map.size m <= maxCount = m
@@ -1183,6 +998,13 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
         (Just s,  Nothing) -> Just s
         (Nothing, Just l)  -> Just l
         (Just s,  Just l)  -> Just (mergeSyncedDisplaySettings mB s l)
+
+    mergeMacros :: Maybe MacroStore -> Maybe MacroStore -> Maybe MacroStore -> Maybe MacroStore
+    mergeMacros mB mS mL = case (mS, mL) of
+        (Nothing, Nothing) -> Nothing
+        (Just s,  Nothing) -> Just s
+        (Nothing, Just l)  -> Just l
+        (Just s,  Just l)  -> Just (mergeMacroStore mB s l)
 
     mergeNestedParams ::
            Maybe (Map Text (Map Text Text))
@@ -1265,93 +1087,6 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
                 Nothing -> acc
                 Just v  -> Map.insert k v acc
 
-    mergeMacrosValue ::
-           Maybe Aeson.Value
-        -> Maybe Aeson.Value
-        -> Maybe Aeson.Value
-        -> Maybe Aeson.Value
-    mergeMacrosValue mB mS mL = case (mS, mL) of
-        (Nothing, Nothing) -> Nothing
-        (Just s,  Nothing) -> Just s
-        (Nothing, Just l)  -> Just l
-        (Just s@(Aeson.Object sKm), Just l@(Aeson.Object lKm)) ->
-            let mBaseKm :: Maybe (AesonKeyMap.KeyMap Aeson.Value)
-                mBaseKm = case mB of
-                    Just (Aeson.Object bKm) -> Just bKm
-                    _                       -> Nothing
-
-                baseSlotMap :: Maybe (Map Text Aeson.Value)
-                baseSlotMap = fmap extractSlotMap mBaseKm
-
-                srvSlotMap :: Map Text Aeson.Value
-                srvSlotMap = extractSlotMap sKm
-
-                locSlotMap :: Map Text Aeson.Value
-                locSlotMap = extractSlotMap lKm
-
-                mergedSlotMap :: Map Text Aeson.Value
-                mergedSlotMap = clampMap maxMacroSlotsCount (mergeMap3Way baseSlotMap srvSlotMap locSlotMap)
-
-                mergedSlots :: [Aeson.Value]
-                mergedSlots = Map.elems mergedSlotMap
-
-                pickOptVal :: AesonKey.Key -> Maybe Aeson.Value
-                pickOptVal key =
-                    let sVal :: Maybe Aeson.Value
-                        sVal = AesonKeyMap.lookup key sKm
-                        lVal :: Maybe Aeson.Value
-                        lVal = AesonKeyMap.lookup key lKm
-                    in  case mBaseKm of
-                            Nothing -> lVal <|> sVal
-                            Just bKm ->
-                                let bVal :: Maybe Aeson.Value
-                                    bVal = AesonKeyMap.lookup key bKm
-                                in  if lVal /= bVal
-                                        then lVal
-                                        else if sVal /= bVal
-                                            then sVal
-                                            else lVal
-
-                rawChosenActive :: Aeson.Value
-                rawChosenActive = fromMaybe (Aeson.String "quick") (pickOptVal "activeSlotId")
-
-                chosenActive :: Aeson.Value
-                chosenActive = case rawChosenActive of
-                    Aeson.String "quick"                            -> Aeson.String "quick"
-                    Aeson.String sid | Map.member sid mergedSlotMap -> Aeson.String sid
-                    Aeson.Null                                      -> Aeson.Null
-                    _                                               -> Aeson.String "quick"
-
-                chosenRepeatCount :: Maybe Aeson.Value
-                chosenRepeatCount = pickOptVal "lastRepeatCount"
-
-                chosenUntilEnd :: Maybe Aeson.Value
-                chosenUntilEnd = pickOptVal "lastRepeatUntilEnd"
-
-                baseFields :: [(AesonKey.Key, Aeson.Value)]
-                baseFields =
-                    [ ("activeSlotId", chosenActive)
-                    , ("slots", Aeson.toJSON mergedSlots)
-                    ]
-                        <> maybe [] (\ v -> [("lastRepeatCount", v)]) chosenRepeatCount
-                        <> maybe [] (\ v -> [("lastRepeatUntilEnd", v)]) chosenUntilEnd
-            in  if Map.null srvSlotMap && Map.null locSlotMap && s == l
-                    then Just l
-                    else Just (Aeson.Object (AesonKeyMap.fromList baseFields))
-        (Just _, Just l) -> Just l
-
-    extractSlotMap :: AesonKeyMap.KeyMap Aeson.Value -> Map Text Aeson.Value
-    extractSlotMap km = case AesonKeyMap.lookup "slots" km of
-        Just slotsVal -> case AesonTypes.parseMaybe parseJSON slotsVal :: Maybe [Aeson.Value] of
-            Just xs -> Map.fromList
-                [ (slotId, slotVal)
-                | slotVal@(Aeson.Object skm) <- xs
-                , Just (Aeson.String slotId) <- [AesonKeyMap.lookup "slotId" skm]
-                , not (Txt.null slotId)
-                ]
-            Nothing -> Map.empty
-        Nothing -> Map.empty
-
     mergeSavedSearches :: Maybe [SavedSearch] -> [SavedSearch] -> [SavedSearch] -> [SavedSearch]
     mergeSavedSearches (Just base) srv loc
         | loc == base = take maxSavedSearchesCount srv
@@ -1367,7 +1102,7 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
                 locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
 
                 orderedIds :: [Text]
-                orderedIds = dedupIds (map (.ssId) loc <> map (.ssId) srv)
+                orderedIds = dedupPreserveOrder (map (.ssId) loc <> map (.ssId) srv)
 
                 pickId :: Text -> Maybe SavedSearch
                 pickId sid =
@@ -1391,17 +1126,8 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
             locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
 
             orderedIds :: [Text]
-            orderedIds = dedupIds (map (.ssId) loc <> map (.ssId) srv)
+            orderedIds = dedupPreserveOrder (map (.ssId) loc <> map (.ssId) srv)
         in  take maxSavedSearchesCount (mapMaybe (\ sid -> Map.lookup sid locMap <|> Map.lookup sid srvMap) orderedIds)
-
-    dedupIds :: [Text] -> [Text]
-    dedupIds = go Set.empty
-      where
-        go :: Set Text -> [Text] -> [Text]
-        go _ [] = []
-        go seen (x : xs)
-            | Set.member x seen = go seen xs
-            | otherwise         = x : go (Set.insert x seen) xs
 
 validationErr :: Text -> Text -> ApiError
 validationErr fieldName msg = ApiError

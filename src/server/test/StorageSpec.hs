@@ -94,10 +94,10 @@ import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
+    , EditorFontFamily(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
-    , SyncedFontFamily(..)
-    , SyncedThemeMode(..)
+    , ThemeMode(..)
     , UpdateUserPreferencesRequest(..)
     , UserPreferencesPayload(..)
     , UserPreferencesResponse(..)
@@ -684,7 +684,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 savedPrefs <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
                     upsertUserPreferencesAt h v8Owner (utcAt 2026 12 8 10 0 0 0)
                         (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload
-                            { display = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                            { display = Just defaultSyncedDisplaySettings { theme = ThemeDark }
                             }))
                 savedPrefs.version `shouldBe` 1
                 batchRes <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
@@ -2098,7 +2098,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
 
             let payload1 :: UserPreferencesPayload
                 payload1 = emptyUserPreferencesPayload
-                    { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark, fontFamily = SyncedFontSerif }
+                    { display           = Just defaultSyncedDisplaySettings { theme = ThemeDark, fontFamily = FontFamilySerif }
                     , enabledExtensions = ["markdown-formatter"]
                     , writingGoals      = Map.singleton aliceDoc1.id 2000
                     }
@@ -2482,7 +2482,7 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                 -- 9. Preferences upsert (growth & shrink) updates preferencesBytes accurately
                 let largePrefs :: UserPreferencesPayload
                     largePrefs = emptyUserPreferencesPayload
-                        { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                        { display           = Just defaultSyncedDisplaySettings { theme = ThemeDark }
                         , enabledExtensions = ["markdown-formatter", "word-count"]
                         , writingGoals      = Map.singleton aKeep.id 4000
                         }

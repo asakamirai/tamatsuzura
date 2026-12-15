@@ -79,9 +79,15 @@ instance ToJSON SearchMatchInfo where
         , "match_count" Aeson..= info.matchCount
         ] <> maybe [] (\ ln -> ["first_hit_line" Aeson..= ln]) info.firstHitLine
 
+    toEncoding info = Aeson.pairs
+        (  "snippet"     Aeson..= info.snippet
+        <> "match_count" Aeson..= info.matchCount
+        <> maybe mempty ("first_hit_line" Aeson..=) info.firstHitLine
+        )
+
 instance FromJSON SearchMatchInfo where
     parseJSON = Aeson.withObject "SearchMatchInfo" $ \ obj -> do
-        snip <- obj Aeson..:? "snippet" Aeson..!= ""
+        snip <- obj Aeson..:! "snippet" Aeson..!= ""
         cnt  <- obj Aeson..:  "match_count"
         mLn  <- obj Aeson..:? "first_hit_line"
         if cnt < 1 || cnt > maxSearchMatchCountCap
