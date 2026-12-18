@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -8,30 +9,32 @@ module TamaTsuzura.Server.Storage.Preferences
       getUserPreferences
     , upsertUserPreferences
     , upsertUserPreferencesAt
+    , upsertUserPreferencesCanonical
+    , upsertUserPreferencesCanonicalAt
       -- * 文書別カーソル位置同期永続化 (所有者分離・LWW・LRU 上限)
-    , maxCursorFutureSkewSeconds
     , listUserCursorPositions
     , upsertUserCursorPositions
     , upsertUserCursorPositionsAt
     ) where
 
-import           Control.Monad                     (when)
-import qualified Data.Aeson                        as Aeson
-import           Data.Int                          (Int64)
-import           Data.List                         (partition)
-import           Data.Map.Strict                   (Map)
-import qualified Data.Map.Strict                   as Map
-import           Data.Set                          (Set)
-import qualified Data.Set                          as Set
-import           Data.Text                         (Text)
-import qualified Data.Text                         as Txt
-import qualified Data.Text.Encoding                as TxtEnc
-import qualified Data.Text.Foreign                 as TxtForeign
-import           Data.Time.Clock                   (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
-import           Database.SQLite.Simple            (Only(..))
-import qualified Database.SQLite.Simple            as SQLite
-import           TamaTsuzura.Common.Auth           (UserId)
-import           TamaTsuzura.Common.Document       (DocumentId, mkDocumentId)
+import           Control.Monad                    (when)
+import           Control.Monad.Error.Class        (catchError)
+import qualified Data.Aeson                       as Aeson
+import           Data.Int                         (Int64)
+import           Data.List                        (partition)
+import           Data.Map.Strict                  (Map)
+import qualified Data.Map.Strict                  as Map
+import           Data.Set                         (Set)
+import qualified Data.Set                         as Set
+import           Data.Text                        (Text)
+import qualified Data.Text                        as Txt
+import qualified Data.Text.Encoding               as TxtEnc
+import qualified Data.Text.Foreign                as TxtForeign
+import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
+import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
+import qualified Database.SQLite.Simple           as SQLite
+import           TamaTsuzura.Common.Auth          (UserId)
+import           TamaTsuzura.Common.Document      (DocumentId, mkDocumentId)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
@@ -52,55 +55,83 @@ import           TamaTsuzura.Common.Quantity
     , mkNonNegativeInt
     , zeroNonNegativeInt
     )
-import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.Storage.Schema
+import           TamaTsuzura.Common.Text          (ToText(..))
+import           TamaTsuzura.Server.Storage.Error (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
+import           TamaTsuzura.Server.Storage.Time  (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Trash (purgeExpiredTrashIfConfiguredInTx)
+import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle(..)
-    , catchSqliteErrors
-    , formatSqliteUtcTime
-    , mapValidationToCorrupted
-    , parseSqliteUtcTime
-    , purgeExpiredTrashIfConfiguredInTx
-    , setUserPreferencesBytesInTx
-    , truncateToMicros
-    , userStorageBytesInTx
-    , withImmediateTransaction
+    , StorageTx
+    , TxMode(..)
+    , runImmediateTx
+    , runReadTx
+    , txChanges
+    , txExecute
+    , txLiftEither
+    , txQuery
+    , txQueryOptional
+    , txThrowError
     )
-import           TamaTsuzura.Server.Storage.Types
-    ( StorageError(..)
-    , UserStorageQuotas(..)
+import           TamaTsuzura.Server.Storage.Usage
+    ( checkPreferencesQuotaInTx
+    , setUserPreferencesBytesInTx
     )
 
--- | クライアント端末の時計ずれによる未来タイムスタンプ固定化を防ぐ最大許容進み幅 (5 分 = 300 秒)。
--- これより未来の @updated_at@ はサーバ時刻＋5 分へクランプして LWW 比較する。
+data UserPreferencesDbRow = UserPreferencesDbRow
+    { rawJson   :: !Text
+    , version   :: !Int
+    , updatedAt :: !Text
+    }
+
+instance FromRow UserPreferencesDbRow where
+    fromRow = UserPreferencesDbRow <$> field <*> field <*> field
+
+data ExistingPrefsMetaDbRow = ExistingPrefsMetaDbRow
+    { version   :: !Int
+    , byteCount :: !Int64
+    }
+
+instance FromRow ExistingPrefsMetaDbRow where
+    fromRow = ExistingPrefsMetaDbRow <$> field <*> field
+
+data CursorPositionDbRow = CursorPositionDbRow
+    { docId        :: !Text
+    , cursorOffset :: !Int
+    , scrollTop    :: !Int
+    , updatedAt    :: !Text
+    }
+
+instance FromRow CursorPositionDbRow where
+    fromRow = CursorPositionDbRow <$> field <*> field <*> field <*> field
+
 maxCursorFutureSkewSeconds :: NominalDiffTime
 maxCursorFutureSkewSeconds = 300
 
 -- | 指定ユーザーの同期設定を SQLite から読み取る (書き込みロック非取得)。
--- 未保存ユーザーには @version = 0@, @updatedAt = Nothing@, 'emptyUserPreferencesPayload' を返す。
 getUserPreferences ::
        StorageHandle
     -> UserId
     -> IO (Either StorageError UserPreferencesResponse)
-getUserPreferences handle uid = catchSqliteErrors $ do
-    rows <- SQLite.query
-        handle.connection
+getUserPreferences handle uid = runReadTx handle $ do
+    mRow <- txQueryOptional
+        ("user_preferences for user: " <> toText uid)
         "SELECT preferences_json, version, updated_at\
         \ FROM user_preferences\
         \ WHERE user_id = ?"
         (Only (toText uid))
-        :: IO [(Text, Int, Text)]
-    pure $ case rows of
-        [] -> Right UserPreferencesResponse
+        :: StorageTx 'ReadOnly (Maybe UserPreferencesDbRow)
+    case mRow of
+        Nothing -> pure UserPreferencesResponse
             { version     = zeroNonNegativeInt
             , updatedAt   = Nothing
             , preferences = emptyUserPreferencesPayload
             }
-        ((rawJson, ver, rawUpdatedAt) : _) -> do
-            updatedAtVal <- parseSqliteUtcTime rawUpdatedAt
-            payload <- decodeStoredPreferences rawJson
-            if ver < 1
-                then Left (CorruptedData ("Invalid user_preferences version: " <> Txt.pack (show ver)))
-                else case mkNonNegativeInt ver of
+        Just row -> txLiftEither $ do
+            updatedAtVal <- parseSqliteUtcTime row.updatedAt
+            payload <- decodeStoredPreferences row.rawJson
+            if row.version < 1
+                then Left (CorruptedData ("Invalid user_preferences version: " <> Txt.pack (show row.version)))
+                else case mkNonNegativeInt row.version of
                     Left err -> Left (CorruptedData ("Invalid user_preferences version: " <> err))
                     Right verNn -> Right UserPreferencesResponse
                         { version     = verNn
@@ -108,7 +139,7 @@ getUserPreferences handle uid = catchSqliteErrors $ do
                         , preferences = payload
                         }
 
--- | 現在時刻でユーザー同期設定を楽観ロック・容量上限・ユーザークォータ付きで保存する。
+-- | 現在時刻でユーザー同期設定を保存する。
 upsertUserPreferences ::
        StorageHandle
     -> UserId
@@ -126,102 +157,108 @@ upsertUserPreferencesAt ::
     -> UpdateUserPreferencesRequest
     -> IO (Either StorageError UserPreferencesResponse)
 upsertUserPreferencesAt handle uid now req =
-    let canonicalText :: Text
-        canonicalText = encodeUserPreferencesCanonicalText req.preferences
+    upsertUserPreferencesCanonicalAt handle uid now req (encodeUserPreferencesCanonicalText req.preferences)
 
-        newBytes :: Int
-        newBytes = TxtForeign.lengthWord8 canonicalText
-    in  if newBytes > maxUserPreferencesBytes
-            then pure $ Left $ UserQuotaExceeded
-                ( "User preferences payload size "
-                    <> Txt.pack (show newBytes)
-                    <> " bytes exceeds maximum "
-                    <> Txt.pack (show maxUserPreferencesBytes)
-                    <> " bytes"
-                )
-            else catchSqliteErrors $
-                withImmediateTransaction handle.connection $ do
-                    userRows <- SQLite.query
-                        handle.connection
-                        "SELECT 1 FROM users WHERE id = ?"
-                        (Only (toText uid))
-                        :: IO [Only Int]
-                    case userRows of
-                        [] -> pure (Left (UserNotFound uid))
-                        _ -> do
-                            existingRows <- SQLite.query
-                                handle.connection
-                                "SELECT version, LENGTH(CAST(preferences_json AS BLOB))\
-                                \ FROM user_preferences\
-                                \ WHERE user_id = ?"
-                                (Only (toText uid))
-                                :: IO [(Int, Int64)]
-                            let (currentVer, oldBytes) = case existingRows of
-                                    []            -> (0, 0)
-                                    ((v, b) : _)  -> (v, b)
-                            case req.baseVersion of
-                                Just expected | expected /= currentVer ->
-                                    pure (Left (PreferencesVersionConflict expected currentVer))
-                                _ -> do
-                                    let deltaBytes :: Int64
-                                        deltaBytes = fromIntegral newBytes - oldBytes
-                                    eQuotaInitial <- checkPreferencesQuotaInTx handle.connection handle.quotas uid deltaBytes
-                                    eQuota <- case eQuotaInitial of
-                                        Left UserQuotaExceeded{} | deltaBytes > 0 -> do
-                                            purgedCnt <- purgeExpiredTrashIfConfiguredInTx handle.connection uid now
-                                            if purgedCnt > 0
-                                                then checkPreferencesQuotaInTx handle.connection handle.quotas uid deltaBytes
-                                                else pure eQuotaInitial
-                                        other -> pure other
-                                    case eQuota of
-                                        Left quotaErr -> pure (Left quotaErr)
-                                        Right () -> do
-                                            let nextVer :: Int
-                                                nextVer = currentVer + 1
+-- | 検証済みの正規化 JSON 文字列を再利用してユーザー同期設定を保存する (二重エンコード回避)。
+-- バイト長は内部で O(1) の 'TxtForeign.lengthWord8' により算出するため呼び出し側との不整合を防止する。
+upsertUserPreferencesCanonical ::
+       StorageHandle
+    -> UserId
+    -> UpdateUserPreferencesRequest
+    -> Text
+    -> IO (Either StorageError UserPreferencesResponse)
+upsertUserPreferencesCanonical handle uid req canonicalText = do
+    now <- getCurrentTime
+    upsertUserPreferencesCanonicalAt handle uid now req canonicalText
 
-                                                savedAt :: UTCTime
-                                                savedAt = truncateToMicros now
+-- | 明示的な時刻および事前エンコード済み正規化 JSON を用いてユーザー同期設定を保存する。
+upsertUserPreferencesCanonicalAt ::
+       StorageHandle
+    -> UserId
+    -> UTCTime
+    -> UpdateUserPreferencesRequest
+    -> Text
+    -> IO (Either StorageError UserPreferencesResponse)
+upsertUserPreferencesCanonicalAt handle uid now req canonicalText
+    | newBytes > maxUserPreferencesBytes =
+        pure (Left (UserQuotaExceeded (QuotaPreferencesBytes newBytes maxUserPreferencesBytes)))
+    | otherwise = runImmediateTx handle $ do
+        userRows <- txQuery
+            "SELECT 1 FROM users WHERE id = ?"
+            (Only (toText uid))
+            :: StorageTx 'ReadWrite [Only Int]
+        when (null userRows) $
+            txThrowError (UserNotFound uid)
+        mExisting <- txQueryOptional
+            ("user_preferences for user: " <> toText uid)
+            "SELECT version, LENGTH(CAST(preferences_json AS BLOB))\
+            \ FROM user_preferences\
+            \ WHERE user_id = ?"
+            (Only (toText uid))
+            :: StorageTx 'ReadWrite (Maybe ExistingPrefsMetaDbRow)
+        let (currentVer, oldBytes) = case mExisting of
+                Nothing  -> (0, 0)
+                Just row -> (row.version, row.byteCount)
+        case req.baseVersion of
+            Just expected | expected /= currentVer ->
+                txThrowError (PreferencesVersionConflict expected currentVer)
+            _ -> pure ()
+        let deltaBytes :: Int64
+            deltaBytes = fromIntegral newBytes - oldBytes
+        checkPreferencesQuotaInTx handle.quotas uid deltaBytes
+            `catchError` \ err -> case err of
+                UserQuotaExceeded QuotaTotalStorageBytes{} | deltaBytes > 0 -> do
+                    purgedCnt <- purgeExpiredTrashIfConfiguredInTx uid now
+                    if purgedCnt > 0
+                        then checkPreferencesQuotaInTx handle.quotas uid deltaBytes
+                        else txThrowError err
+                _ -> txThrowError err
+        let nextVer :: Int
+            nextVer = currentVer + 1
 
-                                                savedAtSql :: Text
-                                                savedAtSql = formatSqliteUtcTime savedAt
-                                            SQLite.execute
-                                                handle.connection
-                                                "INSERT INTO user_preferences (user_id, preferences_json, version, updated_at)\
-                                                \ VALUES (?, ?, ?, ?)\
-                                                \ ON CONFLICT(user_id) DO UPDATE SET\
-                                                \   preferences_json = excluded.preferences_json,\
-                                                \   version          = excluded.version,\
-                                                \   updated_at       = excluded.updated_at"
-                                                (toText uid, canonicalText, nextVer, savedAtSql)
-                                            setUserPreferencesBytesInTx handle.connection uid (fromIntegral newBytes)
-                                            pure $ Right UserPreferencesResponse
-                                                { version     = clampNonNegativeInt nextVer
-                                                , updatedAt   = Just savedAt
-                                                , preferences = req.preferences
-                                                }
+            savedAt :: UTCTime
+            savedAt = truncateToMicros now
 
--- | 指定ユーザーの文書別カーソル位置一覧を最終更新降順 (最大 'maxStoredUserCursors' 件) で取得する。
+            savedAtSql :: Text
+            savedAtSql = formatSqliteUtcTime savedAt
+        txExecute
+            "INSERT INTO user_preferences (user_id, preferences_json, version, updated_at)\
+            \ VALUES (?, ?, ?, ?)\
+            \ ON CONFLICT(user_id) DO UPDATE SET\
+            \   preferences_json = excluded.preferences_json,\
+            \   version          = excluded.version,\
+            \   updated_at       = excluded.updated_at"
+            (toText uid, canonicalText, nextVer, savedAtSql)
+        setUserPreferencesBytesInTx uid (fromIntegral newBytes)
+        pure UserPreferencesResponse
+            { version     = clampNonNegativeInt nextVer
+            , updatedAt   = Just savedAt
+            , preferences = req.preferences
+            }
+  where
+    newBytes :: Int
+    newBytes = TxtForeign.lengthWord8 canonicalText
+
+-- | 指定ユーザーの文書別カーソル位置一覧を最終更新降順で取得する。
 listUserCursorPositions ::
        StorageHandle
     -> UserId
     -> IO (Either StorageError CursorPositionsResponse)
-listUserCursorPositions handle uid = catchSqliteErrors $ do
-    rows <- SQLite.query
-        handle.connection
+listUserCursorPositions handle uid = runReadTx handle $ do
+    rows <- txQuery
         "SELECT document_id, cursor_offset, scroll_top, updated_at\
         \ FROM user_cursor_positions\
         \ WHERE user_id = ?\
         \ ORDER BY updated_at DESC, document_id ASC\
         \ LIMIT ?"
         (toText uid, maxStoredUserCursors)
-        :: IO [(Text, Int, Int, Text)]
-    pure $ do
-        positions <- traverse parseCursorRow rows
-        Right CursorPositionsResponse
-            { cursors = positions
-            }
+        :: StorageTx 'ReadOnly [CursorPositionDbRow]
+    positions <- txLiftEither (traverse parseCursorRow rows)
+    pure CursorPositionsResponse
+        { cursors = positions
+        }
 
--- | 現在時刻基準の時計ずれ保護付きで、文書別カーソル位置バッチを LWW + LRU 上限付きで保存する。
+-- | 現在時刻基準の時計ずれ保護付きで、文書別カーソル位置バッチを保存する。
 upsertUserCursorPositions ::
        StorageHandle
     -> UserId
@@ -232,8 +269,6 @@ upsertUserCursorPositions handle uid req = do
     upsertUserCursorPositionsAt handle uid now req
 
 -- | 明示的な現在時刻 @now@ で文書別カーソル位置バッチを保存する (決定論的テスト対応)。
--- 所有権のない文書・完全削除済み文書は存在有無を漏洩せず静かにスキップし、
--- 既存行より古いタイムスタンプも LWW 方針でスキップする。
 upsertUserCursorPositionsAt ::
        StorageHandle
     -> UserId
@@ -241,40 +276,37 @@ upsertUserCursorPositionsAt ::
     -> BatchUpsertCursorsRequest
     -> IO (Either StorageError BatchUpsertCursorsResponse)
 upsertUserCursorPositionsAt handle uid now req =
-    catchSqliteErrors $
-        withImmediateTransaction handle.connection $ do
-            userRows <- SQLite.query
-                handle.connection
-                "SELECT 1 FROM users WHERE id = ?"
-                (Only (toText uid))
-                :: IO [Only Int]
-            case userRows of
-                [] -> pure (Left (UserNotFound uid))
-                _ -> do
-                    let maxAllowedTime :: UTCTime
-                        maxAllowedTime = truncateToMicros (addUTCTime maxCursorFutureSkewSeconds now)
+    runImmediateTx handle $ do
+        userRows <- txQuery
+            "SELECT 1 FROM users WHERE id = ?"
+            (Only (toText uid))
+            :: StorageTx 'ReadWrite [Only Int]
+        when (null userRows) $
+            txThrowError (UserNotFound uid)
+        let maxAllowedTime :: UTCTime
+            maxAllowedTime = truncateToMicros (addUTCTime maxCursorFutureSkewSeconds now)
 
-                        dedupedList :: [SyncedCursorPosition]
-                        dedupedList = Map.elems (foldl' insertLatest Map.empty req.cursors)
-                    if null dedupedList
-                        then pure $ Right BatchUpsertCursorsResponse
-                            { appliedCount = zeroNonNegativeInt
-                            , skippedCount = zeroNonNegativeInt
-                            }
-                        else do
-                            ownedDocIds <- fetchOwnedDocIdsInTx handle.connection uid (map (.documentId) dedupedList)
-                            let (ownedEntries, unownedEntries) =
-                                    partition (\ entry -> Set.member (toText entry.documentId) ownedDocIds) dedupedList
+            dedupedList :: [SyncedCursorPosition]
+            dedupedList = Map.elems (foldl' insertLatest Map.empty req.cursors)
+        if null dedupedList
+            then pure BatchUpsertCursorsResponse
+                { appliedCount = zeroNonNegativeInt
+                , skippedCount = zeroNonNegativeInt
+                }
+            else do
+                ownedDocIds <- fetchOwnedDocIdsInTx uid (map (.documentId) dedupedList)
+                let (ownedEntries, unownedEntries) =
+                        partition (\ entry -> Set.member (toText entry.documentId) ownedDocIds) dedupedList
 
-                                unownedSkipped :: Int
-                                unownedSkipped = length unownedEntries
-                            (applied, staleSkipped) <- upsertOwnedCursorsSetBasedInTx handle.connection uid maxAllowedTime ownedEntries
-                            when (applied > 0) $
-                                pruneExcessCursorsInTx handle.connection uid
-                            pure $ Right BatchUpsertCursorsResponse
-                                { appliedCount = clampNonNegativeInt applied
-                                , skippedCount = clampNonNegativeInt (unownedSkipped + staleSkipped)
-                                }
+                    unownedSkipped :: Int
+                    unownedSkipped = length unownedEntries
+                (applied, staleSkipped) <- upsertOwnedCursorsSetBasedInTx uid maxAllowedTime ownedEntries
+                when (applied > 0) $
+                    pruneExcessCursorsInTx uid
+                pure BatchUpsertCursorsResponse
+                    { appliedCount = clampNonNegativeInt applied
+                    , skippedCount = clampNonNegativeInt (unownedSkipped + staleSkipped)
+                    }
   where
     insertLatest ::
            Map DocumentId SyncedCursorPosition
@@ -288,15 +320,14 @@ upsertUserCursorPositionsAt handle uid now req =
         | incoming.updatedAt >= existing.updatedAt = incoming
         | otherwise                                = existing
 
-    -- 所有者確認をチャンク単位の単一 IN クエリで一括実行する (M75 RF-DB-03)。
-    fetchOwnedDocIdsInTx :: SQLite.Connection -> UserId -> [DocumentId] -> IO (Set Text)
-    fetchOwnedDocIdsInTx conn ownerId docIds =
+    fetchOwnedDocIdsInTx :: UserId -> [DocumentId] -> StorageTx 'ReadWrite (Set Text)
+    fetchOwnedDocIdsInTx ownerId docIds =
         go Set.empty (chunkCursorItems maxOwnershipInChunk docIds)
       where
         maxOwnershipInChunk :: Int
         maxOwnershipInChunk = 400
 
-        go :: Set Text -> [[DocumentId]] -> IO (Set Text)
+        go :: Set Text -> [[DocumentId]] -> StorageTx 'ReadWrite (Set Text)
         go !acc [] = pure acc
         go !acc (chunk : rest) = do
             let placeholders :: Text
@@ -311,22 +342,18 @@ upsertUserCursorPositionsAt handle uid now req =
 
                 params :: [SQLite.SQLData]
                 params = SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk
-            rows <- SQLite.query conn sql params :: IO [Only Text]
+            rows <- txQuery sql params :: StorageTx 'ReadWrite [Only Text]
             let !nextAcc = foldl' (\ s (Only d) -> Set.insert d s) acc rows
             go nextAcc rest
 
-    -- LWW 条件付き ON CONFLICT DO UPDATE WHERE を複数行 VALUES で集合指向実行する (M75 RF-DB-03)。
-    -- SQLite.changes により実際に挿入または LWW 条件を満たして更新された件数だけを正確に集計する。
     upsertOwnedCursorsSetBasedInTx ::
-           SQLite.Connection
-        -> UserId
+           UserId
         -> UTCTime
         -> [SyncedCursorPosition]
-        -> IO (Int, Int)
-    upsertOwnedCursorsSetBasedInTx conn ownerId maxTime entries =
+        -> StorageTx 'ReadWrite (Int, Int)
+    upsertOwnedCursorsSetBasedInTx ownerId maxTime entries =
         go 0 0 (chunkCursorItems maxUpsertRowChunk entries)
       where
-        -- 1 行あたり 5 パラメータのため 100 行 = 500 パラメータで SQLITE_MAX_VARIABLE_NUMBER (999) 未満に抑える
         maxUpsertRowChunk :: Int
         maxUpsertRowChunk = 100
 
@@ -353,7 +380,7 @@ upsertUserCursorPositionsAt handle uid now req =
                 , SQLite.SQLText effectiveTimeSql
                 ]
 
-        go :: Int -> Int -> [[SyncedCursorPosition]] -> IO (Int, Int)
+        go :: Int -> Int -> [[SyncedCursorPosition]] -> StorageTx 'ReadWrite (Int, Int)
         go !appliedAcc !skippedAcc [] = pure (appliedAcc, skippedAcc)
         go !appliedAcc !skippedAcc (chunk : rest) = do
             let valuesSql :: Text
@@ -373,8 +400,8 @@ upsertUserCursorPositionsAt handle uid now req =
 
                 params :: [SQLite.SQLData]
                 params = concatMap entryRowParams chunk
-            SQLite.execute conn upsertSql params
-            changed <- SQLite.changes conn
+            txExecute upsertSql params
+            changed <- txChanges
             let !chunkLen = length chunk
                 !appliedNow = max 0 (min chunkLen changed)
                 !skippedNow = chunkLen - appliedNow
@@ -386,10 +413,9 @@ upsertUserCursorPositionsAt handle uid now req =
         let (hd, tl) = splitAt size xs
         in  hd : chunkCursorItems size tl
 
-pruneExcessCursorsInTx :: SQLite.Connection -> UserId -> IO ()
-pruneExcessCursorsInTx conn uid =
-    SQLite.execute
-        conn
+pruneExcessCursorsInTx :: UserId -> StorageTx 'ReadWrite ()
+pruneExcessCursorsInTx uid =
+    txExecute
         "DELETE FROM user_cursor_positions\
         \ WHERE user_id = ?\
         \   AND document_id NOT IN (\
@@ -401,36 +427,21 @@ pruneExcessCursorsInTx conn uid =
         \   )"
         (toText uid, toText uid, maxStoredUserCursors)
 
-checkPreferencesQuotaInTx ::
-       SQLite.Connection
-    -> UserStorageQuotas
-    -> UserId
-    -> Int64
-    -> IO (Either StorageError ())
-checkPreferencesQuotaInTx conn quotas uid deltaBytes
-    | deltaBytes <= 0 = pure (Right ())
-    | otherwise = do
-        currentBytes <- userStorageBytesInTx conn uid
-        if currentBytes + deltaBytes > quotas.maxTotalStorageBytesPerUser
-            then pure $ Left $ UserQuotaExceeded
-                ("Maximum user storage quota exceeded (" <> Txt.pack (show quotas.maxTotalStorageBytesPerUser) <> " bytes)")
-            else pure (Right ())
-
 decodeStoredPreferences :: Text -> Either StorageError UserPreferencesPayload
 decodeStoredPreferences rawJson =
     case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
         Left err      -> Left (CorruptedData ("Invalid preferences_json in database: " <> Txt.pack err))
         Right payload -> Right payload
 
-parseCursorRow :: (Text, Int, Int, Text) -> Either StorageError SyncedCursorPosition
-parseCursorRow (rawDocId, offsetVal, scrollVal, rawUpdatedAt) = do
-    docId <- mapValidationToCorrupted "document_id" (mkDocumentId rawDocId)
-    updatedAtVal <- parseSqliteUtcTime rawUpdatedAt
-    if offsetVal < 0 || scrollVal < 0
+parseCursorRow :: CursorPositionDbRow -> Either StorageError SyncedCursorPosition
+parseCursorRow row = do
+    docId <- mapValidationToCorrupted "document_id" (mkDocumentId row.docId)
+    updatedAtVal <- parseSqliteUtcTime row.updatedAt
+    if row.cursorOffset < 0 || row.scrollTop < 0
         then Left (CorruptedData "Negative cursor_offset or scroll_top in user_cursor_positions")
         else Right SyncedCursorPosition
             { documentId   = docId
-            , cursorOffset = offsetVal
-            , scrollTop    = scrollVal
+            , cursorOffset = row.cursorOffset
+            , scrollTop    = row.scrollTop
             , updatedAt    = updatedAtVal
             }

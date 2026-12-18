@@ -53,24 +53,27 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.App
-    ( catchUncaughtExceptionsMiddleware
+    ( ServerAppOptions(..)
+    , catchUncaughtExceptionsMiddleware
     , configErrorApplication
-    , mkApplicationWithAuth
+    , defaultServerAppOptions
     , mkCgiApplication
+    , mkServerApplication
     , warpBadRequestResponse
     , warpExceptionResponse
     )
-import           TamaTsuzura.Server.Auth.Cookie     (AuthConfig(..), defaultAuthConfig)
-import           TamaTsuzura.Server.Auth.Crypto     (fastTestPasswordHashParams)
-import           TamaTsuzura.Server.Auth.Middleware (csrfHeaderName)
+import           TamaTsuzura.Server.Auth.Crypto            (fastTestPasswordHashParams)
 import           TamaTsuzura.Server.Config
-    ( CgiConfig(..)
+    ( AuthSessionConfig(..)
+    , CgiConfig(..)
+    , defaultAuthSessionConfig
     , envAllowRegistration
     , envDbBusyTimeoutMs
     , envDbPath
     , envHttps
     , resolveCgiConfig
     )
+import           TamaTsuzura.Server.Middleware.AuthContext (csrfHeaderName)
 import           TamaTsuzura.Server.Storage
     ( SqlitePragmas(..)
     , defaultStorageConfig
@@ -101,9 +104,11 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
     it "serves auth, CSRF, multi-user owner isolation, and full document CRUD over TCP HTTP with WAL SQLite" $
         withTempDbPath "warp-e2e.sqlite3" $ \ dbPath -> do
             let storageCfg = defaultStorageConfig dbPath
-                authCfg    = defaultAuthConfig { passwordHashParams = fastTestPasswordHashParams }
+                appOpts    = (defaultServerAppOptions storageCfg)
+                    { appAuth = defaultAuthSessionConfig { passwordHashParams = fastTestPasswordHashParams }
+                    }
             manager <- HttpClient.newManager HttpClient.defaultManagerSettings
-            Warp.testWithApplication (pure (mkApplicationWithAuth authCfg storageCfg)) $ \ port -> do
+            Warp.testWithApplication (pure (mkServerApplication appOpts)) $ \ port -> do
                 let baseUrl :: String
                     baseUrl = "http://127.0.0.1:" <> show port
 

@@ -1270,13 +1270,13 @@ describe("Trusted Types CSP & Service Worker policy", () => {
       "https://example.com/sw.js"
     );
 
-    // 6. Verify exact Web App CSP parity between Middleware.hs and deploy_assets/templates/htaccess.in
+    // 6. Verify exact Web App CSP parity between Middleware/Security.hs and deploy_assets/templates/htaccess.in
     const htaccessTpl = fs.readFileSync(
       path.join(REPO_ROOT, "deploy_assets/templates/htaccess.in"),
       "utf8"
     );
     const middlewareHs = fs.readFileSync(
-      path.join(REPO_ROOT, "src/server/src/TamaTsuzura/Server/Auth/Middleware.hs"),
+      path.join(REPO_ROOT, "src/server/src/TamaTsuzura/Server/Middleware/Security.hs"),
       "utf8"
     );
     const htCspMatch = htaccessTpl.match(/Header always set Content-Security-Policy "([^"]+)"/);
@@ -1284,8 +1284,8 @@ describe("Trusted Types CSP & Service Worker policy", () => {
       /defaultContentSecurityPolicy\s*::\s*ByteString\s*\ndefaultContentSecurityPolicy\s*=\s*\n\s*"([^"]+)"/
     );
     assert.ok(htCspMatch, "htaccess.in must define Web App Content-Security-Policy");
-    assert.ok(hsCspMatch, "Middleware.hs must define defaultContentSecurityPolicy");
-    assert.equal(htCspMatch[1], hsCspMatch[1], "htaccess.in and Middleware.hs Web App CSP must stay identical");
+    assert.ok(hsCspMatch, "Middleware/Security.hs must define defaultContentSecurityPolicy");
+    assert.equal(htCspMatch[1], hsCspMatch[1], "htaccess.in and Middleware/Security.hs Web App CSP must stay identical");
     assert.ok(htCspMatch[1].includes("require-trusted-types-for 'script'"));
     assert.ok(htCspMatch[1].includes("trusted-types tamatsuzura-sw"));
   });

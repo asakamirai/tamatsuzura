@@ -102,10 +102,14 @@ import           TamaTsuzura.Common.Preferences
     , emptyUserPreferencesPayload
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication, mkWarpApplicationWithAuthAndVersion)
+import           TamaTsuzura.Server.App
+    ( ServerAppOptions(..)
+    , defaultServerAppOptions
+    , mkCgiApplication
+    , mkServerApplication
+    )
 import           TamaTsuzura.Server.Auth.Cookie
-    ( AuthConfig(..)
-    , CookieSecureMode(..)
+    ( CookieSecureMode(..)
     , RegistrationPolicy(..)
     , buildClearSessionCookieHeader
     , buildClearSessionCookieHeaderWith
@@ -115,13 +119,11 @@ import           TamaTsuzura.Server.Auth.Cookie
     , buildSessionCookieHeaderWithPath
     , cookieNameText
     , cookiePathText
-    , defaultAuthConfig
     , extractSessionTokenFromHeaders
     , extractSessionTokenFromHeadersWith
     , maxCookieNameLength
     , mkCookieName
     , mkCookiePath
-    , mkPublicOrigin
     , parseCookieHeader
     , sessionCookieName
     )
@@ -130,24 +132,33 @@ import           TamaTsuzura.Server.Auth.Crypto
     , hashSessionToken
     , mkSessionToken
     )
-import           TamaTsuzura.Server.Auth.Middleware
+import           TamaTsuzura.Server.Config
+    ( AuthSessionConfig(..)
+    , CgiConfig(..)
+    , HttpSecurityConfig(..)
+    , defaultAuthSessionConfig
+    , defaultHttpSecurityConfig
+    , mkPublicOrigin
+    )
+import           TamaTsuzura.Server.Middleware.AuthContext
     ( PreAuthenticatedContext(..)
     , authContextVaultKey
     , authUserIdResponseHeaderName
     , csrfHeaderName
     , csrfSessionAuthHandlerFromVault
-    , defaultApiContentSecurityPolicy
+    , sessionAuthHandlerFromVault
+    , shouldExtendSession
+    , slidingExtensionThreshold
+    )
+import           TamaTsuzura.Server.Middleware.Security
+    ( defaultApiContentSecurityPolicy
     , defaultContentSecurityPolicy
     , isRequestHttps
     , isRequestHttpsWith
     , resolveClientIpWith
-    , sessionAuthHandlerFromVault
-    , shouldExtendSession
-    , slidingExtensionThreshold
     , validateRequestOrigin
     , validateRequestOriginWith
     )
-import           TamaTsuzura.Server.Config         (CgiConfig(..))
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , defaultStorageConfig
@@ -256,7 +267,7 @@ cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ d
         extractSessionTokenFromHeadersWith customName [(Http.hCookie, "tamatsuzura_session=other")]
             `shouldBe` Nothing
 
-        let customAuthCfg :: AuthConfig
+        let customAuthCfg :: AuthSessionConfig
             customAuthCfg = defaultFastAuthConfig { cookieName = customName }
         withFastTestApp customAuthCfg $ \ app _ -> do
             resReg <- sendRequest app Http.methodPost "/api/auth/register" [] (Just "{\"username\":\"custom_ck_user\",\"password\":\"correct-horse-battery\"}")
@@ -332,6 +343,13 @@ originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS
         validateRequestOrigin False (mkPost False [(Http.hHost, "example.com"), ("Origin", "http://EXAMPLE.COM:80")]) `shouldBe` Right ()
         validateRequestOrigin True (mkPost True [(Http.hHost, "example.com:443"), ("Origin", "https://example.com")]) `shouldBe` Right ()
         validateRequestOrigin False (mkPost False [(Http.hHost, "[::1]:8080"), ("Origin", "http://[::1]:8080")]) `shouldBe` Right ()
+        -- M77 RF-SRV-04: unified strict Origin parser canonicalizes IPv6 RFC 5952 (including IPv4-mapped IPv6) and rejects leading-zero ports & invalid IPv6 literals
+        validateRequestOrigin True (mkPost True [(Http.hHost, "[2001:0db8:0000:0000:0000:0000:0000:0001]:8443"), ("Origin", "https://[2001:DB8::1]:8443")]) `shouldBe` Right ()
+        validateRequestOrigin True (mkPost True [(Http.hHost, "[::ffff:127.0.0.1]:8443"), ("Origin", "https://[::ffff:7f00:1]:8443")]) `shouldBe` Right ()
+        validateRequestOrigin True (mkPost True [(Http.hHost, "127.0.0.1:8443"), ("Origin", "https://[::ffff:127.0.0.1]:8443")]) `shouldSatisfy` isForbidden
+        validateRequestOrigin True (mkPost True [(Http.hHost, "notes.example.com:443"), ("Origin", "https://notes.example.com:0443")]) `shouldSatisfy` isForbidden
+        validateRequestOrigin False (mkPost False [(Http.hHost, "notes.example.com"), (Http.hReferer, "http://notes.example.com:080/edit")]) `shouldSatisfy` isForbidden
+        validateRequestOrigin False (mkPost False [(Http.hHost, "[::1]:8080"), ("Origin", "http://[not-ipv6]:8080")]) `shouldSatisfy` isForbidden
         validateRequestOrigin False (mkPost False [(Http.hHost, "example.com"), (Http.hReferer, "http://example.com/editor?doc=1")]) `shouldBe` Right ()
         -- リバースプロキシは実接続値を末尾へ追記するため、X-Forwarded-Proto/Host/Port は X-Forwarded-For と同様に最右値を優先する
         validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "http, https"), ("X-Forwarded-Host", "spoof.example, notes.example.com"), ("Origin", "https://notes.example.com")]) `shouldBe` Right ()
@@ -433,12 +451,13 @@ originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS
         withTempDbPath "cgi-remote-addr.sqlite3" $ \ dbPath -> do
             let cgiCfg :: CgiConfig
                 cgiCfg = CgiConfig
-                    { storage     = defaultStorageConfig dbPath
-                    , scriptName  = Nothing
-                    , isHttps     = True
-                    , remoteAddr  = Just "2001:db8:cafe:1::a"
-                    , auth        = defaultFastAuthConfig { trustProxyHeaders = False }
-                    , versionInfo = emptySystemVersionInfo
+                    { storage      = defaultStorageConfig dbPath
+                    , scriptName   = Nothing
+                    , isHttps      = True
+                    , remoteAddr   = Just "2001:db8:cafe:1::a"
+                    , auth         = defaultFastAuthConfig
+                    , httpSecurity = defaultHttpSecurityConfig { trustProxyHeaders = False }
+                    , versionInfo  = emptySystemVersionInfo
                     }
                 app1 :: Wai.Application
                 app1 = mkCgiApplication cgiCfg
@@ -640,7 +659,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             err.code `shouldBe` ErrForbidden
 
     it "sets Secure attribute on Set-Cookie according to CookieSecureMode and HTTPS/X-Forwarded-Proto" $
-        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True } $ \ app _ -> do
+        withFastTestAppWith defaultFastAuthConfig defaultHttpSecurityConfig { trustProxyHeaders = True } $ \ app _ -> do
             resProxyHttps <- sendRequest
                 app
                 Http.methodPost
@@ -785,7 +804,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             takeMVar lockAcquired
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
             let zeroTimeoutApp :: Wai.Application
-                zeroTimeoutApp = mkApplicationWithAuth defaultFastAuthConfig (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
+                zeroTimeoutApp = mkFastTestApp defaultFastAuthConfig defaultHttpSecurityConfig (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
             resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
             putMVar releaseLock ()
             takeMVar lockDone
@@ -867,9 +886,9 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
         mkCookiePath "/bad;path" `shouldSatisfy` isLeft
         tok <- mustRight (mkSessionToken (Txt.replicate 43 "p"))
         ttl <- mustRight (mkSessionTtlSeconds 600)
-        buildSessionCookieHeaderWithPath defaultAuthConfig.cookieName customPath CookieSecureNever False ttl tok
+        buildSessionCookieHeaderWithPath defaultAuthSessionConfig.cookieName customPath CookieSecureNever False ttl tok
             `shouldSatisfy` Txt.isInfixOf "Path=/editor;"
-        buildClearSessionCookieHeaderWithPath defaultAuthConfig.cookieName customPath CookieSecureNever False
+        buildClearSessionCookieHeaderWithPath defaultAuthSessionConfig.cookieName customPath CookieSecureNever False
             `shouldSatisfy` Txt.isInfixOf "Path=/editor;"
 
         -- X-Forwarded-Port origin check
@@ -910,7 +929,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             ]) `shouldSatisfy` isForbidden
 
         -- Security headers, 16 KiB auth body limit, and 429 brute-force backoff
-        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, cookiePath = customPath } $ \ app _ -> do
+        withFastTestAppWith defaultFastAuthConfig { cookiePath = customPath } defaultHttpSecurityConfig { trustProxyHeaders = True } $ \ app _ -> do
             resHealthHttps <- sendRequest app Http.methodGet "/api/health" [("X-Forwarded-Proto", "https")] Nothing
             assertStatusCode 200 resHealthHttps
             let hdrs = WaiTest.simpleHeaders resHealthHttps
@@ -1016,7 +1035,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 429 resPwLocked
 
         -- When trustProxyHeaders = False, spoofed X-Forwarded-For is ignored for rate limiting
-        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = False } $ \ appNoProxy _ -> do
+        withFastTestAppWith defaultFastAuthConfig defaultHttpSecurityConfig { trustProxyHeaders = False } $ \ appNoProxy _ -> do
             mapM_ (\ i -> do
                 let fakeIp :: ByteString
                     fakeIp = "203.0.113." <> BS8.pack (show i)
@@ -1029,7 +1048,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 429 resNoProxyLocked
 
         -- HSTS includeSubDomains is opt-in via hstsIncludeSubDomains = True
-        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, hstsIncludeSubDomains = True } $ \ appSub _ -> do
+        withFastTestAppWith defaultFastAuthConfig defaultHttpSecurityConfig { trustProxyHeaders = True, hstsIncludeSubDomains = True } $ \ appSub _ -> do
             resSub <- sendRequest appSub Http.methodGet "/api/health" [("X-Forwarded-Proto", "https")] Nothing
             assertStatusCode 200 resSub
             lookup "Strict-Transport-Security" (WaiTest.simpleHeaders resSub)
@@ -1038,7 +1057,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
         -- M32 Phase 1: IPv6 /64 rotation defense, IP-independent user defense, success-independent Argon2id burst cap,
         -- per-user session cap, X-TamaTsuzura-User-Id response header, and session_expires_at
         cap2 <- mustRight (mkMaxSessionsPerUser 2)
-        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, maxSessionsPerUser = cap2 } $ \ appM32 _ -> do
+        withFastTestAppWith defaultFastAuthConfig { maxSessionsPerUser = cap2 } defaultHttpSecurityConfig { trustProxyHeaders = True } $ \ appM32 _ -> do
             -- 1. IPv6 /64 rotation cannot bypass login rate limit
             mapM_ (\ i -> do
                 let v6 :: ByteString
@@ -1340,7 +1359,7 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
                 baseCfg = defaultStorageConfig dbPath
 
                 app :: Wai.Application
-                app = mkApplicationWithAuth defaultFastAuthConfig baseCfg
+                app = mkFastTestApp defaultFastAuthConfig defaultHttpSecurityConfig baseCfg
             alice <- registerUser app "wal_alice" "valid-password-123"
 
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
@@ -1348,7 +1367,7 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
                 noWaitCfg = (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
 
                 noWaitApp :: Wai.Application
-                noWaitApp = mkApplicationWithAuth defaultFastAuthConfig noWaitCfg
+                noWaitApp = mkFastTestApp defaultFastAuthConfig defaultHttpSecurityConfig noWaitCfg
 
             -- sqlite-simple の withConnection には OsPath 版がないためロック検証時のみ String へ変換する
             dbStr <- OS.decodeFS dbPath
@@ -1389,7 +1408,10 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                     , deployedAt = Just "2026-12-04T03:25:00Z"
                     }
                 app :: Wai.Application
-                app = mkApplicationWithAuthAndVersion configuredVersion defaultFastAuthConfig (defaultStorageConfig dbPath)
+                app = mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+                    { appAuth        = defaultFastAuthConfig
+                    , appVersionInfo = configuredVersion
+                    }
 
             -- Unauthenticated /api/system/version must be rejected with 401
             resUnauth <- sendRequest app Http.methodGet "/api/system/version" [] Nothing
@@ -1420,12 +1442,13 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             -- CGI application also wires CgiConfig.versionInfo identically
             let cgiApp :: Wai.Application
                 cgiApp = mkCgiApplication CgiConfig
-                    { storage     = defaultStorageConfig dbPath
-                    , scriptName  = Just "/api"
-                    , remoteAddr  = Just "127.0.0.1"
-                    , isHttps     = True
-                    , auth        = defaultFastAuthConfig
-                    , versionInfo = configuredVersion
+                    { storage      = defaultStorageConfig dbPath
+                    , scriptName   = Just "/api"
+                    , remoteAddr   = Just "127.0.0.1"
+                    , isHttps      = True
+                    , auth         = defaultFastAuthConfig
+                    , httpSecurity = defaultHttpSecurityConfig
+                    , versionInfo  = configuredVersion
                     }
             resCgi <- sendRequest cgiApp Http.methodGet "/system/version" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resCgi
@@ -1574,12 +1597,13 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             -- CGI SCRIPT_NAME=/api routing works identically for /auth/preferences (>16 KiB body limit included)
             let cgiPrefApp :: Wai.Application
                 cgiPrefApp = mkCgiApplication CgiConfig
-                    { storage     = defaultStorageConfig dbPath
-                    , scriptName  = Just "/api"
-                    , remoteAddr  = Just "127.0.0.1"
-                    , isHttps     = True
-                    , auth        = defaultFastAuthConfig
-                    , versionInfo = emptySystemVersionInfo
+                    { storage      = defaultStorageConfig dbPath
+                    , scriptName   = Just "/api"
+                    , remoteAddr   = Just "127.0.0.1"
+                    , isHttps      = True
+                    , auth         = defaultFastAuthConfig
+                    , httpSecurity = defaultHttpSecurityConfig
+                    , versionInfo  = emptySystemVersionInfo
                     }
             resCgiPref <- sendRequest cgiPrefApp Http.methodGet "/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resCgiPref
@@ -1958,11 +1982,11 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             let storageCfg :: StorageConfig
                 storageCfg = (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
 
-                proxyAuthCfg :: AuthConfig
-                proxyAuthCfg = defaultFastAuthConfig { trustProxyHeaders = True }
+                proxyHttpSec :: HttpSecurityConfig
+                proxyHttpSec = defaultHttpSecurityConfig { trustProxyHeaders = True }
 
                 app :: Wai.Application
-                app = mkApplicationWithAuth proxyAuthCfg storageCfg
+                app = mkFastTestApp defaultFastAuthConfig proxyHttpSec storageCfg
 
             -- Register with initial IP 203.0.113.10
             let regBodyPayload :: LazyBS.ByteString
@@ -2212,8 +2236,8 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             assertStatusCode 404 resMissingTok
             lookup "X-Robots-Tag" (WaiTest.simpleHeaders resMissingTok) `shouldBe` Just "noindex, nofollow"
 
-defaultFastAuthConfig :: AuthConfig
-defaultFastAuthConfig = defaultAuthConfig
+defaultFastAuthConfig :: AuthSessionConfig
+defaultFastAuthConfig = defaultAuthSessionConfig
     { passwordHashParams = fastTestPasswordHashParams
     , sessionTtl         = defaultSessionTtlSeconds
     }
@@ -2270,11 +2294,11 @@ m75VaultMiddlewareSpec = describe "M75 Phase 1: WAI AuthContext + Vault middlewa
             writeFile indexStr "<!doctype html><html><body>OK</body></html>"
 
             let warpApp :: Wai.Application
-                warpApp = mkWarpApplicationWithAuthAndVersion
-                    (Just staticRoot)
-                    emptySystemVersionInfo
-                    defaultFastAuthConfig
-                    (defaultStorageConfig dbPath)
+                warpApp = mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+                    { appStaticDir   = Just staticRoot
+                    , appVersionInfo = emptySystemVersionInfo
+                    , appAuth        = defaultFastAuthConfig
+                    }
 
             resApi <- sendRequest warpApp Http.methodGet "/api/health" [] Nothing
             assertStatusCode 200 resApi
@@ -2347,10 +2371,21 @@ m75VaultMiddlewareSpec = describe "M75 Phase 1: WAI AuthContext + Vault middlewa
             Left err -> Servant.errHTTPCode err `shouldBe` 403
             Right _  -> expectationFailure "Expected 403 when csrfVerified is False"
 
-withFastTestApp :: AuthConfig -> (Wai.Application -> OsPath -> IO a) -> IO a
-withFastTestApp authCfg action =
+mkFastTestApp :: AuthSessionConfig -> HttpSecurityConfig -> StorageConfig -> Wai.Application
+mkFastTestApp authCfg httpSecCfg storageCfg =
+    mkServerApplication (defaultServerAppOptions storageCfg)
+        { appAuth         = authCfg
+        , appHttpSecurity = httpSecCfg
+        }
+
+withFastTestApp :: AuthSessionConfig -> (Wai.Application -> OsPath -> IO a) -> IO a
+withFastTestApp authCfg =
+    withFastTestAppWith authCfg defaultHttpSecurityConfig
+
+withFastTestAppWith :: AuthSessionConfig -> HttpSecurityConfig -> (Wai.Application -> OsPath -> IO a) -> IO a
+withFastTestAppWith authCfg httpSecCfg action =
     withTempDbPath "auth-api.sqlite3" $ \ dbPath ->
-        action (mkApplicationWithAuth authCfg (defaultStorageConfig dbPath)) dbPath
+        action (mkFastTestApp authCfg httpSecCfg (defaultStorageConfig dbPath)) dbPath
 
 registerUser :: Wai.Application -> Text -> Text -> IO TestSessionCreds
 registerUser app uname pw = do

@@ -22,17 +22,24 @@ import qualified Network.Wai.Test          as WaiTest
 import qualified System.Directory.OsPath   as DirOS
 import           System.OsPath             (OsPath)
 import qualified System.OsPath             as OS
-import           TamaTsuzura.Common.Api    (HealthStatus(..), healthOk)
-import           TamaTsuzura.Server.App    (mkWarpApplication, mkWarpApplicationIO)
-import           TamaTsuzura.Server.Auth.Middleware
+import           TamaTsuzura.Common.Api                 (HealthStatus(..), healthOk)
+import           TamaTsuzura.Common.Text                (ToText(..))
+import           TamaTsuzura.Server.App
+    ( ServerAppOptions(..)
+    , defaultServerAppOptions
+    , mkServerApplication
+    , mkServerApplicationIO
+    )
+import           TamaTsuzura.Server.Config
+    ( ConfigError(..)
+    , WarpConfig(..)
+    , envStaticDir
+    , resolveWarpConfig
+    )
+import           TamaTsuzura.Server.Middleware.Security
     ( defaultApiContentSecurityPolicy
     , defaultContentSecurityPolicy
     , defaultPermissionsPolicy
-    )
-import           TamaTsuzura.Server.Config
-    ( WarpConfig(..)
-    , envStaticDir
-    , resolveWarpConfig
     )
 import           TamaTsuzura.Server.Static
     ( PrecompressedEncoding(..)
@@ -52,25 +59,33 @@ import           TamaTsuzura.Server.Static
 import           TamaTsuzura.Server.Storage (defaultStorageConfig)
 import           Test.Hspec                (Spec, describe, expectationFailure, it, shouldBe)
 
+mkStaticTestApp :: OsPath -> OsPath -> Wai.Application
+mkStaticTestApp rootDir dbPath =
+    mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath)) { appStaticDir = Just rootDir }
+
+mkStaticTestAppIO :: OsPath -> OsPath -> IO Wai.Application
+mkStaticTestAppIO rootDir dbPath =
+    mkServerApplicationIO (defaultServerAppOptions (defaultStorageConfig dbPath)) { appStaticDir = Just rootDir }
+
 staticSpec :: Spec
 staticSpec = describe "Warp development static asset serving" $ do
     it "resolves --static-dir and TAMATSUZURA_STATIC_DIR with CLI precedence" $ do
         eFromEnv <- resolveWarpConfig [] [(envStaticDir, "dist/web")]
         case eFromEnv of
-            Left err  -> expectationFailure (Txt.unpack err)
+            Left err  -> expectationFailure (Txt.unpack (toText err))
             Right cfg -> do
                 expected <- OS.encodeFS "dist/web"
                 cfg.staticDir `shouldBe` Just expected
 
         eFromCli <- resolveWarpConfig ["--static-dir", "custom/web"] [(envStaticDir, "dist/web")]
         case eFromCli of
-            Left err  -> expectationFailure (Txt.unpack err)
+            Left err  -> expectationFailure (Txt.unpack (toText err))
             Right cfg -> do
                 expected <- OS.encodeFS "custom/web"
                 cfg.staticDir `shouldBe` Just expected
 
         eEmpty <- resolveWarpConfig ["--static-dir", "   "] []
-        eEmpty `shouldBe` Left "Static directory path must not be empty"
+        eEmpty `shouldBe` Left (ConfigInvalidPath "static directory path" "must not be empty")
 
     it "assigns accurate Content-Type and Cache-Control headers for Wasm and PWA assets" $ do
         wasmPath     <- OS.encodeFS "tamatsuzura-client.wasm"
@@ -105,7 +120,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             writeStaticFile iconsDir "icon-192.png" "\x89PNG\r\n\x1a\n"
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
             -- 1. Root path serves index.html with no-cache
             resRoot <- runWaiRequest app Http.methodGet "/"
@@ -212,7 +227,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             DirOS.createFileLink outsideFile escapeLink
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
             -- Nested asset is served normally
             resNested <- runWaiRequest app Http.methodGet "/sub/nested.js"
@@ -238,7 +253,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             writeStaticFile rootDir "index.html" "<html><body>DeepLinkShell</body></html>"
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
                 maxId :: Text
                 maxId = Txt.replicate 64 "a"
@@ -333,7 +348,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             DirOS.createFileLink (hiddenDir OS.</> secretSeg) (rootDir OS.</> linkHiddenSeg)
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
                 blockedPaths :: [BS.ByteString]
                 blockedPaths =
@@ -461,7 +476,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             DirOS.createFileLink (rootDir OS.</> envSeg) (rootDir OS.</> appGzSeg)
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
                 runWithHeaders :: Http.Method -> BS.ByteString -> Http.RequestHeaders -> IO WaiTest.SResponse
                 runWithHeaders m rawPath hdrs =
@@ -580,7 +595,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             fmap cachedCanonicalRoot mCached `shouldBe` Just expectedCanon
 
             -- mkWarpApplicationIO serves assets + .br sidecars through the cached root and still blocks escapes
-            app <- mkWarpApplicationIO (Just linkRootDir) (defaultStorageConfig dbPath)
+            app <- mkStaticTestAppIO linkRootDir dbPath
             resRoot <- runWaiRequest app Http.methodGet "/"
             WaiTest.simpleStatus resRoot `shouldBe` Http.status200
             WaiTest.simpleBody resRoot `shouldBe` "<html><body>CachedRoot</body></html>"
@@ -606,7 +621,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             mMissing <- prepareStaticRoot delayedDir
             fmap cachedCanonicalRoot mMissing `shouldBe` Nothing
 
-            delayedApp <- mkWarpApplicationIO (Just delayedDir) (defaultStorageConfig dbPath)
+            delayedApp <- mkStaticTestAppIO delayedDir dbPath
             resBefore <- runWaiRequest delayedApp Http.methodGet "/"
             WaiTest.simpleStatus resBefore `shouldBe` Http.status404
 
@@ -628,7 +643,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             isSharedRouteSegments ["shared", "bad!char" <> validTok] `shouldBe` False
 
             let app :: Wai.Application
-                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+                app = mkStaticTestApp rootDir dbPath
 
             resShare <- runWaiRequest app Http.methodGet "/shared/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
             WaiTest.simpleStatus resShare `shouldBe` Http.status200

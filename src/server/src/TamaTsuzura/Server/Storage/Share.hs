@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -10,7 +11,6 @@ module TamaTsuzura.Server.Storage.Share
       -- * オーナー向け共有管理操作
     , getDocumentShareStatus
     , getDocumentShareStatusAt
-    , upsertDocumentShare
     , upsertDocumentShareAt
     , deleteDocumentShare
       -- * 未認証公開閲覧照会
@@ -21,7 +21,7 @@ module TamaTsuzura.Server.Storage.Share
 import           Data.Maybe                       (isJust)
 import           Data.Text                        (Text)
 import           Data.Time.Clock                  (UTCTime, getCurrentTime)
-import           Database.SQLite.Simple           (Only(..))
+import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
 import qualified Database.SQLite.Simple           as SQLite
 import           TamaTsuzura.Common.Auth          (UserId)
 import           TamaTsuzura.Common.Document
@@ -44,19 +44,54 @@ import           TamaTsuzura.Server.Auth.Crypto
     , parsePasswordHash
     , passwordHashToText
     )
-import           TamaTsuzura.Server.Storage.Schema
-    ( StorageHandle(..)
-    , formatSqliteUtcTime
-    , mapValidationToCorrupted
-    , parseSqliteUtcTime
+import           TamaTsuzura.Server.Storage.Error (StorageError(..), mapValidationToCorrupted)
+import           TamaTsuzura.Server.Storage.Time  (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Tx
+    ( StorageHandle
+    , StorageTx
+    , TxMode(..)
     , runImmediateTx
     , runReadTx
-    , truncateToMicros
+    , txExecute
+    , txLiftEither
+    , txQuery
+    , txQueryOptional
+    , txThrowError
     )
-import           TamaTsuzura.Server.Storage.Types (StorageError(..))
+
+data ShareInfoDbRow = ShareInfoDbRow
+    { token        :: !Text
+    , expiresAt    :: !(Maybe Text)
+    , passcodeHash :: !(Maybe Text)
+    , createdAt    :: !Text
+    , updatedAt    :: !Text
+    }
+
+instance FromRow ShareInfoDbRow where
+    fromRow = ShareInfoDbRow <$> field <*> field <*> field <*> field <*> field
+
+data ExistingShareDbRow = ExistingShareDbRow
+    { token        :: !Text
+    , passcodeHash :: !(Maybe Text)
+    , createdAt    :: !Text
+    }
+
+instance FromRow ExistingShareDbRow where
+    fromRow = ExistingShareDbRow <$> field <*> field <*> field
+
+data PublicShareDbRow = PublicShareDbRow
+    { title        :: !Text
+    , body         :: !Text
+    , format       :: !Text
+    , updatedAt    :: !Text
+    , expiresAt    :: !(Maybe Text)
+    , passcodeHash :: !(Maybe Text)
+    }
+
+instance FromRow PublicShareDbRow where
+    fromRow = PublicShareDbRow <$> field <*> field <*> field <*> field <*> field <*> field
 
 -- | 未認証公開閲覧エンドポイント向けに DB から解決した共有文書スナップショット。
--- 機密情報である 'passcodeHash' はサーバ内部の照合のみに使用し、クライアントへは絶対に返却しない。
 data PublicShareLookup = PublicShareLookup
     { document     :: !PublicSharedDocument
       -- ^ 読み取り専用公開文書本体 (非公開メタデータ非含有)
@@ -65,7 +100,6 @@ data PublicShareLookup = PublicShareLookup
     } deriving (Eq, Show)
 
 -- | 指定ユーザーが所有する文書の公開共有ステータスを読み取り専用トランザクションで取得する。
--- 他ユーザーの文書は存在を秘匿するため 'DocumentNotFound' を返す。
 getDocumentShareStatus ::
        StorageHandle
     -> UserId
@@ -76,7 +110,6 @@ getDocumentShareStatus handle ownerId docId = do
     getDocumentShareStatusAt handle ownerId docId now
 
 -- | 明示的な現在時刻基準で指定文書の公開共有ステータスを取得する (決定論テスト向け)。
--- ゴミ箱内の文書は公開不可として @shared = False, share = Nothing@ を返す。
 getDocumentShareStatusAt ::
        StorageHandle
     -> UserId
@@ -87,50 +120,29 @@ getDocumentShareStatusAt handle ownerId docId now =
     let nowTrunc :: UTCTime
         nowTrunc = truncateToMicros now
     in  runReadTx handle $ do
-            docRows <- SQLite.query
-                handle.connection
+            mDoc <- txQueryOptional
+                ("document primary key: " <> toText docId)
                 "SELECT deleted_at FROM documents WHERE id = ? AND owner_id = ?"
                 (toText docId, toText ownerId)
-                :: IO [Only (Maybe Text)]
-            case docRows of
-                [] ->
-                    pure (Left (DocumentNotFound docId))
-                [Only (Just _)] ->
-                    pure (Right ShareNotShared)
-                [Only Nothing] -> do
-                    shareRows <- SQLite.query
-                        handle.connection
+                :: StorageTx 'ReadOnly (Maybe (Only (Maybe Text)))
+            case mDoc of
+                Nothing -> txThrowError (DocumentNotFound docId)
+                Just (Only (Just _)) -> pure ShareNotShared
+                Just (Only Nothing) -> do
+                    mShare <- txQueryOptional
+                        ("document_shares primary key: " <> toText docId)
                         "SELECT token, expires_at, passcode_hash, created_at, updated_at\
                         \ FROM document_shares\
                         \ WHERE document_id = ? AND owner_id = ?"
                         (toText docId, toText ownerId)
-                        :: IO [(Text, Maybe Text, Maybe Text, Text, Text)]
-                    pure $ case shareRows of
-                        [] -> Right ShareNotShared
-                        [row] -> do
-                            info <- decodeShareInfo nowTrunc row
-                            Right (shareStatusFromInfo info)
-                        _ -> Left (CorruptedData ("Duplicate document_shares primary key for document: " <> toText docId))
-                _ ->
-                    pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+                        :: StorageTx 'ReadOnly (Maybe ShareInfoDbRow)
+                    case mShare of
+                        Nothing -> pure ShareNotShared
+                        Just row -> do
+                            info <- txLiftEither (decodeShareInfo nowTrunc row)
+                            pure (shareStatusFromInfo info)
 
--- | 指定ユーザーが所有する稼働中文書に対して公開共有リンクを作成または更新する。
--- ゴミ箱内文書の場合は 'DocumentInTrash' (HTTP 409)、他ユーザー文書は 'DocumentNotFound' (HTTP 404) を返す。
-upsertDocumentShare ::
-       StorageHandle
-    -> UserId
-    -> DocumentId
-    -> ShareToken
-    -> Maybe UTCTime
-    -> SharePasscodeUpdate PasswordHash
-    -> Bool
-    -> IO (Either StorageError DocumentShareStatusResponse)
-upsertDocumentShare handle ownerId docId freshToken mExpiresAt passcodeUpdate rotateToken = do
-    now <- getCurrentTime
-    upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate rotateToken now
-
--- | 明示的な現在時刻基準で公開共有リンクを作成または更新する (決定論テスト向け)。
--- @rotateToken == True@ の場合は既存共有のトークンを @freshToken@ へ即時差し替え旧リンクを失効させる。
+-- | 明示的な現在時刻基準で公開共有リンクを作成または更新する。
 upsertDocumentShareAt ::
        StorageHandle
     -> UserId
@@ -148,26 +160,24 @@ upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate 
         mExpiresTrunc :: Maybe UTCTime
         mExpiresTrunc = fmap truncateToMicros mExpiresAt
     in  runImmediateTx handle $ do
-            docRows <- SQLite.query
-                handle.connection
+            mDoc <- txQueryOptional
+                ("document primary key: " <> toText docId)
                 "SELECT deleted_at FROM documents WHERE id = ? AND owner_id = ?"
                 (toText docId, toText ownerId)
-                :: IO [Only (Maybe Text)]
-            case docRows of
-                [] ->
-                    pure (Left (DocumentNotFound docId))
-                [Only (Just _)] ->
-                    pure (Left (DocumentInTrash docId))
-                [Only Nothing] -> do
-                    existingRows <- SQLite.query
-                        handle.connection
+                :: StorageTx 'ReadWrite (Maybe (Only (Maybe Text)))
+            case mDoc of
+                Nothing -> txThrowError (DocumentNotFound docId)
+                Just (Only (Just _)) -> txThrowError (DocumentInTrash docId)
+                Just (Only Nothing) -> do
+                    mExisting <- txQueryOptional
+                        ("document_shares primary key: " <> toText docId)
                         "SELECT token, passcode_hash, created_at\
                         \ FROM document_shares\
                         \ WHERE document_id = ? AND owner_id = ?"
                         (toText docId, toText ownerId)
-                        :: IO [(Text, Maybe Text, Text)]
-                    case existingRows of
-                        [] -> do
+                        :: StorageTx 'ReadWrite (Maybe ExistingShareDbRow)
+                    case mExisting of
+                        Nothing -> do
                             let mPassHashText :: Maybe Text
                                 mPassHashText = case passcodeUpdate of
                                     SetPasscode ph -> Just (passwordHashToText ph)
@@ -179,8 +189,7 @@ upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate 
 
                                 mExpiresSql :: Maybe Text
                                 mExpiresSql = fmap formatSqliteUtcTime mExpiresTrunc
-                            SQLite.execute
-                                handle.connection
+                            txExecute
                                 "INSERT INTO document_shares\
                                 \ (document_id, owner_id, token, expires_at, passcode_hash, created_at, updated_at)\
                                 \ VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -200,55 +209,47 @@ upsertDocumentShareAt handle ownerId docId freshToken mExpiresAt passcodeUpdate 
                                     , createdAt   = nowTrunc
                                     , updatedAt   = nowTrunc
                                     }
-                            pure (Right (shareStatusFromInfo info))
-                        [(rawOldToken, mOldPassHash, rawCreatedAt)] ->
-                            case (mapValidationToCorrupted "document_shares.token" (mkShareToken rawOldToken), parseSqliteUtcTime rawCreatedAt) of
-                                (Left err, _) -> pure (Left err)
-                                (_, Left err) -> pure (Left err)
-                                (Right oldToken, Right createdAtVal) -> do
-                                    let nextToken :: ShareToken
-                                        nextToken = if rotateToken then freshToken else oldToken
+                            pure (shareStatusFromInfo info)
+                        Just existing -> do
+                            oldToken <- txLiftEither (mapValidationToCorrupted "document_shares.token" (mkShareToken existing.token))
+                            createdAtVal <- txLiftEither (parseSqliteUtcTime existing.createdAt)
+                            let nextToken :: ShareToken
+                                nextToken = if rotateToken then freshToken else oldToken
 
-                                        nextPassHash :: Maybe Text
-                                        nextPassHash = case passcodeUpdate of
-                                            KeepPasscode   -> mOldPassHash
-                                            SetPasscode ph -> Just (passwordHashToText ph)
-                                            ClearPasscode  -> Nothing
+                                nextPassHash :: Maybe Text
+                                nextPassHash = case passcodeUpdate of
+                                    KeepPasscode   -> existing.passcodeHash
+                                    SetPasscode ph -> Just (passwordHashToText ph)
+                                    ClearPasscode  -> Nothing
 
-                                        nowSql :: Text
-                                        nowSql = formatSqliteUtcTime nowTrunc
+                                nowSql :: Text
+                                nowSql = formatSqliteUtcTime nowTrunc
 
-                                        mExpiresSql :: Maybe Text
-                                        mExpiresSql = fmap formatSqliteUtcTime mExpiresTrunc
-                                    SQLite.execute
-                                        handle.connection
-                                        "UPDATE document_shares\
-                                        \ SET token = ?, expires_at = ?, passcode_hash = ?, updated_at = ?\
-                                        \ WHERE document_id = ? AND owner_id = ?"
-                                        ( (toText nextToken, mExpiresSql, nextPassHash)
-                                        SQLite.:.
-                                          (nowSql, toText docId, toText ownerId)
-                                        )
-                                    let isExp :: Bool
-                                        isExp = maybe False (<= nowTrunc) mExpiresTrunc
+                                mExpiresSql :: Maybe Text
+                                mExpiresSql = fmap formatSqliteUtcTime mExpiresTrunc
+                            txExecute
+                                "UPDATE document_shares\
+                                \ SET token = ?, expires_at = ?, passcode_hash = ?, updated_at = ?\
+                                \ WHERE document_id = ? AND owner_id = ?"
+                                ( (toText nextToken, mExpiresSql, nextPassHash)
+                                SQLite.:.
+                                  (nowSql, toText docId, toText ownerId)
+                                )
+                            let isExp :: Bool
+                                isExp = maybe False (<= nowTrunc) mExpiresTrunc
 
-                                        info :: DocumentShareInfo
-                                        info = DocumentShareInfo
-                                            { token       = nextToken
-                                            , expiresAt   = mExpiresTrunc
-                                            , hasPasscode = isJust nextPassHash
-                                            , isExpired   = isExp
-                                            , createdAt   = createdAtVal
-                                            , updatedAt   = nowTrunc
-                                            }
-                                    pure (Right (shareStatusFromInfo info))
-                        _ ->
-                            pure (Left (CorruptedData ("Duplicate document_shares primary key for document: " <> toText docId)))
-                _ ->
-                    pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+                                info :: DocumentShareInfo
+                                info = DocumentShareInfo
+                                    { token       = nextToken
+                                    , expiresAt   = mExpiresTrunc
+                                    , hasPasscode = isJust nextPassHash
+                                    , isExpired   = isExp
+                                    , createdAt   = createdAtVal
+                                    , updatedAt   = nowTrunc
+                                    }
+                            pure (shareStatusFromInfo info)
 
 -- | 指定ユーザーが所有する文書の公開共有を即座に停止 (削除) する。
--- 文書自体が存在しないか他ユーザー所有の場合は 'DocumentNotFound' を返し、未共有状態での実行は冪等に成功する。
 deleteDocumentShare ::
        StorageHandle
     -> UserId
@@ -256,22 +257,17 @@ deleteDocumentShare ::
     -> IO (Either StorageError ())
 deleteDocumentShare handle ownerId docId =
     runImmediateTx handle $ do
-        docRows <- SQLite.query
-            handle.connection
+        docRows <- txQuery
             "SELECT 1 FROM documents WHERE id = ? AND owner_id = ?"
             (toText docId, toText ownerId)
-            :: IO [Only Int]
+            :: StorageTx 'ReadWrite [Only Int]
         case docRows of
-            [] -> pure (Left (DocumentNotFound docId))
-            _  -> do
-                SQLite.execute
-                    handle.connection
-                    "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
-                    (toText docId, toText ownerId)
-                pure (Right ())
+            [] -> txThrowError (DocumentNotFound docId)
+            _  -> txExecute
+                "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
+                (toText docId, toText ownerId)
 
 -- | 公開共有トークンから有効な共有文書を読み取り専用トランザクションで検索する。
--- トークン未存在・有効期限切れ・対象文書がゴミ箱内の場合はすべて 'Nothing' を返す。
 lookupPublicShareByToken ::
        StorageHandle
     -> ShareToken
@@ -290,27 +286,27 @@ lookupPublicShareByTokenAt handle token now =
     let nowTrunc :: UTCTime
         nowTrunc = truncateToMicros now
     in  runReadTx handle $ do
-            rows <- SQLite.query
-                handle.connection
+            mRow <- txQueryOptional
+                "document_shares token"
                 "SELECT d.title, d.body, d.format, d.updated_at, s.expires_at, s.passcode_hash\
                 \ FROM document_shares s\
                 \ INNER JOIN documents d ON d.id = s.document_id\
                 \ WHERE s.token = ? AND d.deleted_at IS NULL"
                 (Only (toText token))
-                :: IO [(Text, Text, Text, Text, Maybe Text, Maybe Text)]
-            pure $ case rows of
-                [] -> Right Nothing
-                [(rawTitle, rawBody, rawFmt, rawUpdatedAt, mRawExpiresAt, mRawPassHash)] -> do
-                    mExp <- traverse parseSqliteUtcTime mRawExpiresAt
+                :: StorageTx 'ReadOnly (Maybe PublicShareDbRow)
+            case mRow of
+                Nothing -> pure Nothing
+                Just row -> txLiftEither $ do
+                    mExp <- traverse parseSqliteUtcTime row.expiresAt
                     case mExp of
                         Just expTs | expTs <= nowTrunc ->
                             Right Nothing
                         _ -> do
-                            titleVal <- mapValidationToCorrupted "documents.title" (mkDocumentTitle rawTitle)
-                            bodyVal  <- mapValidationToCorrupted "documents.body" (mkDocumentBody rawBody)
-                            fmtVal   <- mapValidationToCorrupted "documents.format" (parseDocumentFormat rawFmt)
-                            updAt    <- parseSqliteUtcTime rawUpdatedAt
-                            mPass    <- traverse decodePasscodeHash mRawPassHash
+                            titleVal <- mapValidationToCorrupted "documents.title" (mkDocumentTitle row.title)
+                            bodyVal  <- mapValidationToCorrupted "documents.body" (mkDocumentBody row.body)
+                            fmtVal   <- mapValidationToCorrupted "documents.format" (parseDocumentFormat row.format)
+                            updAt    <- parseSqliteUtcTime row.updatedAt
+                            mPass    <- traverse decodePasscodeHash row.passcodeHash
                             Right $ Just PublicShareLookup
                                 { document = PublicSharedDocument
                                     { title     = titleVal
@@ -321,7 +317,6 @@ lookupPublicShareByTokenAt handle token now =
                                     }
                                 , passcodeHash = mPass
                                 }
-                _ -> Left (CorruptedData "Duplicate document_shares token row")
   where
     decodePasscodeHash :: Text -> Either StorageError PasswordHash
     decodePasscodeHash raw = case parsePasswordHash raw of
@@ -330,19 +325,19 @@ lookupPublicShareByTokenAt handle token now =
 
 decodeShareInfo ::
        UTCTime
-    -> (Text, Maybe Text, Maybe Text, Text, Text)
+    -> ShareInfoDbRow
     -> Either StorageError DocumentShareInfo
-decodeShareInfo nowTrunc (rawToken, mRawExpires, mRawPassHash, rawCreated, rawUpdated) = do
-    tokVal    <- mapValidationToCorrupted "document_shares.token" (mkShareToken rawToken)
-    mExp      <- traverse parseSqliteUtcTime mRawExpires
-    createdAt <- parseSqliteUtcTime rawCreated
-    updatedAt <- parseSqliteUtcTime rawUpdated
+decodeShareInfo nowTrunc row = do
+    tokVal    <- mapValidationToCorrupted "document_shares.token" (mkShareToken row.token)
+    mExp      <- traverse parseSqliteUtcTime row.expiresAt
+    createdAt <- parseSqliteUtcTime row.createdAt
+    updatedAt <- parseSqliteUtcTime row.updatedAt
     let isExp :: Bool
         isExp = maybe False (<= nowTrunc) mExp
     Right DocumentShareInfo
         { token       = tokVal
         , expiresAt   = mExp
-        , hasPasscode = isJust mRawPassHash
+        , hasPasscode = isJust row.passcodeHash
         , isExpired   = isExp
         , createdAt   = createdAt
         , updatedAt   = updatedAt

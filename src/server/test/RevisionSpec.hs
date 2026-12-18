@@ -97,13 +97,13 @@ import           TamaTsuzura.Server.Api
     , parseRevisionListQuery
     , parseRevisionNumberParam
     )
-import           TamaTsuzura.Server.App             (mkApplicationWithAuth)
-import           TamaTsuzura.Server.Auth.Cookie     (AuthConfig(..), defaultAuthConfig)
+import           TamaTsuzura.Server.App                    (ServerAppOptions(..), defaultServerAppOptions, mkServerApplication)
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
     , hashPasswordWithSalt
     )
-import           TamaTsuzura.Server.Auth.Middleware (csrfHeaderName)
+import           TamaTsuzura.Server.Config                 (AuthSessionConfig(..), defaultAuthSessionConfig)
+import           TamaTsuzura.Server.Middleware.AuthContext (csrfHeaderName)
 import           TamaTsuzura.Server.Storage
     ( RevisionListFilter(..)
     , StorageConfig(..)
@@ -130,7 +130,7 @@ import           TamaTsuzura.Server.Storage
     )
 import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserWith)
 import           TamaTsuzura.Server.Storage.Revision (computeRevisionContentHash)
-import           TamaTsuzura.Server.Storage.Schema   (formatSqliteUtcTime)
+import           TamaTsuzura.Server.Storage.Time     (formatSqliteUtcTime)
 import           Test.Hspec                         (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 data SessionHeaders = SessionHeaders
@@ -1156,9 +1156,9 @@ revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do
     it "returns masked 500 JSON ApiError when stored revision diff chain is corrupted" $
         withTempDbPath "rev-api-corrupt.sqlite3" $ \ dbPath -> do
             let app :: Wai.Application
-                app = mkApplicationWithAuth
-                    (defaultAuthConfig { passwordHashParams = fastTestPasswordHashParams })
-                    (defaultStorageConfig dbPath)
+                app = mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+                    { appAuth = defaultAuthSessionConfig { passwordHashParams = fastTestPasswordHashParams }
+                    }
             alice <- WaiTest.runSession (registerTestUser "corrupt_api_user") app
             let aliceRead :: Http.RequestHeaders
                 aliceRead = [(Http.hCookie, alice.cookie)]
@@ -1753,10 +1753,12 @@ withInMemory action = do
 withTestApp :: (Wai.Application -> IO a) -> IO a
 withTestApp action =
     withTempDbPath "rev-api.sqlite3" $ \ dbPath ->
-        action (mkApplicationWithAuth fastAuthCfg (defaultStorageConfig dbPath))
+        action $ mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+            { appAuth = fastAuthCfg
+            }
   where
-    fastAuthCfg :: AuthConfig
-    fastAuthCfg = defaultAuthConfig { passwordHashParams = fastTestPasswordHashParams }
+    fastAuthCfg :: AuthSessionConfig
+    fastAuthCfg = defaultAuthSessionConfig { passwordHashParams = fastTestPasswordHashParams }
 
 withTempDbPath :: String -> (OsPath -> IO a) -> IO a
 withTempDbPath relFileName action = do

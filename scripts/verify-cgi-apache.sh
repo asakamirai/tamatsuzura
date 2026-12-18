@@ -239,6 +239,8 @@ run_direct_cgi "${WORK_DIR}/cgi-badcfg.out" "" \
   TAMATSUZURA_COOKIE_SECURE="invalid_mode"
 assert_contains_ci "${WORK_DIR}/cgi-badcfg.out" '^Status:\s*500\b' "direct CGI bad config 500"
 assert_contains_ci "${WORK_DIR}/cgi-badcfg.out" '"error"\s*:\s*"internal_error"' "direct CGI bad config JSON error"
+assert_contains_ci "${WORK_DIR}/cgi-badcfg.out.stderr" '"event"\s*:\s*"cgi_config_error"' "direct CGI bad config JSONL stderr event"
+assert_contains_ci "${WORK_DIR}/cgi-badcfg.out.stderr" '"level"\s*:\s*"error"' "direct CGI bad config JSONL stderr level"
 
 echo "    [PASS] Direct CGI/1.1 execution checks passed (5/5)."
 

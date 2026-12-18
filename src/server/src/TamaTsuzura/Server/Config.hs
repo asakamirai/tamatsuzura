@@ -2,10 +2,19 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE ScopedTypeVariables   #-}
 
 module TamaTsuzura.Server.Config
-    ( -- * ポート・シャットダウン設定
-      ServerPort
+    ( -- * 設定エラー型
+      ConfigError(..)
+      -- * 責務分離された設定型
+    , HttpSecurityConfig(..)
+    , defaultHttpSecurityConfig
+    , AuthSessionConfig(..)
+    , defaultAuthSessionConfig
+    , AdminConfig(..)
+      -- * ポート・シャットダウン設定
+    , ServerPort
     , mkServerPort
     , serverPortValue
     , defaultServerPort
@@ -51,23 +60,25 @@ module TamaTsuzura.Server.Config
     , envRequestScheme
     , defaultDbRelativePath
     , defaultBindHost
-      -- * Warp / CGI ランタイム設定
+      -- * Warp / CGI / Admin ランタイム設定解決
     , RawWarpOptions(..)
     , emptyRawWarpOptions
     , WarpConfig(..)
     , CgiConfig(..)
     , parseWarpArgs
     , warpUsageText
-    , resolveStorageConfig
     , resolveStorageConfigWithJournal
     , resolveStorageQuotas
     , resolveRateLimitIpv6PrefixBits
-    , resolveAuthConfig
+    , resolveAuthSessionConfig
+    , resolveHttpSecurityConfig
     , resolveSystemVersionInfo
     , resolveWarpConfig
     , resolveCgiConfig
+    , resolveAdminConfig
     , loadWarpConfig
     , loadCgiConfig
+    , loadAdminConfig
       -- re-export
     , PoolSize
     , minPoolSize
@@ -81,33 +92,44 @@ module TamaTsuzura.Server.Config
     , defaultPoolAcquireTimeoutMs
     , mkPoolAcquireTimeoutMs
     , poolAcquireTimeoutMsValue
+    , PublicOrigin
+    , mkPublicOrigin
+    , publicOriginScheme
+    , publicOriginHost
+    , publicOriginPort
+    , publicOriginText
     ) where
 
-import           Control.Exception                (IOException, try)
-import qualified Data.Char                        as Char
-import           Data.Int                         (Int64)
-import           Data.Text                        (Text)
-import qualified Data.Text                        as Txt
-import qualified System.Environment               as Env
-import qualified System.OsPath                    as OS
-import           TamaTsuzura.Common.Api           (SystemVersionInfo(..))
-import           TamaTsuzura.Common.Text          (ToText(..))
+import           Control.Exception               (IOException, try)
+import           Control.Monad.IO.Class          (liftIO)
+import           Control.Monad.Trans.Except      (ExceptT(..), except, runExceptT)
+import qualified Data.Char                       as Char
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import qualified System.Environment              as Env
+import qualified System.OsPath                   as OS
+import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
+import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Server.Auth.Cookie
-    ( AuthConfig(..)
-    , CookieName
+    ( CookieName
     , CookiePath
     , CookieSecureMode(..)
-    , PublicOrigin
     , RegistrationPolicy(..)
     , cookieNameText
-    , defaultAuthConfig
     , defaultCookiePath
     , defaultSessionCookieName
     , mkCookieName
     , mkCookiePath
-    , mkPublicOrigin
     )
-import           TamaTsuzura.Server.Auth.Crypto   (defaultPasswordHashParams)
+import           TamaTsuzura.Server.Auth.Crypto  (PasswordHashParams, defaultPasswordHashParams)
+import           TamaTsuzura.Server.Origin
+    ( PublicOrigin
+    , mkPublicOrigin
+    , publicOriginHost
+    , publicOriginPort
+    , publicOriginScheme
+    , publicOriginText
+    )
 import           TamaTsuzura.Server.Storage.Auth
     ( Ipv6RateLimitPrefixBits
     , MaxSessionsPerUser
@@ -143,8 +165,7 @@ import           TamaTsuzura.Server.Storage.Pool
     , poolSizeValue
     )
 import           TamaTsuzura.Server.Storage.Types
-    ( BusyTimeoutMs
-    , JournalMode(..)
+    ( JournalMode(..)
     , StorageConfig(..)
     , StorageTarget(..)
     , UserStorageQuotas(..)
@@ -162,10 +183,120 @@ import           TamaTsuzura.Server.Storage.Types
     , mkUserStorageQuotas
     , parseJournalMode
     )
-import           Text.Read                        (readMaybe)
+import           Text.Read                       (readMaybe)
+
+-- | サーバ設定の解釈・検証で発生しうる構造化エラー型 (M77 RF-SRV-04)。
+data ConfigError
+    = ConfigUsageError !Text
+      -- ^ CLI 引数の構文違反・未知オプション (利用法メッセージ)
+    | ConfigDuplicateOption !Text
+      -- ^ CLI フラグの重複指定 (フラグ名)
+    | ConfigInvalidInteger !Text !Text
+      -- ^ 整数パラメータの構文不正 (項目名, 入力値)
+    | ConfigOutOfRange !Text !Integer !Integer !Text
+      -- ^ 数値パラメータの範囲外 (項目名, 下限, 上限, 入力値)
+    | ConfigInvalidBoolean !Text !Text
+      -- ^ 真偽値パラメータの構文不正 (項目名, 入力値)
+    | ConfigInvalidValue !Text !Text
+      -- ^ 列挙値・ホスト・オリジン・Cookie 名等の不正値 (項目名, 詳細理由)
+    | ConfigIncompatibleOptions !Text
+      -- ^ 複数設定値の組み合わせ矛盾 (例: @__Host-@ + @CookieSecureNever@)
+    | ConfigInvalidPath !Text !Text
+      -- ^ ファイルシステムパス不正 (項目名, 詳細理由)
+    deriving (Eq)
+
+instance ToText ConfigError where
+    toText (ConfigUsageError usage) = usage
+    toText (ConfigDuplicateOption flagName) = "Duplicate option: " <> flagName
+    toText (ConfigInvalidInteger itemName rawVal) =
+        "Invalid " <> itemName <> " value: " <> rawVal
+    toText (ConfigOutOfRange itemName minVal maxVal rawVal) =
+        itemName
+            <> " must be between "
+            <> Txt.pack (show minVal)
+            <> " and "
+            <> Txt.pack (show maxVal)
+            <> ", got "
+            <> rawVal
+    toText (ConfigInvalidBoolean itemName rawVal) =
+        "Invalid boolean for "
+            <> itemName
+            <> ": "
+            <> rawVal
+            <> " (expected \"true\" or \"false\")"
+    toText (ConfigInvalidValue itemName detail) =
+        "Invalid " <> itemName <> " value: " <> detail
+    toText (ConfigIncompatibleOptions detail) =
+        "Invalid combination: " <> detail
+    toText (ConfigInvalidPath itemName detail) =
+        "Invalid " <> itemName <> ": " <> detail
+
+instance Show ConfigError where
+    show = Txt.unpack . toText
+
+-- | HTTP リバースプロキシ・公開オリジン・HSTS のトランスポートセキュリティ設定 (M77 RF-SRV-04)。
+data HttpSecurityConfig = HttpSecurityConfig
+    { trustProxyHeaders     :: !Bool
+      -- ^ @X-Forwarded-*@ ヘッダを信頼するか (安全側既定値: 'False')
+    , trustedProxies        :: ![TrustedProxyRange]
+      -- ^ 信頼するリバースプロキシ IP/CIDR 許可リスト
+    , publicOrigin          :: !(Maybe PublicOrigin)
+      -- ^ 明示的な公開オリジン (@Origin@ / @Referer@ 検証の正本)
+    , hstsIncludeSubDomains :: !Bool
+      -- ^ HTTPS 応答の HSTS へ @includeSubDomains@ を付与するか (既定 'False')
+    } deriving (Eq, Show)
+
+-- | 安全側既定の 'HttpSecurityConfig'。
+defaultHttpSecurityConfig :: HttpSecurityConfig
+defaultHttpSecurityConfig = HttpSecurityConfig
+    { trustProxyHeaders     = False
+    , trustedProxies        = []
+    , publicOrigin          = Nothing
+    , hstsIncludeSubDomains = False
+    }
+
+-- | ユーザー認証・セッション・Cookie・登録ポリシー設定 (M77 RF-SRV-04)。
+data AuthSessionConfig = AuthSessionConfig
+    { registrationPolicy      :: !RegistrationPolicy
+      -- ^ 新規ユーザー登録の許可ポリシー
+    , sessionTtl              :: !SessionTtlSeconds
+      -- ^ SQLite セッションおよび Cookie @Max-Age@ の有効期間
+    , maxSessionsPerUser      :: !MaxSessionsPerUser
+      -- ^ 1 ユーザーあたり最大アクティブセッション数 (既定 30)
+    , rateLimitIpv6PrefixBits :: !Ipv6RateLimitPrefixBits
+      -- ^ IPv6 レート制限バケット集約プレフィックス長 (既定 /64)
+    , cookieSecureMode        :: !CookieSecureMode
+      -- ^ Cookie @Secure@ 属性付与モード
+    , cookieName              :: !CookieName
+      -- ^ セッション Cookie 名
+    , cookiePath              :: !CookiePath
+      -- ^ セッション Cookie @Path@ 属性
+    , passwordHashParams      :: !PasswordHashParams
+      -- ^ Argon2id パスワードハッシュ化コストパラメータ
+    } deriving (Eq, Show)
+
+-- | 本番環境向けの安全な既定 'AuthSessionConfig'。
+defaultAuthSessionConfig :: AuthSessionConfig
+defaultAuthSessionConfig = AuthSessionConfig
+    { registrationPolicy      = RegistrationOpen
+    , sessionTtl              = defaultSessionTtlSeconds
+    , maxSessionsPerUser      = defaultMaxSessionsPerUser
+    , rateLimitIpv6PrefixBits = defaultIpv6RateLimitPrefixBits
+    , cookieSecureMode        = CookieSecureAuto
+    , cookieName              = defaultSessionCookieName
+    , cookiePath              = defaultCookiePath
+    , passwordHashParams      = defaultPasswordHashParams
+    }
+
+-- | 管理 CLI (@tamatsuzura-admin@) 向けの検証済み設定。
+data AdminConfig = AdminConfig
+    { storage                 :: !StorageConfig
+      -- ^ 対象 SQLite ストレージ設定
+    , rateLimitIpv6PrefixBits :: !Ipv6RateLimitPrefixBits
+      -- ^ @unlock-ip@ 等で用いる IPv6 レート制限プレフィックス長
+    } deriving (Eq, Show)
 
 -- | HTTP サーバの待受ポート番号 (1〜65535)。
--- 不正なポート番号の構築を型レベルで防ぐためコンストラクタは非公開とし、'mkServerPort' を経由する。
 newtype ServerPort = ServerPort
     { unWrap :: Int
     } deriving (Eq, Ord)
@@ -190,7 +321,6 @@ defaultServerPort :: ServerPort
 defaultServerPort = ServerPort 8080
 
 -- | Warp サーバのグレースフルシャットダウン待機上限秒数 (0〜'maxGracefulShutdownSeconds')。
--- @0@ は即座に終了する設定として許可する。
 newtype GracefulShutdownSeconds = GracefulShutdownSeconds
     { unWrap :: Int
     } deriving (Eq, Ord)
@@ -243,7 +373,7 @@ envDbBusyTimeoutMs = "TAMATSUZURA_DB_BUSY_TIMEOUT_MS"
 envDbPoolSize :: String
 envDbPoolSize = "TAMATSUZURA_DB_POOL_SIZE"
 
--- | Warp 常駐モードの SQLite 接続プール取得待機タイムアウト (ミリ秒、1〜300000、既定 5000) を指定する環境変数名。
+-- | Warp 常駐モードの SQLite 接続プール取得待機タイムアウト (ミリ秒) を指定する環境変数名。
 envDbPoolAcquireTimeoutMs :: String
 envDbPoolAcquireTimeoutMs = "TAMATSUZURA_DB_POOL_ACQUIRE_TIMEOUT_MS"
 
@@ -255,19 +385,19 @@ envSqliteJournalMode = "TAMATSUZURA_SQLITE_JOURNAL_MODE"
 envGracefulShutdownSeconds :: String
 envGracefulShutdownSeconds = "TAMATSUZURA_GRACEFUL_SHUTDOWN_SECONDS"
 
--- | Warp 常駐モードの構造化 JSONL アクセスログ出力可否 (@true@ / @false@、既定 @true@) を指定する環境変数名。
+-- | Warp 常駐モードの構造化 JSONL アクセスログ出力可否を指定する環境変数名。
 envAccessLog :: String
 envAccessLog = "TAMATSUZURA_ACCESS_LOG"
 
--- | 1 ユーザーあたりの最大文書数 (既定 5,000) を指定する環境変数名。
+-- | 1 ユーザーあたりの最大文書数を指定する環境変数名。
 envMaxDocumentsPerUser :: String
 envMaxDocumentsPerUser = "TAMATSUZURA_MAX_DOCUMENTS_PER_USER"
 
--- | 1 文書あたりの最大リビジョン数 (既定 5,000) を指定する環境変数名。
+-- | 1 文書あたりの最大リビジョン数を指定する環境変数名。
 envMaxRevisionsPerDocument :: String
 envMaxRevisionsPerDocument = "TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT"
 
--- | 1 ユーザーあたりの合計保存バイト数上限 (既定 256 MiB) を指定する環境変数名。
+-- | 1 ユーザーあたりの合計保存バイト数上限を指定する環境変数名。
 envMaxUserStorageBytes :: String
 envMaxUserStorageBytes = "TAMATSUZURA_MAX_USER_STORAGE_BYTES"
 
@@ -275,12 +405,11 @@ envMaxUserStorageBytes = "TAMATSUZURA_MAX_USER_STORAGE_BYTES"
 envPort :: String
 envPort = "PORT"
 
--- | Warp サーバのバインドホストを指定する環境変数名 (例: @127.0.0.1@, @*@)。
+-- | Warp サーバのバインドホストを指定する環境変数名。
 envBindHost :: String
 envBindHost = "TAMATSUZURA_BIND_HOST"
 
 -- | Warp サーバの既定バインドホスト (@127.0.0.1@ = ループバック限定)。
--- コンテナや外部公開が必要な場合は @--host 0.0.0.0@ または @TAMATSUZURA_BIND_HOST=0.0.0.0@ を明示指定する。
 defaultBindHost :: Text
 defaultBindHost = "127.0.0.1"
 
@@ -288,7 +417,7 @@ defaultBindHost = "127.0.0.1"
 envScriptName :: String
 envScriptName = "SCRIPT_NAME"
 
--- | CGI/1.1 の接続元ピア IP アドレスを示す標準環境変数名 (IPv6 を含む正確なピア IP 解決に利用)。
+-- | CGI/1.1 の接続元ピア IP アドレスを示す標準環境変数名。
 envRemoteAddr :: String
 envRemoteAddr = "REMOTE_ADDR"
 
@@ -296,35 +425,35 @@ envRemoteAddr = "REMOTE_ADDR"
 envStaticDir :: String
 envStaticDir = "TAMATSUZURA_STATIC_DIR"
 
--- | 新規ユーザー登録の可否 (@true@ / @false@、既定 @true@) を指定する環境変数名。
+-- | 新規ユーザー登録の可否を指定する環境変数名。
 envAllowRegistration :: String
 envAllowRegistration = "TAMATSUZURA_ALLOW_REGISTRATION"
 
--- | セッション有効期間 (秒、既定 604800 = 7 日) を指定する環境変数名。
+-- | セッション有効期間 (秒) を指定する環境変数名。
 envSessionTtlSeconds :: String
 envSessionTtlSeconds = "TAMATSUZURA_SESSION_TTL_SECONDS"
 
--- | 1 ユーザーあたり最大アクティブセッション数 (1〜1000、既定 30) を指定する環境変数名。
+-- | 1 ユーザーあたり最大アクティブセッション数を指定する環境変数名。
 envMaxSessionsPerUser :: String
 envMaxSessionsPerUser = "TAMATSUZURA_MAX_SESSIONS_PER_USER"
 
--- | IPv6 レート制限バケットのプレフィックス長 (32〜128、既定 64) を指定する環境変数名。
+-- | IPv6 レート制限バケットのプレフィックス長を指定する環境変数名。
 envRateLimitIpv6PrefixBits :: String
 envRateLimitIpv6PrefixBits = "TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS"
 
--- | セッション Cookie の @Secure@ 属性付与方針 (@auto@ / @always@ / @never@、既定 @auto@) を指定する環境変数名。
+-- | セッション Cookie の @Secure@ 属性付与方針を指定する環境変数名。
 envCookieSecure :: String
 envCookieSecure = "TAMATSUZURA_COOKIE_SECURE"
 
--- | セッション Cookie 名 (既定 @tamatsuzura_session@) を指定する環境変数名。
+-- | セッション Cookie 名を指定する環境変数名。
 envCookieName :: String
 envCookieName = "TAMATSUZURA_COOKIE_NAME"
 
--- | セッション Cookie の @Path@ 属性 (既定 @/@) を指定する環境変数名。
+-- | セッション Cookie の @Path@ 属性を指定する環境変数名。
 envCookiePath :: String
 envCookiePath = "TAMATSUZURA_COOKIE_PATH"
 
--- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ / @X-Forwarded-For@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
+-- | リバースプロキシの @X-Forwarded-*@ を信頼するかを指定する環境変数名。
 envTrustProxyHeaders :: String
 envTrustProxyHeaders = "TAMATSUZURA_TRUST_PROXY_HEADERS"
 
@@ -332,11 +461,11 @@ envTrustProxyHeaders = "TAMATSUZURA_TRUST_PROXY_HEADERS"
 envTrustedProxies :: String
 envTrustedProxies = "TAMATSUZURA_TRUSTED_PROXIES"
 
--- | 明示的な公開オリジン (@http(s)://host[:port]@) を指定する環境変数名 (@Origin@/@Referer@ 検証の正本)。
+-- | 明示的な公開オリジンを指定する環境変数名。
 envPublicOrigin :: String
 envPublicOrigin = "TAMATSUZURA_PUBLIC_ORIGIN"
 
--- | HSTS ヘッダへ @includeSubDomains@ を付与するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
+-- | HSTS ヘッダへ @includeSubDomains@ を付与するかを指定する環境変数名。
 envHstsIncludeSubDomains :: String
 envHstsIncludeSubDomains = "TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS"
 
@@ -344,48 +473,40 @@ envHstsIncludeSubDomains = "TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS"
 envBuildCommit :: String
 envBuildCommit = "TAMATSUZURA_BUILD_COMMIT"
 
--- | デプロイ済みビルドの最終コミット日時 (ISO 8601) を指定する環境変数名。
+-- | デプロイ済みビルドの最終コミット日時を指定する環境変数名。
 envBuildCommitDate :: String
 envBuildCommitDate = "TAMATSUZURA_BUILD_COMMIT_DATE"
 
--- | デプロイバンドルまたはサーバのビルド日時 (UTC ISO 8601) を指定する環境変数名。
+-- | ビルド日時を指定する環境変数名。
 envBuildBuiltAt :: String
 envBuildBuiltAt = "TAMATSUZURA_BUILD_BUILT_AT"
 
--- | 対象ホストへのデプロイ日時 (UTC ISO 8601) を指定する環境変数名。
+-- | デプロイ日時を指定する環境変数名。
 envDeployedAt :: String
 envDeployedAt = "TAMATSUZURA_DEPLOYED_AT"
 
--- | CGI/1.1 環境で HTTPS 接続を示す標準環境変数名 (@on@ / @1@)。
+-- | CGI/1.1 環境で HTTPS 接続を示す標準環境変数名。
 envHttps :: String
 envHttps = "HTTPS"
 
--- | Apache CGI 等でリクエストスキーム (@https@ / @http@) を示す環境変数名。
+-- | Apache CGI 等でリクエストスキームを示す環境変数名。
 envRequestScheme :: String
 envRequestScheme = "REQUEST_SCHEME"
 
--- | @TAMATSUZURA_DB_PATH@ および @--db-path@ がともに未指定のときに使用する既定の相対 DB パス。
+-- | 未指定時の既定相対 DB パス。
 defaultDbRelativePath :: String
 defaultDbRelativePath = "data/tamatsuzura.sqlite3"
 
 -- | Warp エントリポイントのコマンドライン引数から解釈した生オプション。
 data RawWarpOptions = RawWarpOptions
     { rawPort                    :: !(Maybe String)
-      -- ^ @--port@ 引数の生文字列
     , rawBindHost                :: !(Maybe String)
-      -- ^ @--host@ 引数の生文字列
     , rawDbPath                  :: !(Maybe String)
-      -- ^ @--db-path@ 引数の生文字列
     , rawBusyTimeoutMs           :: !(Maybe String)
-      -- ^ @--busy-timeout-ms@ 引数の生文字列
     , rawStaticDir               :: !(Maybe String)
-      -- ^ @--static-dir@ 引数の生文字列
     , rawDbPoolSize              :: !(Maybe String)
-      -- ^ @--db-pool-size@ 引数の生文字列
     , rawGracefulShutdownSeconds :: !(Maybe String)
-      -- ^ @--graceful-shutdown-seconds@ 引数の生文字列
     , rawAccessLog               :: !(Maybe Bool)
-      -- ^ @--no-access-log@ 引数による明示的アクセスログ抑止指定
     } deriving (Eq, Show)
 
 -- | 全項目未指定の 'RawWarpOptions'。
@@ -404,228 +525,128 @@ emptyRawWarpOptions = RawWarpOptions
 -- | Warp スタンドアロンサーバの検証済み起動設定。
 data WarpConfig = WarpConfig
     { port                    :: !ServerPort
-      -- ^ 待受ポート番号
     , bindHost                :: !Text
-      -- ^ 待受バインドホスト (@*@ / @127.0.0.1@ 等)
     , storage                 :: !StorageConfig
-      -- ^ SQLite ストレージ設定
     , dbPoolSize              :: !PoolSize
-      -- ^ SQLite 接続プール上限 (1〜64、既定 8)
     , dbPoolAcquireTimeoutMs  :: !PoolAcquireTimeoutMs
-      -- ^ SQLite 接続プール取得待機タイムアウト (ミリ秒、1〜300000、既定 5000)
     , gracefulShutdownSeconds :: !GracefulShutdownSeconds
-      -- ^ グレースフルシャットダウン待機上限秒数 (0〜300、既定 15)
     , accessLogEnabled        :: !Bool
-      -- ^ 構造化 JSONL アクセスログを標準エラー出力へ出力するか (既定 'True')
     , staticDir               :: !(Maybe OS.OsPath)
-      -- ^ 静的アセット配信ルートディレクトリ (未指定時は API 専用)
-    , auth                    :: !AuthConfig
-      -- ^ 認証・セッション・登録ポリシー設定
+    , auth                    :: !AuthSessionConfig
+    , httpSecurity            :: !HttpSecurityConfig
     , versionInfo             :: !SystemVersionInfo
-      -- ^ ビルド・デプロイバージョン情報 (環境変数由来、未設定項目は @Nothing@)
     } deriving (Eq, Show)
 
 -- | CGI エントリポイントの検証済み実行設定。
 data CgiConfig = CgiConfig
-    { scriptName  :: !(Maybe Text)
-      -- ^ CGI @SCRIPT_NAME@ の値 (例: @"/api"@ または @"/cgi-bin/tamatsuzura.cgi"@)
-    , remoteAddr  :: !(Maybe Text)
-      -- ^ CGI @REMOTE_ADDR@ を厳格正規化したピア IP (IPv4 / RFC 5952 IPv6)
-    , isHttps     :: !Bool
-      -- ^ CGI 環境変数 (@HTTPS=on@ / @HTTPS=1@ / @REQUEST_SCHEME=https@) から判定した HTTPS 状態
-    , storage     :: !StorageConfig
-      -- ^ SQLite ストレージ設定
-    , auth        :: !AuthConfig
-      -- ^ 認証・セッション・登録ポリシー設定
-    , versionInfo :: !SystemVersionInfo
-      -- ^ ビルド・デプロイバージョン情報 (環境変数由来、未設定項目は @Nothing@)
+    { scriptName   :: !(Maybe Text)
+    , remoteAddr   :: !(Maybe Text)
+    , isHttps      :: !Bool
+    , storage      :: !StorageConfig
+    , auth         :: !AuthSessionConfig
+    , httpSecurity :: !HttpSecurityConfig
+    , versionInfo  :: !SystemVersionInfo
     } deriving (Eq, Show)
 
 -- | コマンドライン引数から待受ポートのみを解釈する簡易パーサ。
--- ポート単体の検証と既存インターフェース互換のために提供する。
-parsePortArgs :: [String] -> Either Text ServerPort
+parsePortArgs :: [String] -> Either ConfigError ServerPort
 parsePortArgs []              = Right defaultServerPort
-parsePortArgs ["--port", raw] = parsePortString raw
-parsePortArgs _               = Left "Usage: tamatsuzura-server [--port PORT]"
+parsePortArgs ["--port", raw] = parseBoundedValue "port" 1 65535 mkServerPort raw
+parsePortArgs _               = Left (ConfigUsageError "Usage: tamatsuzura-server [--port PORT]")
 
--- | Warp スタンドアロンサーバの利用法メッセージ (@--help@ / @-h@ および引数エラー時に出力)。
+-- | Warp スタンドアロンサーバの利用法メッセージ。
 warpUsageText :: Text
 warpUsageText = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--db-pool-size N] [--graceful-shutdown-seconds SEC] [--no-access-log] [--static-dir DIR]"
 
 -- | Warp サーバの全コマンドライン引数を検証・解釈する。
--- 重複フラグ・値欠落・未知フラグは利用法メッセージ付きのエラーとして拒否する。
-parseWarpArgs :: [String] -> Either Text RawWarpOptions
+parseWarpArgs :: [String] -> Either ConfigError RawWarpOptions
 parseWarpArgs = go emptyRawWarpOptions
   where
-    usageMsg :: Text
-    usageMsg = warpUsageText
-
-    go :: RawWarpOptions -> [String] -> Either Text RawWarpOptions
+    go :: RawWarpOptions -> [String] -> Either ConfigError RawWarpOptions
     go opts [] = Right opts
     go opts ("--port" : val : rest) =
-        case opts.rawPort of
-            Just _  -> Left "Duplicate option: --port"
-            Nothing -> go opts { rawPort = Just val } rest
+        setOnce "--port" opts.rawPort (\ v -> opts { rawPort = Just v }) val rest
     go opts ("--host" : val : rest) =
-        case opts.rawBindHost of
-            Just _  -> Left "Duplicate option: --host"
-            Nothing -> go opts { rawBindHost = Just val } rest
+        setOnce "--host" opts.rawBindHost (\ v -> opts { rawBindHost = Just v }) val rest
     go opts ("--db-path" : val : rest) =
-        case opts.rawDbPath of
-            Just _  -> Left "Duplicate option: --db-path"
-            Nothing -> go opts { rawDbPath = Just val } rest
+        setOnce "--db-path" opts.rawDbPath (\ v -> opts { rawDbPath = Just v }) val rest
     go opts ("--busy-timeout-ms" : val : rest) =
-        case opts.rawBusyTimeoutMs of
-            Just _  -> Left "Duplicate option: --busy-timeout-ms"
-            Nothing -> go opts { rawBusyTimeoutMs = Just val } rest
+        setOnce "--busy-timeout-ms" opts.rawBusyTimeoutMs (\ v -> opts { rawBusyTimeoutMs = Just v }) val rest
     go opts ("--db-pool-size" : val : rest) =
-        case opts.rawDbPoolSize of
-            Just _  -> Left "Duplicate option: --db-pool-size"
-            Nothing -> go opts { rawDbPoolSize = Just val } rest
+        setOnce "--db-pool-size" opts.rawDbPoolSize (\ v -> opts { rawDbPoolSize = Just v }) val rest
     go opts ("--graceful-shutdown-seconds" : val : rest) =
-        case opts.rawGracefulShutdownSeconds of
-            Just _  -> Left "Duplicate option: --graceful-shutdown-seconds"
-            Nothing -> go opts { rawGracefulShutdownSeconds = Just val } rest
+        setOnce "--graceful-shutdown-seconds" opts.rawGracefulShutdownSeconds (\ v -> opts { rawGracefulShutdownSeconds = Just v }) val rest
     go opts ("--no-access-log" : rest) =
         case opts.rawAccessLog of
-            Just _  -> Left "Duplicate option: --no-access-log"
+            Just _  -> Left (ConfigDuplicateOption "--no-access-log")
             Nothing -> go opts { rawAccessLog = Just False } rest
     go opts ("--static-dir" : val : rest) =
-        case opts.rawStaticDir of
-            Just _  -> Left "Duplicate option: --static-dir"
-            Nothing -> go opts { rawStaticDir = Just val } rest
-    go _ _ = Left usageMsg
+        setOnce "--static-dir" opts.rawStaticDir (\ v -> opts { rawStaticDir = Just v }) val rest
+    go _ _ = Left (ConfigUsageError warpUsageText)
 
--- | 生の DB パス文字列と @busy_timeout@ 文字列から既定ジャーナルモード ('JournalWal') の 'StorageConfig' を構築する。
-resolveStorageConfig ::
-       Maybe String
-    -> Maybe String
-    -> IO (Either Text StorageConfig)
-resolveStorageConfig mRawDbPath mRawTimeout =
-    resolveStorageConfigWithJournal mRawDbPath mRawTimeout Nothing
+    setOnce :: Text -> Maybe String -> (String -> RawWarpOptions) -> String -> [String] -> Either ConfigError RawWarpOptions
+    setOnce flagName (Just _) _      _   _    = Left (ConfigDuplicateOption flagName)
+    setOnce _        Nothing  update val rest = go (update val) rest
 
 -- | 生の DB パス文字列・@busy_timeout@ 文字列・ジャーナルモード文字列から 'StorageConfig' を構築する。
--- DB パス未指定時は 'defaultDbRelativePath' を使用し、空文字列の明示指定は設定ミスとして拒否する。
 resolveStorageConfigWithJournal ::
        Maybe String
     -> Maybe String
     -> Maybe String
-    -> IO (Either Text StorageConfig)
-resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal =
-    case (resolveTimeout mRawTimeout, resolveJournal mRawJournal) of
-        (Left err, _) -> pure (Left err)
-        (_, Left err) -> pure (Left err)
-        (Right timeout, Right jMode) ->
-            case resolvePathString mRawDbPath of
-                Left err -> pure (Left err)
-                Right rawPath -> do
-                    -- 環境変数・CLI 引数は base が String で返すため、境界で OsPath へエンコードする
-                    eOsPath <- try (OS.encodeFS rawPath) :: IO (Either IOException OS.OsPath)
-                    pure $ case eOsPath of
-                        Left ioErr   -> Left ("Invalid database path: " <> Txt.pack (show ioErr))
-                        Right osPath -> Right StorageConfig
-                            { target        = StorageFile osPath
-                            , busyTimeoutMs = timeout
-                            , journalMode   = jMode
-                            , quotas        = defaultUserStorageQuotas
-                            }
+    -> IO (Either ConfigError StorageConfig)
+resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal = runExceptT $ do
+    timeout <- except $ parseOptionalBounded (Txt.pack envDbBusyTimeoutMs) defaultBusyTimeoutMs 0 maxBusyTimeoutMs mkBusyTimeoutMs mRawTimeout
+    jMode   <- except $ resolveJournal mRawJournal
+    rawPath <- except $ resolvePathString mRawDbPath
+    osPath  <- encodeOsPathOrError "database path" rawPath
+    pure StorageConfig
+        { target        = StorageFile osPath
+        , busyTimeoutMs = timeout
+        , journalMode   = jMode
+        , quotas        = defaultUserStorageQuotas
+        }
   where
-    resolvePathString :: Maybe String -> Either Text String
-    resolvePathString Nothing    = Right defaultDbRelativePath
+    resolvePathString :: Maybe String -> Either ConfigError String
+    resolvePathString Nothing = Right defaultDbRelativePath
     resolvePathString (Just raw)
-        | Txt.null (Txt.strip (Txt.pack raw)) = Left "Database path must not be empty"
+        | Txt.null (Txt.strip (Txt.pack raw)) = Left (ConfigInvalidPath "database path" "must not be empty")
         | otherwise                           = Right raw
 
-    resolveTimeout :: Maybe String -> Either Text BusyTimeoutMs
-    resolveTimeout Nothing    = Right defaultBusyTimeoutMs
-    resolveTimeout (Just raw) = parseBusyTimeoutString raw
-
-    resolveJournal :: Maybe String -> Either Text JournalMode
+    resolveJournal :: Maybe String -> Either ConfigError JournalMode
     resolveJournal Nothing    = Right defaultJournalMode
-    resolveJournal (Just raw) = parseJournalMode (Txt.pack raw)
+    resolveJournal (Just raw) =
+        either (Left . ConfigInvalidValue (Txt.pack envSqliteJournalMode)) Right (parseJournalMode (Txt.pack raw))
 
 -- | 環境変数一覧からユーザー別ストレージクォータ ('UserStorageQuotas') を解決する。
-resolveStorageQuotas :: [(String, String)] -> Either Text UserStorageQuotas
+resolveStorageQuotas :: [(String, String)] -> Either ConfigError UserStorageQuotas
 resolveStorageQuotas envList = do
-    maxDocs  <- parseBoundedInt envMaxDocumentsPerUser defaultUserStorageQuotas.maxDocumentsPerUser minDocumentsPerUser maxDocumentsPerUserLimit (lookup envMaxDocumentsPerUser envList)
-    maxRevs  <- parseBoundedInt envMaxRevisionsPerDocument defaultUserStorageQuotas.maxRevisionsPerDocument minRevisionsPerDocument maxRevisionsPerDocumentLimit (lookup envMaxRevisionsPerDocument envList)
-    maxBytes <- parseBoundedInt64 envMaxUserStorageBytes defaultUserStorageQuotas.maxTotalStorageBytesPerUser minUserStorageBytes maxUserStorageBytesLimit (lookup envMaxUserStorageBytes envList)
-    mkUserStorageQuotas maxDocs maxRevs maxBytes
-  where
-    parseBoundedInt :: String -> Int -> Int -> Int -> Maybe String -> Either Text Int
-    parseBoundedInt _       defVal _      _      Nothing    = Right defVal
-    parseBoundedInt varName _      minVal maxVal (Just raw) =
-        case parseStrictInteger raw of
-            Nothing -> Left ("Invalid " <> Txt.pack varName <> " value: " <> Txt.pack raw)
-            Just n
-                | n < toInteger minVal || n > toInteger maxVal ->
-                    Left
-                        ( Txt.pack varName
-                            <> " must be between "
-                            <> Txt.pack (show minVal)
-                            <> " and "
-                            <> Txt.pack (show maxVal)
-                            <> ", got "
-                            <> Txt.pack raw
-                        )
-                | otherwise -> Right (fromInteger n)
-
-    parseBoundedInt64 :: String -> Int64 -> Int64 -> Int64 -> Maybe String -> Either Text Int64
-    parseBoundedInt64 _       defVal _      _      Nothing    = Right defVal
-    parseBoundedInt64 varName _      minVal maxVal (Just raw) =
-        case parseStrictInteger raw of
-            Nothing -> Left ("Invalid " <> Txt.pack varName <> " value: " <> Txt.pack raw)
-            Just n
-                | n < toInteger minVal || n > toInteger maxVal ->
-                    Left
-                        ( Txt.pack varName
-                            <> " must be between "
-                            <> Txt.pack (show minVal)
-                            <> " and "
-                            <> Txt.pack (show maxVal)
-                            <> ", got "
-                            <> Txt.pack raw
-                        )
-                | otherwise -> Right (fromInteger n)
+    maxDocs  <- parseOptionalBounded (Txt.pack envMaxDocumentsPerUser) defaultUserStorageQuotas.maxDocumentsPerUser minDocumentsPerUser maxDocumentsPerUserLimit Right (lookup envMaxDocumentsPerUser envList)
+    maxRevs  <- parseOptionalBounded (Txt.pack envMaxRevisionsPerDocument) defaultUserStorageQuotas.maxRevisionsPerDocument minRevisionsPerDocument maxRevisionsPerDocumentLimit Right (lookup envMaxRevisionsPerDocument envList)
+    maxBytes <- parseOptionalBounded (Txt.pack envMaxUserStorageBytes) defaultUserStorageQuotas.maxTotalStorageBytesPerUser minUserStorageBytes maxUserStorageBytesLimit Right (lookup envMaxUserStorageBytes envList)
+    either (Left . ConfigInvalidValue "storage quotas") Right (mkUserStorageQuotas maxDocs maxRevs maxBytes)
 
 -- | 環境変数文字列から IPv6 レート制限プレフィックス長 ('Ipv6RateLimitPrefixBits') を解決する。
--- 未指定時は安全な既定値 ('defaultIpv6RateLimitPrefixBits' = @/64@) を返す。
-resolveRateLimitIpv6PrefixBits :: Maybe String -> Either Text Ipv6RateLimitPrefixBits
-resolveRateLimitIpv6PrefixBits Nothing = Right defaultIpv6RateLimitPrefixBits
-resolveRateLimitIpv6PrefixBits (Just raw) =
-    case parseStrictInteger raw of
-        Nothing ->
-            Left ("Invalid " <> Txt.pack envRateLimitIpv6PrefixBits <> " value: " <> Txt.pack raw)
-        Just n
-            | n < toInteger minIpv6RateLimitPrefixBits || n > toInteger maxIpv6RateLimitPrefixBits ->
-                Left
-                    ( Txt.pack envRateLimitIpv6PrefixBits
-                        <> " must be between "
-                        <> Txt.pack (show minIpv6RateLimitPrefixBits)
-                        <> " and "
-                        <> Txt.pack (show maxIpv6RateLimitPrefixBits)
-                        <> ", got "
-                        <> Txt.pack raw
-                    )
-            | otherwise -> mkIpv6RateLimitPrefixBits (fromInteger n)
+resolveRateLimitIpv6PrefixBits :: Maybe String -> Either ConfigError Ipv6RateLimitPrefixBits
+resolveRateLimitIpv6PrefixBits =
+    parseOptionalBounded
+        (Txt.pack envRateLimitIpv6PrefixBits)
+        defaultIpv6RateLimitPrefixBits
+        minIpv6RateLimitPrefixBits
+        maxIpv6RateLimitPrefixBits
+        mkIpv6RateLimitPrefixBits
 
--- | 環境変数一覧から認証・セッション・登録ポリシー設定 ('AuthConfig') を解決する。
--- Warp と CGI の双方で完全に同一の環境変数名・検証ルールを共有する。
-resolveAuthConfig :: [(String, String)] -> Either Text AuthConfig
-resolveAuthConfig envList = do
-    regPolicy   <- resolveRegistrationPolicy (lookup envAllowRegistration envList)
-    ttl         <- resolveSessionTtl (lookup envSessionTtlSeconds envList)
-    maxSess     <- resolveMaxSessions (lookup envMaxSessionsPerUser envList)
-    ipv6Bits    <- resolveRateLimitIpv6PrefixBits (lookup envRateLimitIpv6PrefixBits envList)
-    secMode     <- resolveCookieSecure (lookup envCookieSecure envList)
-    ckName      <- resolveCookieName (lookup envCookieName envList)
-    ckPath      <- resolveCookiePath (lookup envCookiePath envList)
+-- | 環境変数一覧から認証・セッション・Cookie 設定 ('AuthSessionConfig') を解決する。
+resolveAuthSessionConfig :: [(String, String)] -> Either ConfigError AuthSessionConfig
+resolveAuthSessionConfig envList = do
+    regPolicy <- resolveRegistrationPolicy (lookup envAllowRegistration envList)
+    ttl       <- parseOptionalBounded (Txt.pack envSessionTtlSeconds) defaultSessionTtlSeconds minSessionTtlSeconds maxSessionTtlSeconds mkSessionTtlSeconds (lookup envSessionTtlSeconds envList)
+    maxSess   <- parseOptionalBounded (Txt.pack envMaxSessionsPerUser) defaultMaxSessionsPerUser minSessionsPerUser maxSessionsPerUser mkMaxSessionsPerUser (lookup envMaxSessionsPerUser envList)
+    ipv6Bits  <- resolveRateLimitIpv6PrefixBits (lookup envRateLimitIpv6PrefixBits envList)
+    secMode   <- resolveCookieSecure (lookup envCookieSecure envList)
+    ckName    <- resolveCookieName (lookup envCookieName envList)
+    ckPath    <- resolveCookiePath (lookup envCookiePath envList)
     validateCookiePrefixCompatibility secMode ckName ckPath
-    trustHdrs   <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
-    proxies     <- resolveTrustedProxies (lookup envTrustedProxies envList)
-    pubOrigin   <- resolvePublicOrigin (lookup envPublicOrigin envList)
-    hstsSub     <- resolveHstsSubDomains (lookup envHstsIncludeSubDomains envList)
-    Right AuthConfig
+    Right AuthSessionConfig
         { registrationPolicy      = regPolicy
         , sessionTtl              = ttl
         , maxSessionsPerUser      = maxSess
@@ -634,26 +655,20 @@ resolveAuthConfig envList = do
         , cookieName              = ckName
         , cookiePath              = ckPath
         , passwordHashParams      = defaultPasswordHashParams
-        , trustProxyHeaders       = trustHdrs
-        , trustedProxies          = proxies
-        , publicOrigin            = pubOrigin
-        , hstsIncludeSubDomains   = hstsSub
         }
   where
-    validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> CookiePath -> Either Text ()
+    validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> CookiePath -> Either ConfigError ()
     validateCookiePrefixCompatibility secMode name path
         | secMode == CookieSecureNever && requiresSecurePrefix (cookieNameText name) =
-            Left
-                ( "Invalid combination: "
-                    <> Txt.pack envCookieName
+            Left $ ConfigIncompatibleOptions
+                ( Txt.pack envCookieName
                     <> " with __Host- or __Secure- prefix cannot be used with "
                     <> Txt.pack envCookieSecure
                     <> "=never"
                 )
         | isHostPrefix (cookieNameText name) && path /= defaultCookiePath =
-            Left
-                ( "Invalid combination: "
-                    <> Txt.pack envCookieName
+            Left $ ConfigIncompatibleOptions
+                ( Txt.pack envCookieName
                     <> " with __Host- prefix requires "
                     <> Txt.pack envCookiePath
                     <> "=/"
@@ -669,95 +684,59 @@ resolveAuthConfig envList = do
             lowered = Txt.toLower rawName
         in  Txt.isPrefixOf "__host-" lowered || Txt.isPrefixOf "__secure-" lowered
 
-    resolveCookiePath :: Maybe String -> Either Text CookiePath
-    resolveCookiePath Nothing    = Right defaultCookiePath
-    resolveCookiePath (Just raw) =
-        case mkCookiePath (Txt.pack raw) of
-            Right p  -> Right p
-            Left err -> Left ("Invalid " <> Txt.pack envCookiePath <> " value: " <> err)
-    resolveRegistrationPolicy :: Maybe String -> Either Text RegistrationPolicy
-    resolveRegistrationPolicy Nothing    = Right defaultAuthConfig.registrationPolicy
+    resolveRegistrationPolicy :: Maybe String -> Either ConfigError RegistrationPolicy
+    resolveRegistrationPolicy Nothing    = Right defaultAuthSessionConfig.registrationPolicy
     resolveRegistrationPolicy (Just raw) = do
         allowed <- parseBoolEnv envAllowRegistration raw
         Right (if allowed then RegistrationOpen else RegistrationClosed)
 
-    resolveSessionTtl :: Maybe String -> Either Text SessionTtlSeconds
-    resolveSessionTtl Nothing    = Right defaultSessionTtlSeconds
-    resolveSessionTtl (Just raw) = parseSessionTtlString raw
-
-    resolveMaxSessions :: Maybe String -> Either Text MaxSessionsPerUser
-    resolveMaxSessions Nothing    = Right defaultMaxSessionsPerUser
-    resolveMaxSessions (Just raw) =
-        case parseStrictInteger raw of
-            Nothing -> Left ("Invalid " <> Txt.pack envMaxSessionsPerUser <> " value: " <> Txt.pack raw)
-            Just n
-                | n < toInteger minSessionsPerUser || n > toInteger maxSessionsPerUser ->
-                    Left
-                        ( Txt.pack envMaxSessionsPerUser
-                            <> " must be between "
-                            <> Txt.pack (show minSessionsPerUser)
-                            <> " and "
-                            <> Txt.pack (show maxSessionsPerUser)
-                            <> ", got "
-                            <> Txt.pack raw
-                        )
-                | otherwise -> mkMaxSessionsPerUser (fromInteger n)
-
-    resolveCookieSecure :: Maybe String -> Either Text CookieSecureMode
-    resolveCookieSecure Nothing    = Right defaultAuthConfig.cookieSecureMode
+    resolveCookieSecure :: Maybe String -> Either ConfigError CookieSecureMode
+    resolveCookieSecure Nothing    = Right defaultAuthSessionConfig.cookieSecureMode
     resolveCookieSecure (Just raw) = case Txt.toLower (Txt.strip (Txt.pack raw)) of
         "auto"   -> Right CookieSecureAuto
         "always" -> Right CookieSecureAlways
         "never"  -> Right CookieSecureNever
         _        ->
-            Left
-                ( "Invalid "
-                    <> Txt.pack envCookieSecure
-                    <> " value: "
-                    <> Txt.pack raw
-                    <> " (expected \"auto\", \"always\", or \"never\")"
-                )
+            Left $ ConfigInvalidValue (Txt.pack envCookieSecure)
+                (Txt.pack raw <> " (expected \"auto\", \"always\", or \"never\")")
 
-    resolveCookieName :: Maybe String -> Either Text CookieName
+    resolveCookieName :: Maybe String -> Either ConfigError CookieName
     resolveCookieName Nothing    = Right defaultSessionCookieName
     resolveCookieName (Just raw) =
-        case mkCookieName (Txt.pack raw) of
-            Right name -> Right name
-            Left err ->
-                Left
-                    ( "Invalid "
-                        <> Txt.pack envCookieName
-                        <> " value: "
-                        <> err
-                    )
+        either (Left . ConfigInvalidValue (Txt.pack envCookieName)) Right (mkCookieName (Txt.pack raw))
 
-    resolveTrustProxy :: Maybe String -> Either Text Bool
-    resolveTrustProxy Nothing    = Right defaultAuthConfig.trustProxyHeaders
-    resolveTrustProxy (Just raw) = parseBoolEnv envTrustProxyHeaders raw
+    resolveCookiePath :: Maybe String -> Either ConfigError CookiePath
+    resolveCookiePath Nothing    = Right defaultCookiePath
+    resolveCookiePath (Just raw) =
+        either (Left . ConfigInvalidValue (Txt.pack envCookiePath)) Right (mkCookiePath (Txt.pack raw))
 
-    resolveTrustedProxies :: Maybe String -> Either Text [TrustedProxyRange]
+-- | 環境変数一覧からリバースプロキシ・公開オリジン・HSTS 設定 ('HttpSecurityConfig') を解決する。
+resolveHttpSecurityConfig :: [(String, String)] -> Either ConfigError HttpSecurityConfig
+resolveHttpSecurityConfig envList = do
+    trustHdrs <- maybe (Right defaultHttpSecurityConfig.trustProxyHeaders) (parseBoolEnv envTrustProxyHeaders) (lookup envTrustProxyHeaders envList)
+    proxies   <- resolveTrustedProxies (lookup envTrustedProxies envList)
+    pubOrigin <- resolvePublicOrigin (lookup envPublicOrigin envList)
+    hstsSub   <- maybe (Right defaultHttpSecurityConfig.hstsIncludeSubDomains) (parseBoolEnv envHstsIncludeSubDomains) (lookup envHstsIncludeSubDomains envList)
+    Right HttpSecurityConfig
+        { trustProxyHeaders     = trustHdrs
+        , trustedProxies        = proxies
+        , publicOrigin          = pubOrigin
+        , hstsIncludeSubDomains = hstsSub
+        }
+  where
+    resolveTrustedProxies :: Maybe String -> Either ConfigError [TrustedProxyRange]
     resolveTrustedProxies Nothing    = Right []
     resolveTrustedProxies (Just raw) =
-        case parseTrustedProxiesList (Txt.pack raw) of
-            Right ranges -> Right ranges
-            Left err     -> Left ("Invalid " <> Txt.pack envTrustedProxies <> " value: " <> err)
+        either (Left . ConfigInvalidValue (Txt.pack envTrustedProxies)) Right (parseTrustedProxiesList (Txt.pack raw))
 
-    resolvePublicOrigin :: Maybe String -> Either Text (Maybe PublicOrigin)
+    resolvePublicOrigin :: Maybe String -> Either ConfigError (Maybe PublicOrigin)
     resolvePublicOrigin Nothing = Right Nothing
     resolvePublicOrigin (Just raw)
         | Txt.null (Txt.strip (Txt.pack raw)) = Right Nothing
         | otherwise =
-            case mkPublicOrigin (Txt.pack raw) of
-                Right origin -> Right (Just origin)
-                Left err     -> Left ("Invalid " <> Txt.pack envPublicOrigin <> " value: " <> err)
-
-    resolveHstsSubDomains :: Maybe String -> Either Text Bool
-    resolveHstsSubDomains Nothing    = Right defaultAuthConfig.hstsIncludeSubDomains
-    resolveHstsSubDomains (Just raw) = parseBoolEnv envHstsIncludeSubDomains raw
+            either (Left . ConfigInvalidValue (Txt.pack envPublicOrigin)) (Right . Just) (mkPublicOrigin (Txt.pack raw))
 
 -- | 環境変数一覧からサーバのビルド・デプロイバージョン情報 ('SystemVersionInfo') を解決する。
--- 運用診断用の付加メタデータであるため、未設定・空文字・制御文字混入・過大長 (128 文字超) は
--- 起動失敗させず安全に @Nothing@ へ正規化する。
 resolveSystemVersionInfo :: [(String, String)] -> SystemVersionInfo
 resolveSystemVersionInfo envList = SystemVersionInfo
     { commit     = sanitizeMeta (lookup envBuildCommit envList)
@@ -779,197 +758,148 @@ resolveSystemVersionInfo envList = SystemVersionInfo
                 else Just trimmed
 
 -- | CLI 引数と環境変数一覧から Warp サーバ設定を解決する。
--- 同一項目が双方にある場合は CLI 引数を優先し、未指定項目は安全な既定値を用いる。
 resolveWarpConfig ::
        [String]
     -> [(String, String)]
-    -> IO (Either Text WarpConfig)
-resolveWarpConfig args envList =
-    case parseWarpArgs args of
-        Left err -> pure (Left err)
-        Right rawOpts ->
-            case resolvePort rawOpts.rawPort (lookup envPort envList) of
-                Left err -> pure (Left err)
-                Right port ->
-                    case resolveAuthConfig envList of
-                        Left err -> pure (Left err)
-                        Right authCfg -> do
-                            let mDbPath :: Maybe String
-                                mDbPath = firstJust rawOpts.rawDbPath (lookup envDbPath envList)
-
-                                mTimeout :: Maybe String
-                                mTimeout = firstJust rawOpts.rawBusyTimeoutMs (lookup envDbBusyTimeoutMs envList)
-
-                                mStaticDir :: Maybe String
-                                mStaticDir = firstJust rawOpts.rawStaticDir (lookup envStaticDir envList)
-
-                                mJournal :: Maybe String
-                                mJournal = lookup envSqliteJournalMode envList
-
-                                eRuntimeExtras :: Either Text (Text, UserStorageQuotas, PoolSize, PoolAcquireTimeoutMs, GracefulShutdownSeconds, Bool)
-                                eRuntimeExtras = do
-                                    bindHostVal    <- resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList)
-                                    quotasCfg      <- resolveStorageQuotas envList
-                                    poolSz         <- resolvePoolSize rawOpts.rawDbPoolSize (lookup envDbPoolSize envList)
-                                    poolAcqTimeout <- resolvePoolAcquireTimeout (lookup envDbPoolAcquireTimeoutMs envList)
-                                    shutdownSec    <- resolveShutdownSeconds rawOpts.rawGracefulShutdownSeconds (lookup envGracefulShutdownSeconds envList)
-                                    accessLogOn    <- resolveAccessLog rawOpts.rawAccessLog (lookup envAccessLog envList)
-                                    Right (bindHostVal, quotasCfg, poolSz, poolAcqTimeout, shutdownSec, accessLogOn)
-                            case eRuntimeExtras of
-                                Left err -> pure (Left err)
-                                Right (bindHostVal, quotasCfg, poolSz, poolAcqTimeout, shutdownSec, accessLogOn) -> do
-                                    eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
-                                    case eStorage of
-                                        Left err         -> pure (Left err)
-                                        Right storageCfg -> do
-                                            eStatic <- resolveStaticDir mStaticDir
-                                            pure $ fmap
-                                                (\ mDir -> WarpConfig
-                                                    { port                    = port
-                                                    , bindHost                = bindHostVal
-                                                    , storage                 = storageCfg { quotas = quotasCfg }
-                                                    , dbPoolSize              = poolSz
-                                                    , dbPoolAcquireTimeoutMs  = poolAcqTimeout
-                                                    , gracefulShutdownSeconds = shutdownSec
-                                                    , accessLogEnabled        = accessLogOn
-                                                    , staticDir               = mDir
-                                                    , auth                    = authCfg
-                                                    , versionInfo             = resolveSystemVersionInfo envList
-                                                    }
-                                                )
-                                                eStatic
+    -> IO (Either ConfigError WarpConfig)
+resolveWarpConfig args envList = runExceptT $ do
+    rawOpts        <- except (parseWarpArgs args)
+    portVal        <- except $ parseOptionalBounded "port" defaultServerPort 1 65535 mkServerPort (firstJust rawOpts.rawPort (lookup envPort envList))
+    bindHostVal    <- except $ resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList)
+    authCfg        <- except (resolveAuthSessionConfig envList)
+    httpSecCfg     <- except (resolveHttpSecurityConfig envList)
+    quotasCfg      <- except (resolveStorageQuotas envList)
+    poolSz         <- except $ parseOptionalBounded (Txt.pack envDbPoolSize) defaultPoolSize minPoolSize maxPoolSize mkPoolSize (firstJust rawOpts.rawDbPoolSize (lookup envDbPoolSize envList))
+    poolAcqTimeout <- except $ parseOptionalBounded (Txt.pack envDbPoolAcquireTimeoutMs) defaultPoolAcquireTimeoutMs minPoolAcquireTimeoutMs maxPoolAcquireTimeoutMs mkPoolAcquireTimeoutMs (lookup envDbPoolAcquireTimeoutMs envList)
+    shutdownSec    <- except $ parseOptionalBounded (Txt.pack envGracefulShutdownSeconds) defaultGracefulShutdownSeconds minGracefulShutdownSeconds maxGracefulShutdownSeconds mkGracefulShutdownSeconds (firstJust rawOpts.rawGracefulShutdownSeconds (lookup envGracefulShutdownSeconds envList))
+    accessLogOn    <- except $ resolveAccessLog rawOpts.rawAccessLog (lookup envAccessLog envList)
+    storageCfg     <- ExceptT $ resolveStorageConfigWithJournal
+        (firstJust rawOpts.rawDbPath (lookup envDbPath envList))
+        (firstJust rawOpts.rawBusyTimeoutMs (lookup envDbBusyTimeoutMs envList))
+        (lookup envSqliteJournalMode envList)
+    mStaticOsDir   <- resolveStaticDir (firstJust rawOpts.rawStaticDir (lookup envStaticDir envList))
+    pure WarpConfig
+        { port                    = portVal
+        , bindHost                = bindHostVal
+        , storage                 = storageCfg { quotas = quotasCfg }
+        , dbPoolSize              = poolSz
+        , dbPoolAcquireTimeoutMs  = poolAcqTimeout
+        , gracefulShutdownSeconds = shutdownSec
+        , accessLogEnabled        = accessLogOn
+        , staticDir               = mStaticOsDir
+        , auth                    = authCfg
+        , httpSecurity            = httpSecCfg
+        , versionInfo             = resolveSystemVersionInfo envList
+        }
   where
-    resolvePort :: Maybe String -> Maybe String -> Either Text ServerPort
-    resolvePort mCli mEnv = case firstJust mCli mEnv of
-        Nothing  -> Right defaultServerPort
-        Just raw -> parsePortString raw
-
-    resolvePoolSize :: Maybe String -> Maybe String -> Either Text PoolSize
-    resolvePoolSize mCli mEnv = case firstJust mCli mEnv of
-        Nothing  -> Right defaultPoolSize
-        Just raw ->
-            case parseStrictInteger raw of
-                Nothing -> Left ("Invalid " <> Txt.pack envDbPoolSize <> " value: " <> Txt.pack raw)
-                Just n
-                    | n < toInteger minPoolSize || n > toInteger maxPoolSize ->
-                        Left
-                            ( "Database pool size must be between "
-                                <> Txt.pack (show minPoolSize)
-                                <> " and "
-                                <> Txt.pack (show maxPoolSize)
-                                <> ", got "
-                                <> Txt.pack raw
-                            )
-                    | otherwise -> mkPoolSize (fromInteger n)
-
-    resolvePoolAcquireTimeout :: Maybe String -> Either Text PoolAcquireTimeoutMs
-    resolvePoolAcquireTimeout Nothing = Right defaultPoolAcquireTimeoutMs
-    resolvePoolAcquireTimeout (Just raw) =
-        case parseStrictInteger raw of
-            Nothing -> Left ("Invalid " <> Txt.pack envDbPoolAcquireTimeoutMs <> " value: " <> Txt.pack raw)
-            Just n
-                | n < toInteger minPoolAcquireTimeoutMs || n > toInteger maxPoolAcquireTimeoutMs ->
-                    Left
-                        ( "Database pool acquire timeout must be between "
-                            <> Txt.pack (show minPoolAcquireTimeoutMs)
-                            <> " and "
-                            <> Txt.pack (show maxPoolAcquireTimeoutMs)
-                            <> " ms, got "
-                            <> Txt.pack raw
-                        )
-                | otherwise -> mkPoolAcquireTimeoutMs (fromInteger n)
-
-    resolveShutdownSeconds :: Maybe String -> Maybe String -> Either Text GracefulShutdownSeconds
-    resolveShutdownSeconds mCli mEnv = case firstJust mCli mEnv of
-        Nothing  -> Right defaultGracefulShutdownSeconds
-        Just raw ->
-            case parseStrictInteger raw of
-                Nothing -> Left ("Invalid " <> Txt.pack envGracefulShutdownSeconds <> " value: " <> Txt.pack raw)
-                Just n
-                    | n < toInteger minGracefulShutdownSeconds || n > toInteger maxGracefulShutdownSeconds ->
-                        Left
-                            ( "Graceful shutdown timeout must be between "
-                                <> Txt.pack (show minGracefulShutdownSeconds)
-                                <> " and "
-                                <> Txt.pack (show maxGracefulShutdownSeconds)
-                                <> " seconds, got "
-                                <> Txt.pack raw
-                            )
-                    | otherwise -> mkGracefulShutdownSeconds (fromInteger n)
-
-    resolveAccessLog :: Maybe Bool -> Maybe String -> Either Text Bool
+    resolveAccessLog :: Maybe Bool -> Maybe String -> Either ConfigError Bool
     resolveAccessLog (Just cliVal) _          = Right cliVal
     resolveAccessLog Nothing       Nothing    = Right True
     resolveAccessLog Nothing       (Just raw) = parseBoolEnv envAccessLog raw
 
-    resolveBindHost :: Maybe String -> Maybe String -> Either Text Text
+    resolveBindHost :: Maybe String -> Maybe String -> Either ConfigError Text
     resolveBindHost mCli mEnv = case firstJust mCli mEnv of
-        Nothing  -> Right defaultBindHost
+        Nothing -> Right defaultBindHost
         Just raw ->
             let trimmed :: Text
                 trimmed = Txt.strip (Txt.pack raw)
             in  if Txt.null trimmed || Txt.any Char.isControl trimmed || Txt.any Char.isSpace trimmed
-                    then Left ("Invalid bind host: " <> Txt.pack raw)
+                    then Left (ConfigInvalidValue "bind host" (Txt.pack raw))
                     else Right trimmed
 
-    resolveStaticDir :: Maybe String -> IO (Either Text (Maybe OS.OsPath))
-    resolveStaticDir Nothing = pure (Right Nothing)
+    resolveStaticDir :: Maybe String -> ExceptT ConfigError IO (Maybe OS.OsPath)
+    resolveStaticDir Nothing = pure Nothing
     resolveStaticDir (Just raw)
-        | Txt.null (Txt.strip (Txt.pack raw)) = pure (Left "Static directory path must not be empty")
-        | otherwise = do
-            -- 環境変数・CLI 引数は base が String で返すため、境界で OsPath へエンコードする
-            eOsPath <- try (OS.encodeFS raw) :: IO (Either IOException OS.OsPath)
-            pure $ case eOsPath of
-                Left ioErr   -> Left ("Invalid static directory path: " <> Txt.pack (show ioErr))
-                Right osPath -> Right (Just osPath)
+        | Txt.null (Txt.strip (Txt.pack raw)) =
+            except (Left (ConfigInvalidPath "static directory path" "must not be empty"))
+        | otherwise = Just <$> encodeOsPathOrError "static directory path" raw
 
 -- | CGI 環境変数一覧から CGI 実行設定を解決する。
-resolveCgiConfig :: [(String, String)] -> IO (Either Text CgiConfig)
-resolveCgiConfig envList =
-    case (resolveAuthConfig envList, resolveStorageQuotas envList) of
-        (Left err, _) -> pure (Left err)
-        (_, Left err) -> pure (Left err)
-        (Right authCfg, Right quotasCfg) -> do
-            let mDbPath :: Maybe String
-                mDbPath = lookup envDbPath envList
+resolveCgiConfig :: [(String, String)] -> IO (Either ConfigError CgiConfig)
+resolveCgiConfig envList = runExceptT $ do
+    authCfg    <- except (resolveAuthSessionConfig envList)
+    httpSecCfg <- except (resolveHttpSecurityConfig envList)
+    quotasCfg  <- except (resolveStorageQuotas envList)
+    storageCfg <- ExceptT $ resolveStorageConfigWithJournal
+        (lookup envDbPath envList)
+        (lookup envDbBusyTimeoutMs envList)
+        (lookup envSqliteJournalMode envList)
+    pure CgiConfig
+        { scriptName   = fmap Txt.pack (lookup envScriptName envList)
+        , remoteAddr   = lookup envRemoteAddr envList >>= parseCanonicalIp . Txt.pack
+        , isHttps      = detectCgiHttps envList
+        , storage      = storageCfg { quotas = quotasCfg }
+        , auth         = authCfg
+        , httpSecurity = httpSecCfg
+        , versionInfo  = resolveSystemVersionInfo envList
+        }
 
-                mTimeout :: Maybe String
-                mTimeout = lookup envDbBusyTimeoutMs envList
-
-                mJournal :: Maybe String
-                mJournal = lookup envSqliteJournalMode envList
-
-                mScriptName :: Maybe Text
-                mScriptName = fmap Txt.pack (lookup envScriptName envList)
-
-                mRemoteAddr :: Maybe Text
-                mRemoteAddr = lookup envRemoteAddr envList >>= parseCanonicalIp . Txt.pack
-
-                httpsFlag :: Bool
-                httpsFlag = detectCgiHttps envList
-            eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
-            pure $ fmap
-                (\ storageCfg -> CgiConfig
-                    { scriptName  = mScriptName
-                    , remoteAddr  = mRemoteAddr
-                    , isHttps     = httpsFlag
-                    , storage     = storageCfg { quotas = quotasCfg }
-                    , auth        = authCfg
-                    , versionInfo = resolveSystemVersionInfo envList
-                    }
-                )
-                eStorage
+-- | 管理 CLI 向けの DB パス上書きおよび環境変数一覧から 'AdminConfig' を解決する。
+resolveAdminConfig :: Maybe String -> [(String, String)] -> IO (Either ConfigError AdminConfig)
+resolveAdminConfig mDbPathOverride envList = runExceptT $ do
+    ipv6Bits   <- except (resolveRateLimitIpv6PrefixBits (lookup envRateLimitIpv6PrefixBits envList))
+    storageCfg <- ExceptT $ resolveStorageConfigWithJournal
+        (firstJust mDbPathOverride (lookup envDbPath envList))
+        (lookup envDbBusyTimeoutMs envList)
+        (lookup envSqliteJournalMode envList)
+    pure AdminConfig
+        { storage                 = storageCfg
+        , rateLimitIpv6PrefixBits = ipv6Bits
+        }
 
 -- | プロセスの CLI 引数および環境変数から Warp サーバ設定を読み込む。
-loadWarpConfig :: IO (Either Text WarpConfig)
+loadWarpConfig :: IO (Either ConfigError WarpConfig)
 loadWarpConfig = do
     args <- Env.getArgs
     envList <- Env.getEnvironment
     resolveWarpConfig args envList
 
 -- | プロセスの環境変数から CGI 実行設定を読み込む。
-loadCgiConfig :: IO (Either Text CgiConfig)
+loadCgiConfig :: IO (Either ConfigError CgiConfig)
 loadCgiConfig = Env.getEnvironment >>= resolveCgiConfig
+
+-- | プロセスの環境変数と任意 DB パス上書きから管理 CLI 設定を読み込む。
+loadAdminConfig :: Maybe String -> IO (Either ConfigError AdminConfig)
+loadAdminConfig mDbPathOverride = Env.getEnvironment >>= resolveAdminConfig mDbPathOverride
+
+-- | 任意の整数範囲および検証コンストラクタに共通適用できる有界整数パーサ (M77 RF-SRV-04)。
+parseOptionalBounded ::
+       Integral n
+    => Text
+    -> a
+    -> n
+    -> n
+    -> (n -> Either Text a)
+    -> Maybe String
+    -> Either ConfigError a
+parseOptionalBounded _        defVal _      _      _     Nothing    = Right defVal
+parseOptionalBounded itemName _      minVal maxVal build (Just raw) =
+    parseBoundedValue itemName minVal maxVal build raw
+
+parseBoundedValue ::
+       Integral n
+    => Text
+    -> n
+    -> n
+    -> (n -> Either Text a)
+    -> String
+    -> Either ConfigError a
+parseBoundedValue itemName minVal maxVal build raw =
+    case parseStrictInteger raw of
+        Nothing -> Left (ConfigInvalidInteger itemName (Txt.pack raw))
+        Just n
+            | n < toInteger minVal || n > toInteger maxVal ->
+                Left (ConfigOutOfRange itemName (toInteger minVal) (toInteger maxVal) (Txt.pack raw))
+            | otherwise ->
+                either (Left . ConfigInvalidValue itemName) Right (build (fromInteger n))
+
+encodeOsPathOrError :: Text -> String -> ExceptT ConfigError IO OS.OsPath
+encodeOsPathOrError label rawPath = do
+    -- 環境変数・CLI 引数は base が String で返すため、境界で OsPath へエンコードする
+    eOsPath <- liftIO (try (OS.encodeFS rawPath) :: IO (Either IOException OS.OsPath))
+    except $ case eOsPath of
+        Left ioErr   -> Left (ConfigInvalidPath label (Txt.pack (show ioErr)))
+        Right osPath -> Right osPath
 
 detectCgiHttps :: [(String, String)] -> Bool
 detectCgiHttps envList =
@@ -987,60 +917,14 @@ detectCgiHttps envList =
     isHttpsScheme Nothing    = False
     isHttpsScheme (Just raw) = Txt.toLower (Txt.strip (Txt.pack raw)) == "https"
 
-parseBoolEnv :: String -> String -> Either Text Bool
+parseBoolEnv :: String -> String -> Either ConfigError Bool
 parseBoolEnv varName raw = case Txt.toLower (Txt.strip (Txt.pack raw)) of
     "true"  -> Right True
     "1"     -> Right True
     "false" -> Right False
     "0"     -> Right False
-    _       ->
-        Left
-            ( "Invalid boolean for "
-                <> Txt.pack varName
-                <> ": "
-                <> Txt.pack raw
-                <> " (expected \"true\" or \"false\")"
-            )
+    _       -> Left (ConfigInvalidBoolean (Txt.pack varName) (Txt.pack raw))
 
-parsePortString :: String -> Either Text ServerPort
-parsePortString raw =
-    case parseStrictInteger raw of
-        Nothing -> Left ("Invalid port number: " <> Txt.pack raw)
-        Just n
-            | n < 1 || n > 65535 -> Left ("Invalid port number: " <> Txt.pack raw)
-            | otherwise          -> mkServerPort (fromInteger n)
-
-parseBusyTimeoutString :: String -> Either Text BusyTimeoutMs
-parseBusyTimeoutString raw =
-    case parseStrictInteger raw of
-        Nothing -> Left ("Invalid busy timeout value: " <> Txt.pack raw)
-        Just n
-            | n < 0 || n > toInteger maxBusyTimeoutMs ->
-                Left
-                    ( "Busy timeout must be between 0 and "
-                        <> Txt.pack (show maxBusyTimeoutMs)
-                        <> " ms, got "
-                        <> Txt.pack raw
-                    )
-            | otherwise -> mkBusyTimeoutMs (fromInteger n)
-
-parseSessionTtlString :: String -> Either Text SessionTtlSeconds
-parseSessionTtlString raw =
-    case parseStrictInteger raw of
-        Nothing -> Left ("Invalid session TTL value: " <> Txt.pack raw)
-        Just n
-            | n < toInteger minSessionTtlSeconds || n > toInteger maxSessionTtlSeconds ->
-                Left
-                    ( "Session TTL must be between "
-                        <> Txt.pack (show minSessionTtlSeconds)
-                        <> " and "
-                        <> Txt.pack (show maxSessionTtlSeconds)
-                        <> " seconds, got "
-                        <> Txt.pack raw
-                    )
-            | otherwise -> mkSessionTtlSeconds (fromInteger n)
-
--- | 空白や @+@ 符号・8進/16進表記を許さず、10進整数リテラル (@-?[0-9]+@) のみを厳格に解釈する。
 parseStrictInteger :: String -> Maybe Integer
 parseStrictInteger raw = case raw of
     ""               -> Nothing

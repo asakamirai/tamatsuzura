@@ -1,6 +1,7 @@
-{-# LANGUAGE CPP                 #-}
-{-# LANGUAGE OverloadedRecordDot #-}
-{-# LANGUAGE OverloadedStrings   #-}
+{-# LANGUAGE CPP                   #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module Main
     ( main
@@ -26,7 +27,9 @@ import           System.Posix.Signals       (Handler(..), installHandler, sigINT
 #endif
 import           TamaTsuzura.Common.Text    (ToText(..))
 import           TamaTsuzura.Server.App
-    ( mkWarpApplicationWithPoolIO
+    ( ServerAppOptions(..)
+    , StorageBackend(..)
+    , mkServerApplicationIO
     , warpBadRequestResponse
     , warpExceptionResponse
     )
@@ -59,8 +62,8 @@ main = do
         else do
             eCfg <- loadWarpConfig
             case eCfg of
-                Left errMsg -> do
-                    TxtIO.hPutStrLn Sys.stderr errMsg
+                Left cfgErr -> do
+                    TxtIO.hPutStrLn Sys.stderr (toText cfgErr)
                     Exit.exitFailure
                 Right cfg -> do
                     eRun <- withStoragePoolWithTimeout cfg.dbPoolSize cfg.dbPoolAcquireTimeoutMs cfg.storage $ \ pool -> do
@@ -107,7 +110,18 @@ main = do
                                     . Warp.setOnException onExceptionLog
                                     . Warp.setOnExceptionResponse onExceptionRes
                                     $ Warp.defaultSettings
-                        app <- mkWarpApplicationWithPoolIO cfg.staticDir cfg.versionInfo cfg.auth pool cfg.accessLogEnabled
+
+                            appOpts :: ServerAppOptions
+                            appOpts = ServerAppOptions
+                                { appStorage          = StoragePooled pool
+                                , appAuth             = cfg.auth
+                                , appHttpSecurity     = cfg.httpSecurity
+                                , appVersionInfo      = cfg.versionInfo
+                                , appStaticDir        = cfg.staticDir
+                                , appAccessLogEnabled = cfg.accessLogEnabled
+                                , appCgiRemoteAddr    = Nothing
+                                }
+                        app <- mkServerApplicationIO appOpts
                         Warp.runSettings settings app
                         now <- getCurrentTime
                         writeLogLineStderr (formatLifecycleLogLine now "info" "server_shutdown_complete" [])

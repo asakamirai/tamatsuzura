@@ -30,27 +30,22 @@ module TamaTsuzura.Server.Storage.Pool
     , inspectPoolMetrics
     ) where
 
-import           Control.Concurrent.MVar             (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
-import           Control.Exception                   (SomeException, catch, finally, mask, onException, uninterruptibleMask_)
-import           Control.Monad                       (forM_, unless, when)
-import           Data.IORef                          (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import           Data.Maybe                          (fromMaybe)
-import           Data.Sequence                       (Seq((:<|), Empty), (|>))
-import qualified Data.Sequence                       as Seq
-import           Data.Text                           (Text)
-import qualified Data.Text                           as Txt
-import qualified Database.SQLite.Simple              as SQLite
-import           System.Timeout                      (timeout)
-import           TamaTsuzura.Common.Text             (ToText(..))
-import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
-import           TamaTsuzura.Server.Storage.Schema
-    ( StorageHandle(..)
-    , StorageRunner(..)
-    , catchSqliteErrors
-    , configureConnection
-    , initializeSchema
-    , prepareTargetPath
+import           Control.Concurrent.MVar               (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
+import           Control.Exception                     (finally, mask, onException, uninterruptibleMask_)
+import           Control.Monad                         (forM_, unless, when)
+import           Data.IORef                            (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import           Data.Maybe                            (fromMaybe)
+import           Data.Sequence                         (Seq((:<|), Empty), (|>))
+import qualified Data.Sequence                         as Seq
+import           Data.Text                             (Text)
+import qualified Data.Text                             as Txt
+import           System.Timeout                        (timeout)
+import           TamaTsuzura.Common.Text               (ToText(..))
+import           TamaTsuzura.Server.Storage.Connection
+    ( closeHandleQuietly
+    , openConfiguredConnectionWithRestore
     )
+import           TamaTsuzura.Server.Storage.Tx         (StorageHandle(..), StorageRunner(..))
 import           TamaTsuzura.Server.Storage.Types
     ( StorageConfig(..)
     , StorageError(..)
@@ -209,7 +204,7 @@ newStoragePoolWithRestore restore poolSz acquireTimeout cfg = do
         cap = case cfg.target of
             StorageMemory -> 1
             StorageFile{} -> poolSizeValue poolSz
-    eInitial <- openConfiguredHandleWithRestore restore cfg
+    eInitial <- openConfiguredConnectionWithRestore restore cfg
     case eInitial of
         Left err -> pure (Left err)
         Right initialHandle -> do
@@ -389,7 +384,7 @@ acquireHandle restore pool = do
 
 openForReservedSlot :: (forall x. IO x -> IO x) -> StoragePool -> IO (Either StorageError StorageHandle)
 openForReservedSlot restore pool = do
-    eHandle <- openConfiguredHandleWithRestore restore pool.config `onException` discardConnection pool Nothing
+    eHandle <- openConfiguredConnectionWithRestore restore pool.config `onException` discardConnection pool Nothing
     case eHandle of
         Left err -> do
             discardConnection pool Nothing
@@ -438,41 +433,3 @@ discardConnection pool mHandle = uninterruptibleMask_ $ do
                 Empty ->
                     pure (st { active = max 0 (st.active - 1) }, Nothing)
     fromMaybe (pure ()) mWake
-
-openConfiguredHandleWithRestore ::
-       (forall x. IO x -> IO x)
-    -> StorageConfig
-    -> IO (Either StorageError StorageHandle)
-openConfiguredHandleWithRestore restore cfg = catchSqliteErrors $ do
-    (dbTargetStr, existedBefore) <- restore (prepareTargetPath cfg.target)
-    conn <- SQLite.open dbTargetStr
-    unless existedBefore $
-        restore (setOwnerOnlyFileMode dbTargetStr) `onException` closeConnQuietly conn
-    eRes <- restore (initConn conn) `onException` closeConnQuietly conn
-    case eRes of
-        Left err -> do
-            closeConnQuietly conn
-            pure (Left err)
-        Right handle ->
-            pure (Right handle)
-  where
-    initConn :: SQLite.Connection -> IO (Either StorageError StorageHandle)
-    initConn conn = do
-        eConfigured <- configureConnection cfg conn
-        case eConfigured of
-            Left err -> pure (Left err)
-            Right () -> do
-                eInitialized <- initializeSchema conn
-                case eInitialized of
-                    Left err -> pure (Left err)
-                    Right () -> pure $ Right StorageHandle
-                        { connection = conn
-                        , quotas     = cfg.quotas
-                        }
-
-closeHandleQuietly :: StorageHandle -> IO ()
-closeHandleQuietly handle = closeConnQuietly handle.connection
-
-closeConnQuietly :: SQLite.Connection -> IO ()
-closeConnQuietly conn =
-    SQLite.close conn `catch` (\ (_ :: SomeException) -> pure ())

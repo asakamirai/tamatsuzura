@@ -34,7 +34,7 @@ import qualified Network.HTTP.Types                  as Http
 import qualified Network.Wai                         as Wai
 import qualified System.IO                           as Sys
 import           System.IO.Unsafe                    (unsafePerformIO)
-import           TamaTsuzura.Server.Storage.Schema   (formatSqliteUtcTime)
+import           TamaTsuzura.Server.Storage.Time     (formatSqliteUtcTime)
 
 -- | WAI 'Wai.vault' 経由で正規化済みクライアント IP をミドルウェアからハンドラ・アクセスログへ
 -- 型安全に渡すためのキー。HTTP リクエストヘッダを介さないためクライアントからの偽装が構造的に不可能。

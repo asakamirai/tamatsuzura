@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -9,7 +10,9 @@ module StorageSpec
 
 import           Control.Concurrent                (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
 import           Control.Exception                 (SomeException, bracket, finally, throwIO, try)
+import           Control.Monad.IO.Class            (liftIO)
 import qualified Data.ByteString                   as BS
+import           Data.IORef                        (atomicModifyIORef', newIORef, readIORef)
 import           Data.Int                          (Int64)
 import qualified Data.Map.Strict                   as Map
 import           Data.Maybe                        (isJust)
@@ -148,6 +151,7 @@ import           TamaTsuzura.Server.Auth.Crypto
     )
 import           TamaTsuzura.Server.Storage
     ( JournalMode(..)
+    , QuotaKind(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
@@ -176,6 +180,7 @@ import           TamaTsuzura.Server.Storage
     , getUserStorageUsageSummaryAt
     , inMemoryStorageConfig
     , inspectStoragePragmas
+    , isInternalStorageError
     , listDocumentBacklinks
     , listDocumentRevisions
     , listDocuments
@@ -212,25 +217,25 @@ import           TamaTsuzura.Server.Storage
     , withRequestStorage
     , withStorage
     )
-import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith, deleteUserById)
-import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
-import           TamaTsuzura.Server.Storage.Schema
-    ( SchemaVersion(..)
-    , StorageHandle(..)
-    , asciiToLower
-    , computeExactUserStorageBytesInTx
-    , currentSchemaVersion
-    , escapeLikePattern
-    , formatSqliteUtcTime
-    , initializeSchema
-    , minSupportedSchemaVersion
-    , parseSqliteUtcTime
-    , schemaMigrations
-    , synchronousPragmaForJournalMode
-    , truncateToMicros
-    , userStorageBytesInTx
-    , withImmediateTransaction
+import           TamaTsuzura.Server.Storage.Auth       (StoredUser(..), createUserWith, deleteUserById)
+import           TamaTsuzura.Server.Storage.Connection (synchronousPragmaForJournalMode)
+import           TamaTsuzura.Server.Storage.FileMode   (getPosixPermissionBits, setPosixPermissionBits)
+import           TamaTsuzura.Server.Storage.Migrations (initializeSchema, schemaMigrations)
+import           TamaTsuzura.Server.Storage.Schema     (SchemaVersion(..), currentSchemaVersion, minSupportedSchemaVersion)
+import           TamaTsuzura.Server.Storage.Time       (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Tx
+    ( StorageHandle(..)
+    , StorageTx
+    , TxMode(..)
+    , runImmediateTxOnConn
+    , runReadTx
+    , txExecute
+    , txQueryOptional
+    , txThrowError
+    , withOptimisticRetry
     )
+import           TamaTsuzura.Server.Storage.Usage      (computeExactUserStorageBytesInTx, userStorageBytesInTx)
+import           TamaTsuzura.Server.TextUtil           (asciiToLower, escapeLikePattern)
 import           Test.Hspec                        (Spec, describe, it, shouldBe, shouldSatisfy)
 
 storageSpec :: Spec
@@ -805,35 +810,32 @@ transactionRollbackSpec = describe "Transaction rollback atomicity" $ do
                 \ VALUES ('user-rb', 'rb_user', NULL, '$argon2id$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ?, ?)"
                 (ts, ts)
 
-            let insertRow :: IO ()
-                insertRow =
-                    SQLite.execute
-                        conn
+            let insertRowTx :: StorageTx 'ReadWrite ()
+                insertRowTx =
+                    txExecute
                         "INSERT INTO documents (id, owner_id, title, body, format, folder, created_at, updated_at, deleted_at)\
                         \ VALUES (?, 'user-rb', 't', 'b', 'markdown', NULL, ?, ?, NULL)"
                         (toText docId, ts, ts)
 
-            -- Left 返却時は途中までの書き込みがロールバックされる
-            eLeft <- withImmediateTransaction conn $ do
-                insertRow
-                pure (Left (DocumentNotFound docId) :: Either StorageError ())
-            eLeft `shouldBe` Left (DocumentNotFound docId)
+            -- txThrowError (Left 返却) 時は途中までの書き込みがロールバックされる
+            eLeft <- runImmediateTxOnConn conn $ do
+                insertRowTx
+                txThrowError (DocumentNotFound docId)
+            (eLeft :: Either StorageError ()) `shouldBe` Left (DocumentNotFound docId)
             countAfterLeft <- SQLite.query_ conn "SELECT COUNT(*) FROM documents" :: IO [Only Int]
             countAfterLeft `shouldBe` [Only 0]
 
             -- 例外送出時もロールバックされ、接続上で後続のトランザクションが正常に開始できる
-            eThrown <- try $ withImmediateTransaction conn $ do
-                insertRow
-                _ <- throwIO (DocumentNotFound docId)
-                pure (Right () :: Either StorageError ())
+            eThrown <- try $ runImmediateTxOnConn conn $ do
+                insertRowTx
+                _ <- liftIO (throwIO (DocumentNotFound docId))
+                pure ()
             (eThrown :: Either SomeException (Either StorageError ())) `shouldSatisfy` isLeft
             countAfterEx <- SQLite.query_ conn "SELECT COUNT(*) FROM documents" :: IO [Only Int]
             countAfterEx `shouldBe` [Only 0]
 
             -- 後続トランザクションが正常にコミットできる (未終了トランザクション残留なし)
-            eOk <- withImmediateTransaction conn $ do
-                insertRow
-                pure (Right ())
+            eOk <- runImmediateTxOnConn conn insertRowTx
             eOk `shouldBe` Right ()
             countAfterCommit <- SQLite.query_ conn "SELECT COUNT(*) FROM documents" :: IO [Only Int]
             countAfterCommit `shouldBe` [Only 1]
@@ -2331,10 +2333,10 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
             (aliceUsage, bobUsage, aliceFast, aliceExact, bobFast, bobExact) <- mustRight =<< withStorage cfg (\ h -> do
                 uA <- mustRight =<< getUserStorageUsage h alice
                 uB <- mustRight =<< getUserStorageUsage h bob
-                fA <- userStorageBytesInTx h.connection alice
-                eA <- computeExactUserStorageBytesInTx h.connection alice
-                fB <- userStorageBytesInTx h.connection bob
-                eB <- computeExactUserStorageBytesInTx h.connection bob
+                fA <- mustRight =<< runReadTx h (userStorageBytesInTx alice)
+                eA <- mustRight =<< runReadTx h (computeExactUserStorageBytesInTx alice)
+                fB <- mustRight =<< runReadTx h (userStorageBytesInTx bob)
+                eB <- mustRight =<< runReadTx h (computeExactUserStorageBytesInTx bob)
                 pure (Right (uA, uB, fA, eA, fB, eB)))
 
             aliceUsage `shouldBe` UserStorageUsage
@@ -2355,8 +2357,8 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                 assertParity :: StorageHandle -> UserId -> IO UserStorageUsage
                 assertParity h uid = do
                     usage <- mustRight =<< getUserStorageUsage h uid
-                    fastTotal <- userStorageBytesInTx h.connection uid
-                    exactTotal <- computeExactUserStorageBytesInTx h.connection uid
+                    fastTotal <- mustRight =<< runReadTx h (userStorageBytesInTx uid)
+                    exactTotal <- mustRight =<< runReadTx h (computeExactUserStorageBytesInTx uid)
                     totalStorageBytes usage `shouldBe` exactTotal
                     fastTotal `shouldBe` exactTotal
                     pure usage
@@ -2963,8 +2965,8 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
                 pure ()
                 ) [1 .. maxTemplatesPerUser]
             eOver <- mkBulk (maxTemplatesPerUser + 1)
-            eOver `shouldBe` Left (TemplateQuotaExceeded maxTemplatesPerUser)
-            (storageErrorToApiError (TemplateQuotaExceeded maxTemplatesPerUser)).code `shouldBe` ErrPayloadTooLarge
+            eOver `shouldBe` Left (UserQuotaExceeded (QuotaTemplatesPerUser maxTemplatesPerUser))
+            (storageErrorToApiError (UserQuotaExceeded (QuotaTemplatesPerUser maxTemplatesPerUser))).code `shouldBe` ErrPayloadTooLarge
 
             -- Deleting one Bob template frees a slot
             bobTpl1 <- mustRight (mkTemplateId "bob-tpl-1")
@@ -3345,7 +3347,7 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
                     nonNegativeIntValue sumAfterEnable.activeDocuments `shouldBe` 1
                     nonNegativeIntValue sumAfterEnable.trashedDocuments `shouldBe` 0
                     nonNegativeInt64Value sumAfterEnable.trashedBytes `shouldBe` 0
-                    exactAlice <- userStorageBytesInTx h.connection a
+                    exactAlice <- mustRight =<< runReadTx h (userStorageBytesInTx a)
                     exactAlice `shouldBe` nonNegativeInt64Value sumAfterEnable.totalBytes
 
                     -- Create a recent trashed doc (deleted Nov 28); at Dec 1 (3 days old) it is NOT expired
@@ -3711,6 +3713,64 @@ m75MigrationAndSetBasedSqlSpec = describe "M75 Phase 1: declarative migrations, 
                     fmap (.cursorOffset) (Map.lookup d3 byId) `shouldBe` Just 12
                     Map.lookup bobDoc.id byId `shouldBe` Nothing
                 _ -> fail "Expected at least 3 seeded documents"
+
+    it "verifies M77 Phase 1 StorageTx helpers (txQueryOptional, withOptimisticRetry) and structured QuotaKind errors (RF-SRV-01, RF-SRV-05)" $ do
+        -- txQueryOptional returns Nothing / Just / CorruptedData on 0 / 1 / 2+ rows
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "u-m77-a" "m77_alice"
+            _ <- seedUser storage "u-m77-b" "m77_bob"
+            rNone <- mustRight =<< runReadTx storage
+                (txQueryOptional "missing" "SELECT id FROM users WHERE id = ?" (Only ("none" :: Text)) :: StorageTx 'ReadOnly (Maybe (Only Text)))
+            rNone `shouldBe` Nothing
+            rOne <- mustRight =<< runReadTx storage
+                (txQueryOptional "single" "SELECT id FROM users WHERE id = ?" (Only (toText alice)) :: StorageTx 'ReadOnly (Maybe (Only Text)))
+            rOne `shouldBe` Just (Only (toText alice))
+            rDup <- runReadTx storage
+                (txQueryOptional "all users" "SELECT id FROM users WHERE id <> ?" (Only ("" :: Text)) :: StorageTx 'ReadOnly (Maybe (Only Text)))
+            rDup `shouldSatisfy` isCorruptedData
+
+        -- QuotaKind structured error mapping and internal error predicate
+        (storageErrorToApiError (UserQuotaExceeded (QuotaDocumentsPerUser 100))).code `shouldBe` ErrPayloadTooLarge
+        (storageErrorToApiError (UserQuotaExceeded (QuotaRevisionsPerDocument 50))).code `shouldBe` ErrPayloadTooLarge
+        (storageErrorToApiError (UserQuotaExceeded (QuotaTotalStorageBytes 1024))).code `shouldBe` ErrPayloadTooLarge
+        (storageErrorToApiError (UserQuotaExceeded (QuotaPreferencesBytes 300 256))).code `shouldBe` ErrPayloadTooLarge
+        (storageErrorToApiError (UserQuotaExceeded (QuotaTemplatesPerUser 100))).code `shouldBe` ErrPayloadTooLarge
+        isInternalStorageError (UserQuotaExceeded (QuotaDocumentsPerUser 100)) `shouldBe` False
+        isInternalStorageError (UnsupportedSchemaVersion 99 18) `shouldBe` True
+        isInternalStorageError (CorruptedData "bad") `shouldBe` True
+        isInternalStorageError (SqliteOperationError "busy") `shouldBe` True
+        isInternalStorageError (StoragePoolTimeout 50) `shouldBe` True
+
+        -- withOptimisticRetry retries on RevisionConflict only when allowRetry=True and falls back when exhausted
+        r1 <- mustRight (mkRevisionNumber 1)
+        r2 <- mustRight (mkRevisionNumber 2)
+        docId <- mustRight (mkDocumentId "retry-doc")
+        attemptsRef <- newIORef (0 :: Int)
+        resRetryOk <- withOptimisticRetry True 3
+            ( do
+                n <- atomicModifyIORef' attemptsRef (\ c -> (c + 1, c + 1))
+                if n < 2
+                    then pure (Left (RevisionConflict docId r1 r2))
+                    else pure (Right ("ok" :: Text))
+            )
+            (pure (Right "fallback"))
+        resRetryOk `shouldBe` Right "ok"
+        readIORef attemptsRef >>= (`shouldBe` 2)
+
+        attemptsExhaust <- newIORef (0 :: Int)
+        resFallback <- withOptimisticRetry True 2
+            ( do
+                _ <- atomicModifyIORef' attemptsExhaust (\ c -> (c + 1, c + 1))
+                pure (Left (RevisionConflict docId r1 r2))
+            )
+            (pure (Right ("locked-fallback" :: Text)))
+        resFallback `shouldBe` Right "locked-fallback"
+        readIORef attemptsExhaust >>= (`shouldBe` 2)
+
+        resNoRetry <- withOptimisticRetry False 3
+            (pure (Left (RevisionConflict docId r1 r2) :: Either StorageError Text))
+            (pure (Right "locked-fallback"))
+        resNoRetry `shouldBe` Left (RevisionConflict docId r1 r2)
   where
     normalizeSql :: Text -> Text
     normalizeSql = Txt.unwords . Txt.words

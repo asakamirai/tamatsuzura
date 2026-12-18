@@ -22,18 +22,46 @@ library
   hs-source-dirs:  src
   exposed-modules:
     TamaTsuzura.Server.Admin
+    TamaTsuzura.Server.Admin.Cli
+    TamaTsuzura.Server.Admin.Handlers
     TamaTsuzura.Server.Api
     TamaTsuzura.Server.App
     TamaTsuzura.Server.Auth.Cookie
     TamaTsuzura.Server.Auth.Crypto
-    TamaTsuzura.Server.Auth.Middleware
     TamaTsuzura.Server.Config
+    TamaTsuzura.Server.Handler.Account
+    TamaTsuzura.Server.Handler.Auth
+    TamaTsuzura.Server.Handler.Common
+    TamaTsuzura.Server.Handler.Document
+    TamaTsuzura.Server.Handler.Health
+    TamaTsuzura.Server.Handler.Organize
+    TamaTsuzura.Server.Handler.Preferences
+    TamaTsuzura.Server.Handler.PublicShare
+    TamaTsuzura.Server.Handler.Revision
+    TamaTsuzura.Server.Handler.Share
+    TamaTsuzura.Server.Handler.Template
     TamaTsuzura.Server.Logging
+    TamaTsuzura.Server.Middleware.AuthContext
+    TamaTsuzura.Server.Middleware.BodyLimit
+    TamaTsuzura.Server.Middleware.Cgi
+    TamaTsuzura.Server.Middleware.ErrorNormalize
+    TamaTsuzura.Server.Middleware.Security
+    TamaTsuzura.Server.Origin
     TamaTsuzura.Server.Static
     TamaTsuzura.Server.Storage
     TamaTsuzura.Server.Storage.Auth
+    TamaTsuzura.Server.Storage.Backlink
+    TamaTsuzura.Server.Storage.Connection
+    TamaTsuzura.Server.Storage.Document
+    TamaTsuzura.Server.Storage.DocumentQuery
+    TamaTsuzura.Server.Storage.DocumentRow
+    TamaTsuzura.Server.Storage.Error
     TamaTsuzura.Server.Storage.FileMode
+    TamaTsuzura.Server.Storage.IndexSync
     TamaTsuzura.Server.Storage.IpCidr
+    TamaTsuzura.Server.Storage.Maintenance
+    TamaTsuzura.Server.Storage.Migrations
+    TamaTsuzura.Server.Storage.Organize
     TamaTsuzura.Server.Storage.Pool
     TamaTsuzura.Server.Storage.Preferences
     TamaTsuzura.Server.Storage.RateLimit
@@ -41,7 +69,12 @@ library
     TamaTsuzura.Server.Storage.Schema
     TamaTsuzura.Server.Storage.Share
     TamaTsuzura.Server.Storage.Templates
+    TamaTsuzura.Server.Storage.Time
+    TamaTsuzura.Server.Storage.Trash
+    TamaTsuzura.Server.Storage.Tx
     TamaTsuzura.Server.Storage.Types
+    TamaTsuzura.Server.Storage.Usage
+    TamaTsuzura.Server.TextUtil
   build-depends:
       aeson              >= 2.1     && < 2.3
     , base               >= 4.18    && < 5
@@ -52,11 +85,13 @@ library
     , filepath           >= 1.4.100 && < 1.6
     , http-types         >= 0.12    && < 0.13
     , memory             >= 0.18    && < 0.19
+    , mtl                >= 2.2     && < 2.4
     , servant-server     >= 0.20    && < 0.21
     , sqlite-simple      >= 0.4     && < 0.5
     , tamatsuzura-common
     , text               >= 2.0     && < 2.2
     , time               >= 1.12    && < 1.15
+    , transformers       >= 0.5     && < 0.7
     , uuid               >= 1.3     && < 1.4
     , vault              >= 0.3     && < 0.4
     , wai                >= 3.2     && < 3.3
@@ -88,8 +123,10 @@ executable tamatsuzura-cgi
   main-is:        CgiMain.hs
   build-depends:
       base               >= 4.18 && < 5
+    , tamatsuzura-common
     , tamatsuzura-server
     , text               >= 2.0  && < 2.2
+    , time               >= 1.12 && < 1.15
     , wai-extra          >= 3.1  && < 3.2
 
 executable tamatsuzura-admin
@@ -99,6 +136,7 @@ executable tamatsuzura-admin
   build-depends:
       base               >= 4.18 && < 5
     , bytestring         >= 0.11 && < 0.13
+    , tamatsuzura-common
     , tamatsuzura-server
     , text               >= 2.0  && < 2.2
 

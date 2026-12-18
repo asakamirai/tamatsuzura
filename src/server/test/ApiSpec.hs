@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -87,27 +88,30 @@ import           TamaTsuzura.Server.Api
     , resolveApiRoutePolicy
     )
 import           TamaTsuzura.Server.App
-    ( maxJsonNestingDepth
+    ( ServerAppOptions(..)
+    , defaultServerAppOptions
+    , maxJsonNestingDepth
     , maxRawRequestBodyBytes
-    , mkApplication
-    , mkApplicationWithAuth
+    , mkServerApplication
     , normalizeCgiRequest
     , validateJsonNestingDepth
     )
 import           TamaTsuzura.Server.Auth.Cookie
-    ( AuthConfig(..)
-    , CookieSecureMode(..)
+    ( CookieSecureMode(..)
     , RegistrationPolicy(..)
     , cookieNameText
-    , defaultAuthConfig
-    , publicOriginText
     )
-import           TamaTsuzura.Server.Auth.Crypto     (fastTestPasswordHashParams)
-import           TamaTsuzura.Server.Auth.Middleware (csrfHeaderName)
+import           TamaTsuzura.Server.Auth.Crypto            (fastTestPasswordHashParams)
 import           TamaTsuzura.Server.Config
-    ( CgiConfig(..)
+    ( AdminConfig(..)
+    , AuthSessionConfig(..)
+    , CgiConfig(..)
+    , ConfigError(..)
+    , HttpSecurityConfig(..)
     , RawWarpOptions(..)
     , WarpConfig(..)
+    , defaultAuthSessionConfig
+    , defaultHttpSecurityConfig
     , defaultServerPort
     , envAccessLog
     , envAllowRegistration
@@ -143,13 +147,17 @@ import           TamaTsuzura.Server.Config
     , parseWarpArgs
     , poolAcquireTimeoutMsValue
     , poolSizeValue
-    , resolveAuthConfig
+    , publicOriginText
+    , resolveAdminConfig
+    , resolveAuthSessionConfig
     , resolveCgiConfig
+    , resolveHttpSecurityConfig
     , resolveStorageQuotas
     , resolveSystemVersionInfo
     , resolveWarpConfig
     , serverPortValue
     )
+import           TamaTsuzura.Server.Middleware.AuthContext (csrfHeaderName)
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageTarget(..)
@@ -183,13 +191,13 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         fmap serverPortValue (parsePortArgs ["--port", "1"]) `shouldBe` Right 1
         fmap serverPortValue (parsePortArgs ["--port", "3000"]) `shouldBe` Right 3000
         fmap serverPortValue (parsePortArgs ["--port", "65535"]) `shouldBe` Right 65535
-        parsePortArgs ["--port", "0"] `shouldBe` Left "Invalid port number: 0"
-        parsePortArgs ["--port", "65536"] `shouldBe` Left "Invalid port number: 65536"
-        parsePortArgs ["--port", "999999999999999999999"] `shouldBe` Left "Invalid port number: 999999999999999999999"
+        parsePortArgs ["--port", "0"] `shouldBe` Left (ConfigOutOfRange "port" 1 65535 "0")
+        parsePortArgs ["--port", "65536"] `shouldBe` Left (ConfigOutOfRange "port" 1 65535 "65536")
+        parsePortArgs ["--port", "999999999999999999999"] `shouldBe` Left (ConfigOutOfRange "port" 1 65535 "999999999999999999999")
         mkServerPort (-1) `shouldBe` Left "Invalid port number: -1"
-        parsePortArgs ["--port", "abc"] `shouldBe` Left "Invalid port number: abc"
-        parsePortArgs ["--port"] `shouldBe` Left "Usage: tamatsuzura-server [--port PORT]"
-        parsePortArgs ["--foo"] `shouldBe` Left "Usage: tamatsuzura-server [--port PORT]"
+        parsePortArgs ["--port", "abc"] `shouldBe` Left (ConfigInvalidInteger "port" "abc")
+        parsePortArgs ["--port"] `shouldBe` Left (ConfigUsageError "Usage: tamatsuzura-server [--port PORT]")
+        parsePortArgs ["--foo"] `shouldBe` Left (ConfigUsageError "Usage: tamatsuzura-server [--port PORT]")
 
     it "parses extended Warp CLI flags and rejects duplicates or malformed flags" $ do
         parseWarpArgs
@@ -219,73 +227,94 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         parseWarpArgs ["--db-path"] `shouldSatisfy` isLeft
         parseWarpArgs ["--unknown", "1"] `shouldSatisfy` isLeft
 
-    it "resolves AuthConfig environment variables and rejects invalid values" $ do
-        defaultResolved <- mustRight (resolveAuthConfig [])
-        defaultResolved `shouldBe` defaultAuthConfig
+    it "resolves AuthSessionConfig, HttpSecurityConfig, and AdminConfig environment variables and rejects invalid values" $ do
+        defaultAuthResolved <- mustRight (resolveAuthSessionConfig [])
+        defaultAuthResolved `shouldBe` defaultAuthSessionConfig
 
-        resolveAuthConfig
+        defaultHttpSecResolved <- mustRight (resolveHttpSecurityConfig [])
+        defaultHttpSecResolved `shouldBe` defaultHttpSecurityConfig
+
+        resolveAuthSessionConfig
             [ ("TAMATSUZURA_COOKIE_NAME", "__Host-sess")
             , ("TAMATSUZURA_COOKIE_PATH", "/editor")
             , ("TAMATSUZURA_COOKIE_SECURE", "always")
             ] `shouldSatisfy` isLeft
 
-        customResolved <- mustRight $ resolveAuthConfig
+        customAuth <- mustRight $ resolveAuthSessionConfig
             [ (envAllowRegistration, "false")
             , (envSessionTtlSeconds, "3600")
             , (envMaxSessionsPerUser, "12")
             , (envRateLimitIpv6PrefixBits, "56")
             , (envCookieSecure, "always")
             , (envCookieName, "editor_prod_session")
-            , (envTrustProxyHeaders, "true")
+            ]
+        customHttpSec <- mustRight $ resolveHttpSecurityConfig
+            [ (envTrustProxyHeaders, "true")
             , (envHstsIncludeSubDomains, "true")
             ]
-        customResolved.registrationPolicy `shouldBe` RegistrationClosed
-        sessionTtlSecondsValue customResolved.sessionTtl `shouldBe` 3600
-        maxSessionsPerUserValue customResolved.maxSessionsPerUser `shouldBe` 12
-        ipv6RateLimitPrefixBitsValue customResolved.rateLimitIpv6PrefixBits `shouldBe` 56
-        customResolved.cookieSecureMode `shouldBe` CookieSecureAlways
-        cookieNameText customResolved.cookieName `shouldBe` "editor_prod_session"
-        customResolved.trustProxyHeaders `shouldBe` True
-        customResolved.hstsIncludeSubDomains `shouldBe` True
-        defaultAuthConfig.hstsIncludeSubDomains `shouldBe` False
-        resolveAuthConfig [(envHstsIncludeSubDomains, "invalid")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envMaxSessionsPerUser, "0")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envMaxSessionsPerUser, "1001")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envRateLimitIpv6PrefixBits, "31")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envRateLimitIpv6PrefixBits, "129")] `shouldSatisfy` isLeft
+        customAuth.registrationPolicy `shouldBe` RegistrationClosed
+        sessionTtlSecondsValue customAuth.sessionTtl `shouldBe` 3600
+        maxSessionsPerUserValue customAuth.maxSessionsPerUser `shouldBe` 12
+        ipv6RateLimitPrefixBitsValue customAuth.rateLimitIpv6PrefixBits `shouldBe` 56
+        customAuth.cookieSecureMode `shouldBe` CookieSecureAlways
+        cookieNameText customAuth.cookieName `shouldBe` "editor_prod_session"
+        customHttpSec.trustProxyHeaders `shouldBe` True
+        customHttpSec.hstsIncludeSubDomains `shouldBe` True
+        defaultHttpSecurityConfig.hstsIncludeSubDomains `shouldBe` False
+        resolveHttpSecurityConfig [(envHstsIncludeSubDomains, "invalid")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envMaxSessionsPerUser, "0")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envMaxSessionsPerUser, "1001")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envRateLimitIpv6PrefixBits, "31")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envRateLimitIpv6PrefixBits, "129")] `shouldSatisfy` isLeft
 
-        neverResolved <- mustRight $ resolveAuthConfig [(envCookieSecure, "never")]
+        neverResolved <- mustRight $ resolveAuthSessionConfig [(envCookieSecure, "never")]
         neverResolved.cookieSecureMode `shouldBe` CookieSecureNever
 
-        resolveAuthConfig [(envAllowRegistration, "maybe")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envSessionTtlSeconds, "59")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envSessionTtlSeconds, "abc")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envCookieSecure, "strict")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envCookieName, "")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envCookieName, "bad;cookie")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envCookieName, "__Secure-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
-        hostPrefixResolved <- mustRight $ resolveAuthConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "always")]
+        resolveAuthSessionConfig [(envAllowRegistration, "maybe")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envSessionTtlSeconds, "59")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envSessionTtlSeconds, "abc")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envCookieSecure, "strict")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envCookieName, "")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envCookieName, "bad;cookie")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
+        resolveAuthSessionConfig [(envCookieName, "__Secure-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
+        hostPrefixResolved <- mustRight $ resolveAuthSessionConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "always")]
         cookieNameText hostPrefixResolved.cookieName `shouldBe` "__Host-sess"
-        resolveAuthConfig [(envTrustProxyHeaders, "yes")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envTrustProxyHeaders, "yes")] `shouldSatisfy` isLeft
 
         -- M32 Phase 2: TAMATSUZURA_TRUSTED_PROXIES, TAMATSUZURA_PUBLIC_ORIGIN, and storage quotas
-        proxyResolved <- mustRight $ resolveAuthConfig
+        proxyResolved <- mustRight $ resolveHttpSecurityConfig
             [ (envTrustProxyHeaders, "true")
             , (envTrustedProxies, "127.0.0.1, 10.0.0.0/8, 2001:db8::/32")
             , (envPublicOrigin, "https://Notes.Example.COM:443")
             ]
         length proxyResolved.trustedProxies `shouldBe` 3
         fmap publicOriginText proxyResolved.publicOrigin `shouldBe` Just "https://notes.example.com"
-        resolveAuthConfig [(envTrustedProxies, "not-a-cidr")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "https://notes.example.com/subpath")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "ftp://notes.example.com")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "https://user:pass@notes.example.com")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "https://bad;host.example")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "https://[not-ipv6]")] `shouldSatisfy` isLeft
-        resolveAuthConfig [(envPublicOrigin, "https://notes.example.com:080")] `shouldSatisfy` isLeft
-        ipv6OriginResolved <- mustRight $ resolveAuthConfig [(envPublicOrigin, "https://[2001:DB8::1]:8443")]
+        resolveHttpSecurityConfig [(envTrustedProxies, "not-a-cidr")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "https://notes.example.com/subpath")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "ftp://notes.example.com")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "https://user:pass@notes.example.com")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "https://bad;host.example")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "https://[not-ipv6]")] `shouldSatisfy` isLeft
+        resolveHttpSecurityConfig [(envPublicOrigin, "https://notes.example.com:080")] `shouldSatisfy` isLeft
+        ipv6OriginResolved <- mustRight $ resolveHttpSecurityConfig [(envPublicOrigin, "https://[2001:DB8::1]:8443")]
         fmap publicOriginText ipv6OriginResolved.publicOrigin `shouldBe` Just "https://[2001:db8::1]:8443"
+        ipv4MappedOrigin <- mustRight $ resolveHttpSecurityConfig [(envPublicOrigin, "https://[::ffff:7f00:1]:8443")]
+        fmap publicOriginText ipv4MappedOrigin.publicOrigin `shouldBe` Just "https://[::ffff:127.0.0.1]:8443"
+        ipv4MappedRoundTrip <- mustRight $ resolveHttpSecurityConfig [(envPublicOrigin, "https://[::ffff:127.0.0.1]:8443")]
+        ipv4MappedRoundTrip.publicOrigin `shouldBe` ipv4MappedOrigin.publicOrigin
+
+        -- AdminConfig resolution (CLI override > env) and structured ConfigError variants (M77 RF-SRV-04)
+        adminCfg <- mustRight =<< resolveAdminConfig (Just "cli.sqlite3") [(envDbPath, "env.sqlite3"), (envRateLimitIpv6PrefixBits, "48")]
+        ipv6RateLimitPrefixBitsValue adminCfg.rateLimitIpv6PrefixBits `shouldBe` 48
+        expectedAdminDb <- OS.encodeFS "cli.sqlite3"
+        adminCfg.storage.target `shouldBe` StorageFile expectedAdminDb
+        parseWarpArgs ["--port", "8080", "--port", "9090"] `shouldBe` Left (ConfigDuplicateOption "--port")
+        resolveHttpSecurityConfig [(envTrustProxyHeaders, "yes")] `shouldBe` Left (ConfigInvalidBoolean (Txt.pack envTrustProxyHeaders) "yes")
+        resolveAuthSessionConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "never")] `shouldSatisfy` \ case
+            Left ConfigIncompatibleOptions{} -> True
+            _                                -> False
+        Txt.null (toText (ConfigDuplicateOption "--port")) `shouldBe` False
 
         quotasResolved <- mustRight $ resolveStorageQuotas
             [ (envMaxDocumentsPerUser, "250")
@@ -308,7 +337,8 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         poolAcquireTimeoutMsValue cfgDefault.dbPoolAcquireTimeoutMs `shouldBe` 5000
         gracefulShutdownSecondsValue cfgDefault.gracefulShutdownSeconds `shouldBe` 15
         cfgDefault.accessLogEnabled `shouldBe` True
-        cfgDefault.auth `shouldBe` defaultAuthConfig
+        cfgDefault.auth `shouldBe` defaultAuthSessionConfig
+        cfgDefault.httpSecurity `shouldBe` defaultHttpSecurityConfig
 
         let envVars :: [(String, String)]
             envVars =
@@ -636,7 +666,7 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                 )
                 app
         badDbPath <- OS.encodeUtf "/dev/null/impossible-tamatsuzura.sqlite3"
-        let failingApp = mkApplicationWithAuth defaultAuthConfig (defaultStorageConfig badDbPath)
+        let failingApp = mkServerApplication (defaultServerAppOptions (defaultStorageConfig badDbPath))
         WaiTest.runSession
             ( do
                 res <- sendJsonRequest Http.methodGet "/api/health" [] Nothing
@@ -1408,7 +1438,7 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute_ conn "PRAGMA user_version = 99"
             let app :: Wai.Application
-                app = mkApplication (defaultStorageConfig dbPath)
+                app = mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
             WaiTest.runSession
                 ( do
                     -- 形式妥当なセッショントークンで SQLite 照合経路へ到達させ、マスクされた 500 JSON を検証する
@@ -1912,10 +1942,12 @@ assertFieldError expectedField (Right val) =
 withTestApp :: (Wai.Application -> IO a) -> IO a
 withTestApp action =
     withTempDbPath "api.sqlite3" $ \ dbPath ->
-        action (mkApplicationWithAuth fastAuthCfg (defaultStorageConfig dbPath))
+        action $ mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+            { appAuth = fastAuthCfg
+            }
   where
-    fastAuthCfg :: AuthConfig
-    fastAuthCfg = defaultAuthConfig { passwordHashParams = fastTestPasswordHashParams }
+    fastAuthCfg :: AuthSessionConfig
+    fastAuthCfg = defaultAuthSessionConfig { passwordHashParams = fastTestPasswordHashParams }
 
 withTempDbPath :: String -> (OsPath -> IO a) -> IO a
 withTempDbPath relFileName action = do

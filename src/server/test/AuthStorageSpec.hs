@@ -32,8 +32,8 @@ import qualified Network.Wai.Test                  as WaiTest
 import qualified System.Directory.OsPath           as DirOS
 import           System.OsPath                     (OsPath)
 import qualified System.OsPath                     as OS
-import           TamaTsuzura.Server.Auth.Middleware (resolveClientIp)
-import           TamaTsuzura.Server.Config         (parseWarpArgs, warpUsageText)
+import           TamaTsuzura.Server.Middleware.Security (resolveClientIp)
+import           TamaTsuzura.Server.Config              (ConfigError(..), defaultAuthSessionConfig, defaultHttpSecurityConfig, parseWarpArgs, warpUsageText)
 import           TamaTsuzura.Server.Logging
     ( formatAccessLogLine
     , formatErrorLogLine
@@ -49,8 +49,7 @@ import           TamaTsuzura.Common.Api
     , defaultCreateDocumentRequest
     , emptySystemVersionInfo
     )
-import           TamaTsuzura.Server.App            (mkWarpApplicationWithPoolIO)
-import           TamaTsuzura.Server.Auth.Cookie    (defaultAuthConfig)
+import           TamaTsuzura.Server.App                 (ServerAppOptions(..), StorageBackend(..), mkServerApplicationIO)
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , UserProfile(..)
@@ -197,7 +196,8 @@ import           TamaTsuzura.Server.Storage.Auth
     , updateUserDisplayName
     , updateUserPassword
     )
-import           TamaTsuzura.Server.Storage.Schema (StorageHandle(..), currentSchemaVersion)
+import           TamaTsuzura.Server.Storage.Schema (currentSchemaVersion)
+import           TamaTsuzura.Server.Storage.Tx     (StorageHandle(..))
 import           TamaTsuzura.Server.Storage.Share
     ( PublicShareLookup(..)
     , SharePasscodeUpdate(..)
@@ -994,11 +994,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     { Wai.requestHeaders = [("X-Forwarded-For", "[2001:0DB8:0000:0000:0000:0000:0000:0001]:44321")] }
             resolveClientIp True ipv6Req `shouldBe` "2001:db8::1"
 
-            -- parseAdminArgs normalizes --ip on unlock-ip, and parseWarpArgs returns warpUsageText on unknown flag
+            -- parseAdminArgs normalizes --ip on unlock-ip, enforces structured option rules (M77 RF-SRV-06), and parseWarpArgs returns ConfigUsageError on unknown flag
             case parseAdminArgs ["unlock-ip", "--ip", "[2001:0DB8:0000:0000:0000:0000:0000:0001]"] of
                 Right opts -> opts.command `shouldBe` AdminUnlockIp "2001:db8::1"
                 Left err   -> expectationFailure ("Unexpected parseAdminArgs error: " <> Txt.unpack err)
-            parseWarpArgs ["--unknown"] `shouldBe` Left warpUsageText
+            parseAdminArgs ["create-user", "--username"] `shouldSatisfy` isLeft
+            parseAdminArgs ["backup", "--output"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-trash", "--older-than-days", "7", "--user-retention"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-trash", "--user-retention", "--older-than-days", "7"] `shouldSatisfy` isLeft
+            parseWarpArgs ["--unknown"] `shouldBe` Left (ConfigUsageError warpUsageText)
 
             -- unlock-ip matches normalized IPv6 records regardless of input representation
             _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-ip:2001:db8::1")
@@ -1777,7 +1781,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             BS.writeFile iconStr "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
 
             mustRight =<< withStoragePool poolSz cfg (\ waiPool -> do
-                warpApp <- mkWarpApplicationWithPoolIO (Just staticRoot) emptySystemVersionInfo defaultAuthConfig waiPool False
+                warpApp <- mkServerApplicationIO ServerAppOptions
+                    { appStorage          = StoragePooled waiPool
+                    , appAuth             = defaultAuthSessionConfig
+                    , appHttpSecurity     = defaultHttpSecurityConfig
+                    , appVersionInfo      = emptySystemVersionInfo
+                    , appStaticDir        = Just staticRoot
+                    , appAccessLogEnabled = False
+                    , appCgiRemoteAddr    = Nothing
+                    }
                 resHealth <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/api/health")) warpApp
                 WaiTest.simpleStatus resHealth `shouldBe` Http.status200
                 lookup "Cross-Origin-Opener-Policy" (WaiTest.simpleHeaders resHealth) `shouldBe` Just "same-origin"
@@ -1863,7 +1875,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 eTimedOut <- withPooledConnection poisonPool inspectStoragePragmas
                 eTimedOut `shouldBe` Left (StoragePoolTimeout 50)
 
-                poolWarpApp <- mkWarpApplicationWithPoolIO Nothing emptySystemVersionInfo defaultAuthConfig poisonPool False
+                poolWarpApp <- mkServerApplicationIO ServerAppOptions
+                    { appStorage          = StoragePooled poisonPool
+                    , appAuth             = defaultAuthSessionConfig
+                    , appHttpSecurity     = defaultHttpSecurityConfig
+                    , appVersionInfo      = emptySystemVersionInfo
+                    , appStaticDir        = Nothing
+                    , appAccessLogEnabled = False
+                    , appCgiRemoteAddr    = Nothing
+                    }
                 res503 <- WaiTest.runSession (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/api/health")) poolWarpApp
                 WaiTest.simpleStatus res503 `shouldBe` Http.status503
                 case Aeson.eitherDecode (WaiTest.simpleBody res503) :: Either String ApiError of

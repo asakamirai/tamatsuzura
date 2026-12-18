@@ -5,28 +5,22 @@ module Main
     ( main
     ) where
 
-import           Control.Applicative            ((<|>))
 import           Control.Exception              (IOException, bracket, catch, finally, throwIO)
 import qualified Data.ByteString                as BS
 import qualified Data.ByteString.Char8          as BS8
 import           Data.Text                      (Text)
 import qualified Data.Text.Encoding             as TxtEnc
 import qualified Data.Text.IO                   as TxtIO
-import           System.Environment             (getArgs, lookupEnv)
+import           System.Environment             (getArgs)
 import           System.Exit                    (exitFailure)
 import           System.IO                      (hFlush, hGetEcho, hIsTerminalDevice, hSetEcho, stderr, stdin)
 import           System.IO.Error                (isEOFError)
+import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Server.Admin       (AdminOptions(..), adminUsageText, parseAdminArgs, runAdminCommandWithPrefix)
 import           TamaTsuzura.Server.Auth.Crypto (defaultPasswordHashParams)
-import           TamaTsuzura.Server.Config
-    ( envDbBusyTimeoutMs
-    , envDbPath
-    , envRateLimitIpv6PrefixBits
-    , envSqliteJournalMode
-    , resolveRateLimitIpv6PrefixBits
-    , resolveStorageConfigWithJournal
-    )
+import           TamaTsuzura.Server.Config      (AdminConfig(..), loadAdminConfig)
 
+-- | 管理者向けオフライン／保守 CLI (@tamatsuzura-admin@) のエントリポイント。
 main :: IO ()
 main = do
     args <- getArgs
@@ -37,28 +31,24 @@ main = do
                 TxtIO.hPutStrLn stderr errMsg
                 exitFailure
             Right opts -> do
-                mEnvDb <- lookupEnv envDbPath
-                mEnvTimeout <- lookupEnv envDbBusyTimeoutMs
-                mEnvJournal <- lookupEnv envSqliteJournalMode
-                mEnvIpv6Prefix <- lookupEnv envRateLimitIpv6PrefixBits
-                case resolveRateLimitIpv6PrefixBits mEnvIpv6Prefix of
+                eAdminCfg <- loadAdminConfig opts.dbPathOverride
+                case eAdminCfg of
                     Left cfgErr -> do
-                        TxtIO.hPutStrLn stderr ("Error: " <> cfgErr)
+                        TxtIO.hPutStrLn stderr ("Error: " <> toText cfgErr)
                         exitFailure
-                    Right ipv6PrefixBits -> do
-                        eStorageCfg <- resolveStorageConfigWithJournal (opts.dbPathOverride <|> mEnvDb) mEnvTimeout mEnvJournal
-                        case eStorageCfg of
-                            Left cfgErr -> do
-                                TxtIO.hPutStrLn stderr ("Error: " <> cfgErr)
+                    Right adminCfg -> do
+                        eResult <- runAdminCommandWithPrefix
+                            adminCfg.storage
+                            defaultPasswordHashParams
+                            adminCfg.rateLimitIpv6PrefixBits
+                            readPasswordUtf8FromStdin
+                            opts.command
+                        case eResult of
+                            Left errMsg -> do
+                                TxtIO.hPutStrLn stderr ("Error: " <> errMsg)
                                 exitFailure
-                            Right storageCfg -> do
-                                eResult <- runAdminCommandWithPrefix storageCfg defaultPasswordHashParams ipv6PrefixBits readPasswordUtf8FromStdin opts.command
-                                case eResult of
-                                    Left errMsg -> do
-                                        TxtIO.hPutStrLn stderr ("Error: " <> errMsg)
-                                        exitFailure
-                                    Right okMsg ->
-                                        TxtIO.putStrLn okMsg
+                            Right okMsg ->
+                                TxtIO.putStrLn okMsg
 
 readPasswordUtf8FromStdin :: IO Text
 readPasswordUtf8FromStdin = do
