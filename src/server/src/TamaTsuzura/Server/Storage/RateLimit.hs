@@ -3,10 +3,13 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE TupleSections         #-}
 
 module TamaTsuzura.Server.Storage.RateLimit
-    ( -- * レート制限データ型
-      BurstLimitSpec(..)
+    ( -- * 構造化レート制限キー・設定型 (M77 RF-DB-05)
+      BackoffLimitKey(..)
+    , BurstLimitKey(..)
+    , BurstLimitSpec(..)
     , IpRateLimitReceipt(..)
       -- * 純粋な指数バックオフ計算
     , loginRateLimitBackoffSeconds
@@ -37,12 +40,12 @@ module TamaTsuzura.Server.Storage.RateLimit
     , purgeExpiredRateLimitsAt
     ) where
 
-import           Control.Monad                    (foldM, forM_)
+import           Control.Monad                    (forM_)
+import           Data.Int                         (Int64)
 import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
-import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
-import qualified Database.SQLite.Simple           as SQLite
+import           Database.SQLite.Simple           (FromRow(..), field)
 import           TamaTsuzura.Common.Auth          (Username)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error (StorageError)
@@ -51,7 +54,11 @@ import           TamaTsuzura.Server.Storage.IpCidr
     , defaultIpv6RateLimitPrefixBits
     , resolveUnlockIpTargets
     )
-import           TamaTsuzura.Server.Storage.Time  (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Time
+    ( truncateToMicros
+    , unixMicrosToUtcTime
+    , utcTimeToUnixMicros
+    )
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -61,31 +68,51 @@ import           TamaTsuzura.Server.Storage.Tx
     , txChanges
     , txExecute
     , txLiftEither
-    , txQuery
     , txQueryOptional
     )
 
-data RateLimitCountUpdatedRow = RateLimitCountUpdatedRow
-    { failureCount :: !Int
-    , updatedAt    :: !Text
-    }
+-- | 指数バックオフ失敗累積レート制限 (@auth_backoff_limits@) の型安全キー (M77 RF-DB-05)。
+-- 生文字列キーの暗黙共有と @substr/instr@ フルスキャンを廃止し、構造化列
+-- @(kind, username, ip_bucket, token_hash)@ へ 1 対 1 で写像する。
+data BackoffLimitKey
+    = LoginUserIp !Text !Text
+      -- ^ ログイン試行 (username, ipBucket)
+    | LoginIpOnly !Text
+      -- ^ ログイン IP スプレー対策 (ipBucket)
+    | LoginUserOnly !Text
+      -- ^ ログイン IP 分散総当たり対策 (username)
+    | RegisterIpOnly !Text
+      -- ^ 新規登録 IP スパム対策 (ipBucket)
+    | PwChangeUserIp !Text !Text
+      -- ^ パスワード変更 (username, ipBucket)
+    | PwChangeUserOnly !Text
+      -- ^ パスワード変更 IP 分散対策 (username)
+    | DeleteAccountUserIp !Text !Text
+      -- ^ アカウント削除 (username, ipBucket)
+    | DeleteAccountUserOnly !Text
+      -- ^ アカウント削除 IP 分散対策 (username)
+    | ShareUnlockTokenIp !Text !Text
+      -- ^ 公開共有パスコード解除 (tokenHash, ipBucket)
+    | ShareUnlockIpOnly !Text
+      -- ^ 公開共有パスコード解除 IP 単位 (ipBucket)
+    | ShareUnlockTokenOnly !Text
+      -- ^ 公開共有パスコード解除トークン単位 (tokenHash)
+    deriving (Eq, Ord, Show)
 
-instance FromRow RateLimitCountUpdatedRow where
-    fromRow = RateLimitCountUpdatedRow <$> field <*> field
-
-data RateLimitFullRow = RateLimitFullRow
-    { failureCount :: !Int
-    , lockedUntil  :: !Text
-    , updatedAt    :: !Text
-    }
-
-instance FromRow RateLimitFullRow where
-    fromRow = RateLimitFullRow <$> field <*> field <*> field
+-- | 成功時にもリセットされない固定窓バースト制限 (@auth_burst_limits@) の型安全キー (M77 RF-DB-05)。
+data BurstLimitKey
+    = Argon2IpBurst !Text
+      -- ^ Argon2id 計算 IP バケット単位バースト (ipBucket)
+    | Argon2UserBurst !Text
+      -- ^ Argon2id 計算ユーザー単位バースト (username)
+    | Argon2ShareBurst !Text
+      -- ^ Argon2id 計算共有トークン単位バースト (tokenHash)
+    deriving (Eq, Ord, Show)
 
 -- | 成功時にもリセットされない固定窓バースト制限 (Argon2id 実行スロットリング等) の仕様。
 data BurstLimitSpec = BurstLimitSpec
-    { rateKey       :: !Text
-      -- ^ @auth_rate_limits@ のキー名
+    { burstKey      :: !BurstLimitKey
+      -- ^ @auth_burst_limits@ の構造化キー
     , maxRequests   :: !Int
       -- ^ ウィンドウ内に許可する最大実行回数 (1 以上)
     , windowSeconds :: !Int
@@ -94,8 +121,8 @@ data BurstLimitSpec = BurstLimitSpec
 
 -- | ログイン事前予約時に記録した IP レート制限キーのスナップショット。
 data IpRateLimitReceipt = IpRateLimitReceipt
-    { ipKey              :: !Text
-      -- ^ 予約対象となった IP レート制限キー (@login-ip:<bucket>@)
+    { ipKey              :: !BackoffLimitKey
+      -- ^ 予約対象となった IP 単独バックオフキー ('LoginIpOnly' / 'ShareUnlockIpOnly')
     , threshold          :: !Int
       -- ^ 当該 IP キーのロック発動閾値
     , previousUpdatedAt  :: !(Maybe UTCTime)
@@ -105,6 +132,50 @@ data IpRateLimitReceipt = IpRateLimitReceipt
     , writtenLockedUntil :: !UTCTime
       -- ^ 本予約が書き込んだ @locked_until@
     } deriving (Eq, Show)
+
+data KeyColumns = KeyColumns
+    { colKind      :: !Text
+    , colUsername  :: !Text
+    , colIpBucket  :: !Text
+    , colTokenHash :: !Text
+    }
+
+data BackoffDbRow = BackoffDbRow
+    { failureCount :: !Int
+    , lockedUntil  :: !Int64
+    , updatedAt    :: !Int64
+    }
+
+instance FromRow BackoffDbRow where
+    fromRow = BackoffDbRow <$> field <*> field <*> field
+
+data BurstDbRow = BurstDbRow
+    { requestCount    :: !Int
+    , windowStartedAt :: !Int64
+    }
+
+instance FromRow BurstDbRow where
+    fromRow = BurstDbRow <$> field <*> field
+
+backoffKeyColumns :: BackoffLimitKey -> KeyColumns
+backoffKeyColumns key = case key of
+    LoginUserIp u ip         -> KeyColumns "login_user_ip" u ip ""
+    LoginIpOnly ip           -> KeyColumns "login_ip" "" ip ""
+    LoginUserOnly u          -> KeyColumns "login_user" u "" ""
+    RegisterIpOnly ip        -> KeyColumns "register_ip" "" ip ""
+    PwChangeUserIp u ip      -> KeyColumns "pwchange_user_ip" u ip ""
+    PwChangeUserOnly u       -> KeyColumns "pwchange_user" u "" ""
+    DeleteAccountUserIp u ip -> KeyColumns "delacct_user_ip" u ip ""
+    DeleteAccountUserOnly u  -> KeyColumns "delacct_user" u "" ""
+    ShareUnlockTokenIp t ip  -> KeyColumns "share_unlock_token_ip" "" ip t
+    ShareUnlockIpOnly ip     -> KeyColumns "share_unlock_ip" "" ip ""
+    ShareUnlockTokenOnly t   -> KeyColumns "share_unlock_token" "" "" t
+
+burstKeyColumns :: BurstLimitKey -> KeyColumns
+burstKeyColumns key = case key of
+    Argon2IpBurst ip   -> KeyColumns "argon2_ip" "" ip ""
+    Argon2UserBurst u  -> KeyColumns "argon2_user" u "" ""
+    Argon2ShareBurst t -> KeyColumns "argon2_share" "" "" t
 
 -- | 連続ログイン失敗回数に対する指数バックオフ待機時間 (秒) を返す純粋関数。
 loginRateLimitBackoffSeconds :: Int -> Int
@@ -123,94 +194,96 @@ rateLimitBackoffSecondsWithThreshold rawThreshold failures =
                 in  min 900 (15 * (2 ^ exponentVal))
 
 -- | 現在時刻で複数レート制限キーのロック状態を単一読み取りトランザクションで確認する。
-checkRateLimits :: StorageHandle -> [Text] -> IO (Either StorageError (Maybe Int))
+checkRateLimits :: StorageHandle -> [BackoffLimitKey] -> IO (Either StorageError (Maybe Int))
 checkRateLimits handle keys = do
     now <- getCurrentTime
     checkRateLimitsAt handle keys now
 
 -- | 明示的な現在時刻で複数レート制限キーのロック状態を確認する (決定論テスト向け)。
-checkRateLimitsAt :: StorageHandle -> [Text] -> UTCTime -> IO (Either StorageError (Maybe Int))
+checkRateLimitsAt :: StorageHandle -> [BackoffLimitKey] -> UTCTime -> IO (Either StorageError (Maybe Int))
 checkRateLimitsAt _      []   _   = pure (Right Nothing)
 checkRateLimitsAt handle keys now =
-    runReadTx handle (checkFailureKeysLockedInTx now Nothing keys)
+    runReadTx handle $ do
+        rows <- traverse fetchBackoffRowInTx keys
+        txLiftEither (computeMaxBackoffRemain (truncateToMicros now) rows)
 
 -- | 現在時刻で指定キーのログインレート制限ロック状態を確認する。
-checkLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError (Maybe Int))
+checkLoginRateLimit :: StorageHandle -> BackoffLimitKey -> IO (Either StorageError (Maybe Int))
 checkLoginRateLimit handle rateKey = do
     now <- getCurrentTime
     checkLoginRateLimitAt handle rateKey now
 
 -- | 明示的な現在時刻で指定キーのログインレート制限ロック状態を確認する (決定論テスト向け)。
-checkLoginRateLimitAt :: StorageHandle -> Text -> UTCTime -> IO (Either StorageError (Maybe Int))
+checkLoginRateLimitAt :: StorageHandle -> BackoffLimitKey -> UTCTime -> IO (Either StorageError (Maybe Int))
 checkLoginRateLimitAt handle rateKey = checkRateLimitsAt handle [rateKey]
 
 -- | ログイン失敗を記録し、最新の連続失敗回数と指数バックオフを SQLite へ永続化する。
-recordLoginFailure :: StorageHandle -> Text -> IO (Either StorageError Int)
+recordLoginFailure :: StorageHandle -> BackoffLimitKey -> IO (Either StorageError Int)
 recordLoginFailure handle = recordRateLimitFailureWithThreshold handle 5
 
 -- | 明示的な現在時刻でログイン失敗を記録する (決定論テスト向け)。
-recordLoginFailureAt :: StorageHandle -> Text -> UTCTime -> IO (Either StorageError Int)
+recordLoginFailureAt :: StorageHandle -> BackoffLimitKey -> UTCTime -> IO (Either StorageError Int)
 recordLoginFailureAt handle = recordRateLimitFailureWithThresholdAt handle 5
 
 -- | 任意の閾値を用いて指定キーのレート制限失敗カウンタを加算し、適用されたバックオフ秒数を返す。
-recordRateLimitFailureWithThreshold :: StorageHandle -> Int -> Text -> IO (Either StorageError Int)
+recordRateLimitFailureWithThreshold :: StorageHandle -> Int -> BackoffLimitKey -> IO (Either StorageError Int)
 recordRateLimitFailureWithThreshold handle threshold rateKey = do
     now <- getCurrentTime
     recordRateLimitFailureWithThresholdAt handle threshold rateKey now
 
 -- | 明示的な現在時刻と任意の閾値でレート制限失敗を記録する (決定論テスト向け)。
-recordRateLimitFailureWithThresholdAt :: StorageHandle -> Int -> Text -> UTCTime -> IO (Either StorageError Int)
+recordRateLimitFailureWithThresholdAt ::
+       StorageHandle
+    -> Int
+    -> BackoffLimitKey
+    -> UTCTime
+    -> IO (Either StorageError Int)
 recordRateLimitFailureWithThresholdAt handle threshold rateKey now =
     let nowTrunc :: UTCTime
         nowTrunc = truncateToMicros now
     in  runImmediateTx handle $ do
             _ <- purgeStaleRateLimitsInTx nowTrunc
-            rows <- txQuery
-                "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
-                (Only rateKey)
-                :: StorageTx 'ReadWrite [Only Int]
+            mRow <- fetchBackoffRowInTx rateKey
             let nextCount :: Int
-                nextCount = case rows of
-                    [Only prev] -> prev + 1
-                    _           -> 1
+                nextCount = maybe 1 ((+ 1) . (.failureCount)) mRow
 
                 backoffSec :: Int
                 backoffSec = rateLimitBackoffSecondsWithThreshold threshold nextCount
 
                 lockedUntil :: UTCTime
                 lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
-            upsertRateLimitRowInTx rateKey nextCount lockedUntil nowTrunc
+            upsertBackoffRowInTx rateKey nextCount lockedUntil nowTrunc
             pure backoffSec
 
 -- | ログイン検証実行前に複数レート制限キーのロック判定と失敗枠の原子的予約を行う。
-reserveRateLimits :: StorageHandle -> [(Text, Int)] -> IO (Either StorageError (Maybe Int))
+reserveRateLimits :: StorageHandle -> [(BackoffLimitKey, Int)] -> IO (Either StorageError (Maybe Int))
 reserveRateLimits handle keyThresholds = do
     now <- getCurrentTime
     reserveRateLimitsAt handle keyThresholds now
 
 -- | 明示的な現在時刻で複数レート制限キーのロック判定と枠予約を原子的に行う (決定論テスト向け)。
-reserveRateLimitsAt :: StorageHandle -> [(Text, Int)] -> UTCTime -> IO (Either StorageError (Maybe Int))
+reserveRateLimitsAt :: StorageHandle -> [(BackoffLimitKey, Int)] -> UTCTime -> IO (Either StorageError (Maybe Int))
 reserveRateLimitsAt _      []            _   = pure (Right Nothing)
 reserveRateLimitsAt handle keyThresholds now =
     fmap (either Just (const Nothing)) <$> reserveAuthLimitsAt handle keyThresholds [] Nothing now
 
--- | 認証検証実行前に、失敗バックオフキー群と固定窓バースト制限キー群を原子的に検査・予約する。
+-- | 認証検証実行前に、失敗バックオフキー群と固定窓バースト制限キー群を原子的に 1 パスで検査・予約する。
 reserveAuthLimits ::
        StorageHandle
-    -> [(Text, Int)]
+    -> [(BackoffLimitKey, Int)]
     -> [BurstLimitSpec]
-    -> Maybe Text
+    -> Maybe BackoffLimitKey
     -> IO (Either StorageError (Either Int (Maybe IpRateLimitReceipt)))
 reserveAuthLimits handle failureKeys burstSpecs mTrackIpKey = do
     now <- getCurrentTime
     reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now
 
--- | 明示的な現在時刻で失敗バックオフ＋固定窓バースト制限を原子的に検査・予約する (決定論テスト向け)。
+-- | 明示的な現在時刻で失敗バックオフ＋固定窓バースト制限を 1 パスで検査・予約する (二重 SELECT 廃止、M77 RF-DB-05)。
 reserveAuthLimitsAt ::
        StorageHandle
-    -> [(Text, Int)]
+    -> [(BackoffLimitKey, Int)]
     -> [BurstLimitSpec]
-    -> Maybe Text
+    -> Maybe BackoffLimitKey
     -> UTCTime
     -> IO (Either StorageError (Either Int (Maybe IpRateLimitReceipt)))
 reserveAuthLimitsAt _ [] [] _ _ = pure (Right (Right Nothing))
@@ -219,50 +292,28 @@ reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now =
         nowTrunc = truncateToMicros now
     in  runImmediateTx handle $ do
             _ <- purgeStaleRateLimitsInTx nowTrunc
-            mFailRemain <- checkFailureKeysLockedInTx nowTrunc Nothing (map fst failureKeys)
-            mBurstRemain <- foldM (checkBurstLocked nowTrunc) mFailRemain burstSpecs
-            case mBurstRemain of
+            -- 1 パス読取: 全バックオフキー・全バーストキーを 1 回ずつだけ取得してロック検査と更新に再利用する
+            fetchedBackoffs <- traverse (\ (k, th) -> (k, th,) <$> fetchBackoffRowInTx k) failureKeys
+            fetchedBursts   <- traverse (\ spec -> (spec,) <$> fetchBurstRowInTx spec.burstKey) burstSpecs
+            mBackoffRemain  <- txLiftEither (computeMaxBackoffRemain nowTrunc (map (\ (_, _, r) -> r) fetchedBackoffs))
+            mTotalRemain    <- txLiftEither (computeMaxBurstRemain nowTrunc mBackoffRemain fetchedBursts)
+            case mTotalRemain of
                 Just remain -> pure (Left remain)
                 Nothing -> do
-                    mReceipt <- foldM (reserveFailureKey nowTrunc) Nothing failureKeys
-                    forM_ burstSpecs (reserveBurstKey nowTrunc)
+                    mReceipt <- writeReservedBackoffs nowTrunc fetchedBackoffs
+                    forM_ fetchedBursts (writeReservedBurst nowTrunc)
                     pure (Right mReceipt)
   where
-    checkBurstLocked :: UTCTime -> Maybe Int -> BurstLimitSpec -> StorageTx 'ReadWrite (Maybe Int)
-    checkBurstLocked nowTrunc acc spec = do
-        mRow <- txQueryOptional
-            ("auth_rate_limits key: " <> spec.rateKey)
-            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
-            (Only spec.rateKey)
-            :: StorageTx 'ReadWrite (Maybe RateLimitCountUpdatedRow)
-        case mRow of
-            Nothing -> pure acc
-            Just row -> do
-                winStart <- txLiftEither (parseSqliteUtcTime row.updatedAt)
-                let winEnd :: UTCTime
-                    winEnd = addUTCTime (fromIntegral (max 1 spec.windowSeconds)) winStart
-                if winEnd > nowTrunc && row.failureCount >= max 1 spec.maxRequests
-                    then
-                        let remaining :: Int
-                            remaining = max 1 (ceiling (diffUTCTime winEnd nowTrunc))
-                        in  pure (Just (maybe remaining (max remaining) acc))
-                    else pure acc
-
-    reserveFailureKey ::
+    writeReservedBackoffs ::
            UTCTime
-        -> Maybe IpRateLimitReceipt
-        -> (Text, Int)
+        -> [(BackoffLimitKey, Int, Maybe BackoffDbRow)]
         -> StorageTx 'ReadWrite (Maybe IpRateLimitReceipt)
-    reserveFailureKey nowTrunc acc (rateKey, threshold) = do
-        mRow <- txQueryOptional
-            ("auth_rate_limits key: " <> rateKey)
-            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
-            (Only rateKey)
-            :: StorageTx 'ReadWrite (Maybe RateLimitCountUpdatedRow)
+    writeReservedBackoffs _        [] = pure Nothing
+    writeReservedBackoffs nowTrunc ((rateKey, threshold, mRow) : rest) = do
         (prevCnt, mPrevUpdated) <- case mRow of
             Nothing -> pure (0 :: Int, Nothing)
             Just row -> do
-                prevUpd <- txLiftEither (parseSqliteUtcTime row.updatedAt)
+                prevUpd <- txLiftEither (unixMicrosToUtcTime row.updatedAt)
                 pure (row.failureCount, Just prevUpd)
         let nextCount :: Int
             nextCount = prevCnt + 1
@@ -272,7 +323,8 @@ reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now =
 
             lockedUntil :: UTCTime
             lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
-        upsertRateLimitRowInTx rateKey nextCount lockedUntil nowTrunc
+        upsertBackoffRowInTx rateKey nextCount lockedUntil nowTrunc
+        restReceipt <- writeReservedBackoffs nowTrunc rest
         if mTrackIpKey == Just rateKey
             then pure $ Just IpRateLimitReceipt
                 { ipKey              = rateKey
@@ -281,72 +333,62 @@ reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now =
                 , writtenUpdatedAt   = nowTrunc
                 , writtenLockedUntil = lockedUntil
                 }
-            else pure acc
+            else pure restReceipt
 
-    reserveBurstKey :: UTCTime -> BurstLimitSpec -> StorageTx 'ReadWrite ()
-    reserveBurstKey nowTrunc spec = do
-        mRow <- txQueryOptional
-            ("auth_rate_limits key: " <> spec.rateKey)
-            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
-            (Only spec.rateKey)
-            :: StorageTx 'ReadWrite (Maybe RateLimitCountUpdatedRow)
-        let maxReqs :: Int
-            maxReqs = max 1 spec.maxRequests
-
-            winSecs :: NominalDiffTime
+    writeReservedBurst :: UTCTime -> (BurstLimitSpec, Maybe BurstDbRow) -> StorageTx 'ReadWrite ()
+    writeReservedBurst nowTrunc (spec, mRow) = do
+        let winSecs :: NominalDiffTime
             winSecs = fromIntegral (max 1 spec.windowSeconds)
-        (nextCnt, nextWinStart, nextLocked) <- case mRow of
+        (nextCnt, nextWinStart, nextWinEnd) <- case mRow of
             Nothing ->
-                pure (1 :: Int, nowTrunc, if maxReqs <= 1 then addUTCTime winSecs nowTrunc else nowTrunc)
+                pure (1 :: Int, nowTrunc, addUTCTime winSecs nowTrunc)
             Just row -> do
-                winStart <- txLiftEither (parseSqliteUtcTime row.updatedAt)
+                winStart <- txLiftEither (unixMicrosToUtcTime row.windowStartedAt)
                 let winEnd :: UTCTime
                     winEnd = addUTCTime winSecs winStart
                 if winEnd > nowTrunc
-                    then
-                        let c :: Int
-                            c = row.failureCount + 1
-
-                            locked :: UTCTime
-                            locked = if c >= maxReqs then winEnd else nowTrunc
-                        in  pure (c, winStart, locked)
-                    else
-                        let locked :: UTCTime
-                            locked = if maxReqs <= 1 then addUTCTime winSecs nowTrunc else nowTrunc
-                        in  pure (1, nowTrunc, locked)
-        upsertRateLimitRowInTx spec.rateKey nextCnt nextLocked nextWinStart
+                    then pure (row.requestCount + 1, winStart, winEnd)
+                    else pure (1, nowTrunc, addUTCTime winSecs nowTrunc)
+        upsertBurstRowInTx spec.burstKey nextCnt nextWinStart nextWinEnd
 
 -- | ログイン成功時にユーザー別レート制限キーを削除し、IP レート制限キーの事前予約カウントを 1 減算する。
-releaseRateLimitSuccess :: StorageHandle -> Text -> Text -> IO (Either StorageError ())
+releaseRateLimitSuccess :: StorageHandle -> BackoffLimitKey -> BackoffLimitKey -> IO (Either StorageError ())
 releaseRateLimitSuccess handle userIpKey ipOnlyKey = do
     now <- getCurrentTime
     releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now
 
 -- | 明示的な現在時刻でログイン成功時のレート制限予約解除を行う (決定論テスト向け)。
-releaseRateLimitSuccessAt :: StorageHandle -> Text -> Text -> UTCTime -> IO (Either StorageError ())
+releaseRateLimitSuccessAt :: StorageHandle -> BackoffLimitKey -> BackoffLimitKey -> UTCTime -> IO (Either StorageError ())
 releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now =
-    let nowText :: Text
-        nowText = formatSqliteUtcTime (truncateToMicros now)
+    let nowUs :: Int64
+        nowUs = utcTimeToUnixMicros now
     in  runImmediateTx handle $ do
-            txExecute "DELETE FROM auth_rate_limits WHERE rate_key = ?" (Only userIpKey)
-            rows <- txQuery
-                "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
-                (Only ipOnlyKey)
-                :: StorageTx 'ReadWrite [Only Int]
-            case rows of
-                [Only cnt]
-                    | cnt <= 1 ->
-                        txExecute "DELETE FROM auth_rate_limits WHERE rate_key = ?" (Only ipOnlyKey)
+            deleteBackoffRowInTx userIpKey
+            mRow <- fetchBackoffRowInTx ipOnlyKey
+            case mRow of
+                Nothing -> pure ()
+                Just row
+                    | row.failureCount <= 1 ->
+                        deleteBackoffRowInTx ipOnlyKey
                     | otherwise ->
-                        txExecute
-                            "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ? WHERE rate_key = ?"
-                            (cnt - 1, nowText, ipOnlyKey)
-                _ -> pure ()
+                        let cols :: KeyColumns
+                            cols = backoffKeyColumns ipOnlyKey
+                        in  txExecute
+                                "UPDATE auth_backoff_limits\
+                                \ SET failure_count = ?, locked_until = ?\
+                                \ WHERE kind = ? AND username = ? AND ip_bucket = ? AND token_hash = ?"
+                                ( row.failureCount - 1
+                                , nowUs
+                                , cols.colKind
+                                , cols.colUsername
+                                , cols.colIpBucket
+                                , cols.colTokenHash
+                                )
 
 -- | 認証成功時に指定された失敗キー群を削除し、IP レート制限キーを安全にロールバックする。
 releaseAuthSuccess ::
        StorageHandle
-    -> [Text]
+    -> [BackoffLimitKey]
     -> Maybe IpRateLimitReceipt
     -> IO (Either StorageError ())
 releaseAuthSuccess handle keysToClear mIpReceipt = do
@@ -356,7 +398,7 @@ releaseAuthSuccess handle keysToClear mIpReceipt = do
 -- | 明示的な現在時刻で 'releaseAuthSuccess' を実行する (決定論テスト向け)。
 releaseAuthSuccessAt ::
        StorageHandle
-    -> [Text]
+    -> [BackoffLimitKey]
     -> Maybe IpRateLimitReceipt
     -> UTCTime
     -> IO (Either StorageError ())
@@ -364,23 +406,18 @@ releaseAuthSuccessAt handle keysToClear mIpReceipt now =
     let nowTrunc :: UTCTime
         nowTrunc = truncateToMicros now
     in  runImmediateTx handle $ do
-            forM_ keysToClear $ \ k ->
-                txExecute "DELETE FROM auth_rate_limits WHERE rate_key = ?" (Only k)
+            forM_ keysToClear deleteBackoffRowInTx
             case mIpReceipt of
                 Nothing -> pure ()
                 Just receipt -> do
-                    mRow <- txQueryOptional
-                        ("auth_rate_limits key: " <> receipt.ipKey)
-                        "SELECT failure_count, locked_until, updated_at FROM auth_rate_limits WHERE rate_key = ?"
-                        (Only receipt.ipKey)
-                        :: StorageTx 'ReadWrite (Maybe RateLimitFullRow)
+                    mRow <- fetchBackoffRowInTx receipt.ipKey
                     case mRow of
                         Nothing -> pure ()
                         Just row -> do
-                            curLocked  <- txLiftEither (parseSqliteUtcTime row.lockedUntil)
-                            curUpdated <- txLiftEither (parseSqliteUtcTime row.updatedAt)
+                            curLocked  <- txLiftEither (unixMicrosToUtcTime row.lockedUntil)
+                            curUpdated <- txLiftEither (unixMicrosToUtcTime row.updatedAt)
                             if row.failureCount <= 1
-                                then txExecute "DELETE FROM auth_rate_limits WHERE rate_key = ?" (Only receipt.ipKey)
+                                then deleteBackoffRowInTx receipt.ipKey
                                 else do
                                     let nextCnt :: Int
                                         nextCnt = row.failureCount - 1
@@ -398,19 +435,14 @@ releaseAuthSuccessAt handle keysToClear mIpReceipt now =
                                                 fromMaybe curUpdated receipt.previousUpdatedAt
                                             | otherwise =
                                                 curUpdated
-                                    txExecute
-                                        "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ?, updated_at = ? WHERE rate_key = ?"
-                                        ( nextCnt
-                                        , formatSqliteUtcTime nextLocked
-                                        , formatSqliteUtcTime nextUpdated
-                                        , receipt.ipKey
-                                        )
+                                    upsertBackoffRowInTx receipt.ipKey nextCnt nextLocked nextUpdated
 
 -- | 指定 IP アドレスに紐づくすべてのレート制限レコードを既定 IPv6 プレフィックス (@/64@) で削除する。
 unlockIpRateLimits :: StorageHandle -> Text -> IO (Either StorageError Int)
 unlockIpRateLimits = unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits
 
--- | 指定 IP アドレスに紐づくすべてのレート制限レコードを削除する。
+-- | 指定 IP アドレスに紐づくすべてのバックオフ／バースト制限レコードを
+-- @ip_bucket@ 専用インデックス経由で削除する (フルスキャン撤廃、M77 RF-DB-05)。
 unlockIpRateLimitsWithPrefix :: Ipv6RateLimitPrefixBits -> StorageHandle -> Text -> IO (Either StorageError Int)
 unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
     let targets :: [Text]
@@ -421,119 +453,33 @@ unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
   where
     deleteIpTargetInTx :: Text -> StorageTx 'ReadWrite Int
     deleteIpTargetInTx target = do
-        let loginIpKey :: Text
-            loginIpKey = "login-ip:" <> target
-
-            registerIpKey :: Text
-            registerIpKey = "register-ip:" <> target
-
-            argon2IpKey :: Text
-            argon2IpKey = "argon2-ip:" <> target
-
-            shareUnlockIpKey :: Text
-            shareUnlockIpKey = "share-unlock-ip:" <> target
-        txExecute
-            "DELETE FROM auth_rate_limits\
-            \ WHERE rate_key = ?\
-            \    OR rate_key = ?\
-            \    OR rate_key = ?\
-            \    OR rate_key = ?\
-            \    OR (substr(rate_key, 1, 6) = 'login:'\
-            \        AND instr(substr(rate_key, 7), ':') > 0\
-            \        AND substr(substr(rate_key, 7), instr(substr(rate_key, 7), ':') + 1) = ?)\
-            \    OR (substr(rate_key, 1, 9) = 'pwchange:'\
-            \        AND instr(substr(rate_key, 10), ':') > 0\
-            \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)\
-            \    OR (substr(rate_key, 1, 8) = 'delacct:'\
-            \        AND instr(substr(rate_key, 9), ':') > 0\
-            \        AND substr(substr(rate_key, 9), instr(substr(rate_key, 9), ':') + 1) = ?)\
-            \    OR (substr(rate_key, 1, 13) = 'share-unlock:'\
-            \        AND instr(substr(rate_key, 14), ':') > 0\
-            \        AND substr(substr(rate_key, 14), instr(substr(rate_key, 14), ':') + 1) = ?)"
-            ( (loginIpKey, registerIpKey, argon2IpKey, shareUnlockIpKey)
-            SQLite.:.
-              (target, target, target, target)
-            )
-        txChanges
+        txExecute "DELETE FROM auth_backoff_limits WHERE ip_bucket = ? AND ip_bucket <> ''" [target]
+        c1 <- txChanges
+        txExecute "DELETE FROM auth_burst_limits WHERE ip_bucket = ? AND ip_bucket <> ''" [target]
+        c2 <- txChanges
+        pure (c1 + c2)
 
 -- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。
-clearLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError ())
+clearLoginRateLimit :: StorageHandle -> BackoffLimitKey -> IO (Either StorageError ())
 clearLoginRateLimit handle rateKey =
-    runImmediateTx handle $
-        txExecute "DELETE FROM auth_rate_limits WHERE rate_key = ?" (Only rateKey)
+    runImmediateTx handle (deleteBackoffRowInTx rateKey)
 
--- | 指定ユーザー名に紐づくすべてのレート制限レコードを削除する。
+-- | 指定ユーザー名に紐づくすべてのバックオフ／バースト制限レコードを削除する。
 unlockUserRateLimits :: StorageHandle -> Username -> IO (Either StorageError Int)
 unlockUserRateLimits handle uname =
     runImmediateTx handle (deleteUserRateLimitsInTx (toText uname))
 
--- | 既存書き込みトランザクション内で指定ユーザー名に紐づくすべてのレート制限レコードを削除し、削除件数を返す。
+-- | 既存書き込みトランザクション内で指定ユーザー名に紐づくすべてのレート制限レコードを
+-- @username@ 専用インデックス経由で削除し、削除件数を返す (M77 RF-DB-05)。
 deleteUserRateLimitsInTx :: Text -> StorageTx 'ReadWrite Int
 deleteUserRateLimitsInTx unameText = do
-    let loginExact :: Text
-        loginExact = "login:" <> unameText
+    txExecute "DELETE FROM auth_backoff_limits WHERE username = ? AND username <> ''" [unameText]
+    c1 <- txChanges
+    txExecute "DELETE FROM auth_burst_limits WHERE username = ? AND username <> ''" [unameText]
+    c2 <- txChanges
+    pure (c1 + c2)
 
-        loginLow :: Text
-        loginLow = "login:" <> unameText <> ":"
-
-        loginHigh :: Text
-        loginHigh = "login:" <> unameText <> ";"
-
-        pwExact :: Text
-        pwExact = "pwchange:" <> unameText
-
-        pwLow :: Text
-        pwLow = "pwchange:" <> unameText <> ":"
-
-        pwHigh :: Text
-        pwHigh = "pwchange:" <> unameText <> ";"
-
-        delExact :: Text
-        delExact = "delacct:" <> unameText
-
-        delLow :: Text
-        delLow = "delacct:" <> unameText <> ":"
-
-        delHigh :: Text
-        delHigh = "delacct:" <> unameText <> ";"
-
-        loginUserKey :: Text
-        loginUserKey = "login-user:" <> unameText
-
-        pwUserKey :: Text
-        pwUserKey = "pwchange-user:" <> unameText
-
-        delUserKey :: Text
-        delUserKey = "delacct-user:" <> unameText
-
-        argon2UserKey :: Text
-        argon2UserKey = "argon2-user:" <> unameText
-    txExecute
-        "DELETE FROM auth_rate_limits\
-        \ WHERE rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
-        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
-        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
-        \    OR rate_key = ? OR rate_key = ? OR rate_key = ? OR rate_key = ?"
-        ( ( loginExact
-          , loginLow
-          , loginHigh
-          , pwExact
-          , pwLow
-          , pwHigh
-          )
-        SQLite.:.
-          ( delExact
-          , delLow
-          , delHigh
-          , loginUserKey
-          , pwUserKey
-          , delUserKey
-          , argon2UserKey
-          )
-        )
-    txChanges
-
--- | ロック期限切れかつ 24 時間以上更新されていない古いレート制限レコードを一括削除する。
+-- | ロック期限切れかつ 24 時間以上更新されていないバックオフ行、およびウィンドウ終了済みバースト行を一括削除する。
 purgeExpiredRateLimits :: StorageHandle -> IO (Either StorageError Int)
 purgeExpiredRateLimits handle = do
     now <- getCurrentTime
@@ -546,49 +492,124 @@ purgeExpiredRateLimitsAt handle now =
 
 purgeStaleRateLimitsInTx :: UTCTime -> StorageTx 'ReadWrite Int
 purgeStaleRateLimitsInTx nowTrunc = do
-    let staleCutoff :: Text
-        staleCutoff = formatSqliteUtcTime (addUTCTime (-86400) nowTrunc)
+    let staleCutoffUs :: Int64
+        staleCutoffUs = utcTimeToUnixMicros (addUTCTime (-86400) nowTrunc)
 
-        nowText :: Text
-        nowText = formatSqliteUtcTime nowTrunc
+        nowUs :: Int64
+        nowUs = utcTimeToUnixMicros nowTrunc
     txExecute
-        "DELETE FROM auth_rate_limits WHERE updated_at < ? AND locked_until <= ?"
-        (staleCutoff, nowText)
-    txChanges
-
-upsertRateLimitRowInTx :: Text -> Int -> UTCTime -> UTCTime -> StorageTx 'ReadWrite ()
-upsertRateLimitRowInTx rateKey nextCount lockedUntil updatedAt =
+        "DELETE FROM auth_backoff_limits WHERE updated_at < ? AND locked_until <= ?"
+        (staleCutoffUs, nowUs)
+    c1 <- txChanges
     txExecute
-        "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
-        \ VALUES (?, ?, ?, ?)\
-        \ ON CONFLICT(rate_key) DO UPDATE SET\
-        \   failure_count = excluded.failure_count,\
-        \   locked_until  = excluded.locked_until,\
-        \   updated_at    = excluded.updated_at"
-        ( rateKey
-        , nextCount
-        , formatSqliteUtcTime lockedUntil
-        , formatSqliteUtcTime updatedAt
-        )
+        "DELETE FROM auth_burst_limits WHERE window_ends_at <= ?"
+        [nowUs]
+    c2 <- txChanges
+    pure (c1 + c2)
 
-checkFailureKeysLockedInTx :: UTCTime -> Maybe Int -> [Text] -> StorageTx m (Maybe Int)
-checkFailureKeysLockedInTx _   acc []       = pure acc
-checkFailureKeysLockedInTx now acc (k : ks) = do
-    mRow <- txQueryOptional
-        ("auth_rate_limits key: " <> k)
-        "SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?"
-        (Only k)
-        :: StorageTx m (Maybe (Only Text))
-    case mRow of
-        Nothing -> checkFailureKeysLockedInTx now acc ks
-        Just (Only rawLockedUntil) -> do
-            lockedUntil <- txLiftEither (parseSqliteUtcTime rawLockedUntil)
-            if lockedUntil > now
-                then
-                    let remaining :: Int
-                        remaining = max 1 (ceiling (diffUTCTime lockedUntil now))
+fetchBackoffRowInTx :: BackoffLimitKey -> StorageTx m (Maybe BackoffDbRow)
+fetchBackoffRowInTx key =
+    let cols :: KeyColumns
+        cols = backoffKeyColumns key
+    in  txQueryOptional
+            ("auth_backoff_limits key: " <> cols.colKind)
+            "SELECT failure_count, locked_until, updated_at\
+            \ FROM auth_backoff_limits\
+            \ WHERE kind = ? AND username = ? AND ip_bucket = ? AND token_hash = ?"
+            (cols.colKind, cols.colUsername, cols.colIpBucket, cols.colTokenHash)
 
-                        nextAcc :: Maybe Int
-                        nextAcc = Just (maybe remaining (max remaining) acc)
-                    in  checkFailureKeysLockedInTx now nextAcc ks
-                else checkFailureKeysLockedInTx now acc ks
+fetchBurstRowInTx :: BurstLimitKey -> StorageTx m (Maybe BurstDbRow)
+fetchBurstRowInTx key =
+    let cols :: KeyColumns
+        cols = burstKeyColumns key
+    in  txQueryOptional
+            ("auth_burst_limits key: " <> cols.colKind)
+            "SELECT request_count, window_started_at\
+            \ FROM auth_burst_limits\
+            \ WHERE kind = ? AND username = ? AND ip_bucket = ? AND token_hash = ?"
+            (cols.colKind, cols.colUsername, cols.colIpBucket, cols.colTokenHash)
+
+upsertBackoffRowInTx :: BackoffLimitKey -> Int -> UTCTime -> UTCTime -> StorageTx 'ReadWrite ()
+upsertBackoffRowInTx key nextCount lockedUntil updatedAt =
+    let cols :: KeyColumns
+        cols = backoffKeyColumns key
+    in  txExecute
+            "INSERT INTO auth_backoff_limits (kind, username, ip_bucket, token_hash, failure_count, locked_until, updated_at)\
+            \ VALUES (?, ?, ?, ?, ?, ?, ?)\
+            \ ON CONFLICT(kind, username, ip_bucket, token_hash) DO UPDATE SET\
+            \   failure_count = excluded.failure_count,\
+            \   locked_until  = excluded.locked_until,\
+            \   updated_at    = excluded.updated_at"
+            ( cols.colKind
+            , cols.colUsername
+            , cols.colIpBucket
+            , cols.colTokenHash
+            , nextCount
+            , utcTimeToUnixMicros lockedUntil
+            , utcTimeToUnixMicros updatedAt
+            )
+
+upsertBurstRowInTx :: BurstLimitKey -> Int -> UTCTime -> UTCTime -> StorageTx 'ReadWrite ()
+upsertBurstRowInTx key nextCount winStart winEnd =
+    let cols :: KeyColumns
+        cols = burstKeyColumns key
+    in  txExecute
+            "INSERT INTO auth_burst_limits (kind, username, ip_bucket, token_hash, request_count, window_started_at, window_ends_at)\
+            \ VALUES (?, ?, ?, ?, ?, ?, ?)\
+            \ ON CONFLICT(kind, username, ip_bucket, token_hash) DO UPDATE SET\
+            \   request_count     = excluded.request_count,\
+            \   window_started_at = excluded.window_started_at,\
+            \   window_ends_at    = excluded.window_ends_at"
+            ( cols.colKind
+            , cols.colUsername
+            , cols.colIpBucket
+            , cols.colTokenHash
+            , nextCount
+            , utcTimeToUnixMicros winStart
+            , utcTimeToUnixMicros winEnd
+            )
+
+deleteBackoffRowInTx :: BackoffLimitKey -> StorageTx 'ReadWrite ()
+deleteBackoffRowInTx key =
+    let cols :: KeyColumns
+        cols = backoffKeyColumns key
+    in  txExecute
+            "DELETE FROM auth_backoff_limits\
+            \ WHERE kind = ? AND username = ? AND ip_bucket = ? AND token_hash = ?"
+            (cols.colKind, cols.colUsername, cols.colIpBucket, cols.colTokenHash)
+
+computeMaxBackoffRemain :: UTCTime -> [Maybe BackoffDbRow] -> Either StorageError (Maybe Int)
+computeMaxBackoffRemain now = go Nothing
+  where
+    go :: Maybe Int -> [Maybe BackoffDbRow] -> Either StorageError (Maybe Int)
+    go acc []             = Right acc
+    go acc (Nothing : rs) = go acc rs
+    go acc (Just row : rs) = do
+        lockedUntil <- unixMicrosToUtcTime row.lockedUntil
+        if lockedUntil > now
+            then
+                let remaining :: Int
+                    remaining = max 1 (ceiling (diffUTCTime lockedUntil now))
+                in  go (Just (maybe remaining (max remaining) acc)) rs
+            else go acc rs
+
+computeMaxBurstRemain ::
+       UTCTime
+    -> Maybe Int
+    -> [(BurstLimitSpec, Maybe BurstDbRow)]
+    -> Either StorageError (Maybe Int)
+computeMaxBurstRemain now = go
+  where
+    go :: Maybe Int -> [(BurstLimitSpec, Maybe BurstDbRow)] -> Either StorageError (Maybe Int)
+    go acc [] = Right acc
+    go acc ((_, Nothing) : rs) = go acc rs
+    go acc ((spec, Just row) : rs) = do
+        winStart <- unixMicrosToUtcTime row.windowStartedAt
+        let winEnd :: UTCTime
+            winEnd = addUTCTime (fromIntegral (max 1 spec.windowSeconds)) winStart
+        if winEnd > now && row.requestCount >= max 1 spec.maxRequests
+            then
+                let remaining :: Int
+                    remaining = max 1 (ceiling (diffUTCTime winEnd now))
+                in  go (Just (maybe remaining (max remaining) acc)) rs
+            else go acc rs

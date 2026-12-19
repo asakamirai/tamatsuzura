@@ -9,6 +9,7 @@ module TamaTsuzura.Server.Storage.Backlink
       listDocumentBacklinks
     ) where
 
+import           Data.Int                         (Int64)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
@@ -29,7 +30,7 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Quantity      (nonNegativeLength)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error (StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.Time  (parseSqliteUtcTime)
+import           TamaTsuzura.Server.Storage.Time  (unixMicrosToUtcTime)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -46,7 +47,7 @@ data BacklinkDbRow = BacklinkDbRow
     , title     :: !Text
     , folder    :: !(Maybe Text)
     , format    :: !Text
-    , updatedAt :: !Text
+    , updatedAt :: !Int64
     , snippet   :: !Text
     }
 
@@ -126,7 +127,7 @@ listDocumentBacklinks handle ownerId targetDocId =
         srcTitle <- mapValidationToCorrupted "backlink.title" (mkDocumentTitle row.title)
         mFolder  <- traverse (mapValidationToCorrupted "backlink.folder" . mkFolderPath) row.folder
         srcFmt   <- mapValidationToCorrupted "backlink.format" (parseDocumentFormat row.format)
-        updAt    <- parseSqliteUtcTime row.updatedAt
+        updAt    <- unixMicrosToUtcTime row.updatedAt
         Right BacklinkItem
             { id        = srcId
             , title     = srcTitle

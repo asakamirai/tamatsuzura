@@ -446,10 +446,14 @@ formatUserDbRow row =
         <> Txt.pack (show row.usage.trashedBytes)
         <> "\tpreferences_bytes="
         <> Txt.pack (show row.usage.preferencesBytes)
+        <> "\ttemplates_bytes="
+        <> Txt.pack (show row.usage.templatesBytes)
         <> "\ttotal_bytes="
         <> Txt.pack (show (totalStorageBytes row.usage))
 
 formatStorageErr :: StorageError -> Text
-formatStorageErr (UsernameAlreadyExists u)  = "Username already exists: @" <> toText u
-formatStorageErr (SqliteOperationError msg) = msg
-formatStorageErr other                      = Txt.pack (show other)
+formatStorageErr (UsernameAlreadyExists u)      = "Username already exists: @" <> toText u
+formatStorageErr (SqliteOperationError msg)     = msg
+formatStorageErr err@LegacySchemaVersion{}      = toText err
+formatStorageErr err@UnsupportedSchemaVersion{} = toText err
+formatStorageErr other                          = Txt.pack (show other)

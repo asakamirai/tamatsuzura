@@ -42,9 +42,9 @@
      - `TAMATSUZURA_BUILD_COMMIT` / `TAMATSUZURA_BUILD_COMMIT_DATE` / `TAMATSUZURA_BUILD_BUILT_AT` / `TAMATSUZURA_DEPLOYED_AT`: 認証済み `GET /api/system/version` が返却するビルド・デプロイ診断メタデータ（`scripts/package-deploy.sh` が生成した `build-meta.env` と `deploy_assets/setup.sh` 実行時のデプロイ日時から `api.cgi` へ自動注入。未設定時は JSON `null` を返却し、未認証 `/api/health` には一切露出しない）。
    - **オンラインバックアップ・DB メンテナンス・セッション強制失効・ストレージ使用量カウンタ再計算**:
      - 稼働中の SQLite DB は `tamatsuzura-admin backup --output /path/to/backup.sqlite3`（内部で `VACUUM INTO` を実行、0600 権限強制）で安全にスナップショット取得できます（`DELETE` モード運用時は `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与して実行してください。`setup.sh` が生成する `<INTERNAL_DIR>/bin/tamatsuzura-admin` ラッパはこれを自動設定します）。
-     - 長期運用保守向けに `wal-checkpoint [--mode passive|full|restart|truncate]`、`vacuum`、`integrity-check`（不整合検出時は非ゼロ終了）、`db-info`（本体／`-wal`／`-shm` サイズ・ページ統計・ユーザー別使用量・有効／期限切れセッション数・公開共有数）、および `revoke-sessions --username <name>`（指定ユーザーの全アクティブセッション強制失効）を提供します。定期実行の雛形は `deploy_assets/crontab.example` を参照してください。
+     - 長期運用保守向けに `wal-checkpoint [--mode passive|full|restart|truncate]`、`vacuum`、`integrity-check`（`PRAGMA integrity_check` に加え外部コンテンツ FTS5 の `'integrity-check'` も実施、不整合検出時は非ゼロ終了）、`db-info`（本体／`-wal`／`-shm` サイズ・ページ統計・ユーザー別使用量 [`active_bytes`/`trashed_bytes`/`preferences_bytes`/`templates_bytes`/`total_bytes`]・有効／期限切れセッション数・公開共有数）、および `revoke-sessions --username <name>`（指定ユーザーの全アクティブセッション強制失効）を提供します。定期実行の雛形は `deploy_assets/crontab.example` を参照してください。
      - ユーザー別ゴミ箱自動期限削除（M71）を定期実行する場合は、`tamatsuzura-admin purge-trash --user-retention` を cron 等で実行してください（未設定ユーザー `NULL` のゴミ箱は保護され、オンラインアクセス時の CGI 互換遅延パージとも併用可能です）。
-     - SQLite v10（M64）以降は `documents.storage_bytes` および `user_storage_usage` によりクォータ判定を O(1) で行います。手動 DB 操作や異常系後にカウンタ整合性を検証・再集計したい場合は `tamatsuzura-admin recalculate-storage` を実行してください（v9 以前の DB からの初回接続時は自動で v10 移行と全件初期集計が行われます）。
+     - `documents.storage_bytes` および `user_storage_usage`（`active_bytes`・`trashed_bytes`・`preferences_bytes`・`templates_bytes`。文書本文・リビジョン・リビジョンメモ／ラベル・文書間リンク・ユーザー設定・テンプレートを単一計上式で網羅）によりクォータ判定を O(1) で行います。手動 DB 操作や異常系後にカウンタ整合性を検証・再集計したい場合は `tamatsuzura-admin recalculate-storage` を実行してください。
    - **文書ごとの一意 URL（ディープリンク）・読み取り専用公開共有ルートとサブディレクトリ配置時のベースパス解決**:
      - 文書ごとに一意の URL パス（`<PUBLIC_URL_PATH>/documents/<docId>`、ルート配置時は `/documents/<docId>`）および読み取り専用公開共有 URL（`<PUBLIC_URL_PATH>/shared/<token>`、M71 Phase 3）を割り当てます。CGI 実体パス（`api.cgi`）自体は変更せず、`.htaccess`（Apache CGI）および `TamaTsuzura.Server.Static`（Warp）が `GET`/`HEAD` かつ有効な文書 ID（`[A-Za-z0-9_-]{1,64}`）または共有トークン（`[A-Za-z0-9_-]{32,128}`、末尾スラッシュ任意）に対して `index.html` へ内部フォールバックします（`/shared/<token>` および `/api/public/*` には検索エンジンインデックス防止のため `X-Robots-Tag: noindex, nofollow` を自動付与し、`/api/*`・`.sqlite3` 遮断・存在しない静的アセットの 404・非 `GET`/`HEAD` は維持。また `sw.js` は `/api/public/*` を一切インターセプト・キャッシュしません）。
      - `index.html` の既定アセットパスは Warp ルート配信向けに `/` 基準（`/styles.<12hex>.css`・`/index.<12hex>.js`・Wasm `<link rel="preload">`・コア JS `<link rel="modulepreload">` 等）となっており、`deploy_assets/setup.sh` 実行時に Node.js 非依存の純粋 bash により `PUBLIC_URL_PATH` プレフィックスおよび `<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">`・`sw.js` のデプロイキャッシュタグへ自動展開され、`.tamatsuzura-assets.manifest` を用いて旧ハッシュアセットと `.br`/`.gz` サイドカーを安全に掃除します（`<base href>` はページ内 `#` 見出し TOC リンクを破壊するため使用しません）。
@@ -101,7 +101,37 @@ cd deploy
 
 ---
 
-## 3. デプロイ後の手動検証
+## 3. 新世代 SQLite スキーマ（v19 / M77）への移行手順
+
+M77 では SQLite スキーマを新世代ベースライン（`PRAGMA user_version = 19`）へ一括刷新しました。主な構造変更は以下のとおりです。
+
+- **外部コンテンツ FTS5 化（案 B）**: `document_fts_map` を廃止し、`documents.seq_id` + `VIRTUAL` 生成列（`title_lower`, `body_lower`）を参照する外部コンテンツ FTS5 へ移行（DB サイズ削減・フォルダリネーム時の再索引撤廃・CGI 検索メモリ削減）。
+- **認証レート制限の構造化**: `auth_rate_limits` を廃止し、`auth_backoff_limits` / `auth_burst_limits` の 2 テーブル＋専用インデックスへ分離。
+- **制約・インデックス・時刻表現の刷新**: 複合外部キー、ゴミ箱ピン禁止・JSON 妥当性・リンク排他・セッション制約の強化、重複インデックス削除と最適部分／複合インデックス新設、および全時刻列の Unix マイクロ秒 `INTEGER` 化。
+- **使用量計上の統一**: `user_storage_usage.templates_bytes` を追加し、リビジョンメモ／ラベル・文書間リンク・テンプレートを単一経路で正確に計上。
+
+### 旧世代 DB（v18 以前）の非破壊エラーガード
+
+v18 以前の SQLite DB ファイル（または `user_version = 0` で既存テーブルを含む未管理 DB）を M77 以降の `tamatsuzura-server` / `tamatsuzura-cgi` / `tamatsuzura-admin` で誤って開いた場合、**DB ファイルや既存行を一切書き換えず即座にエラー（`LegacySchemaVersion`）で停止**し、移行手順を案内します。
+
+### エクスポート＆インポートによる移行手順
+
+1. **アップグレード前（旧バージョン稼働中）**:
+   - 各ユーザーで UI の **バックアップエクスポート（JSON または ZIP）** を実行し、文書データを手元へ保存します。
+   - 念のため旧バージョンの `tamatsuzura-admin backup --output /path/to/legacy-backup.sqlite3` で旧 SQLite DB の物理バックアップも退避します。
+2. **旧 SQLite DB ファイルの退避**:
+   - サービスを停止し、既存の `tamatsuzura.sqlite3`（および `-wal` / `-shm` サイドカーファイル）を別ディレクトリへ移動・保管します。
+3. **M77 以降のバイナリ配置と新規 v19 DB 初期化**:
+   - 新バージョンのバイナリ・静的アセットをデプロイ（`./setup.sh`）し、空の DB ファイルを v19 スキーマとして自動初期化させます。
+   - ユーザーアカウントを作成します（オープン登録時はブラウザから登録、クローズド運用時は `tamatsuzura-admin create-user` を使用）。
+4. **バックアップのインポート**:
+   - 各ユーザーでログインし、UI の **バックアップインポート** から手順 1 でエクスポートした JSON / ZIP を取り込みます。
+5. **移行時の仕様上の注意点（非復元項目）**:
+   - 現行 UI バックアップ仕様により、**過去の変更履歴（リビジョン履歴）・文書テンプレート・公開共有リンク（トークン／パスコード）・アクティブセッション・揮発性レート制限レコード** はインポート対象外となりリセットされます。必要に応じて新環境で再作成してください。
+
+---
+
+## 4. デプロイ後の手動検証
 
 デプロイ完了後は、必ず [MANUAL_TESTS.md](./MANUAL_TESTS.md) に基づき、共有ホスティング CGI 疎通（MT-11）・実機サーバの API 疎通（MT-2）・UI 統合後の基本保存（MT-1）を検証してください。
 検証結果は `MANUAL_TESTS.md` の実施記録テーブルに追記します。

@@ -45,7 +45,7 @@ import           TamaTsuzura.Server.Handler.Common
     )
 import           TamaTsuzura.Server.Logging        (lookupClientIpFromVault)
 import           TamaTsuzura.Server.Storage        (StorageError(..), StorageRunner, storageErrorToApiError)
-import           TamaTsuzura.Server.Storage.Auth   (rateLimitIpBucket)
+import           TamaTsuzura.Server.Storage.Auth   (BackoffLimitKey(..), rateLimitIpBucket)
 import           TamaTsuzura.Server.Storage.Share  (PublicShareLookup(..), lookupPublicShareByToken)
 
 -- | @/api/public/shares/:token@ の Servant サーバー定義。
@@ -88,14 +88,14 @@ handleUnlockPublicSharedDocument authCfg storageRunner rawToken reqVault req = d
         tokHash :: Text
         tokHash = hashShareTokenForRateLimit token
 
-        tokIpKey :: Text
-        tokIpKey = "share-unlock:" <> tokHash <> ":" <> ipBucket
+        tokIpKey :: BackoffLimitKey
+        tokIpKey = ShareUnlockTokenIp tokHash ipBucket
 
-        ipOnlyKey :: Text
-        ipOnlyKey = "share-unlock-ip:" <> ipBucket
+        ipOnlyKey :: BackoffLimitKey
+        ipOnlyKey = ShareUnlockIpOnly ipBucket
 
-        tokOnlyKey :: Text
-        tokOnlyKey = "share-unlock-token:" <> tokHash
+        tokOnlyKey :: BackoffLimitKey
+        tokOnlyKey = ShareUnlockTokenOnly tokHash
 
         unlockPlan :: AuthRateLimitPlan
         unlockPlan = AuthRateLimitPlan

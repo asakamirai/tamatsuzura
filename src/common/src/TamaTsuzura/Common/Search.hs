@@ -377,11 +377,13 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
                             , firstHitLine = Nothing
                             }
                     Just firstPos ->
-                        let (hitLine, extracted) = extractBodySnippetAndLine lfBody firstPos
+                        let (!hitLine, !extracted) = extractBodySnippetAndLine lfBody firstPos
+                            !matchCntPos = fromRight onePositiveInt (mkPositiveInt totalHits)
+                            !hitLinePos  = fromRight onePositiveInt (mkPositiveInt hitLine)
                         in  Just SearchMatchInfo
                                 { snippet      = extracted
-                                , matchCount   = fromRight onePositiveInt (mkPositiveInt totalHits)
-                                , firstHitLine = Just (fromRight onePositiveInt (mkPositiveInt hitLine))
+                                , matchCount   = matchCntPos
+                                , firstHitLine = Just hitLinePos
                                 }
   where
     stepBody :: Text -> (Int, Maybe Int) -> Text -> (Int, Maybe Int)
@@ -476,7 +478,7 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
             beforeHitInWin = Txt.take leadInWin fromWin
 
             hitLine :: Int
-            hitLine = 1 + Txt.count "\n" beforeWin + Txt.count "\n" beforeHitInWin
+            !hitLine = 1 + Txt.count "\n" beforeWin + Txt.count "\n" beforeHitInWin
 
             winLen :: Int
             winLen = leadInWin + snippetContextAfter
@@ -496,8 +498,8 @@ computeSearchMatchInfo pq rawTitle rawBody mFolder tags
             extracted =
                 if Txt.null collapsed
                     then ""
-                    else prefix <> collapsed <> suffix
-        in  (hitLine, extracted)
+                    else Txt.copy (prefix <> collapsed <> suffix)
+        in  extracted `seq` (hitLine, extracted)
 
 -- | 任意の表示テキスト（スニペット・タイトル等）を肯定語の一致箇所と非一致箇所の列へ分割する。
 -- @Txt.concat (map snd (splitSnippetHighlights pq txt)) == txt@ を常に満たし、

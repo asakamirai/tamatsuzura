@@ -72,7 +72,9 @@ import           TamaTsuzura.Server.Auth.Crypto
     )
 import           TamaTsuzura.Server.Logging       (formatErrorLogLine, writeLogLineStderr)
 import           TamaTsuzura.Server.Storage.Auth
-    ( BurstLimitSpec(..)
+    ( BackoffLimitKey
+    , BurstLimitKey(..)
+    , BurstLimitSpec(..)
     , SessionClientMeta
     , mkSessionClientMeta
     , releaseAuthSuccess
@@ -115,20 +117,20 @@ argon2ShareBurstMaxRequests = 15
 
 -- | Argon2id 計算を伴う認証・共有パスコードハンドラ共通のレート制限計画。
 data AuthRateLimitPlan = AuthRateLimitPlan
-    { backoffLimits   :: ![(Text, Int)]
-      -- ^ 失敗累積バックオフ制限 (キー, ロック発動しきい値)
+    { backoffLimits   :: ![(BackoffLimitKey, Int)]
+      -- ^ 失敗累積バックオフ制限 (構造化キー, ロック発動しきい値)
     , burstLimits     :: ![BurstLimitSpec]
       -- ^ 成功時にもリセットされない固定窓 Argon2id バースト制限
-    , ipOnlyKey       :: !(Maybe Text)
-      -- ^ 成功時減算レシート対象となる IP 単独キー
-    , releaseKeysOnOk :: ![Text]
+    , ipOnlyKey       :: !(Maybe BackoffLimitKey)
+      -- ^ 成功時減算レシート対象となる IP 単独バックオフキー
+    , releaseKeysOnOk :: ![BackoffLimitKey]
       -- ^ 認証・検証成功時に失敗カウンタをクリアするキー一覧
     }
 
 -- | IP バケット単位の Argon2id バースト制限仕様を生成する。
 argon2IpBurstSpec :: Text -> BurstLimitSpec
 argon2IpBurstSpec ipBucket = BurstLimitSpec
-    { rateKey       = "argon2-ip:" <> ipBucket
+    { burstKey      = Argon2IpBurst ipBucket
     , maxRequests   = argon2IpBurstMaxRequests
     , windowSeconds = argon2BurstWindowSeconds
     }
@@ -136,7 +138,7 @@ argon2IpBurstSpec ipBucket = BurstLimitSpec
 -- | ユーザー名単位の Argon2id バースト制限仕様を生成する。
 argon2UserBurstSpec :: Text -> BurstLimitSpec
 argon2UserBurstSpec unameText = BurstLimitSpec
-    { rateKey       = "argon2-user:" <> unameText
+    { burstKey      = Argon2UserBurst unameText
     , maxRequests   = argon2UserBurstMaxRequests
     , windowSeconds = argon2BurstWindowSeconds
     }
@@ -144,7 +146,7 @@ argon2UserBurstSpec unameText = BurstLimitSpec
 -- | 公開共有トークンハッシュ単位の Argon2id バースト制限仕様を生成する。
 argon2ShareBurstSpec :: Text -> BurstLimitSpec
 argon2ShareBurstSpec tokHash = BurstLimitSpec
-    { rateKey       = "argon2-share:" <> tokHash
+    { burstKey      = Argon2ShareBurst tokHash
     , maxRequests   = argon2ShareBurstMaxRequests
     , windowSeconds = argon2BurstWindowSeconds
     }

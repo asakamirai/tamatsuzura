@@ -43,7 +43,7 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Quantity            (clampNonNegativeInt)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
-    , SearchMatchInfo
+    , SearchMatchInfo(..)
     , SearchTerm
     , canUseFts5Trigram
     , computeSearchMatchInfo
@@ -64,8 +64,8 @@ import           TamaTsuzura.Server.Storage.Tx
     , StorageTx
     , TxMode(..)
     , runReadTx
+    , txFold
     , txLiftEither
-    , txQuery
     , txQueryNamed
     , txThrowError
     )
@@ -171,14 +171,17 @@ listDocumentsReadOnly handle ownerId query =
     orderByClause SortUpdatedAsc  = " ORDER BY d.is_pinned DESC, d.updated_at ASC, d.id ASC"
     orderByClause SortCreatedDesc = " ORDER BY d.is_pinned DESC, d.created_at DESC, d.id ASC"
     orderByClause SortCreatedAsc  = " ORDER BY d.is_pinned DESC, d.created_at ASC, d.id ASC"
-    orderByClause SortTitleAsc    = " ORDER BY d.is_pinned DESC, lower(d.title) ASC, d.updated_at DESC, d.id ASC"
-    orderByClause SortTitleDesc   = " ORDER BY d.is_pinned DESC, lower(d.title) DESC, d.updated_at DESC, d.id ASC"
+    orderByClause SortTitleAsc    = " ORDER BY d.is_pinned DESC, d.title_lower ASC, d.updated_at DESC, d.id ASC"
+    orderByClause SortTitleDesc   = " ORDER BY d.is_pinned DESC, d.title_lower DESC, d.updated_at DESC, d.id ASC"
     orderByClause SortDeletedDesc = " ORDER BY d.is_pinned DESC, d.deleted_at IS NULL ASC, d.deleted_at DESC, d.updated_at DESC, d.id ASC"
     orderByClause SortDeletedAsc  = " ORDER BY d.is_pinned DESC, d.deleted_at IS NULL ASC, d.deleted_at ASC, d.updated_at ASC, d.id ASC"
 
     attachTags :: Map DocumentId TagSet -> DocumentSummary -> DocumentSummary
     attachTags tagMap sm = sm { tags = fromMaybe emptyTagSet (Map.lookup sm.id tagMap) }
 
+-- | ヒットした文書一覧の本文を 'txFold' で 1 件ずつストリーミング読み出しし、
+-- スニペット・一致件数・先頭一致行のみを正格抽出して本文を即座に GC 解放する (M77 RF-DB-04)。
+-- 最大 200 件の本文同時ヒープ展開 (100 MiB+) を回避し、CGI 1 プロセスのピークメモリを 1 文書分に抑える。
 fetchSearchMatchesBySummariesInTx ::
        UserId
     -> ParsedSearchQuery
@@ -186,7 +189,10 @@ fetchSearchMatchesBySummariesInTx ::
     -> StorageTx m (Map DocumentId SearchMatchInfo)
 fetchSearchMatchesBySummariesInTx _ _ [] = pure Map.empty
 fetchSearchMatchesBySummariesInTx ownerId pq summaries = do
-    let placeholders :: Text
+    let summaryById :: Map DocumentId DocumentSummary
+        summaryById = Map.fromList (map (\ sm -> (sm.id, sm)) summaries)
+
+        placeholders :: Text
         placeholders = Txt.intercalate ", " (replicate (length summaries) "?")
 
         sql :: SQLite.Query
@@ -195,24 +201,31 @@ fetchSearchMatchesBySummariesInTx ownerId pq summaries = do
                 <> placeholders
                 <> ")"
             )
-    rows <- txQuery sql (toText ownerId : map (\ sm -> toText sm.id) summaries) :: StorageTx m [DocBodyPairRow]
-    decodedPairs <- txLiftEither (traverse decodeBodyPair rows)
-    let bodyMap :: Map DocumentId Text
-        bodyMap = Map.fromList decodedPairs
 
-        matchPairs :: [(DocumentId, SearchMatchInfo)]
-        matchPairs =
-            [ (sm.id, info)
-            | sm <- summaries
-            , let bodyTxt = fromMaybe "" (Map.lookup sm.id bodyMap)
-            , Just info <- [computeSearchMatchInfo pq (toText sm.title) bodyTxt sm.folder sm.tags]
-            ]
-    pure (Map.fromList matchPairs)
-  where
-    decodeBodyPair :: DocBodyPairRow -> Either StorageError (DocumentId, Text)
-    decodeBodyPair row = do
-        docId <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
-        Right (docId, row.body)
+        params :: [Text]
+        params = toText ownerId : map (\ sm -> toText sm.id) summaries
+
+        stepRow ::
+               Either StorageError (Map DocumentId SearchMatchInfo)
+            -> DocBodyPairRow
+            -> IO (Either StorageError (Map DocumentId SearchMatchInfo))
+        stepRow (Left err) _ = pure (Left err)
+        stepRow (Right !acc) row =
+            let !nextState = case mapValidationToCorrupted "id" (mkDocumentId row.docId) of
+                    Left err -> Left err
+                    Right docId -> case Map.lookup docId summaryById of
+                        Nothing -> Right acc
+                        Just sm ->
+                            case computeSearchMatchInfo pq (toText sm.title) row.body sm.folder sm.tags of
+                                Nothing -> Right acc
+                                Just !info ->
+                                    let !nextAcc = case info.firstHitLine of
+                                            Nothing  -> Map.insert docId info acc
+                                            Just !ln -> ln `seq` Map.insert docId info acc
+                                    in  Right nextAcc
+            in  pure nextState
+    eMatchMap <- txFold sql params (Right Map.empty) stepRow
+    txLiftEither eMatchMap
 
 buildListFilter :: UserId -> DocumentListQuery -> (Text, [NamedParam])
 buildListFilter ownerId query =
@@ -241,12 +254,12 @@ buildListFilter ownerId query =
     tagFilterClause :: TagFilter -> ([Text], [NamedParam])
     tagFilterClause TagFilterAll      = ([], [])
     tagFilterClause TagFilterUntagged =
-        (["NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id)"], [])
+        (["NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.owner_id = :ownerId AND dt.document_id = d.id)"], [])
     tagFilterClause (TagFilterTags tagSet mode) =
         case tagSetToList tagSet of
             [] -> ([], [])
             [singleTag] ->
-                ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag = :tag0)"]
+                ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.owner_id = :ownerId AND dt.document_id = d.id AND dt.tag = :tag0)"]
                 , [":tag0" := toText singleTag]
                 )
             tags ->
@@ -264,11 +277,11 @@ buildListFilter ownerId query =
                     namedTagParams = map (uncurry (:=)) indexedParams
                 in  case mode of
                         TagModeOr ->
-                            ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag IN (" <> placeholders <> "))"]
+                            ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.owner_id = :ownerId AND dt.document_id = d.id AND dt.tag IN (" <> placeholders <> "))"]
                             , namedTagParams
                             )
                         TagModeAnd ->
-                            ( ["(SELECT COUNT(*) FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag IN (" <> placeholders <> ")) = :tagCount"]
+                            ( ["(SELECT COUNT(*) FROM document_tags dt WHERE dt.owner_id = :ownerId AND dt.document_id = d.id AND dt.tag IN (" <> placeholders <> ")) = :tagCount"]
                             , (":tagCount" := length tags) : namedTagParams
                             )
 
@@ -310,6 +323,8 @@ buildListFilter ownerId query =
             excParts = zipWith (buildSearchTermClause True) [0 ..] parsed.excludeTerms
         in  mconcat (incParts <> excParts)
 
+    -- 案 B 外部コンテンツ FTS5 (title_lower / body_lower、seq_id 直接結合) +
+    -- フォルダカバリング索引スキャン + 所有者スコープ document_tags.tag_lower 索引結合 (M77 RF-DB-04)
     buildSearchTermClause :: Bool -> Int -> SearchTerm -> ([Text], [NamedParam])
     buildSearchTermClause isNeg idx term =
         let prefix :: Text
@@ -330,13 +345,18 @@ buildListFilter ownerId query =
 
                         matchExpr :: Text
                         matchExpr =
-                            "d.id IN ("
-                                <> "SELECT m.document_id FROM documents_fts"
-                                <> " INNER JOIN document_fts_map m ON m.fts_rowid = documents_fts.rowid"
-                                <> " WHERE documents_fts MATCH " <> ftsParam
+                            "d.seq_id IN ("
+                                <> "SELECT f.rowid FROM documents_fts f"
+                                <> " INNER JOIN documents df ON df.seq_id = f.rowid"
+                                <> " WHERE df.owner_id = :ownerId AND documents_fts MATCH " <> ftsParam
                                 <> " UNION "
-                                <> "SELECT dt.document_id FROM document_tags dt"
-                                <> " WHERE lower(dt.tag) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> "SELECT df.seq_id FROM documents df"
+                                <> " WHERE df.owner_id = :ownerId AND df.folder IS NOT NULL"
+                                <> "   AND lower(df.folder) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " UNION "
+                                <> "SELECT df.seq_id FROM document_tags dt"
+                                <> " INNER JOIN documents df ON df.id = dt.document_id AND df.owner_id = dt.owner_id"
+                                <> " WHERE dt.owner_id = :ownerId AND dt.tag_lower LIKE " <> likeParam <> " ESCAPE '\\'"
                                 <> ")"
 
                         sqlClause :: Text
@@ -345,10 +365,10 @@ buildListFilter ownerId query =
                 else
                     let likeExpr :: Text
                         likeExpr =
-                            "(lower(d.title) LIKE " <> likeParam <> " ESCAPE '\\'"
-                                <> " OR lower(d.body) LIKE " <> likeParam <> " ESCAPE '\\'"
-                                <> " OR lower(COALESCE(d.folder, '')) LIKE " <> likeParam <> " ESCAPE '\\'"
-                                <> " OR EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND lower(dt.tag) LIKE " <> likeParam <> " ESCAPE '\\'))"
+                            "(d.title_lower LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " OR d.body_lower LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " OR (d.folder IS NOT NULL AND lower(d.folder) LIKE " <> likeParam <> " ESCAPE '\\')"
+                                <> " OR EXISTS (SELECT 1 FROM document_tags dt WHERE dt.owner_id = :ownerId AND dt.document_id = d.id AND dt.tag_lower LIKE " <> likeParam <> " ESCAPE '\\'))"
 
                         sqlClause :: Text
                         sqlClause = if isNeg then "NOT " <> likeExpr else likeExpr

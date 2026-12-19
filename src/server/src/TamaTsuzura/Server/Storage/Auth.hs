@@ -74,6 +74,8 @@ module TamaTsuzura.Server.Storage.Auth
     , parseTrustedProxiesList
     , ipMatchesTrustedProxy
       -- re-export (ブルートフォース・Argon2id DoS 防御レート制限)
+    , BackoffLimitKey(..)
+    , BurstLimitKey(..)
     , BurstLimitSpec(..)
     , IpRateLimitReceipt(..)
     , loginRateLimitBackoffSeconds
@@ -106,6 +108,7 @@ import           Control.Monad                        (forM_, unless, when)
 import           Control.Monad.IO.Class               (liftIO)
 import           Data.Bifunctor                       (first)
 import qualified Data.Char                            as Char
+import           Data.Int                             (Int64)
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import           Data.Time.Clock                      (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
@@ -156,7 +159,9 @@ import           TamaTsuzura.Server.Storage.IpCidr
     , rateLimitIpBucket
     )
 import           TamaTsuzura.Server.Storage.RateLimit
-    ( BurstLimitSpec(..)
+    ( BackoffLimitKey(..)
+    , BurstLimitKey(..)
+    , BurstLimitSpec(..)
     , IpRateLimitReceipt(..)
     , checkLoginRateLimit
     , checkLoginRateLimitAt
@@ -184,7 +189,11 @@ import           TamaTsuzura.Server.Storage.RateLimit
     , unlockIpRateLimitsWithPrefix
     , unlockUserRateLimits
     )
-import           TamaTsuzura.Server.Storage.Time      (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Time
+    ( truncateToMicros
+    , unixMicrosToUtcTime
+    , utcTimeToUnixMicros
+    )
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -431,8 +440,8 @@ data UserDbRow = UserDbRow
     , username     :: !Text
     , displayName  :: !(Maybe Text)
     , passwordHash :: !Text
-    , createdAt    :: !Text
-    , updatedAt    :: !Text
+    , createdAt    :: !Int64
+    , updatedAt    :: !Int64
     }
 
 instance FromRow UserDbRow where
@@ -443,15 +452,15 @@ data SessionJoinDbRow = SessionJoinDbRow
     , sessionId        :: !Text
     , userId           :: !Text
     , csrfToken        :: !Text
-    , sessionCreatedAt :: !Text
-    , sessionExpiresAt :: !Text
-    , lastAccessedAt   :: !Text
+    , sessionCreatedAt :: !Int64
+    , sessionExpiresAt :: !Int64
+    , lastAccessedAt   :: !Int64
     , userAgentSummary :: !(Maybe Text)
     , createdIp        :: !(Maybe Text)
     , lastSeenIp       :: !(Maybe Text)
     , username         :: !Text
     , displayName      :: !(Maybe Text)
-    , userCreatedAt    :: !Text
+    , userCreatedAt    :: !Int64
     }
 
 instance FromRow SessionJoinDbRow where
@@ -474,9 +483,9 @@ instance FromRow SessionJoinDbRow where
 data ActiveSessionDbRow = ActiveSessionDbRow
     { tokenHash        :: !Text
     , sessionId        :: !Text
-    , createdAt        :: !Text
-    , lastAccessedAt   :: !Text
-    , expiresAt        :: !Text
+    , createdAt        :: !Int64
+    , lastAccessedAt   :: !Int64
+    , expiresAt        :: !Int64
     , userAgentSummary :: !(Maybe Text)
     , createdIp        :: !(Maybe Text)
     , lastSeenIp       :: !(Maybe Text)
@@ -583,7 +592,7 @@ updateUserDisplayName handle uid mDisplayName = do
                 txExecute
                     "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?"
                     ( fmap toText mDisplayName
-                    , formatSqliteUtcTime (truncateToMicros now)
+                    , utcTimeToUnixMicros (truncateToMicros now)
                     , toText uid
                     )
                 pure UserProfile
@@ -612,7 +621,7 @@ updateUserPassword handle uid newPwHash = do
                 txExecute
                     "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"
                     ( passwordHashToText newPwHash
-                    , formatSqliteUtcTime (truncateToMicros now)
+                    , utcTimeToUnixMicros (truncateToMicros now)
                     , toText uid
                     )
                 txExecute "DELETE FROM sessions WHERE user_id = ?" (Only (toText uid))
@@ -667,7 +676,7 @@ changeUserPasswordAndRotateSessionWithMeta handle uid newPwHash ttl clientMeta =
                         txExecute
                             "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"
                             ( passwordHashToText newPwHash
-                            , formatSqliteUtcTime created
+                            , utcTimeToUnixMicros created
                             , toText uid
                             )
                         txExecute "DELETE FROM sessions WHERE user_id = ?" (Only (toText uid))
@@ -844,8 +853,8 @@ lookupValidSessionAt ::
     -> IO (Either StorageError (Maybe AuthenticatedSession))
 lookupValidSessionAt handle tokenHashVal now =
     runReadTx handle $ do
-        let nowText :: Text
-            nowText = formatSqliteUtcTime now
+        let nowUs :: Int64
+            nowUs = utcTimeToUnixMicros now
         mRow <- txQueryOptional
             ("session primary key: " <> toText tokenHashVal)
             "SELECT s.token_hash, s.session_id, s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_accessed_at,\
@@ -854,7 +863,7 @@ lookupValidSessionAt handle tokenHashVal now =
             \ FROM sessions s\
             \ INNER JOIN users u ON u.id = s.user_id\
             \ WHERE s.token_hash = ? AND s.expires_at > ?"
-            (toText tokenHashVal, nowText)
+            (toText tokenHashVal, nowUs)
             :: StorageTx 'ReadOnly (Maybe SessionJoinDbRow)
         traverse (txLiftEither . decodeSessionJoinRow) mRow
 
@@ -877,8 +886,8 @@ listUserActiveSessionsAt ::
     -> IO (Either StorageError [ActiveSessionInfo])
 listUserActiveSessionsAt handle uid currentTokenHash now =
     runReadTx handle $ do
-        let nowText :: Text
-            nowText = formatSqliteUtcTime (truncateToMicros now)
+        let nowUs :: Int64
+            nowUs = utcTimeToUnixMicros (truncateToMicros now)
 
             curHashText :: Text
             curHashText = toText currentTokenHash
@@ -889,7 +898,7 @@ listUserActiveSessionsAt handle uid currentTokenHash now =
             \ WHERE user_id = ? AND expires_at > ?\
             \ ORDER BY CASE WHEN token_hash = ? THEN 0 ELSE 1 END ASC,\
             \          last_accessed_at DESC, created_at DESC, session_id ASC"
-            (toText uid, nowText, curHashText)
+            (toText uid, nowUs, curHashText)
             :: StorageTx 'ReadOnly [ActiveSessionDbRow]
         txLiftEither (traverse (decodeActiveSessionRow curHashText) rows)
 
@@ -926,29 +935,29 @@ touchSessionWithIpAt handle tokenHashVal now mNewExpiresAt mRawIp =
                     pure (Left (CorruptedData "Extended session expiration timestamp must be strictly after access timestamp"))
             _ ->
                 runImmediateTx handle $ do
-                    let accessedText :: Text
-                        accessedText = formatSqliteUtcTime accessed
+                    let accessedUs :: Int64
+                        accessedUs = utcTimeToUnixMicros accessed
                     case (mNextExpires, mNormIp) of
                         (Nothing, Nothing) ->
                             txExecute
                                 "UPDATE sessions SET last_accessed_at = ?\
                                 \ WHERE token_hash = ? AND expires_at > ?"
-                                (accessedText, toText tokenHashVal, accessedText)
+                                (accessedUs, toText tokenHashVal, accessedUs)
                         (Nothing, Just ip) ->
                             txExecute
                                 "UPDATE sessions SET last_accessed_at = ?, last_seen_ip = ?\
                                 \ WHERE token_hash = ? AND expires_at > ?"
-                                (accessedText, ip, toText tokenHashVal, accessedText)
+                                (accessedUs, ip, toText tokenHashVal, accessedUs)
                         (Just nextExp, Nothing) ->
                             txExecute
                                 "UPDATE sessions SET last_accessed_at = ?, expires_at = ?\
                                 \ WHERE token_hash = ? AND expires_at > ?"
-                                (accessedText, formatSqliteUtcTime nextExp, toText tokenHashVal, accessedText)
+                                (accessedUs, utcTimeToUnixMicros nextExp, toText tokenHashVal, accessedUs)
                         (Just nextExp, Just ip) ->
                             txExecute
                                 "UPDATE sessions SET last_accessed_at = ?, expires_at = ?, last_seen_ip = ?\
                                 \ WHERE token_hash = ? AND expires_at > ?"
-                                (accessedText, formatSqliteUtcTime nextExp, ip, toText tokenHashVal, accessedText)
+                                (accessedUs, utcTimeToUnixMicros nextExp, ip, toText tokenHashVal, accessedUs)
                     updatedRows <- txChanges
                     pure (updatedRows > 0)
 
@@ -1010,15 +1019,15 @@ deleteOtherUserSessionsAt ::
     -> IO (Either StorageError Int)
 deleteOtherUserSessionsAt handle uid currentTokenHash now =
     runImmediateTx handle $ do
-        let nowText :: Text
-            nowText = formatSqliteUtcTime (truncateToMicros now)
+        let nowUs :: Int64
+            nowUs = utcTimeToUnixMicros (truncateToMicros now)
         txExecute
             "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ? AND expires_at > ?"
-            (toText uid, toText currentTokenHash, nowText)
+            (toText uid, toText currentTokenHash, nowUs)
         revokedActive <- txChanges
         txExecute
             "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?"
-            (toText uid, nowText)
+            (toText uid, nowUs)
         pure revokedActive
 
 -- | 指定ユーザーに属するすべてのセッションを一括失効させ、削除件数を返す。
@@ -1062,8 +1071,8 @@ insertUserInTx uid now uname mDisplayName pwHash = do
     let timestamp :: UTCTime
         timestamp = truncateToMicros now
 
-        timestampText :: Text
-        timestampText = formatSqliteUtcTime timestamp
+        timestampUs :: Int64
+        timestampUs = utcTimeToUnixMicros timestamp
 
         stored :: StoredUser
         stored = StoredUser
@@ -1084,8 +1093,8 @@ insertUserInTx uid now uname mDisplayName pwHash = do
         , toText uname
         , fmap toText mDisplayName
         , passwordHashToText pwHash
-        , timestampText
-        , timestampText
+        , timestampUs
+        , timestampUs
         )
     initUserStorageUsageInTx uid
     pure stored
@@ -1106,11 +1115,11 @@ insertSessionWithLimitInTx maxSessions tokenHashVal uid csrf created expires cli
     rawSessionUuid <- liftIO UUID4.nextRandom
     sid <- txLiftEither $
         first (\ vErr -> CorruptedData ("Failed to generate SessionId: " <> toText vErr)) (mkSessionId (UUID.toText rawSessionUuid))
-    let createdText :: Text
-        createdText = formatSqliteUtcTime created
+    let createdUs :: Int64
+        createdUs = utcTimeToUnixMicros created
 
-        expiresText :: Text
-        expiresText = formatSqliteUtcTime expires
+        expiresUs :: Int64
+        expiresUs = utcTimeToUnixMicros expires
 
         cap :: Int
         cap = maxSessionsPerUserValue maxSessions
@@ -1122,7 +1131,7 @@ insertSessionWithLimitInTx maxSessions tokenHashVal uid csrf created expires cli
         mIp = normalizeSessionIp clientMeta.clientIp
     countRows <- txQuery
         "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?"
-        (toText uid, createdText)
+        (toText uid, createdUs)
         :: StorageTx 'ReadWrite [Only Int]
     let existingCount :: Int
         existingCount = case countRows of
@@ -1140,7 +1149,7 @@ insertSessionWithLimitInTx maxSessions tokenHashVal uid csrf created expires cli
             \   ORDER BY last_accessed_at ASC, created_at ASC, token_hash ASC\
             \   LIMIT ?\
             \ )"
-            (toText uid, createdText, evictCount)
+            (toText uid, createdUs, evictCount)
     let stored :: StoredSession
         stored = StoredSession
             { tokenHash        = tokenHashVal
@@ -1162,11 +1171,11 @@ insertSessionWithLimitInTx maxSessions tokenHashVal uid csrf created expires cli
           , toText sid
           , toText uid
           , toText csrf
-          , createdText
+          , createdUs
           )
         SQLite.:.
-          ( expiresText
-          , createdText
+          ( expiresUs
+          , createdUs
           , mUa
           , mIp
           , mIp
@@ -1180,7 +1189,7 @@ deleteSessionByHashInTx tokenHashVal =
 
 purgeExpiredSessionsInTx :: UTCTime -> StorageTx 'ReadWrite Int
 purgeExpiredSessionsInTx now = do
-    txExecute "DELETE FROM sessions WHERE expires_at <= ?" (Only (formatSqliteUtcTime now))
+    txExecute "DELETE FROM sessions WHERE expires_at <= ?" (Only (utcTimeToUnixMicros now))
     txChanges
 
 userIdExistsInTx :: UserId -> StorageTx m Bool
@@ -1199,8 +1208,8 @@ decodeUserRow row = do
     uname        <- decodeCanonicalUsername row.username
     mDisplayName <- traverse (mapValidationToCorrupted "users.display_name" . mkDisplayName) row.displayName
     pwHash       <- first (\ err -> CorruptedData ("Invalid users.password_hash in database: " <> toText err)) (parsePasswordHash row.passwordHash)
-    createdAt    <- parseSqliteUtcTime row.createdAt
-    updatedAt    <- parseSqliteUtcTime row.updatedAt
+    createdAt    <- unixMicrosToUtcTime row.createdAt
+    updatedAt    <- unixMicrosToUtcTime row.updatedAt
     Right StoredUser
         { profile      = UserProfile
             { id          = uid
@@ -1218,12 +1227,12 @@ decodeSessionJoinRow row = do
     sid              <- mapValidationToCorrupted "sessions.session_id" (mkSessionId row.sessionId)
     uid              <- mapValidationToCorrupted "sessions.user_id" (mkUserId row.userId)
     csrf             <- mapValidationToCorrupted "sessions.csrf_token" (mkCsrfToken row.csrfToken)
-    sessionCreatedAt <- parseSqliteUtcTime row.sessionCreatedAt
-    sessionExpiresAt <- parseSqliteUtcTime row.sessionExpiresAt
-    lastAccessedAt   <- parseSqliteUtcTime row.lastAccessedAt
+    sessionCreatedAt <- unixMicrosToUtcTime row.sessionCreatedAt
+    sessionExpiresAt <- unixMicrosToUtcTime row.sessionExpiresAt
+    lastAccessedAt   <- unixMicrosToUtcTime row.lastAccessedAt
     uname            <- decodeCanonicalUsername row.username
     mDisplayName     <- traverse (mapValidationToCorrupted "users.display_name" . mkDisplayName) row.displayName
-    userCreatedAt    <- parseSqliteUtcTime row.userCreatedAt
+    userCreatedAt    <- unixMicrosToUtcTime row.userCreatedAt
     Right AuthenticatedSession
         { session = StoredSession
             { tokenHash        = tokenHashVal
@@ -1248,9 +1257,9 @@ decodeSessionJoinRow row = do
 decodeActiveSessionRow :: Text -> ActiveSessionDbRow -> Either StorageError ActiveSessionInfo
 decodeActiveSessionRow curHashText row = do
     sid            <- mapValidationToCorrupted "sessions.session_id" (mkSessionId row.sessionId)
-    createdAt      <- parseSqliteUtcTime row.createdAt
-    lastAccessedAt <- parseSqliteUtcTime row.lastAccessedAt
-    expiresAt      <- parseSqliteUtcTime row.expiresAt
+    createdAt      <- unixMicrosToUtcTime row.createdAt
+    lastAccessedAt <- unixMicrosToUtcTime row.lastAccessedAt
+    expiresAt      <- unixMicrosToUtcTime row.expiresAt
     Right ActiveSessionInfo
         { sessionId        = sid
         , createdAt        = createdAt

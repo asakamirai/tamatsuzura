@@ -31,8 +31,8 @@ import           System.OsPath                         (OsPath)
 import qualified System.OsPath                         as OS
 import           TamaTsuzura.Server.Storage.Error      (StorageError(..))
 import           TamaTsuzura.Server.Storage.FileMode   (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
-import           TamaTsuzura.Server.Storage.Migrations (initializeSchema)
-import           TamaTsuzura.Server.Storage.Schema     (currentSchemaVersion)
+import           TamaTsuzura.Server.Storage.Migrations (checkSchemaCompatibilityReadOnly, initializeSchema)
+import           TamaTsuzura.Server.Storage.Schema     (currentSchemaVersion, minSupportedSchemaVersion)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle(..)
     , StorageRunner(..)
@@ -78,17 +78,26 @@ openConfiguredConnectionWithRestore restore cfg = catchSqliteErrors $ do
   where
     initConn :: SQLite.Connection -> IO (Either StorageError StorageHandle)
     initConn conn = do
-        eConfigured <- configureConnection cfg conn
-        case eConfigured of
+        -- 1. 接続ローカルな非破壊 PRAGMA のみ先行設定し、旧世代 DB を 1 バイトも書き換える前に互換性検査する
+        eLocal <- configureConnectionLocal cfg conn
+        case eLocal of
             Left err -> pure (Left err)
             Right () -> do
-                eInitialized <- initializeSchema conn
-                case eInitialized of
+                eCompat <- checkSchemaCompatibilityReadOnly conn
+                case eCompat of
                     Left err -> pure (Left err)
-                    Right () -> pure $ Right StorageHandle
-                        { connection = conn
-                        , quotas     = cfg.quotas
-                        }
+                    Right () -> do
+                        eJournal <- configureJournalMode cfg conn
+                        case eJournal of
+                            Left err -> pure (Left err)
+                            Right () -> do
+                                eInitialized <- initializeSchema conn
+                                case eInitialized of
+                                    Left err -> pure (Left err)
+                                    Right () -> pure $ Right StorageHandle
+                                        { connection = conn
+                                        , quotas     = cfg.quotas
+                                        }
 
 -- | 例外を送出せず安全に 'StorageHandle' の接続を閉じる。
 closeHandleQuietly :: StorageHandle -> IO ()
@@ -185,15 +194,21 @@ synchronousPragmaForJournalMode effectiveMode
     | Txt.toLower effectiveMode == "wal" = "PRAGMA synchronous = NORMAL"
     | otherwise                          = "PRAGMA synchronous = FULL"
 
--- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
-configureConnection :: StorageConfig -> SQLite.Connection -> IO (Either StorageError ())
-configureConnection cfg conn = catchSqliteErrors $ do
+-- | 新規に開いた SQLite 接続へディスク書き込みを伴わない接続ローカル PRAGMA のみを適用する。
+-- 旧世代 DB 互換性検査の前に実行し、ファイルヘッダや WAL サイドカーを一切変更しない。
+configureConnectionLocal :: StorageConfig -> SQLite.Connection -> IO (Either StorageError ())
+configureConnectionLocal cfg conn = catchSqliteErrors $ do
     -- SQLite の PRAGMA 構文はバインドパラメータを受け付けないため、
     -- BusyTimeoutMs のスマートコンストラクタで範囲検証済みの整数値のみを埋め込む。
     let timeoutQuery :: SQLite.Query
         timeoutQuery = SQLite.Query ("PRAGMA busy_timeout = " <> Txt.pack (show (busyTimeoutMsValue cfg.busyTimeoutMs)))
     SQLite.execute_ conn timeoutQuery
     SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+    pure (Right ())
+
+-- | スキーマ互換性確認済みの接続へジャーナルモードおよび連動する @PRAGMA synchronous@ を適用する。
+configureJournalMode :: StorageConfig -> SQLite.Connection -> IO (Either StorageError ())
+configureJournalMode cfg conn = catchSqliteErrors $
     case cfg.target of
         StorageFile{} -> do
             eCurrentMode <- readSingleTextPragma conn "PRAGMA journal_mode"
@@ -230,6 +245,8 @@ checkStorageHealth handle = catchSqliteErrors $ do
                 Left err -> pure (Left err)
                 Right ver
                     | ver == currentSchemaVersion -> pure (Right ())
+                    | ver >= 1 && ver < minSupportedSchemaVersion ->
+                        pure (Left (LegacySchemaVersion ver currentSchemaVersion))
                     | otherwise ->
                         pure (Left (UnsupportedSchemaVersion ver currentSchemaVersion))
         _ ->

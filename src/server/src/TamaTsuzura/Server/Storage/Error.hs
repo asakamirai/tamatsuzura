@@ -105,6 +105,8 @@ data StorageError
       -- ^ ユーザー別の文書数・リビジョン数・総容量・設定サイズ・テンプレート数クォータを超過した (HTTP 413 相当)
     | RewindMemoryLimitExceeded !DocumentId !Int64
       -- ^ リビジョン巻き戻し時の累積差分読み込み量が安全上限を超過した (HTTP 413 相当)
+    | LegacySchemaVersion !Int !Int
+      -- ^ 新世代スキーマ (v19 以降) で直接開けない旧世代 DB (v18 以前) を検出した (検出値, 必要バージョン)
     | UnsupportedSchemaVersion !Int !Int
       -- ^ 本バイナリが対応していないスキーマバージョンを検出した (検出値, 対応バージョン)
     | CorruptedData !Text
@@ -173,6 +175,14 @@ instance ToText StorageError where
             <> " (limit: "
             <> Txt.pack (show maxBytes)
             <> " bytes)"
+    toText (LegacySchemaVersion actual required) =
+        "Legacy database schema version "
+            <> Txt.pack (show actual)
+            <> " is not compatible with new-generation schema v"
+            <> Txt.pack (show required)
+            <> ". No changes were made to the database file. Export your documents as a JSON/ZIP backup using the previous version, back up and move the old SQLite file, initialize a fresh v"
+            <> Txt.pack (show required)
+            <> " database, and import the backup (see docs/DEPLOY.md)."
     toText (UnsupportedSchemaVersion actual supported) =
         "Unsupported database schema version: "
             <> Txt.pack (show actual)
@@ -196,6 +206,7 @@ instance Exception StorageError
 -- | サーバ内部障害・インフラ異常として stderr へ構造化ログ出力すべき 'StorageError' かどうかを判定する。
 -- HTTP ハンドラおよび認証ミドルウェアの双方でこの単一判定関数を共有する。
 isInternalStorageError :: StorageError -> Bool
+isInternalStorageError LegacySchemaVersion{}      = True
 isInternalStorageError UnsupportedSchemaVersion{} = True
 isInternalStorageError CorruptedData{}            = True
 isInternalStorageError SqliteOperationError{}     = True
@@ -301,6 +312,11 @@ storageErrorToApiError err@UserQuotaExceeded{}          = ApiError
 storageErrorToApiError err@RewindMemoryLimitExceeded{}  = ApiError
     { code    = ErrPayloadTooLarge
     , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError LegacySchemaVersion{}            = ApiError
+    { code    = ErrInternalServer
+    , message = "Internal server error"
     , field   = Nothing
     }
 storageErrorToApiError UnsupportedSchemaVersion{}       = ApiError

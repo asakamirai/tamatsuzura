@@ -133,6 +133,8 @@ import           TamaTsuzura.Server.Storage
     )
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , BackoffLimitKey(..)
+    , BurstLimitKey(..)
     , BurstLimitSpec(..)
     , IpRateLimitReceipt(..)
     , SessionClientMeta(..)
@@ -185,6 +187,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , registerUserWithSessionWithMeta
     , releaseAuthSuccessAt
     , releaseRateLimitSuccessAt
+    , reserveAuthLimits
     , reserveAuthLimitsAt
     , reserveRateLimitsAt
     , rotateLoginSessionWithMeta
@@ -459,7 +462,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 eNonCanon <- withStorage cfg2 (`getUserById` uid)
                 eNonCanon `shouldSatisfy` isCorruptedData
 
-    it "rejects legacy schema v1 and v2 databases with UnsupportedSchemaVersion" $ do
+    it "rejects legacy schema v1 and v2 databases non-destructively with LegacySchemaVersion" $ do
         withTempDbPath "legacy-v1.sqlite3" $ \ dbPath -> do
             -- sqlite-simple の withConnection には OsPath 版がないためテスト準備時のみ String へ変換する
             dbStr <- OS.decodeFS dbPath
@@ -467,14 +470,14 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 SQLite.execute_ conn "PRAGMA user_version = 1"
             anyUid <- mustRight (mkUserId "any")
             eRes <- withStorage (defaultStorageConfig dbPath) (`getUserById` anyUid)
-            eRes `shouldBe` Left (UnsupportedSchemaVersion 1 currentSchemaVersion)
+            eRes `shouldBe` Left (LegacySchemaVersion 1 currentSchemaVersion)
         withTempDbPath "legacy-v2.sqlite3" $ \ dbPath -> do
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute_ conn "PRAGMA user_version = 2"
             anyUid <- mustRight (mkUserId "any")
             eRes <- withStorage (defaultStorageConfig dbPath) (`getUserById` anyUid)
-            eRes `shouldBe` Left (UnsupportedSchemaVersion 2 currentSchemaVersion)
+            eRes `shouldBe` Left (LegacySchemaVersion 2 currentSchemaVersion)
 
     it "rejects invalid session expiry timestamps on createSessionWith and touchSessionAt" $
         withInMemory $ \ storage -> do
@@ -722,14 +725,14 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             listed `shouldSatisfy` Txt.isInfixOf "@m17_admin_u"
 
             -- Lock user via 5 failures (simple + composite keys) and verify underscore-safe isolation vs unrelated user
-            let lockKey :: Text
-                lockKey = "login:m17_admin_u"
-                compositeKey :: Text
-                compositeKey = "login:m17_admin_u:198.51.100.10"
-                pwChangeKey :: Text
-                pwChangeKey = "pwchange:m17_admin_u:198.51.100.10"
-                otherLikeKey :: Text
-                otherLikeKey = "login:m17xadmin_u:198.51.100.10"
+            let lockKey :: BackoffLimitKey
+                lockKey = LoginUserOnly "m17_admin_u"
+                compositeKey :: BackoffLimitKey
+                compositeKey = LoginUserIp "m17_admin_u" "198.51.100.10"
+                pwChangeKey :: BackoffLimitKey
+                pwChangeKey = PwChangeUserIp "m17_admin_u" "198.51.100.10"
+                otherLikeKey :: BackoffLimitKey
+                otherLikeKey = LoginUserIp "m17xadmin_u" "198.51.100.10"
             mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])
             mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` compositeKey)) ([1 .. 5] :: [Int])
             mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` pwChangeKey)) ([1 .. 5] :: [Int])
@@ -753,28 +756,28 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 ipv6Target = "fe80::1"
                 ipv6SuffixCollision :: Text
                 ipv6SuffixCollision = "2001:db8:fe80::1"
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> ipTarget))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("register-ip:" <> ipTarget))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipTarget))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("pwchange:alice:" <> ipTarget))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipPrefixCollision))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> ipv6Target))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipv6Target))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipv6SuffixCollision))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (RegisterIpOnly ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "alice" ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (PwChangeUserIp "alice" ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "alice" ipPrefixCollision))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly ipv6Target))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "alice" ipv6Target))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "alice" ipv6SuffixCollision))
 
             unlockIpMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockIp ipTarget)
             unlockIpMsg `shouldSatisfy` Txt.isInfixOf "cleared 4"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> ipTarget))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("register-ip:" <> ipTarget))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipTarget))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("pwchange:alice:" <> ipTarget))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipPrefixCollision))) >>= (`shouldSatisfy` isJust)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly ipTarget)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` RegisterIpOnly ipTarget)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginUserIp "alice" ipTarget)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` PwChangeUserIp "alice" ipTarget)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginUserIp "alice" ipPrefixCollision)) >>= (`shouldSatisfy` isJust)
 
             unlockIpv6Msg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockIp "FE80::1")
             unlockIpv6Msg `shouldSatisfy` Txt.isInfixOf "cleared 2"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> ipv6Target))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipv6Target))) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipv6SuffixCollision))) >>= (`shouldSatisfy` isJust)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly ipv6Target)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginUserIp "alice" ipv6Target)) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginUserIp "alice" ipv6SuffixCollision)) >>= (`shouldSatisfy` isJust)
 
             -- M20 Phase 2: reserveRateLimitsAt enforces pre-Argon2id lockout atomically and releaseRateLimitSuccessAt
             -- does not leave an IP re-locked when a valid login succeeds after an expired IP lockout
@@ -782,10 +785,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 tRes = utcAt 2026 3 10 14 0 0 0
                 tAfterExpiry :: UTCTime
                 tAfterExpiry = utcAt 2026 3 10 14 1 0 0
-                rUserKey :: Text
-                rUserKey = "login:burst_u:198.51.100.77"
-                rIpKey :: Text
-                rIpKey = "login-ip:198.51.100.77"
+                rUserKey :: BackoffLimitKey
+                rUserKey = LoginUserIp "burst_u" "198.51.100.77"
+                rIpKey :: BackoffLimitKey
+                rIpKey = LoginIpOnly "198.51.100.77"
             r1 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tRes)
             r1 `shouldBe` Nothing
             r2 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tRes)
@@ -815,21 +818,21 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 tRecent = utcAt 2026 3 10 11 0 0 0
                 tBase :: UTCTime
                 tBase = utcAt 2026 3 10 12 30 0 0
-            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:stale_u" tStale)
-            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:recent_u" tRecent)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h (LoginUserOnly "stale_u") tStale)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h (LoginUserOnly "recent_u") tRecent)
             purgedRlCount <- mustRight =<< withStorage cfg (`purgeExpiredRateLimitsAt` tBase)
             purgedRlCount `shouldBe` 1
             -- recent_u still has its failure count (4 more failures trigger lockout on 5th)
-            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:recent_u" tBase)) ([1 .. 4] :: [Int])
-            recentLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h "login:recent_u" tBase)
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h (LoginUserOnly "recent_u") tBase)) ([1 .. 4] :: [Int])
+            recentLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h (LoginUserOnly "recent_u") tBase)
             recentLocked `shouldSatisfy` isJust
             -- checkRateLimitsAt returns the maximum retry-after across multiple keys and supports custom thresholds
             rateLimitBackoffSecondsWithThreshold 20 19 `shouldBe` 0
             rateLimitBackoffSecondsWithThreshold 20 20 `shouldBe` 15
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_a" tBase)
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_b" tBase)
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_b" tBase)
-            maxRetry <- mustRight =<< withStorage cfg (\ h -> checkRateLimitsAt h ["login:multi_a", "login:multi_b"] tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 (LoginUserOnly "multi_a") tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 (LoginUserOnly "multi_b") tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 (LoginUserOnly "multi_b") tBase)
+            maxRetry <- mustRight =<< withStorage cfg (\ h -> checkRateLimitsAt h [LoginUserOnly "multi_a", LoginUserOnly "multi_b"] tBase)
             maxRetry `shouldBe` Just 30
 
             -- purge-trash removes old trashed docs while keeping recent trashed and active docs
@@ -868,21 +871,16 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             lockedAfterDel <- mustRight =<< withStorage cfg (`checkLoginRateLimit` lockKey)
             lockedAfterDel `shouldBe` Nothing
 
-    it "supports DELETE journal mode, v5-to-v6 migration, and SQLite login rate-limit backoff" $
+    it "supports DELETE journal mode and SQLite login rate-limit backoff" $
         withTempDbPath "auth-m13-p3.sqlite3" $ \ dbPath -> do
-            -- Direct v5 -> v6 migration test: drop auth_rate_limits and set user_version = 5
             let baseCfg :: StorageConfig
                 baseCfg = defaultStorageConfig dbPath
             unameV5 <- mustRight (mkUsername "v5_survivor")
             pwV5 <- mustRight (mkPassword "v5-secret-pass-1")
             hV5 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pwV5)
             createdV5 <- mustRight =<< withStorage baseCfg (\ h -> createUser h unameV5 Nothing hV5)
-            dbStr <- OS.decodeFS dbPath
-            SQLite.withConnection dbStr $ \ conn -> do
-                SQLite.execute_ conn "DROP TABLE auth_rate_limits"
-                SQLite.execute_ conn "PRAGMA user_version = 5"
 
-            -- Reopen in DELETE journal mode: migrates v5 -> v6, preserves v5 user, creates auth_rate_limits
+            -- Reopen in DELETE journal mode: preserves user and operates cleanly on structured rate-limit tables
             let delCfg :: StorageConfig
                 delCfg = StorageConfig
                     { target        = StorageFile dbPath
@@ -904,19 +902,21 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             let t0 :: UTCTime
                 t0 = utcAt 2026 11 23 10 0 0 0
-            mapM_ (\ _ -> mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h "login:bob" t0)) ([1 .. 4] :: [Int])
-            mBeforeLock <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" t0)
+                bobKey :: BackoffLimitKey
+                bobKey = LoginUserOnly "bob"
+            mapM_ (\ _ -> mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h bobKey t0)) ([1 .. 4] :: [Int])
+            mBeforeLock <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h bobKey t0)
             mBeforeLock `shouldBe` Nothing
 
-            b5 <- mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h "login:bob" t0)
+            b5 <- mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h bobKey t0)
             b5 `shouldBe` 15
-            mLocked <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" (addUTCTime 5 t0))
+            mLocked <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h bobKey (addUTCTime 5 t0))
             mLocked `shouldBe` Just 10
-            mAfterExp <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" (addUTCTime 16 t0))
+            mAfterExp <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h bobKey (addUTCTime 16 t0))
             mAfterExp `shouldBe` Nothing
 
-            () <- mustRight =<< withStorage delCfg (`clearLoginRateLimit` "login:bob")
-            mCleared <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" t0)
+            () <- mustRight =<< withStorage delCfg (`clearLoginRateLimit` bobKey)
+            mCleared <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h bobKey t0)
             mCleared `shouldBe` Nothing
 
     it "M22 Phase 1: protects newly created SQLite DBs with 0600 (preserving existing mode), rejects non-existent DBs in non-create admin commands, and normalizes IPv6" $
@@ -957,10 +957,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     bits `shouldBe` 0o600
                     -- Existing shared-group DB permissions (e.g. 0660) must be preserved across reopen
                     setPosixPermissionBits dbPathStr 0o660
-                    _ <- mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-ip:198.51.100.99")
+                    _ <- mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly "198.51.100.99")
                     mAfterWithStorage <- getPosixPermissionBits dbPathStr
                     mAfterWithStorage `shouldBe` Just 0o660
-                    _ <- withRequestStorage cfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` "login-ip:198.51.100.99"))
+                    _ <- withRequestStorage cfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` LoginIpOnly "198.51.100.99"))
                     mAfterReqStorage <- getPosixPermissionBits dbPathStr
                     mAfterReqStorage `shouldBe` Just 0o660
 
@@ -968,7 +968,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             reqDbPath <- (OS.takeDirectory dbPath OS.</>) <$> OS.encodeFS "m22-req.sqlite3"
             let reqCfg :: StorageConfig
                 reqCfg = defaultStorageConfig reqDbPath
-            _ <- withRequestStorage reqCfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` "login-ip:198.51.100.99"))
+            _ <- withRequestStorage reqCfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` LoginIpOnly "198.51.100.99"))
             reqDbPathStr <- OS.decodeFS reqDbPath
             mReqMode <- getPosixPermissionBits reqDbPathStr
             case mReqMode of
@@ -1005,12 +1005,12 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             parseWarpArgs ["--unknown"] `shouldBe` Left (ConfigUsageError warpUsageText)
 
             -- unlock-ip matches normalized IPv6 records regardless of input representation
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-ip:2001:db8::1")
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login:m22_user:2001:db8::1")
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly "2001:db8::1"))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "m22_user" "2001:db8::1"))
             unlockMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "")
                 (AdminUnlockIp "[2001:0DB8:0000:0000:0000:0000:0000:0001]")
             unlockMsg `shouldSatisfy` Txt.isInfixOf "cleared 2"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-ip:2001:db8::1")) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly "2001:db8::1")) >>= (`shouldBe` Nothing)
 
     it "M32 Phase 1: enforces IPv6 /64 bucketing, strict IP validation, Argon2id burst caps, session caps, concurrent lock-reset safety, and admin unlock parity" $
         withTempDbPath "m32-p1.sqlite3" $ \ dbPath -> do
@@ -1067,10 +1067,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 tLater = addUTCTime 30 tBase
                 tConcurrent :: UTCTime
                 tConcurrent = addUTCTime 31 tBase
-                ipKey :: Text
-                ipKey = "login-ip:198.51.100.88"
-                uKey :: Text
-                uKey = "login:alice:198.51.100.88"
+                ipKey :: BackoffLimitKey
+                ipKey = LoginIpOnly "198.51.100.88"
+                uKey :: BackoffLimitKey
+                uKey = LoginUserIp "alice" "198.51.100.88"
             -- Seed 2 prior failures at tBase (threshold=2 -> locked until tBase+15s)
             _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKey, 2)] [] Nothing tBase)
             _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKey, 2)] [] Nothing tBase)
@@ -1088,8 +1088,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mStillLocked `shouldSatisfy` isJust
 
             -- When curLocked > writtenLockedUntil BUT nextCnt < threshold, releaseAuthSuccessAt unlocks
-            let ipKeyBelow :: Text
-                ipKeyBelow = "login-ip:198.51.100.87"
+            let ipKeyBelow :: BackoffLimitKey
+                ipKeyBelow = LoginIpOnly "198.51.100.87"
             eResBelow <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyBelow, 2)] [] (Just ipKeyBelow) tBase)
             receiptBelow <- case eResBelow of
                 Right (Just rcpt) -> pure rcpt
@@ -1102,8 +1102,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mBelowUnlocked `shouldBe` Nothing
 
             -- When NO concurrent failure occurs, releaseAuthSuccessAt unlocks tentative lock and restores previousUpdatedAt
-            let ipKeyNat :: Text
-                ipKeyNat = "login-ip:198.51.100.89"
+            let ipKeyNat :: BackoffLimitKey
+                ipKeyNat = LoginIpOnly "198.51.100.89"
             _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] Nothing tBase)
             _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] Nothing tBase)
             eResNat <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] (Just ipKeyNat) tLater)
@@ -1119,10 +1119,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             -- Success-independent Argon2id burst limit is NOT cleared by releaseAuthSuccessAt
             let burstSpec :: BurstLimitSpec
-                burstSpec = BurstLimitSpec { rateKey = "argon2-user:burst_bob", maxRequests = 2, windowSeconds = 60 }
+                burstSpec = BurstLimitSpec { burstKey = Argon2UserBurst "burst_bob", maxRequests = 2, windowSeconds = 60 }
             bRes1 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing tBase)
             bRes1 `shouldSatisfy` either (const False) (const True)
-            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h ["login:burst_bob:198.51.100.1"] Nothing tBase)
+            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h [LoginUserIp "burst_bob" "198.51.100.1"] Nothing tBase)
             bRes2 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing (addUTCTime 1 tBase))
             bRes2 `shouldSatisfy` either (const False) (const True)
             bRes3 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing (addUTCTime 2 tBase))
@@ -1132,10 +1132,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             bRes4 `shouldSatisfy` either (const False) (const True)
 
             -- Slow distributed failures spaced across separate 60s windows still trigger IP-independent login-user threshold (20)
-            let slowUserKey :: Text
-                slowUserKey = "login-user:slow_dist_victim"
+            let slowUserKey :: BackoffLimitKey
+                slowUserKey = LoginUserOnly "slow_dist_victim"
                 slowBurst :: BurstLimitSpec
-                slowBurst = BurstLimitSpec { rateKey = "argon2-user:slow_dist_victim", maxRequests = 15, windowSeconds = 60 }
+                slowBurst = BurstLimitSpec { burstKey = Argon2UserBurst "slow_dist_victim", maxRequests = 15, windowSeconds = 60 }
             mapM_ (\ i -> do
                 let ti :: UTCTime
                     ti = addUTCTime (fromIntegral (i * 10)) tBase
@@ -1177,39 +1177,47 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mLookup2 `shouldBe` Nothing
             mLookup3 `shouldSatisfy` isJust
 
-            -- Admin unlock-ip clears IPv6 /64 (and /56) bucket keys + argon2-ip keys; unlock-user clears login-user/pwchange-user/argon2-user
+            -- Admin unlock-ip clears IPv6 /64 (and /56) bucket keys across BOTH auth_backoff_limits and auth_burst_limits;
+            -- unlock-user clears login-user/pwchange-user/argon2-user across both tables
             let v6Bucket56 :: Text
                 v6Bucket56 = "2001:db8:abcd:1200::/56"
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> v6Bucket56))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("argon2-ip:" <> v6Bucket56))
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:cap_user:" <> v6Bucket56))
+                v6IpBurst :: BurstLimitSpec
+                v6IpBurst = BurstLimitSpec { burstKey = Argon2IpBurst v6Bucket56, maxRequests = 1, windowSeconds = 60 }
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly v6Bucket56))
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimits h [] [v6IpBurst] Nothing)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserIp "cap_user" v6Bucket56))
             unlock56Msg <- mustRight =<< runAdminCommandWithPrefix cfg fastTestPasswordHashParams prefix56 (pure "")
                 (AdminUnlockIp "2001:db8:abcd:1299::42")
             unlock56Msg `shouldSatisfy` Txt.isInfixOf "cleared 3"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("argon2-ip:" <> v6Bucket56))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly v6Bucket56)) >>= (`shouldBe` Nothing)
+            bAfterUnlockIp <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimits h [] [v6IpBurst] Nothing)
+            bAfterUnlockIp `shouldSatisfy` either (const False) (const True)
 
             -- Direct CIDR unlock works end-to-end via parseAdminArgs + runAdminCommand, including ::ffff:a.b.c.d/128
             let v6Bucket64 :: Text
                 v6Bucket64 = "2001:db8:1111:2222::/64"
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> v6Bucket64))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly v6Bucket64))
             cidrOpts <- mustRight (parseAdminArgs ["unlock-ip", "--ip", "2001:db8:1111:2222::/64"])
             cidrMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") cidrOpts.command
             cidrMsg `shouldSatisfy` Txt.isInfixOf "cleared 1"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> v6Bucket64))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginIpOnly v6Bucket64)) >>= (`shouldBe` Nothing)
 
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-ip:192.0.2.1")
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginIpOnly "192.0.2.1"))
             clearedMappedCidr <- mustRight =<< withStorage cfg (\ h -> unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits h "::ffff:192.0.2.1/128")
             clearedMappedCidr `shouldBe` 1
 
-            -- unlock-user clears IP-independent login-user / pwchange-user / argon2-user keys
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-user:cap_user")
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "pwchange-user:cap_user")
-            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "argon2-user:cap_user")
+            -- unlock-user clears IP-independent login-user / pwchange-user / argon2-user keys across both tables
+            let capUserBurst :: BurstLimitSpec
+                capUserBurst = BurstLimitSpec { burstKey = Argon2UserBurst "cap_user", maxRequests = 1, windowSeconds = 60 }
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (LoginUserOnly "cap_user"))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 (PwChangeUserOnly "cap_user"))
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimits h [] [capUserBurst] Nothing)
             unlockCapMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockUser "cap_user")
             unlockCapMsg `shouldSatisfy` Txt.isInfixOf "cleared 3"
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-user:cap_user")) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "pwchange-user:cap_user")) >>= (`shouldBe` Nothing)
-            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "argon2-user:cap_user")) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` LoginUserOnly "cap_user")) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` PwChangeUserOnly "cap_user")) >>= (`shouldBe` Nothing)
+            bAfterUnlockUser <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimits h [] [capUserBurst] Nothing)
+            bAfterUnlockUser `shouldSatisfy` either (const False) (const True)
 
     it "M64 Phase 3: supports admin recalculate-storage CLI subcommand and repairs drifted storage counters" $
         withTempDbPath "m64-admin-recalc.sqlite3" $ \ dbPath -> do
@@ -1240,7 +1248,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             msg2 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminRecalculateStorage
             msg2 `shouldBe` "Recalculated storage usage for 1 user(s) / 1 document(s) (repaired 0 drifted user(s), 0 drifted document(s))"
 
-    it "M71 Phase 2: summarizes User-Agent/IP safely, migrates v15 sessions to v16 with unique session_id backfill, and manages per-session / revoke-others lifecycle" $
+    it "M71 Phase 2: summarizes User-Agent/IP safely and manages per-session / revoke-others lifecycle" $
         withTempDbPath "m71-p2-sessions.sqlite3" $ \ dbPath -> do
             -- 1. Pure User-Agent summarizer & IP normalizer
             summarizeUserAgent Nothing `shouldBe` Nothing
@@ -1263,67 +1271,12 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             normalizeSessionIp (Just "2001:0db8:0000:0000:0000:0000:0000:0001") `shouldBe` Just "2001:db8::1"
             normalizeSessionIp (Just "203.0.113.42") `shouldBe` Just "203.0.113.42"
 
-            -- 2. Direct v15 -> v16 migration with pre-existing sessions row
-            dbStr <- OS.decodeFS dbPath
-            SQLite.withConnection dbStr $ \ conn -> do
-                SQLite.execute_ conn
-                    "CREATE TABLE users (\
-                    \ id TEXT PRIMARY KEY NOT NULL,\
-                    \ username TEXT NOT NULL UNIQUE,\
-                    \ display_name TEXT,\
-                    \ password_hash TEXT NOT NULL,\
-                    \ created_at TEXT NOT NULL,\
-                    \ updated_at TEXT NOT NULL,\
-                    \ trash_retention_days INTEGER\
-                    \)"
-                SQLite.execute_ conn
-                    "CREATE TABLE sessions (\
-                    \ token_hash TEXT PRIMARY KEY NOT NULL,\
-                    \ user_id TEXT NOT NULL,\
-                    \ csrf_token TEXT NOT NULL,\
-                    \ created_at TEXT NOT NULL,\
-                    \ expires_at TEXT NOT NULL,\
-                    \ last_accessed_at TEXT NOT NULL\
-                    \)"
-                SQLite.execute_ conn
-                    "CREATE TABLE user_storage_usage (\
-                    \ user_id TEXT PRIMARY KEY NOT NULL,\
-                    \ active_bytes INTEGER NOT NULL DEFAULT 0,\
-                    \ trashed_bytes INTEGER NOT NULL DEFAULT 0,\
-                    \ preferences_bytes INTEGER NOT NULL DEFAULT 0\
-                    \)"
-                SQLite.execute_ conn
-                    "CREATE TABLE auth_rate_limits (\
-                    \ rate_key TEXT PRIMARY KEY NOT NULL,\
-                    \ failure_count INTEGER NOT NULL,\
-                    \ locked_until TEXT NOT NULL,\
-                    \ updated_at TEXT NOT NULL\
-                    \)"
-                SQLite.execute_ conn
-                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at, trash_retention_days)\
-                    \ VALUES ('v15-uid', 'v15user', NULL, '$argon2id$v=19$m=8192,t=1,p=1$MTIzNDU2Nzg5MDEyMzQ1Ng$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z', NULL)"
-                SQLite.execute_ conn
-                    "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_accessed_at)\
-                    \ VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'v15-uid', '47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU', '2026-12-01T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z')"
-                SQLite.execute_ conn "PRAGMA user_version = 15"
-
             let cfg :: StorageConfig
                 cfg = defaultStorageConfig dbPath
             p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
             p1.userVersion `shouldBe` currentSchemaVersion
-            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
-            p2.userVersion `shouldBe` currentSchemaVersion
 
-            v15Uid <- mustRight (mkUserId "v15-uid")
-            v15Rows <- SQLite.withConnection dbStr $ \ conn ->
-                SQLite.query_ conn "SELECT session_id FROM sessions WHERE user_id = 'v15-uid'" :: IO [Only Text]
-            case v15Rows of
-                [Only rawSid] -> do
-                    _ <- mustRight (mkSessionId rawSid)
-                    rawSid `shouldSatisfy` (/= "")
-                other -> expectationFailure ("Expected 1 backfilled session_id, got: " <> show other)
-
-            -- 3. Metadata recording, touchSessionWithIpAt, listUserActiveSessionsAt, deleteUserSessionById, deleteOtherUserSessionsAt
+            -- 2. Metadata recording, touchSessionWithIpAt, listUserActiveSessionsAt, deleteUserSessionById, deleteOtherUserSessionsAt
             aliceName <- mustRight (mkUsername "m71_sess_alice")
             bobName   <- mustRight (mkUsername "m71_sess_bob")
             pw <- mustRight (mkPassword "m71-secret-pass-1")
@@ -1348,6 +1301,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             sessA2.userAgentSummary `shouldBe` Just "Chrome on Linux"
             sessA2.createdIp `shouldBe` Just "198.51.100.20"
             sessA1.sessionId `shouldSatisfy` (/= sessA2.sessionId)
+            _ <- mustRight (mkSessionId (toText sessA1.sessionId))
 
             let tTouch :: UTCTime
                 tTouch = addUTCTime 60 sessA1.createdAt
@@ -1381,7 +1335,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 listUserActiveSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
             map (.sessionId) activeAfterOne `shouldBe` [sessA1.sessionId]
 
-            -- Add two more sessions, then deleteOtherUserSessionsAt revokes both while preserving sessA1 and v15 user's session
+            -- Add two more sessions, then deleteOtherUserSessionsAt revokes both while preserving sessA1
             (_, _) <- mustRight =<< withStorage cfg (\ h ->
                 rotateLoginSessionWithMeta h aliceU.profile.id defaultSessionTtlSeconds defaultMaxSessionsPerUser Nothing metaLinux)
             (_, _) <- mustRight =<< withStorage cfg (\ h ->
@@ -1392,13 +1346,12 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             activeAfterOthers <- mustRight =<< withStorage cfg (\ h ->
                 listUserActiveSessionsAt h aliceU.profile.id sessA1.tokenHash tTouch)
             map (.sessionId) activeAfterOthers `shouldBe` [sessA1.sessionId]
-            v15Uid `shouldSatisfy` (/= aliceU.profile.id)
 
-            -- 4. unlockIpRateLimitsWithPrefix cleans up delacct:<user>:<ip> for the target IP without touching other IPs
-            let delTargetKey :: Text
-                delTargetKey = "delacct:m71_sess_alice:203.0.113.10"
-                delOtherIpKey :: Text
-                delOtherIpKey = "delacct:m71_sess_alice:198.51.100.20"
+            -- 3. unlockIpRateLimitsWithPrefix cleans up DeleteAccountUserIp for the target IP without touching other IPs
+            let delTargetKey :: BackoffLimitKey
+                delTargetKey = DeleteAccountUserIp "m71_sess_alice" "203.0.113.10"
+                delOtherIpKey :: BackoffLimitKey
+                delOtherIpKey = DeleteAccountUserIp "m71_sess_alice" "198.51.100.20"
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h delTargetKey tTouch)) ([1 .. 5] :: [Int])
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h delOtherIpKey tTouch)) ([1 .. 5] :: [Int])
             mDelLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delTargetKey tTouch)
@@ -1410,17 +1363,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mOtherStillLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h delOtherIpKey tTouch)
             mOtherStillLocked `shouldSatisfy` isJust
 
-    it "migrates v16 to v17 cleanly and manages read-only document shares, expiry, rotation, trash revocation, and unlock-ip cleanup (M71 Phase 3)" $
+    it "manages read-only document shares, expiry, rotation, trash revocation, and unlock-ip cleanup (M71 Phase 3)" $
         withTempDbPath "m71-p3-share.sqlite3" $ \ dbPath -> do
             let cfg :: StorageConfig
                 cfg = defaultStorageConfig dbPath
-            -- 1. Build a v17 DB, downgrade user_version to 16 and drop document_shares to test v16->v17 migration
-            () <- mustRight =<< withStorage cfg (\ _ -> pure (Right ()))
-            rawDbPath <- OS.decodeFS dbPath
-            SQLite.withConnection rawDbPath $ \ conn -> do
-                SQLite.execute_ conn "DROP TABLE IF EXISTS document_shares"
-                SQLite.execute_ conn "PRAGMA user_version = 16"
-
             pragmas <- mustRight =<< withStorage cfg inspectStoragePragmas
             pragmas.userVersion `shouldBe` currentSchemaVersion
 
@@ -1497,15 +1443,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             eTrashShare <- withStorage cfg (\ h -> upsertDocumentShareAt h aliceU.profile.id doc.id tok1 Nothing KeepPasscode False t0)
             eTrashShare `shouldBe` Left (DocumentInTrash doc.id)
 
-            -- unlockIpRateLimitsWithPrefix cleans up share-unlock-ip:<ip> and share-unlock:<tokHash>:<ip>
+            -- unlockIpRateLimitsWithPrefix cleans up ShareUnlockIpOnly and ShareUnlockTokenIp
             let tokHash :: Text
                 tokHash = hashShareTokenForRateLimit tok2
-                shareIpKey :: Text
-                shareIpKey = "share-unlock-ip:203.0.113.55"
-                shareTokIpKey :: Text
-                shareTokIpKey = "share-unlock:" <> tokHash <> ":203.0.113.55"
-                otherShareKey :: Text
-                otherShareKey = "share-unlock:" <> tokHash <> ":198.51.100.77"
+                shareIpKey :: BackoffLimitKey
+                shareIpKey = ShareUnlockIpOnly "203.0.113.55"
+                shareTokIpKey :: BackoffLimitKey
+                shareTokIpKey = ShareUnlockTokenIp tokHash "203.0.113.55"
+                otherShareKey :: BackoffLimitKey
+                otherShareKey = ShareUnlockTokenIp tokHash "198.51.100.77"
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h shareIpKey t0)) ([1 .. 5] :: [Int])
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h shareTokIpKey t0)) ([1 .. 5] :: [Int])
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h otherShareKey t0)) ([1 .. 5] :: [Int])
@@ -1602,6 +1548,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             intMsg `shouldBe` "Database integrity check passed (ok)"
             infoMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminDbInfo
             infoMsg `shouldSatisfy` Txt.isInfixOf "users=2"
+            infoMsg `shouldSatisfy` Txt.isInfixOf "templates_bytes="
             infoMsg `shouldSatisfy` Txt.isInfixOf "@alice"
             infoMsg `shouldSatisfy` Txt.isInfixOf "@bob"
 

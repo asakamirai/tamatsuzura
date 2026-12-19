@@ -63,7 +63,13 @@ import           TamaTsuzura.Server.Storage.DocumentRow
     , insertDocumentTagsInTx
     )
 import           TamaTsuzura.Server.Storage.Error       (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.IndexSync   (syncDocumentLinksInTx)
+import           TamaTsuzura.Server.Storage.IndexSync
+    ( PreparedDocumentLinks
+    , prepareDocumentLinks
+    , preparedDocumentLinksBytes
+    , readDocumentLinksBytesInTx
+    , replaceDocumentLinksInTx
+    )
 import           TamaTsuzura.Server.Storage.Revision
     ( PreparedRevision
     , insertInitialRevisionInTx
@@ -71,7 +77,11 @@ import           TamaTsuzura.Server.Storage.Revision
     , prepareNextRevision
     , preparedRevisionAddedBytes
     )
-import           TamaTsuzura.Server.Storage.Time        (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Time
+    ( truncateToMicros
+    , unixMicrosToUtcTime
+    , utcTimeToUnixMicros
+    )
 import           TamaTsuzura.Server.Storage.Trash
     ( purgeExpiredTrashForUserWithDaysInTx
     , purgeExpiredTrashIfConfiguredInTx
@@ -95,6 +105,7 @@ import           TamaTsuzura.Server.Storage.Usage
     , checkCreateQuotaInTx
     , checkRevisionAndStorageQuotaInTx
     , documentContentDeltaBytes
+    , revisionMetadataBytes
     , utf8ByteLen
     )
 
@@ -104,9 +115,9 @@ data UpdateTargetDbRow = UpdateTargetDbRow
     , format    :: !Text
     , isPinned  :: !Int
     , revision  :: !Int
-    , createdAt :: !Text
-    , updatedAt :: !Text
-    , deletedAt :: !(Maybe Text)
+    , createdAt :: !Int64
+    , updatedAt :: !Int64
+    , deletedAt :: !(Maybe Int64)
     }
 
 instance FromRow UpdateTargetDbRow where
@@ -123,8 +134,8 @@ instance FromRow UpdateTargetDbRow where
 
 data UpdateRecheckDbRow = UpdateRecheckDbRow
     { revision  :: !Int
-    , updatedAt :: !Text
-    , deletedAt :: !(Maybe Text)
+    , updatedAt :: !Int64
+    , deletedAt :: !(Maybe Int64)
     , isPinned  :: !Int
     }
 
@@ -218,16 +229,23 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                             mapValidationToCorrupted "trash_retention_days" (validateTrashRetentionDays mRetentionDays)
                         forM_ validRetention $ \ days ->
                             void (purgeExpiredTrashForUserWithDaysInTx ownerId days now)
-                        let initialAddedBytes :: Int64
+                        let preparedLinks :: PreparedDocumentLinks
+                            preparedLinks = prepareDocumentLinks validatedReq.format validatedReq.body
+
+                            initialAddedBytes :: Int64
                             initialAddedBytes =
                                 utf8ByteLen (toText validatedReq.title) * 2
                                     + utf8ByteLen (toText validatedReq.body)
+                                    + revisionMetadataBytes
+                                        (fmap toText validatedReq.revisionNote)
+                                        (fmap toText validatedReq.snapshotLabel)
+                                    + preparedDocumentLinksBytes preparedLinks
                         checkCreateQuotaInTx handle.quotas ownerId initialAddedBytes
                         let timestamp :: UTCTime
                             timestamp = truncateToMicros now
 
-                            timestampText :: Text
-                            timestampText = formatSqliteUtcTime timestamp
+                            timestampUs :: Int64
+                            timestampUs = utcTimeToUnixMicros timestamp
 
                             newDoc :: Document
                             newDoc = Document
@@ -258,13 +276,13 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                             SQLite.:.
                               ( encodePinnedFlag newDoc.isPinned
                               , revisionNumberValue newDoc.revision
-                              , timestampText
-                              , timestampText
+                              , timestampUs
+                              , timestampUs
                               , mClientReqId
                               , initialAddedBytes
                               )
                             )
-                        insertDocumentTagsInTx docId newDoc.tags
+                        insertDocumentTagsInTx ownerId docId newDoc.tags
                         _ <- insertInitialRevisionInTx
                             docId
                             newDoc.title
@@ -273,7 +291,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                             validatedReq.revisionNote
                             validatedReq.snapshotLabel
                             timestamp
-                        syncDocumentLinksInTx ownerId docId newDoc.format newDoc.body
+                        replaceDocumentLinksInTx ownerId docId preparedLinks
                         adjustUserStorageUsageInTx ownerId initialAddedBytes 0 0
                         pure newDoc
 
@@ -346,7 +364,7 @@ updateDocumentAt handle ownerId docId now req =
                                             Just _ -> txThrowError (DocumentInTrash docId)
                                             Nothing -> do
                                                 latestRev <- txLiftEither (mapValidationToCorrupted "revision" (mkRevisionNumber recheck.revision))
-                                                latestUpdatedAt <- txLiftEither (parseSqliteUtcTime recheck.updatedAt)
+                                                latestUpdatedAt <- txLiftEither (unixMicrosToUtcTime recheck.updatedAt)
                                                 latestPinned <- txLiftEither (decodePinnedFlag recheck.isPinned)
                                                 recheckOptimisticLock validatedReq snap latestRev latestUpdatedAt
                                                 commitDocumentUpdateInTx
@@ -427,6 +445,14 @@ updateDocumentAt handle ownerId docId now req =
         -> Maybe PreparedRevision
         -> StorageTx 'ReadWrite Document
     commitDocumentUpdateInTx validatedReq snap nextPinned contentChanged mPrep = do
+        (mPreparedLinks, linkDeltaBytes) <-
+            if contentChanged
+                then do
+                    oldLinkBytes <- readDocumentLinksBytesInTx docId
+                    let preparedLinks :: PreparedDocumentLinks
+                        preparedLinks = prepareDocumentLinks validatedReq.format validatedReq.body
+                    pure (Just preparedLinks, preparedDocumentLinksBytes preparedLinks - oldLinkBytes)
+                else pure (Nothing, 0)
         let docDeltaBytes :: Int64
             docDeltaBytes = documentContentDeltaBytes snap.title snap.body validatedReq.title validatedReq.body
 
@@ -434,7 +460,7 @@ updateDocumentAt handle ownerId docId now req =
             revAddedBytes = maybe 0 (preparedRevisionAddedBytes validatedReq.title) mPrep
 
             totalDeltaBytes :: Int64
-            totalDeltaBytes = docDeltaBytes + revAddedBytes
+            totalDeltaBytes = docDeltaBytes + revAddedBytes + linkDeltaBytes
         checkQuotaWithTrashPurge snap.revision contentChanged totalDeltaBytes
         nextRev <- case mPrep of
             Nothing -> pure snap.revision
@@ -470,18 +496,17 @@ updateDocumentAt handle ownerId docId now req =
             , fmap toText updatedDoc.folder
             , encodePinnedFlag updatedDoc.isPinned
             , revisionNumberValue updatedDoc.revision
-            , formatSqliteUtcTime updatedAt
+            , utcTimeToUnixMicros updatedAt
             , totalDeltaBytes
             , toText docId
             , toText ownerId
             )
         adjustUserStorageUsageInTx ownerId totalDeltaBytes 0 0
         txExecute
-            "DELETE FROM document_tags WHERE document_id = ?"
-            (Only (toText docId))
-        insertDocumentTagsInTx docId updatedDoc.tags
-        when contentChanged $
-            syncDocumentLinksInTx ownerId docId updatedDoc.format updatedDoc.body
+            "DELETE FROM document_tags WHERE document_id = ? AND owner_id = ?"
+            (toText docId, toText ownerId)
+        insertDocumentTagsInTx ownerId docId updatedDoc.tags
+        forM_ mPreparedLinks (replaceDocumentLinksInTx ownerId docId)
         pure updatedDoc
 
     checkQuotaWithTrashPurge :: RevisionNumber -> Bool -> Int64 -> StorageTx 'ReadWrite ()
@@ -516,8 +541,8 @@ updateDocumentAt handle ownerId docId now req =
         format       <- decodeFormat row.format
         pinned       <- decodePinnedFlag row.isPinned
         rev          <- mapValidationToCorrupted "revision" (mkRevisionNumber row.revision)
-        createdAt    <- parseSqliteUtcTime row.createdAt
-        rowUpdatedAt <- parseSqliteUtcTime row.updatedAt
+        createdAt    <- unixMicrosToUtcTime row.createdAt
+        rowUpdatedAt <- unixMicrosToUtcTime row.updatedAt
         Right UpdateTargetSnapshot
             { title     = title
             , body      = DocumentBody row.body

@@ -86,6 +86,7 @@ import           TamaTsuzura.Server.Middleware.ErrorNormalize (internalServerErr
 import           TamaTsuzura.Server.Storage                   (StorageError(..), StorageRunner, storageErrorToApiError)
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , BackoffLimitKey(..)
     , SessionClientMeta
     , StoredSession(..)
     , StoredUser(..)
@@ -142,7 +143,7 @@ handleRegister authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req
 
         registerPlan :: AuthRateLimitPlan
         registerPlan = AuthRateLimitPlan
-            { backoffLimits   = [("register-ip:" <> ipBucket, 5)]
+            { backoffLimits   = [(RegisterIpOnly ipBucket, 5)]
             , burstLimits     = [argon2IpBurstSpec ipBucket]
             , ipOnlyKey       = Nothing
             , releaseKeysOnOk = []
@@ -216,14 +217,14 @@ handleLogin authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req = 
         unameText :: Text
         unameText = toText req.username
 
-        userIpKey :: Text
-        userIpKey = "login:" <> unameText <> ":" <> ipBucket
+        userIpKey :: BackoffLimitKey
+        userIpKey = LoginUserIp unameText ipBucket
 
-        ipOnlyKey :: Text
-        ipOnlyKey = "login-ip:" <> ipBucket
+        ipOnlyKey :: BackoffLimitKey
+        ipOnlyKey = LoginIpOnly ipBucket
 
-        userOnlyKey :: Text
-        userOnlyKey = "login-user:" <> unameText
+        userOnlyKey :: BackoffLimitKey
+        userOnlyKey = LoginUserOnly unameText
 
         loginPlan :: AuthRateLimitPlan
         loginPlan = AuthRateLimitPlan

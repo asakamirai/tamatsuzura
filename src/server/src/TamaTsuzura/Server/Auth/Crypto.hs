@@ -420,7 +420,7 @@ generateShareToken = do
         Left err    -> Left (TokenGenerationFailed (toText err))
 
 -- | 公開共有トークンをレート制限キー用の非可逆 32 文字 (128 bit) 小文字 16 進 SHA-256 プレフィックスへ変換する。
--- @auth_rate_limits@ テーブルへ生の公開共有トークン自体を複製保存しないための保護措置。
+-- @auth_backoff_limits@ / @auth_burst_limits@ テーブルへ生の公開共有トークン自体を複製保存しないための保護措置。
 hashShareTokenForRateLimit :: ShareToken -> Text
 hashShareTokenForRateLimit token =
     let digest :: Digest SHA256

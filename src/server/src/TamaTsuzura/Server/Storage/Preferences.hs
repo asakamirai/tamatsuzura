@@ -57,7 +57,11 @@ import           TamaTsuzura.Common.Quantity
     )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.Time  (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Time
+    ( truncateToMicros
+    , unixMicrosToUtcTime
+    , utcTimeToUnixMicros
+    )
 import           TamaTsuzura.Server.Storage.Trash (purgeExpiredTrashIfConfiguredInTx)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle(..)
@@ -80,7 +84,7 @@ import           TamaTsuzura.Server.Storage.Usage
 data UserPreferencesDbRow = UserPreferencesDbRow
     { rawJson   :: !Text
     , version   :: !Int
-    , updatedAt :: !Text
+    , updatedAt :: !Int64
     }
 
 instance FromRow UserPreferencesDbRow where
@@ -98,7 +102,7 @@ data CursorPositionDbRow = CursorPositionDbRow
     { docId        :: !Text
     , cursorOffset :: !Int
     , scrollTop    :: !Int
-    , updatedAt    :: !Text
+    , updatedAt    :: !Int64
     }
 
 instance FromRow CursorPositionDbRow where
@@ -127,7 +131,7 @@ getUserPreferences handle uid = runReadTx handle $ do
             , preferences = emptyUserPreferencesPayload
             }
         Just row -> txLiftEither $ do
-            updatedAtVal <- parseSqliteUtcTime row.updatedAt
+            updatedAtVal <- unixMicrosToUtcTime row.updatedAt
             payload <- decodeStoredPreferences row.rawJson
             if row.version < 1
                 then Left (CorruptedData ("Invalid user_preferences version: " <> Txt.pack (show row.version)))
@@ -219,8 +223,8 @@ upsertUserPreferencesCanonicalAt handle uid now req canonicalText
             savedAt :: UTCTime
             savedAt = truncateToMicros now
 
-            savedAtSql :: Text
-            savedAtSql = formatSqliteUtcTime savedAt
+            savedAtUs :: Int64
+            savedAtUs = utcTimeToUnixMicros savedAt
         txExecute
             "INSERT INTO user_preferences (user_id, preferences_json, version, updated_at)\
             \ VALUES (?, ?, ?, ?)\
@@ -228,7 +232,7 @@ upsertUserPreferencesCanonicalAt handle uid now req canonicalText
             \   preferences_json = excluded.preferences_json,\
             \   version          = excluded.version,\
             \   updated_at       = excluded.updated_at"
-            (toText uid, canonicalText, nextVer, savedAtSql)
+            (toText uid, canonicalText, nextVer, savedAtUs)
         setUserPreferencesBytesInTx uid (fromIntegral newBytes)
         pure UserPreferencesResponse
             { version     = clampNonNegativeInt nextVer
@@ -371,13 +375,13 @@ upsertUserCursorPositionsAt handle uid now req =
                 effectiveTime :: UTCTime
                 effectiveTime = min maxTime (truncateToMicros entry.updatedAt)
 
-                effectiveTimeSql :: Text
-                effectiveTimeSql = formatSqliteUtcTime effectiveTime
+                effectiveTimeUs :: Int64
+                effectiveTimeUs = utcTimeToUnixMicros effectiveTime
             in  [ SQLite.SQLText ownerTxt
                 , SQLite.SQLText (toText entry.documentId)
                 , SQLite.SQLInteger (fromIntegral safeOffset)
                 , SQLite.SQLInteger (fromIntegral safeScroll)
-                , SQLite.SQLText effectiveTimeSql
+                , SQLite.SQLInteger effectiveTimeUs
                 ]
 
         go :: Int -> Int -> [[SyncedCursorPosition]] -> StorageTx 'ReadWrite (Int, Int)
@@ -436,7 +440,7 @@ decodeStoredPreferences rawJson =
 parseCursorRow :: CursorPositionDbRow -> Either StorageError SyncedCursorPosition
 parseCursorRow row = do
     docId <- mapValidationToCorrupted "document_id" (mkDocumentId row.docId)
-    updatedAtVal <- parseSqliteUtcTime row.updatedAt
+    updatedAtVal <- unixMicrosToUtcTime row.updatedAt
     if row.cursorOffset < 0 || row.scrollTop < 0
         then Left (CorruptedData "Negative cursor_offset or scroll_top in user_cursor_positions")
         else Right SyncedCursorPosition

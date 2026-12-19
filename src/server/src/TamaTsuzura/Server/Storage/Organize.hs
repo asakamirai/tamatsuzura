@@ -20,18 +20,18 @@ module TamaTsuzura.Server.Storage.Organize
     , listFolders
     ) where
 
-import           Control.Monad                    (foldM, forM_, unless, when)
-import           Data.Int                         (Int64)
-import           Data.Map.Strict                  (Map)
-import qualified Data.Map.Strict                  as Map
-import           Data.Maybe                       (isJust)
-import           Data.Set                         (Set)
-import qualified Data.Set                         as Set
-import           Data.Text                        (Text)
-import qualified Data.Text                        as Txt
-import           Data.Time.Clock                  (UTCTime, getCurrentTime)
-import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
-import qualified Database.SQLite.Simple           as SQLite
+import           Control.Monad                        (foldM, forM_, unless, when)
+import           Data.Int                             (Int64)
+import           Data.Map.Strict                      (Map)
+import qualified Data.Map.Strict                      as Map
+import           Data.Maybe                           (isJust)
+import           Data.Set                             (Set)
+import qualified Data.Set                             as Set
+import           Data.Text                            (Text)
+import qualified Data.Text                            as Txt
+import           Data.Time.Clock                      (UTCTime, getCurrentTime)
+import           Database.SQLite.Simple               (FromRow(..), Only(..), field)
+import qualified Database.SQLite.Simple               as SQLite
 import           TamaTsuzura.Common.Api
     ( DeleteFolderRequest(..)
     , DocumentBatchAction(..)
@@ -51,7 +51,7 @@ import           TamaTsuzura.Common.Api
     , validateRenameFolderRequest
     , validateRenameTagRequest
     )
-import           TamaTsuzura.Common.Auth          (UserId)
+import           TamaTsuzura.Common.Auth              (UserId)
 import           TamaTsuzura.Common.Document
     ( DocumentId
     , Tag
@@ -65,10 +65,16 @@ import           TamaTsuzura.Common.Quantity
     , mkNonNegativeInt
     , nonNegativeIntValue
     )
-import           TamaTsuzura.Common.Text          (ToText(..))
-import           TamaTsuzura.Common.Validation    (DocumentValidationError(..), ValidationError(..), maxTagsPerDocument)
-import           TamaTsuzura.Server.Storage.Error (StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.Time  (formatSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Common.Text              (ToText(..))
+import           TamaTsuzura.Common.Validation        (DocumentValidationError(..), ValidationError(..), maxTagsPerDocument)
+import           TamaTsuzura.Server.Storage.Error     (StorageError(..), mapValidationToCorrupted)
+import           TamaTsuzura.Server.Storage.Templates
+    ( cascadeClearFolderInTemplatesInTx
+    , cascadeDeleteTagInTemplatesInTx
+    , cascadeRenameFolderInTemplatesInTx
+    , cascadeRenameTagInTemplatesInTx
+    )
+import           TamaTsuzura.Server.Storage.Time      (truncateToMicros, utcTimeToUnixMicros)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -80,11 +86,11 @@ import           TamaTsuzura.Server.Storage.Tx
     , txLiftEither
     , txQuery
     )
-import           TamaTsuzura.Server.Storage.Usage (adjustUserStorageUsageInTx)
+import           TamaTsuzura.Server.Storage.Usage     (adjustUserStorageUsageInTx)
 
 data OwnedDocStatusRow = OwnedDocStatusRow
     { docId        :: !Text
-    , deletedAt    :: !(Maybe Text)
+    , deletedAt    :: !(Maybe Int64)
     , storageBytes :: !Int64
     }
 
@@ -218,9 +224,9 @@ batchMutateDocumentsAt handle ownerId now rawReq =
             in  txQuery sql params
 
     insertOwnedRow ::
-           Map DocumentId (Maybe Text, Int64)
+           Map DocumentId (Maybe Int64, Int64)
         -> OwnedDocStatusRow
-        -> Either StorageError (Map DocumentId (Maybe Text, Int64))
+        -> Either StorageError (Map DocumentId (Maybe Int64, Int64))
     insertOwnedRow acc row = do
         did <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
         Right (Map.insert did (row.deletedAt, row.storageBytes) acc)
@@ -255,12 +261,12 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                 fetchTagsChunk acc chunk = do
                     rows <- txQuery
                         ( SQLite.Query
-                            ( "SELECT document_id, tag FROM document_tags WHERE document_id IN ("
+                            ( "SELECT document_id, tag FROM document_tags WHERE owner_id = ? AND document_id IN ("
                                 <> placeholdersFor chunk
                                 <> ")"
                             )
                         )
-                        (map (SQLite.SQLText . toText) chunk)
+                        (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
                         :: StorageTx 'ReadWrite [DocTagRow]
                     pure $ foldl'
                         (\ m row -> Map.insertWith Set.union row.docId (Set.singleton row.tag) m)
@@ -289,7 +295,7 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                     tagParams = map SQLite.SQLText addTagTexts
 
                     docChunkSize :: Int
-                    docChunkSize = max 1 (maxBatchSqlChunk - length addTagTexts)
+                    docChunkSize = max 1 (maxBatchSqlChunk - length addTagTexts - 1)
                 forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk -> do
                     let docValuesSql :: Text
                         docValuesSql = Txt.intercalate ", " (replicate (length docChunk) "(?)")
@@ -300,13 +306,16 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                                 <> docValuesSql
                                 <> "), new_tags(tag) AS (VALUES "
                                 <> tagValuesSql
-                                <> ") INSERT OR IGNORE INTO document_tags (document_id, tag)\
-                                \ SELECT target_docs.id, new_tags.tag\
+                                <> ") INSERT OR IGNORE INTO document_tags (document_id, owner_id, tag)\
+                                \ SELECT target_docs.id, ?, new_tags.tag\
                                 \ FROM target_docs CROSS JOIN new_tags"
                             )
 
                         params :: [SQLite.SQLData]
-                        params = map (SQLite.SQLText . toText) docChunk <> tagParams
+                        params =
+                            map (SQLite.SQLText . toText) docChunk
+                                <> tagParams
+                                <> [SQLite.SQLText (toText ownerId)]
                     txExecute insertSql params
         BatchRemoveTags remTagSet -> do
             let remTagTexts :: [Text]
@@ -319,18 +328,18 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                     tagParams = map SQLite.SQLText remTagTexts
 
                     docChunkSize :: Int
-                    docChunkSize = max 1 (maxBatchSqlChunk - length remTagTexts)
+                    docChunkSize = max 1 (maxBatchSqlChunk - length remTagTexts - 1)
                 forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk ->
                     txExecute
                         ( SQLite.Query
-                            ( "DELETE FROM document_tags WHERE document_id IN ("
+                            ( "DELETE FROM document_tags WHERE owner_id = ? AND document_id IN ("
                                 <> placeholdersFor docChunk
                                 <> ") AND tag IN ("
                                 <> tagPlaceholders
                                 <> ")"
                             )
                         )
-                        (map (SQLite.SQLText . toText) docChunk <> tagParams)
+                        (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) docChunk <> tagParams)
         BatchSetPinned pinned -> do
             let pinnedVal :: SQLite.SQLData
                 pinnedVal = SQLite.SQLInteger (if pinned then 1 else 0)
@@ -345,8 +354,8 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                     )
                     (pinnedVal : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
         BatchSoftDelete -> do
-            let deletedAtTxt :: Text
-                deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
+            let deletedAtUs :: Int64
+                deletedAtUs = utcTimeToUnixMicros (truncateToMicros now)
             forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk -> do
                 let idPlaceholders :: Text
                     idPlaceholders = placeholdersFor chunk
@@ -361,7 +370,7 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                             <> ")"
                         )
                     )
-                    (SQLite.SQLText deletedAtTxt : SQLite.SQLText (toText ownerId) : idParams)
+                    (SQLite.SQLInteger deletedAtUs : SQLite.SQLText (toText ownerId) : idParams)
                 txExecute
                     ( SQLite.Query
                         ( "DELETE FROM document_shares\
@@ -435,6 +444,7 @@ renameFolder handle ownerId rawReq =
                             Left vErr -> Left (StorageValidationError vErr)
                             Right _   -> Right ()
             _ <- txLiftEither (traverse validateTargetPath distinctRows)
+            cascadeRenameFolderInTemplatesInTx ownerId fromTxt toTxt
             let suffixStart :: Int
                 suffixStart = Txt.length fromTxt + 1
             txExecute
@@ -481,6 +491,7 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
                 \   AND (folder = ? OR (folder >= ? AND folder < ?))"
                 (toText ownerId, folderTxt, lowerBound, upperBound)
             changed <- txChanges
+            cascadeClearFolderInTemplatesInTx ownerId folderTxt
             pure FolderMutationResponse { affectedCount = clampNonNegativeInt changed }
         FolderDeleteTrashDocuments -> do
             sumRows <- txQuery
@@ -495,8 +506,8 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
                     [row] -> (row.docCount, row.totalBytes)
                     _     -> (0, 0)
             when (targetCnt > 0) $ do
-                let deletedAtTxt :: Text
-                    deletedAtTxt = formatSqliteUtcTime (truncateToMicros now)
+                let deletedAtUs :: Int64
+                    deletedAtUs = utcTimeToUnixMicros (truncateToMicros now)
                 txExecute
                     "DELETE FROM document_shares\
                     \ WHERE owner_id = ?\
@@ -513,11 +524,12 @@ deleteFolderAt handle ownerId now req = runImmediateTx handle $ do
                     \ WHERE owner_id = ?\
                     \   AND deleted_at IS NULL\
                     \   AND (folder = ? OR (folder >= ? AND folder < ?))"
-                    (deletedAtTxt, toText ownerId, folderTxt, lowerBound, upperBound)
+                    (deletedAtUs, toText ownerId, folderTxt, lowerBound, upperBound)
                 adjustUserStorageUsageInTx ownerId (negate movedBytes) movedBytes 0
+            cascadeClearFolderInTemplatesInTx ownerId folderTxt
             pure FolderMutationResponse { affectedCount = clampNonNegativeInt targetCnt }
 
--- | 指定ユーザー所有の全対象文書において、指定タグを別タグへ一括リネーム・統合する。
+-- | 指定ユーザー所有の全対象文書およびテンプレートにおいて、指定タグを別タグへ一括リネーム・統合する。
 renameTag ::
        StorageHandle
     -> UserId
@@ -533,21 +545,20 @@ renameTag handle ownerId rawReq =
                 toTxt :: Text
                 toTxt = toText req.toTag
             txExecute
-                "INSERT OR IGNORE INTO document_tags (document_id, tag)\
-                \ SELECT dt.document_id, ?\
-                \ FROM document_tags dt\
-                \ INNER JOIN documents d ON d.id = dt.document_id\
-                \ WHERE d.owner_id = ? AND dt.tag = ?"
+                "INSERT OR IGNORE INTO document_tags (document_id, owner_id, tag)\
+                \ SELECT document_id, owner_id, ?\
+                \ FROM document_tags\
+                \ WHERE owner_id = ? AND tag = ?"
                 (toTxt, toText ownerId, fromTxt)
             txExecute
                 "DELETE FROM document_tags\
-                \ WHERE tag = ?\
-                \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
-                (fromTxt, toText ownerId)
+                \ WHERE owner_id = ? AND tag = ?"
+                (toText ownerId, fromTxt)
             changed <- txChanges
+            cascadeRenameTagInTemplatesInTx ownerId req.fromTag req.toTag
             pure TagMutationResponse { affectedCount = clampNonNegativeInt changed }
 
--- | 指定ユーザー所有の全文書から指定タグを一括削除する。
+-- | 指定ユーザー所有の全文書およびテンプレートから指定タグを一括削除する。
 deleteTag ::
        StorageHandle
     -> UserId
@@ -556,10 +567,10 @@ deleteTag ::
 deleteTag handle ownerId targetTag = runImmediateTx handle $ do
     txExecute
         "DELETE FROM document_tags\
-        \ WHERE tag = ?\
-        \   AND document_id IN (SELECT id FROM documents WHERE owner_id = ?)"
-        (toText targetTag, toText ownerId)
+        \ WHERE owner_id = ? AND tag = ?"
+        (toText ownerId, toText targetTag)
     changed <- txChanges
+    cascadeDeleteTagInTemplatesInTx ownerId targetTag
     pure TagMutationResponse { affectedCount = clampNonNegativeInt changed }
 
 -- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧と件数を返す。
@@ -582,8 +593,8 @@ listTagsWithStatus handle ownerId statusFilter = runReadTx handle $ do
         (SQLite.Query
             ( "SELECT dt.tag, COUNT(*)"
                 <> " FROM document_tags dt"
-                <> " INNER JOIN documents d ON d.id = dt.document_id"
-                <> " WHERE d.owner_id = ?"
+                <> " INNER JOIN documents d ON d.id = dt.document_id AND d.owner_id = dt.owner_id"
+                <> " WHERE dt.owner_id = ?"
                 <> statusSql
                 <> " GROUP BY dt.tag"
                 <> " ORDER BY dt.tag ASC"

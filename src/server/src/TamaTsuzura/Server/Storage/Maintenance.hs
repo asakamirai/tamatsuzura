@@ -30,7 +30,7 @@ import qualified System.OsPath                         as OS
 import           TamaTsuzura.Server.Storage.Connection (inspectPragmasInTx)
 import           TamaTsuzura.Server.Storage.Error      (StorageError(..))
 import           TamaTsuzura.Server.Storage.FileMode   (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
-import           TamaTsuzura.Server.Storage.Time       (formatSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.Time       (truncateToMicros, utcTimeToUnixMicros)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -76,10 +76,11 @@ data UserDbStatsRow = UserDbStatsRow
     , activeBytes      :: !Int64
     , trashedBytes     :: !Int64
     , preferencesBytes :: !Int64
+    , templatesBytes   :: !Int64
     }
 
 instance FromRow UserDbStatsRow where
-    fromRow = UserDbStatsRow <$> field <*> field <*> field <*> field <*> field <*> field
+    fromRow = UserDbStatsRow <$> field <*> field <*> field <*> field <*> field <*> field <*> field
 
 -- | SQLite の @VACUUM INTO ?@ を用いて、稼働中の WAL DB から一貫したスナップショットを
 -- 指定先のファイルへ安全にオンラインバックアップする。既存パスの上書きは行わない。
@@ -146,22 +147,41 @@ vacuumDatabase handle =
         SQLite.execute_ conn "VACUUM"
         pure (Right ())
 
--- | SQLite の @PRAGMA integrity_check@ を実行し、データベースの物理・索引整合性を検証する (管理 CLI 向け)。
+-- | SQLite の @PRAGMA integrity_check@ および外部コンテンツ FTS5 の @'integrity-check'@ を実行し、
+-- データベースの物理・索引整合性を検証する (管理 CLI 向け、M77 RF-DB-04)。
 checkDatabaseIntegrity :: StorageHandle -> IO (Either StorageError DatabaseIntegrityReport)
 checkDatabaseIntegrity handle =
     runUntrackedOnHandle handle $ \ conn -> do
         rows <- SQLite.query_ conn "PRAGMA integrity_check" :: IO [Only Text]
-        let msgs :: [Text]
-            msgs = map (\ (Only m) -> m) rows
+        let pragmaMsgs :: [Text]
+            pragmaMsgs = map (\ (Only m) -> m) rows
 
-            ok :: Bool
-            ok = case msgs of
+            pragmaOk :: Bool
+            pragmaOk = case pragmaMsgs of
                 [single] -> Txt.toLower (Txt.strip single) == "ok"
                 _        -> False
-        pure $ Right DatabaseIntegrityReport
-            { isOk     = ok
-            , messages = msgs
-            }
+        eFtsCheck <- try
+            (SQLite.execute_ conn "INSERT INTO documents_fts (documents_fts, rank) VALUES ('integrity-check', 1)")
+            :: IO (Either SQLite.SQLError ())
+        pure $ case eFtsCheck of
+            Right () ->
+                Right DatabaseIntegrityReport
+                    { isOk     = pragmaOk
+                    , messages = pragmaMsgs
+                    }
+            Left sqlErr
+                | SQLite.sqlError sqlErr == SQLite.ErrorCorrupt ->
+                    let ftsErrMsg :: Text
+                        ftsErrMsg = "documents_fts integrity-check failed: " <> Txt.pack (show sqlErr)
+
+                        allMsgs :: [Text]
+                        allMsgs = if pragmaOk then [ftsErrMsg] else pragmaMsgs <> [ftsErrMsg]
+                    in  Right DatabaseIntegrityReport
+                            { isOk     = False
+                            , messages = allMsgs
+                            }
+                | otherwise ->
+                    Left (SqliteOperationError ("SQLite error during documents_fts integrity-check: " <> Txt.pack (show sqlErr)))
 
 -- | 現在時刻基準で SQLite のファイルサイズ・PRAGMA・ユーザー別使用量・セッション数等の運用診断サマリを取得する。
 inspectDatabaseInfo :: StorageHandle -> StorageTarget -> IO (Either StorageError DatabaseInfoReport)
@@ -177,8 +197,8 @@ inspectDatabaseInfoAt ::
     -> IO (Either StorageError DatabaseInfoReport)
 inspectDatabaseInfoAt handle target now = do
     (mDbBytes, mWalBytes, mShmBytes) <- inspectTargetFileSizes target
-    let nowSql :: Text
-        nowSql = formatSqliteUtcTime (truncateToMicros now)
+    let nowUs :: Int64
+        nowUs = utcTimeToUnixMicros (truncateToMicros now)
     runReadTx handle $ do
         pragmasVal  <- inspectPragmasInTx
         pagesVal    <- readInt64PragmaInTx "PRAGMA page_count"
@@ -192,7 +212,7 @@ inspectDatabaseInfoAt handle target now = do
             "SELECT COALESCE(SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END), 0),\
             \       COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END), 0)\
             \ FROM sessions"
-            (nowSql, nowSql)
+            (nowUs, nowUs)
             :: StorageTx 'ReadOnly [TwoCountRow]
         shareCountRows <- txQuery
             "SELECT COUNT(*)\
@@ -200,7 +220,7 @@ inspectDatabaseInfoAt handle target now = do
             \ INNER JOIN documents d ON d.id = s.document_id\
             \ WHERE d.deleted_at IS NULL\
             \   AND (s.expires_at IS NULL OR s.expires_at > ?)"
-            (Only nowSql)
+            (Only nowUs)
             :: StorageTx 'ReadOnly [Only Int]
         perUserRows <- txQuery_
             "SELECT u.username,\
@@ -208,7 +228,8 @@ inspectDatabaseInfoAt handle target now = do
             \       COALESCE((SELECT COUNT(*) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NOT NULL), 0),\
             \       COALESCE(s.active_bytes, 0),\
             \       COALESCE(s.trashed_bytes, 0),\
-            \       COALESCE(s.preferences_bytes, 0)\
+            \       COALESCE(s.preferences_bytes, 0),\
+            \       COALESCE(s.templates_bytes, 0)\
             \ FROM users u\
             \ LEFT JOIN user_storage_usage s ON s.user_id = u.id\
             \ ORDER BY u.username ASC"
@@ -283,5 +304,6 @@ inspectDatabaseInfoAt handle target now = do
             { activeBytes      = row.activeBytes
             , trashedBytes     = row.trashedBytes
             , preferencesBytes = row.preferencesBytes
+            , templatesBytes   = row.templatesBytes
             }
         }

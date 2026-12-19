@@ -2373,25 +2373,25 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Total UTF-8 bytes used by active documents and their revision histories
+          description: Total UTF-8 bytes used by active documents, their revision histories (including notes and snapshot labels), and extracted document links
           example: 524288
         trashed_bytes:
           type: integer
           format: int64
           minimum: 0
-          description: Total UTF-8 bytes used by trashed documents and their revision histories
+          description: Total UTF-8 bytes used by trashed documents, their revision histories (including notes and snapshot labels), and extracted document links
           example: 65536
         preferences_bytes:
           type: integer
           format: int64
           minimum: 0
-          description: UTF-8 bytes used by the user's synced preferences JSON
+          description: UTF-8 bytes used by the user's synced preferences JSON and document templates
           example: 2048
         total_bytes:
           type: integer
           format: int64
           minimum: 0
-          description: Total storage bytes counted against the per-user quota (active + trashed + preferences)
+          description: Total storage bytes counted against the per-user quota (active + trashed + preferences/templates)
           example: 591872
         max_total_storage_bytes_per_user:
           type: integer

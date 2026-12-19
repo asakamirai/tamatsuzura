@@ -15,6 +15,7 @@ import qualified Data.Aeson                         as Aeson
 import           Data.ByteString                    (ByteString)
 import qualified Data.ByteString.Char8              as BS8
 import qualified Data.ByteString.Lazy               as LazyBS
+import           Data.Int                           (Int64)
 import           Data.Maybe                         (fromMaybe, isJust)
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
@@ -130,7 +131,7 @@ import           TamaTsuzura.Server.Storage
     )
 import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserWith)
 import           TamaTsuzura.Server.Storage.Revision (computeRevisionContentHash)
-import           TamaTsuzura.Server.Storage.Time     (formatSqliteUtcTime)
+import           TamaTsuzura.Server.Storage.Time     (utcTimeToUnixMicros)
 import           Test.Hspec                         (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 data SessionHeaders = SessionHeaders
@@ -551,8 +552,8 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             let ts :: UTCTime
                 ts = utcAt 2026 11 21 13 0 0
 
-                tsText :: Text
-                tsText = formatSqliteUtcTime ts
+                tsUs :: Int64
+                tsUs = utcTimeToUnixMicros ts
 
                 zeroHash :: Text
                 zeroHash = Txt.replicate 64 "a"
@@ -604,7 +605,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                                 "INSERT INTO document_revisions\
                                 \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
                                 \ VALUES (?, ?, ?, ?, '', 'markdown', '', ?, ?)"
-                                (revId, rawDocId, revNum, parentId, zeroHash, tsText)
+                                (revId, rawDocId, revNum, parentId, zeroHash, tsUs)
                         SQLite.execute
                             conn
                             "UPDATE documents SET revision = 1100 WHERE id = ?"

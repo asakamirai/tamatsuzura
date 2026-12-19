@@ -53,9 +53,9 @@ import           TamaTsuzura.Server.Storage.DocumentRow
     )
 import           TamaTsuzura.Server.Storage.Error       (StorageError(..), mapValidationToCorrupted)
 import           TamaTsuzura.Server.Storage.Time
-    ( formatSqliteUtcTime
-    , trashRetentionCutoffSql
+    ( trashRetentionCutoffMicros
     , truncateToMicros
+    , utcTimeToUnixMicros
     )
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle(..)
@@ -81,7 +81,7 @@ import           TamaTsuzura.Server.Storage.Usage
     )
 
 data DeletedAndBytesRow = DeletedAndBytesRow
-    { deletedAt    :: !(Maybe Text)
+    { deletedAt    :: !(Maybe Int64)
     , storageBytes :: !Int64
     }
 
@@ -128,13 +128,13 @@ readUserTrashRetentionInTx ownerId = do
 -- @user_storage_usage.trashed_bytes@ を差分減算したうえで削除件数を返す。
 purgeExpiredTrashForRawOwnerWithDaysInTx :: Text -> TrashRetentionDays -> UTCTime -> StorageTx 'ReadWrite Int
 purgeExpiredTrashForRawOwnerWithDaysInTx rawOwnerId days now = do
-    let cutoffSql :: Text
-        cutoffSql = trashRetentionCutoffSql days now
+    let cutoffUs :: Int64
+        cutoffUs = trashRetentionCutoffMicros days now
     freedRows <- txQuery
         "SELECT COALESCE(SUM(storage_bytes), 0)\
         \ FROM documents\
         \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?"
-        (rawOwnerId, cutoffSql)
+        (rawOwnerId, cutoffUs)
         :: StorageTx 'ReadWrite [Only Int64]
     let freedBytes :: Int64
         freedBytes = case freedRows of
@@ -143,7 +143,7 @@ purgeExpiredTrashForRawOwnerWithDaysInTx rawOwnerId days now = do
     txExecute
         "DELETE FROM documents\
         \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?"
-        (rawOwnerId, cutoffSql)
+        (rawOwnerId, cutoffUs)
     deletedCount <- txChanges
     when (freedBytes > 0) $
         adjustUserStorageUsageRawInTx rawOwnerId 0 (negate freedBytes) 0
@@ -193,7 +193,7 @@ softDeleteDocumentAt handle ownerId docId now =
                 docBytes <- readDocumentStorageBytesInTx ownerId docId
                 txExecute
                     "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ?"
-                    (formatSqliteUtcTime deletedAt, toText docId, toText ownerId)
+                    (utcTimeToUnixMicros deletedAt, toText docId, toText ownerId)
                 txExecute
                     "DELETE FROM document_shares WHERE document_id = ? AND owner_id = ?"
                     (toText docId, toText ownerId)
@@ -257,8 +257,8 @@ purgeTrashedDocumentsAt handle olderThanDays now =
         cutoff :: UTCTime
         cutoff = truncateToMicros (addUTCTime (negate (fromIntegral clampedDays * 86400)) now)
 
-        cutoffSql :: Text
-        cutoffSql = formatSqliteUtcTime cutoff
+        cutoffUs :: Int64
+        cutoffUs = utcTimeToUnixMicros cutoff
     in  runImmediateTx handle $ do
             freedByOwner <-
                 if clampedDays == 0
@@ -273,13 +273,13 @@ purgeTrashedDocumentsAt handle olderThanDays now =
                         \ FROM documents\
                         \ WHERE deleted_at IS NOT NULL AND deleted_at <= ?\
                         \ GROUP BY owner_id"
-                        (Only cutoffSql)
+                        (Only cutoffUs)
                         :: StorageTx 'ReadWrite [OwnerFreedBytesRow]
             if clampedDays == 0
                 then txExecute_ "DELETE FROM documents WHERE deleted_at IS NOT NULL"
                 else txExecute
                     "DELETE FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?"
-                    (Only cutoffSql)
+                    (Only cutoffUs)
             deletedCount <- txChanges
             forM_ freedByOwner $ \ row ->
                 adjustUserStorageUsageRawInTx row.rawOwnerId 0 (negate row.freedBytes) 0
@@ -293,11 +293,11 @@ purgeExpiredTrashForUserAt handle ownerId now = do
         case mRetention of
             Nothing -> pure False
             Just days -> do
-                let cutoffSql :: Text
-                    cutoffSql = trashRetentionCutoffSql days now
+                let cutoffUs :: Int64
+                    cutoffUs = trashRetentionCutoffMicros days now
                 expiredRows <- txQuery
                     "SELECT 1 FROM documents WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at <= ? LIMIT 1"
-                    (toText ownerId, cutoffSql)
+                    (toText ownerId, cutoffUs)
                     :: StorageTx 'ReadOnly [Only Int]
                 pure (not (null expiredRows))
     case eProbe of
@@ -377,7 +377,7 @@ updateUserTrashRetentionAt handle ownerId validRetention now =
         txExecute
             "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
             ( fmap trashRetentionDaysValue validRetention
-            , formatSqliteUtcTime (truncateToMicros now)
+            , utcTimeToUnixMicros (truncateToMicros now)
             , toText ownerId
             )
         forM_ validRetention $ \ days ->
@@ -408,7 +408,7 @@ readStorageUsageSummaryInTx quotas ownerId = do
             , maxDocumentsPerUser         = maxDocsPos
             , activeBytes                 = clampNonNegativeInt64 usage.activeBytes
             , trashedBytes                = clampNonNegativeInt64 usage.trashedBytes
-            , preferencesBytes            = clampNonNegativeInt64 usage.preferencesBytes
+            , preferencesBytes            = clampNonNegativeInt64 (usage.preferencesBytes + usage.templatesBytes)
             , totalBytes                  = clampNonNegativeInt64 (totalStorageBytes usage)
             , maxTotalStorageBytesPerUser = maxBytesPos
             , maxRevisionsPerDocument     = maxRevsPos

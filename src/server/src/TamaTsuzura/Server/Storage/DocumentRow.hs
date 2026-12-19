@@ -24,6 +24,7 @@ module TamaTsuzura.Server.Storage.DocumentRow
     ) where
 
 import           Control.Monad                    (forM_)
+import           Data.Int                         (Int64)
 import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
 import           Data.Text                        (Text)
@@ -53,7 +54,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error (StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.Time  (parseSqliteUtcTime)
+import           TamaTsuzura.Server.Storage.Time  (unixMicrosToUtcTime)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageTx
     , TxMode(..)
@@ -64,7 +65,6 @@ import           TamaTsuzura.Server.Storage.Tx
     , txThrowError
     )
 
--- | @documents@ 全列 (@body@ 含む) の型安全 'FromRow' レコード。
 data DocumentDbRow = DocumentDbRow
     { docId     :: !Text
     , title     :: !Text
@@ -73,9 +73,9 @@ data DocumentDbRow = DocumentDbRow
     , folder    :: !(Maybe Text)
     , isPinned  :: !Int
     , revision  :: !Int
-    , createdAt :: !Text
-    , updatedAt :: !Text
-    , deletedAt :: !(Maybe Text)
+    , createdAt :: !Int64
+    , updatedAt :: !Int64
+    , deletedAt :: !(Maybe Int64)
     }
 
 instance FromRow DocumentDbRow where
@@ -100,9 +100,9 @@ data SummaryDbRow = SummaryDbRow
     , folder    :: !(Maybe Text)
     , isPinned  :: !Int
     , revision  :: !Int
-    , createdAt :: !Text
-    , updatedAt :: !Text
-    , deletedAt :: !(Maybe Text)
+    , createdAt :: !Int64
+    , updatedAt :: !Int64
+    , deletedAt :: !(Maybe Int64)
     }
 
 instance FromRow SummaryDbRow where
@@ -127,7 +127,6 @@ data SummaryWithTotalDbRow = SummaryWithTotalDbRow
 instance FromRow SummaryWithTotalDbRow where
     fromRow = SummaryWithTotalDbRow <$> fromRow <*> field
 
--- | @(document_id, tag)@ ペア行の 'FromRow' レコード。
 data DocumentTagPairRow = DocumentTagPairRow
     { docId :: !Text
     , tag   :: !Text
@@ -136,7 +135,6 @@ data DocumentTagPairRow = DocumentTagPairRow
 instance FromRow DocumentTagPairRow where
     fromRow = DocumentTagPairRow <$> field <*> field
 
--- | 'DocumentDbRow' とタグ文字列一覧から検証済み 'Document' を復元する。
 decodeDocumentRow :: DocumentDbRow -> [Text] -> Either StorageError Document
 decodeDocumentRow row rawTags = do
     docId     <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
@@ -146,9 +144,9 @@ decodeDocumentRow row rawTags = do
     pinned    <- decodePinnedFlag row.isPinned
     rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber row.revision)
     tags      <- mapValidationToCorrupted "tags" (mkTagSetFromTexts rawTags)
-    createdAt <- parseSqliteUtcTime row.createdAt
-    updatedAt <- parseSqliteUtcTime row.updatedAt
-    mDeleted  <- traverse parseSqliteUtcTime row.deletedAt
+    createdAt <- unixMicrosToUtcTime row.createdAt
+    updatedAt <- unixMicrosToUtcTime row.updatedAt
+    mDeleted  <- traverse unixMicrosToUtcTime row.deletedAt
     lifecycle <- decodeDocumentLifecycle pinned mDeleted
     Right Document
         { summary = DocumentSummary
@@ -174,9 +172,9 @@ decodeSummaryBase row = do
     mFolder   <- traverse (mapValidationToCorrupted "folder" . mkFolderPath) row.folder
     pinned    <- decodePinnedFlag row.isPinned
     rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber row.revision)
-    createdAt <- parseSqliteUtcTime row.createdAt
-    updatedAt <- parseSqliteUtcTime row.updatedAt
-    mDeleted  <- traverse parseSqliteUtcTime row.deletedAt
+    createdAt <- unixMicrosToUtcTime row.createdAt
+    updatedAt <- unixMicrosToUtcTime row.updatedAt
+    mDeleted  <- traverse unixMicrosToUtcTime row.deletedAt
     lifecycle <- decodeDocumentLifecycle pinned mDeleted
     Right DocumentSummary
         { id        = docId
@@ -190,7 +188,6 @@ decodeSummaryBase row = do
         , updatedAt = updatedAt
         }
 
--- | ピン留め状態と削除日時から整合性検証済みの 'DocumentLifecycle' を構築する。
 decodeDocumentLifecycle :: Bool -> Maybe UTCTime -> Either StorageError DocumentLifecycle
 decodeDocumentLifecycle pinned mDeleted = case lifecycleFromFlags pinned mDeleted of
     Right lc -> Right lc
@@ -239,13 +236,13 @@ documentExistsInTx docId = do
         :: StorageTx m [Only Int]
     pure (not (null rows))
 
--- | 文書に紐づくタグ集合を @document_tags@ へ挿入する。
-insertDocumentTagsInTx :: DocumentId -> TagSet -> StorageTx 'ReadWrite ()
-insertDocumentTagsInTx docId tagSet =
+-- | 文書に紐づくタグ集合を複合 FK (@document_id, owner_id@) 付きで @document_tags@ へ挿入する。
+insertDocumentTagsInTx :: UserId -> DocumentId -> TagSet -> StorageTx 'ReadWrite ()
+insertDocumentTagsInTx ownerId docId tagSet =
     forM_ (tagSetToList tagSet) $ \ tag ->
         txExecute
-            "INSERT INTO document_tags (document_id, tag) VALUES (?, ?)"
-            (toText docId, toText tag)
+            "INSERT INTO document_tags (document_id, owner_id, tag) VALUES (?, ?, ?)"
+            (toText docId, toText ownerId, toText tag)
 
 -- | 指定ユーザー所有の文書 1 件 (本文・タグ含む) をトランザクション内で取得する。
 fetchDocumentInTx :: UserId -> DocumentId -> StorageTx m Document
@@ -261,8 +258,8 @@ fetchDocumentInTx ownerId docId = do
         Nothing -> txThrowError (DocumentNotFound docId)
         Just row -> do
             tagRows <- txQuery
-                "SELECT tag FROM document_tags WHERE document_id = ? ORDER BY tag ASC"
-                (Only (toText docId))
+                "SELECT tag FROM document_tags WHERE document_id = ? AND owner_id = ? ORDER BY tag ASC"
+                (toText docId, toText ownerId)
                 :: StorageTx m [Only Text]
             let rawTags :: [Text]
                 rawTags = map (\ (Only t) -> t) tagRows

@@ -75,6 +75,7 @@ import           TamaTsuzura.Server.Storage                  (StorageRunner)
 import qualified TamaTsuzura.Server.Storage                  as Storage
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , BackoffLimitKey(..)
     , SessionClientMeta
     , StoredSession(..)
     , StoredUser(..)
@@ -121,11 +122,11 @@ handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgent
         unameText :: Text
         unameText = toText csrfSession.authenticated.user.username
 
-        pwRateKey :: Text
-        pwRateKey = "pwchange:" <> unameText <> ":" <> ipBucket
+        pwRateKey :: BackoffLimitKey
+        pwRateKey = PwChangeUserIp unameText ipBucket
 
-        pwUserKey :: Text
-        pwUserKey = "pwchange-user:" <> unameText
+        pwUserKey :: BackoffLimitKey
+        pwUserKey = PwChangeUserOnly unameText
 
         pwChangePlan :: AuthRateLimitPlan
         pwChangePlan = AuthRateLimitPlan
@@ -254,11 +255,11 @@ handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault req = do
         unameText :: Text
         unameText = toText csrfSession.authenticated.user.username
 
-        delRateKey :: Text
-        delRateKey = "delacct:" <> unameText <> ":" <> ipBucket
+        delRateKey :: BackoffLimitKey
+        delRateKey = DeleteAccountUserIp unameText ipBucket
 
-        delUserKey :: Text
-        delUserKey = "delacct-user:" <> unameText
+        delUserKey :: BackoffLimitKey
+        delUserKey = DeleteAccountUserOnly unameText
 
         delAccountPlan :: AuthRateLimitPlan
         delAccountPlan = AuthRateLimitPlan

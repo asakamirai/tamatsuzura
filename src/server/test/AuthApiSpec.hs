@@ -781,7 +781,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             shouldExtendSession ttl60 (addUTCTime 15 baseTime) shortSession `shouldBe` True
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
 
             -- Even when SQLite has an active write lock (busy_timeout=0), GET /api/auth/me still returns 200 OK without Set-Cookie
             lockAcquired <- newEmptyMVar
@@ -820,7 +820,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             -- 3b. Sliding session extension also fires on authenticated document APIs (not only /api/auth/me),
             -- but invalid CSRF requests must NEVER trigger sliding extension
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
             resBadCsrf <- sendRequest app Http.methodPost "/api/documents"
                 [(Http.hCookie, cookie1New), (csrfHeaderName, "invalid-csrf-token-value-12345678901234567890")]
                 (Just "{\"title\":\"nope\",\"body\":\"x\",\"format\":\"markdown\"}")
@@ -839,7 +839,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
 
             -- revoke-all with stale last_accessed_at must only emit the single Max-Age=0 clear cookie
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
 
             -- 4. POST /api/auth/sessions/revoke-all revokes all sessions across devices
             resLoginNew2 <- sendRequest app Http.methodPost "/api/auth/login" []
@@ -869,7 +869,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             sessForLogout <- decodeBody resLoginForLogout :: IO AuthSessionResponse
             cookieForLogout <- extractCookiePair =<< extractSetCookieHeader resLoginForLogout
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
             resStaleLogout <- sendRequest app Http.methodPost "/api/auth/logout"
                 [(Http.hCookie, cookieForLogout), (csrfHeaderName, TxtEnc.encodeUtf8 (toText sessForLogout.csrfToken))]
                 Nothing
@@ -1926,7 +1926,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             -- 2. Wrong password returns 401 with field="current_password" and does NOT trigger sliding extension
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
             resWrong1 <- sendRequest app Http.methodDelete "/api/auth/account" aliceHeaders
                 (Just "{\"current_password\":\"wrong-pass-1\"}")
             assertStatusCode 401 resWrong1
@@ -1944,12 +1944,18 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             clearCookie `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDelOk) `shouldBe` Nothing
 
-            remRateRows <- SQLite.withConnection dbStr $ \ conn ->
-                SQLite.query_
+            (remBackoffRows, remBurstRows) <- SQLite.withConnection dbStr $ \ conn -> do
+                b1 <- SQLite.query_
                     conn
-                    "SELECT rate_key FROM auth_rate_limits WHERE rate_key LIKE 'delacct%m71_del_alice%'"
+                    "SELECT kind FROM auth_backoff_limits WHERE username = 'm71_del_alice'"
                     :: IO [SQLite.Only Text]
-            remRateRows `shouldBe` []
+                b2 <- SQLite.query_
+                    conn
+                    "SELECT kind FROM auth_burst_limits WHERE username = 'm71_del_alice'"
+                    :: IO [SQLite.Only Text]
+                pure (b1, b2)
+            remBackoffRows `shouldBe` []
+            remBurstRows `shouldBe` []
 
             -- Old session and login both rejected after deletion
             resAliceMeAfter <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
@@ -2003,7 +2009,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             -- Backdate last_accessed_at so sliding extension fires on next request from a new IP 198.51.100.77
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
-                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
 
             resSlide <- sendRequest app Http.methodGet "/api/auth/sessions"
                 [(Http.hCookie, cookieHdr), ("X-Forwarded-For", "198.51.100.77")]

@@ -225,20 +225,23 @@ inMemoryStorageConfig = StorageConfig
     }
 
 -- | ユーザーごとの O(1) ストレージ使用量内訳 (UTF-8 バイト単位)。
--- 稼働中文書 (リビジョン履歴含む)・ゴミ箱文書 (リビジョン履歴含む)・ユーザー同期設定を分離保持し、
--- クォータ判定および使用量可視化 UI で全 BLOB スキャンを不要とする。
+-- 稼働中文書 (リビジョン履歴・メモ・ラベル・リンク含む)・ゴミ箱文書・ユーザー同期設定・
+-- 文書テンプレートを分離保持し、クォータ判定および使用量可視化 UI で全 BLOB スキャンを不要とする。
 data UserStorageUsage = UserStorageUsage
     { activeBytes      :: !Int64
-      -- ^ 稼働中文書およびそのリビジョン履歴の合計 UTF-8 バイト数
+      -- ^ 稼働中文書およびそのリビジョン履歴・リンクの合計 UTF-8 バイト数
     , trashedBytes     :: !Int64
-      -- ^ ゴミ箱内文書およびそのリビジョン履歴の合計 UTF-8 バイト数
+      -- ^ ゴミ箱内文書およびそのリビジョン履歴・リンクの合計 UTF-8 バイト数
     , preferencesBytes :: !Int64
       -- ^ ユーザー同期設定 JSON (@user_preferences.preferences_json@) の UTF-8 バイト数
+    , templatesBytes   :: !Int64
+      -- ^ 文書テンプレート (@document_templates@) の合計 UTF-8 バイト数
     } deriving (Eq, Show)
 
--- | 'UserStorageUsage' の総使用バイト数 (稼働中＋ゴミ箱＋ユーザー同期設定) を返す。
+-- | 'UserStorageUsage' の総使用バイト数 (稼働中＋ゴミ箱＋ユーザー同期設定＋テンプレート) を返す。
 totalStorageBytes :: UserStorageUsage -> Int64
-totalStorageBytes usage = usage.activeBytes + usage.trashedBytes + usage.preferencesBytes
+totalStorageBytes usage =
+    usage.activeBytes + usage.trashedBytes + usage.preferencesBytes + usage.templatesBytes
 
 -- | ストレージ使用量カウンタ整合性再計算 (@recalculate-storage@) の実行結果レポート。
 data StorageRecalculateReport = StorageRecalculateReport

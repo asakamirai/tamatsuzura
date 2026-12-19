@@ -107,8 +107,18 @@ import           TamaTsuzura.Common.Text                (ToText(..))
 import           TamaTsuzura.Common.Validation          (maxDiffContextLines, minDiffContextLines)
 import           TamaTsuzura.Server.Storage.DocumentRow (fetchDocumentInTx)
 import           TamaTsuzura.Server.Storage.Error       (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
-import           TamaTsuzura.Server.Storage.IndexSync   (syncDocumentLinksInTx)
-import           TamaTsuzura.Server.Storage.Time        (formatSqliteUtcTime, parseSqliteUtcTime, truncateToMicros)
+import           TamaTsuzura.Server.Storage.IndexSync
+    ( PreparedDocumentLinks
+    , prepareDocumentLinks
+    , preparedDocumentLinksBytes
+    , readDocumentLinksBytesInTx
+    , replaceDocumentLinksInTx
+    )
+import           TamaTsuzura.Server.Storage.Time
+    ( truncateToMicros
+    , unixMicrosToUtcTime
+    , utcTimeToUnixMicros
+    )
 import           TamaTsuzura.Server.Storage.Trash       (purgeExpiredTrashIfConfiguredInTx)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle(..)
@@ -128,8 +138,11 @@ import           TamaTsuzura.Server.Storage.Tx
     )
 import           TamaTsuzura.Server.Storage.Usage
     ( adjustUserStorageUsageInTx
+    , applyDocumentBytesDeltaInTx
     , checkRevisionAndStorageQuotaInTx
+    , checkStorageDeltaQuotaInTx
     , documentContentDeltaBytes
+    , revisionMetadataBytes
     , utf8ByteLen
     )
 import           TamaTsuzura.Server.TextUtil            (escapeLikePattern)
@@ -142,7 +155,7 @@ data RevisionSummaryDbRow = RevisionSummaryDbRow
     , title         :: !Text
     , format        :: !Text
     , contentHash   :: !Text
-    , createdAt     :: !Text
+    , createdAt     :: !Int64
     , note          :: !(Maybe Text)
     , snapshotLabel :: !(Maybe Text)
     , addedLines    :: !Int
@@ -173,7 +186,7 @@ data RevisionDetailDbRow = RevisionDetailDbRow
     , title         :: !Text
     , format        :: !Text
     , contentHash   :: !Text
-    , createdAt     :: !Text
+    , createdAt     :: !Int64
     , diffText      :: !Text
     , snapshotBody  :: !(Maybe Text)
     , note          :: !(Maybe Text)
@@ -227,7 +240,7 @@ instance FromRow RewindDiffDbRow where
 
 data RestoreRecheckDbRow = RestoreRecheckDbRow
     { revision  :: !Int
-    , deletedAt :: !(Maybe Text)
+    , deletedAt :: !(Maybe Int64)
     }
 
 instance FromRow RestoreRecheckDbRow where
@@ -285,6 +298,7 @@ preparedRevisionAddedBytes newTitle prep =
     utf8ByteLen (toText newTitle)
         + utf8ByteLen (toText prep.bodyDiff)
         + maybe 0 utf8ByteLen prep.snapshotBody
+        + revisionMetadataBytes (fmap toText prep.note) (fmap toText prep.snapshotLabel)
 
 -- | タイトル・フォーマット・本文の正規化表現から SHA-256 の 'ContentHash' を算出する。
 computeRevisionContentHash ::
@@ -333,7 +347,7 @@ insertInitialRevisionInTx docId title format body mNote mLabel createdAt = do
           , toText title
           , toText format
           , toText contentHash
-          , formatSqliteUtcTime createdAt
+          , utcTimeToUnixMicros createdAt
           )
         SQLite.:.
           ( fmap toText mNote
@@ -425,7 +439,7 @@ insertPreparedRevisionInTx docId parentRev newTitle newFormat createdAt prep = d
           , toText prep.contentHash
           )
         SQLite.:.
-          ( formatSqliteUtcTime createdAt
+          ( utcTimeToUnixMicros createdAt
           , prep.snapshotBody
           , fmap toText prep.note
           , fmap toText prep.snapshotLabel
@@ -588,6 +602,8 @@ getDocumentRevisionWithContext handle ownerId docId targetRev rawContextLines
     clampedContext = max minDiffContextLines (min maxDiffContextLines rawContextLines)
 
 -- | 既存リビジョンの任意メモ (@note@) および名前付きスナップショットラベル (@snapshot_label@) を更新する。
+-- メタデータのバイト増分を @documents.storage_bytes@ と @user_storage_usage.active_bytes@ へ計上し、
+-- 総容量クォータを検証する (M77 RF-DB-07)。
 updateRevisionMetadata ::
        StorageHandle
     -> UserId
@@ -595,26 +611,18 @@ updateRevisionMetadata ::
     -> RevisionNumber
     -> UpdateRevisionMetadataRequest
     -> IO (Either StorageError RevisionSummary)
-updateRevisionMetadata handle ownerId docId targetRev req =
+updateRevisionMetadata handle ownerId docId targetRev req = do
+    now <- getCurrentTime
     runImmediateTx handle $ do
         mDoc <- txQueryOptional
             ("document primary key: " <> toText docId)
             "SELECT deleted_at FROM documents WHERE id = ? AND owner_id = ?"
             (toText docId, toText ownerId)
-            :: StorageTx 'ReadWrite (Maybe (Only (Maybe Text)))
+            :: StorageTx 'ReadWrite (Maybe (Only (Maybe Int64)))
         case mDoc of
             Nothing -> txThrowError (DocumentNotFound docId)
             Just (Only (Just _)) -> txThrowError (DocumentInTrash docId)
             Just (Only Nothing) -> do
-                txExecute
-                    "UPDATE document_revisions\
-                    \ SET note = ?, snapshot_label = ?\
-                    \ WHERE document_id = ? AND revision = ?"
-                    ( fmap toText req.note
-                    , fmap toText req.snapshotLabel
-                    , toText docId
-                    , revisionNumberValue targetRev
-                    )
                 mRow <- txQueryOptional
                     ("revision " <> toText targetRev <> " for document: " <> toText docId)
                     "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
@@ -624,8 +632,54 @@ updateRevisionMetadata handle ownerId docId targetRev req =
                     (toText docId, revisionNumberValue targetRev)
                     :: StorageTx 'ReadWrite (Maybe RevisionSummaryDbRow)
                 case mRow of
-                    Nothing  -> txThrowError (RevisionNotFound docId targetRev)
-                    Just row -> txLiftEither (decodeRevisionSummaryRow row)
+                    Nothing -> txThrowError (RevisionNotFound docId targetRev)
+                    Just existingRow -> do
+                        let newNoteTxt :: Maybe Text
+                            newNoteTxt = fmap toText req.note
+
+                            newLabelTxt :: Maybe Text
+                            newLabelTxt = fmap toText req.snapshotLabel
+
+                            oldBytes :: Int64
+                            oldBytes = revisionMetadataBytes existingRow.note existingRow.snapshotLabel
+
+                            newBytes :: Int64
+                            newBytes = revisionMetadataBytes newNoteTxt newLabelTxt
+
+                            metaDelta :: Int64
+                            metaDelta = newBytes - oldBytes
+                        checkStorageDeltaQuotaInTx handle.quotas ownerId metaDelta
+                            `catchError` \ err -> case err of
+                                UserQuotaExceeded QuotaTotalStorageBytes{} | metaDelta > 0 -> do
+                                    purgedCnt <- purgeExpiredTrashIfConfiguredInTx ownerId now
+                                    if purgedCnt > 0
+                                        then checkStorageDeltaQuotaInTx handle.quotas ownerId metaDelta
+                                        else txThrowError err
+                                _ -> txThrowError err
+                        txExecute
+                            "UPDATE document_revisions\
+                            \ SET note = ?, snapshot_label = ?\
+                            \ WHERE document_id = ? AND revision = ?"
+                            ( newNoteTxt
+                            , newLabelTxt
+                            , toText docId
+                            , revisionNumberValue targetRev
+                            )
+                        applyDocumentBytesDeltaInTx ownerId docId False metaDelta
+                        txLiftEither $ decodeRevisionSummaryRow RevisionSummaryDbRow
+                            { revId         = existingRow.revId
+                            , docId         = existingRow.docId
+                            , revision      = existingRow.revision
+                            , parentRevId   = existingRow.parentRevId
+                            , title         = existingRow.title
+                            , format        = existingRow.format
+                            , contentHash   = existingRow.contentHash
+                            , createdAt     = existingRow.createdAt
+                            , note          = newNoteTxt
+                            , snapshotLabel = newLabelTxt
+                            , addedLines    = existingRow.addedLines
+                            , removedLines  = existingRow.removedLines
+                            }
 
 -- | 所有者本人の文書について、既定コンテキスト行数で任意の 2 リビジョンを比較する。
 compareDocumentRevisions ::
@@ -800,11 +854,18 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
         -> PreparedRevision
         -> StorageTx 'ReadWrite Document
     commitRevisionRestoreInTx currentDoc targetSummary targetBody prep = do
-        let docDeltaBytes :: Int64
+        oldLinkBytes <- readDocumentLinksBytesInTx docId
+        let preparedLinks :: PreparedDocumentLinks
+            preparedLinks = prepareDocumentLinks targetSummary.format targetBody
+
+            linkDeltaBytes :: Int64
+            linkDeltaBytes = preparedDocumentLinksBytes preparedLinks - oldLinkBytes
+
+            docDeltaBytes :: Int64
             docDeltaBytes = documentContentDeltaBytes currentDoc.title currentDoc.body targetSummary.title targetBody
 
             totalDeltaBytes :: Int64
-            totalDeltaBytes = docDeltaBytes + preparedRevisionAddedBytes targetSummary.title prep
+            totalDeltaBytes = docDeltaBytes + preparedRevisionAddedBytes targetSummary.title prep + linkDeltaBytes
         checkQuotaWithTrashPurge currentDoc.revision totalDeltaBytes
         (_, nextRev) <- insertPreparedRevisionInTx
             docId
@@ -821,12 +882,12 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
             , toText targetBody
             , toText targetSummary.format
             , revisionNumberValue nextRev
-            , formatSqliteUtcTime updatedAt
+            , utcTimeToUnixMicros updatedAt
             , totalDeltaBytes
             , toText docId
             , toText ownerId
             )
-        syncDocumentLinksInTx ownerId docId targetSummary.format targetBody
+        replaceDocumentLinksInTx ownerId docId preparedLinks
         adjustUserStorageUsageInTx ownerId totalDeltaBytes 0 0
         fetchDocumentInTx ownerId docId
 
@@ -1113,7 +1174,7 @@ decodeRevisionSummaryRow row = do
     title     <- mapValidationToCorrupted "title" (mkDocumentTitle row.title)
     format    <- mapValidationToCorrupted "format" (parseDocumentFormat row.format)
     hashVal   <- mapValidationToCorrupted "content_hash" (mkContentHash row.contentHash)
-    createdAt <- parseSqliteUtcTime row.createdAt
+    createdAt <- unixMicrosToUtcTime row.createdAt
     mNote     <- traverse (mapValidationToCorrupted "note" . mkRevisionNote) row.note
     mLabel    <- traverse (mapValidationToCorrupted "snapshot_label" . mkSnapshotLabel) row.snapshotLabel
     case (mkNonNegativeInt row.addedLines, mkNonNegativeInt row.removedLines) of

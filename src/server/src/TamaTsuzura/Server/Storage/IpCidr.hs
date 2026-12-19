@@ -35,7 +35,7 @@ import           Text.Read               (readMaybe)
 
 -- | IPv6 アドレスをレート制限バケットへ集約する際のプレフィックス長 (32〜128 ビット、既定 64)。
 -- 一般的な ISP / VPS から割り当てられる @/64@ 範囲内の下位 64 ビットローテーションによる
--- レート制限回避および @auth_rate_limits@ 肥大化を防止する。
+-- レート制限回避および @auth_backoff_limits@ / @auth_burst_limits@ 肥大化を防止する。
 newtype Ipv6RateLimitPrefixBits = Ipv6RateLimitPrefixBits
     { unWrap :: Int
     } deriving (Eq, Ord)
