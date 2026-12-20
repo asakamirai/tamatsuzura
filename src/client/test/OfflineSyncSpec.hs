@@ -154,6 +154,7 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , jaMessages
     )
+import qualified TamaTsuzura.Client.OfflineSync       as OS
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
@@ -5039,4 +5040,29 @@ spec = do
             (_stAfterLogout, _) <- runActionQueue diEnv [AuthAct RequestLogout] stWithDoc
             discardCount <- readIORef discardedRef
             discardCount `shouldSatisfy` (> 0)
+
+            -- 4. Focused domain port extractors (RF-CLH-06) forward custom OfflineStore overrides accurately
+            tabEventRef <- newIORef ([] :: [TabSyncEvent])
+            guestSaveRef <- newIORef (0 :: Int)
+            let customStore :: OfflineStore
+                customStore = noopOfflineStore
+                    { isBrowserOnline          = pure False
+                    , readBrowserLocale        = pure "en-US"
+                    , saveGuestDisplaySettings = \ _ -> modifyIORef' guestSaveRef (+ 1)
+                    , acquireSyncLock          = \ _ -> pure False
+                    , broadcastTabEvent        = \ ev -> modifyIORef' tabEventRef (<> [ev])
+                    }
+                browserPort :: OS.BrowserEnvPort
+                browserPort = OS.offlineStoreBrowserEnv customStore
+                prefsPort :: OS.DisplayPrefsPort
+                prefsPort = OS.offlineStoreDisplayPrefs customStore
+                tabPort :: OS.TabSyncPort
+                tabPort = OS.offlineStoreTabSync customStore
+            browserPort.isBrowserOnline `shouldReturn` False
+            browserPort.readBrowserLocale `shouldReturn` "en-US"
+            prefsPort.saveGuestDisplaySettings defaultDisplaySettings
+            readIORef guestSaveRef `shouldReturn` 1
+            tabPort.acquireSyncLock uid `shouldReturn` False
+            tabPort.broadcastTabEvent (TabDocPinned uid doc.id True)
+            readIORef tabEventRef `shouldReturn` [TabDocPinned uid doc.id True]
 

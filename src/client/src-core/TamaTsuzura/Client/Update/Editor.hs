@@ -166,8 +166,8 @@ import           TamaTsuzura.Client.I18n
     , formatExtensionError
     , formatExtensionSummary
     , formatLintFixAllNotice
+    , formatListItems
     , formatMacroRecordStoppedNotice
-    , isEnglishMessages
     )
 import           TamaTsuzura.Client.Macro
     ( MacroPlayMode(..)
@@ -3148,7 +3148,7 @@ applyImportedMacrosFile env rawContent = do
                                     | null skippedParts = ""
                                     | otherwise =
                                         pUi.noticeMacrosSkippedPrefix
-                                            <> Txt.intercalate (if isEnglishMessages env.messages then ", " else "・") skippedParts
+                                            <> formatListItems env.messages skippedParts
                                             <> pUi.noticeMacrosSkippedSuffix
 
                                 noticeMsg :: Text

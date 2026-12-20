@@ -28,6 +28,7 @@ import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
 import           Data.Time.Clock                      (UTCTime(..), addUTCTime)
 import           Miso.Html.Render                     (toHtmlWith)
+import           Miso.String                          (fromMisoString)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , HttpMethod(..)
@@ -152,12 +153,22 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.FolderTree        (FolderSelection(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , EditorToolsMessages(..)
+    , LocaleFormatter(..)
+    , MacroUiMessages(..)
     , OrganizeUiMessages(..)
+    , PaletteUiMessages(..)
     , ResolvedLocale(..)
+    , ShareUiMessages(..)
     , ShortcutUiMessages(..)
+    , StaticUiLabels(..)
+    , TemplateUiMessages(..)
     , UiMessages(..)
+    , VersionUiMessages(..)
     , WritingStatsMessages(..)
+    , enStaticLabels
+    , formatApiErrorReason
     , formatBackupEntryIssue
     , formatBulkSelectedCount
     , formatCountEn
@@ -168,10 +179,12 @@ import           TamaTsuzura.Client.I18n
     , formatGoToLineConfirm
     , formatGoToLinePrompt
     , formatLintFixAllNotice
+    , formatListItems
     , formatMacroExtStepLabel
     , formatMacroRecordStoppedNotice
     , formatExtensionSummary
     , formatMacroReplayNotice
+    , formatMacroStep
     , formatManuscriptPages
     , formatMergeCleanFolded
     , formatPaletteMatchesCount
@@ -181,11 +194,15 @@ import           TamaTsuzura.Client.I18n
     , formatRecStepsCount
     , formatRestoreIssuesMore
     , formatSearchHitCount
-    , isEnglishMessages
     , jaMessages
+    , jaStaticLabels
     , localeCode
+    , localeFormatterFor
     , localizeText
     , parseBrowserLocale
+    , resolveLocaleFormatter
+    , resolveStaticLabels
+    , staticLabelsFor
     )
 import           TamaTsuzura.Client.I18n.En           (enMessages, resolveUiMessages)
 import           TamaTsuzura.Client.OfflineSync
@@ -296,6 +313,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Client.View              (viewClient)
 import           TamaTsuzura.Common.Api
     ( ApiErrorCode(..)
+    , ApiErrorReason(..)
     , mkApiError
     , DocumentBatchResponse(..)
     , DocumentSortOrder(..)
@@ -4264,8 +4282,8 @@ spec = do
             resolveUiLocale LocaleEn ResolvedLocaleJa `shouldBe` ResolvedLocaleEn
             localeCode ResolvedLocaleJa `shouldBe` "ja"
             localeCode ResolvedLocaleEn `shouldBe` "en"
-            isEnglishMessages (resolveUiMessages ResolvedLocaleJa) `shouldBe` False
-            isEnglishMessages (resolveUiMessages ResolvedLocaleEn) `shouldBe` True
+            (resolveUiMessages ResolvedLocaleJa).uiLocale `shouldBe` ResolvedLocaleJa
+            (resolveUiMessages ResolvedLocaleEn).uiLocale `shouldBe` ResolvedLocaleEn
 
             -- 2. DisplaySettings JSON & M54 SyncedDisplaySettings round-trip
             let enSettings :: DisplaySettings
@@ -4298,7 +4316,7 @@ spec = do
             writeIORef cmdRef []
             (stAutoEn, _) <- runActionQueue env [LifecycleAct (BrowserLocaleDetected ResolvedLocaleEn)] editingBase
             resolveStateLocale stAutoEn `shouldBe` ResolvedLocaleEn
-            isEnglishMessages (resolveStateMessages stAutoEn) `shouldBe` True
+            (resolveStateMessages stAutoEn).uiLocale `shouldBe` ResolvedLocaleEn
             stAutoEn.device.editorSyncVersion `shouldBe` editingBase.device.editorSyncVersion
             hasPendingBody stAutoEn `shouldBe` True
             cmdsAfterAuto <- readIORef cmdRef
@@ -4434,4 +4452,83 @@ spec = do
             enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"目次\""
             enHtml `shouldNotSatisfy` Txt.isInfixOf "aria-label=\"脚注\""
             enHtml `shouldNotSatisfy` Txt.isInfixOf "未作成リンク:"
+
+        it "dispatches LocaleFormatter and pre-encoded StaticUiLabels consistently with UiMessages for JA and EN" $ do
+            -- 1. LocaleFormatter dispatch, list separator, macro step, API error reason, export warnings
+            let jaFmt :: LocaleFormatter
+                jaFmt = resolveLocaleFormatter ResolvedLocaleJa
+                enFmt :: LocaleFormatter
+                enFmt = resolveLocaleFormatter ResolvedLocaleEn
+            (localeFormatterFor jaMessages).fmtListSep `shouldBe` "・"
+            (localeFormatterFor enMessages).fmtListSep `shouldBe` ", "
+            jaFmt.fmtListSep `shouldBe` "・"
+            enFmt.fmtListSep `shouldBe` ", "
+            formatListItems jaMessages ["2 スロット", "5 ステップ"] `shouldBe` "2 スロット・5 ステップ"
+            formatListItems enMessages ["2 slot(s)", "5 step(s)"] `shouldBe` "2 slot(s), 5 step(s)"
+            formatListItems enMessages ["only"] `shouldBe` "only"
+            formatListItems jaMessages [] `shouldBe` ""
+
+            formatMacroStep jaMessages (MacroInsertText "hello") `shouldBe` "文字入力「hello」"
+            formatMacroStep enMessages (MacroInsertText "hello") `shouldBe` "Type \"hello\""
+            formatMacroStep jaMessages (MacroEditorCmd "moveLineUp") `shouldBe` "行を上へ移動"
+            formatMacroStep enMessages (MacroEditorCmd "moveLineUp") `shouldBe` "Move line up"
+
+            formatApiErrorReason jaMessages ReasonRevisionConflict `shouldBe` jaMessages.errConflictMessage
+            formatApiErrorReason enMessages ReasonRevisionConflict `shouldBe` enMessages.errConflictMessage
+            formatApiErrorReason jaMessages ReasonDocumentInTrash `shouldSatisfy` Txt.isInfixOf "ゴミ箱"
+            formatApiErrorReason enMessages ReasonDocumentInTrash `shouldSatisfy` Txt.isInfixOf "trash"
+            formatApiErrorReason jaMessages ReasonQuotaDocumentsExceeded `shouldSatisfy` Txt.isInfixOf "文書数"
+            formatApiErrorReason enMessages ReasonQuotaDocumentsExceeded `shouldSatisfy` Txt.isInfixOf "quota"
+
+            formatExportSiteWarning jaMessages (WarnNarouRubyBaseTooLong 2) `shouldSatisfy` Txt.isInfixOf "2 件"
+            formatExportSiteWarning enMessages (WarnNarouRubyBaseTooLong 1) `shouldSatisfy` Txt.isInfixOf "1 ruby base exceeds"
+            formatExportSiteWarning enMessages (WarnNarouRubyBaseTooLong 3) `shouldSatisfy` Txt.isInfixOf "3 ruby bases exceed"
+
+            -- 2. StaticUiLabels CAF dispatch and 1:1 parity with UiMessages for JA and EN
+            resolveStaticLabels ResolvedLocaleJa `shouldBe` jaStaticLabels
+            resolveStaticLabels ResolvedLocaleEn `shouldBe` enStaticLabels
+            staticLabelsFor jaMessages `shouldBe` jaStaticLabels
+            staticLabelsFor enMessages `shouldBe` enStaticLabels
+
+            let checkStaticParity :: UiMessages -> IO ()
+                checkStaticParity msgs = do
+                    let lbls :: StaticUiLabels
+                        lbls = staticLabelsFor msgs
+                    fromMisoString lbls.lblAppTitle `shouldBe` msgs.appTitle
+                    fromMisoString lbls.lblAppSubtitle `shouldBe` msgs.appSubtitle
+                    fromMisoString lbls.lblStatusOnline `shouldBe` msgs.statusOnline
+                    fromMisoString lbls.lblStatusOffline `shouldBe` msgs.statusOffline
+                    fromMisoString lbls.lblActionNewDocument `shouldBe` msgs.actionNewDocument
+                    fromMisoString lbls.lblActionSave `shouldBe` msgs.actionSave
+                    fromMisoString lbls.lblActionSaving `shouldBe` msgs.actionSaving
+                    fromMisoString lbls.lblActionOpenVersionInfo `shouldBe` msgs.versionUi.actionOpenVersionInfo
+                    fromMisoString lbls.lblActionOpenTemplateModal `shouldBe` msgs.templateUi.actionOpenTemplateModal
+                    fromMisoString lbls.lblActionOpenDraftCenter `shouldBe` msgs.diffUi.actionOpenDraftCenter
+                    fromMisoString lbls.lblActionOpenBackupZipModalAria `shouldBe` msgs.backupZipUi.actionOpenBackupZipModalAria
+                    fromMisoString lbls.lblUntitledDocument `shouldBe` msgs.untitledDocument
+                    fromMisoString lbls.lblFormatMarkdown `shouldBe` msgs.formatMarkdownLabel
+                    fromMisoString lbls.lblFormatPlainText `shouldBe` msgs.formatPlainTextLabel
+                    fromMisoString lbls.lblBadgeHasDraft `shouldBe` msgs.badgeHasDraft
+                    fromMisoString lbls.lblBadgePendingSync `shouldBe` msgs.badgePendingSync
+                    fromMisoString lbls.lblBadgeLocalUnsynced `shouldBe` msgs.badgeLocalUnsynced
+                    fromMisoString lbls.lblBadgeSyncConflict `shouldBe` msgs.badgeSyncConflict
+                    fromMisoString lbls.lblActionPinDocument `shouldBe` msgs.organizeUi.actionPinDocument
+                    fromMisoString lbls.lblActionUnpinDocument `shouldBe` msgs.organizeUi.actionUnpinDocument
+                    fromMisoString lbls.lblActionDuplicateDocument `shouldBe` msgs.organizeUi.actionDuplicateDocument
+                    fromMisoString lbls.lblActionDocRowMenuAria `shouldBe` msgs.organizeUi.actionDocRowMenuAria
+                    fromMisoString lbls.lblActionRestore `shouldBe` msgs.actionRestore
+                    fromMisoString lbls.lblActionPermanentDelete `shouldBe` msgs.actionPermanentDelete
+                    fromMisoString lbls.lblModeEdit `shouldBe` msgs.modeEditLabel
+                    fromMisoString lbls.lblModeSplit `shouldBe` msgs.modeSplitLabel
+                    fromMisoString lbls.lblModePreview `shouldBe` msgs.modePreviewLabel
+                    fromMisoString lbls.lblMdHelperBarAria `shouldBe` msgs.mdHelperBarAriaLabel
+                    fromMisoString lbls.lblCmdInsertTable `shouldBe` msgs.paletteUi.cmdInsertTable
+                    fromMisoString lbls.lblActionOpenShareModal `shouldBe` msgs.shareUi.actionOpenShareModal
+                    fromMisoString lbls.lblRecIndicatorLabel `shouldBe` msgs.macroUi.recIndicatorLabel
+                    fromMisoString lbls.lblStatsDetailButtonAria `shouldBe` msgs.writingStatsUi.statsDetailButtonAria
+                    fromMisoString lbls.lblStatsCursorPrefixSpace `shouldBe` msgs.statsCursorPrefix <> " "
+                    fromMisoString lbls.lblInspectorDrawerAria `shouldBe` msgs.editorToolsUi.inspectorDrawerAria
+
+            checkStaticParity jaMessages
+            checkStaticParity enMessages
 

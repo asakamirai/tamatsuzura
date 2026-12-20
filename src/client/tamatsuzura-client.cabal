@@ -48,6 +48,15 @@ library client-core
     TamaTsuzura.Client.Action.Classify
     TamaTsuzura.Client.Action.CoreActions
     TamaTsuzura.Client.Action.SubActions
+    TamaTsuzura.Client.I18n.Backup
+    TamaTsuzura.Client.I18n.Core
+    TamaTsuzura.Client.I18n.Documents
+    TamaTsuzura.Client.I18n.Editor
+    TamaTsuzura.Client.I18n.Formatter
+    TamaTsuzura.Client.I18n.Ja
+    TamaTsuzura.Client.I18n.Revisions
+    TamaTsuzura.Client.I18n.Settings
+    TamaTsuzura.Client.I18n.StaticLabels
     TamaTsuzura.Client.Logic
     TamaTsuzura.Client.Logic.Auth
     TamaTsuzura.Client.Logic.Documents

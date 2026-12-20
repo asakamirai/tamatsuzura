@@ -25,7 +25,7 @@ import qualified Miso.Html.Element              as H
 import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import qualified Miso.Property                  as MP
-import           Miso.String                    (ms)
+import           Miso.String                    (MisoString, ms)
 import           TamaTsuzura.Client.Action
     ( BackupZipAction(..)
     , BulkOrganizeAction(..)
@@ -79,16 +79,16 @@ import           TamaTsuzura.Client.FolderTree
     , flattenVisibleFolderTree
     )
 import           TamaTsuzura.Client.I18n
-    ( BackupZipUiMessages(..)
-    , EditorToolsMessages(..)
+    ( EditorToolsMessages(..)
     , OrganizeUiMessages(..)
+    , StaticUiLabels(..)
     , UiMessages(..)
     , formatBulkSelectedCount
-    , formatDocumentFormat
     , formatDocumentsCount
     , formatFilterActiveAria
     , formatSearchHitCount
     , formatTrashRemainingBadge
+    , staticLabelsFor
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DeviceLayoutPrefs(..)
@@ -108,7 +108,6 @@ import           TamaTsuzura.Client.View.Common
     , displayTitle
     , emptySlot
     , toTextFromMiso
-    , viewAdaptiveLabel
     , viewDuplicateIcon
     , viewFolderSuggestionChips
     , viewMoreIcon
@@ -151,6 +150,18 @@ viewListPane msgs state = case state.session of
     SessionWorkspace authMode ws -> viewListPaneWorkspace msgs state authMode ws
     _                            -> H.div_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-slot-empty", HP.aria_ "hidden" "true" ] []
 
+-- | 事前エンコード済み 'MisoString' を使って通常／コンパクト併置ラベルを描画する。
+viewStaticAdaptiveLabel :: MisoString -> MisoString -> [View () () ClientState ClientAction]
+viewStaticAdaptiveLabel fullLbl compactLbl =
+    [ H.span_ [ HP.class_ "tt-label-full" ] [ text fullLbl ]
+    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text compactLbl ]
+    ]
+
+-- | 事前エンコード済みラベルから文書フォーマット表記を取得する。
+staticDocumentFormat :: StaticUiLabels -> DocumentFormat -> MisoString
+staticDocumentFormat lbls FormatMarkdown  = lbls.lblFormatMarkdown
+staticDocumentFormat lbls FormatPlainText = lbls.lblFormatPlainText
+
 viewListPaneWorkspace ::
        UiMessages
     -> ClientState
@@ -160,9 +171,12 @@ viewListPaneWorkspace ::
 viewListPaneWorkspace msgs state authMode ws =
     H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ (ms sidebarClass) ]
         [ H.div_ [ HP.class_ "tt-sidebar-main" ] listMainChildren
-        , viewListBottomDock msgs state authMode ws
+        , viewListBottomDock msgs lbls state authMode ws
         ]
   where
+    lbls :: StaticUiLabels
+    lbls = staticLabelsFor msgs
+
     bottomMode :: Bool
     bottomMode = isMobileBottomToolbarActive state
 
@@ -175,9 +189,9 @@ viewListPaneWorkspace msgs state authMode ws =
 
     listMainChildren :: [View () () ClientState ClientAction]
     listMainChildren =
-        [ viewListFilters msgs state authMode ws
+        [ viewListFilters msgs lbls state authMode ws
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
-            [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms headingText) ]
+            [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text headingText ]
             , H.div_ [ HP.class_ "tt-list-header-right" ]
                 ( [ H.span_ [ HP.class_ "tt-count" ]
                         [ text (ms (formatDocumentsCount msgs ws.totalDocuments)) ]
@@ -185,12 +199,12 @@ viewListPaneWorkspace msgs state authMode ws =
                     <> [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-backup-zip-btn"
-                              , HP.aria_ "label" (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
-                              , HP.title_ (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
+                              , HP.aria_ "label" lbls.lblActionOpenBackupZipModalAria
+                              , HP.title_ lbls.lblActionOpenBackupZipModalAria
                               , HE.onClick (BackupZipAct OpenBackupZipModal)
                               ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode || ws.isImportingDocument || ws.isCreatingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating)
                             )
-                            [ text (ms backupImportBtnLabel) ]
+                            [ text backupImportBtnLabel ]
                        | ws.filterState.status /= StatusTrashed
                        ]
                     <> [ H.button_
@@ -200,7 +214,7 @@ viewListPaneWorkspace msgs state authMode ws =
                               , HE.onClick (BulkOrganizeAct BulkActToggleSelectMode)
                               ] <> disabledAttr (ws.bulkOrganize.isMutating || ws.isLoggingOut || authModeIsSwrPending authMode || ws.bulkTrash.isBulkTrashMutating)
                             )
-                            [ text (ms (if ws.bulkOrganize.bulkSelectMode then msgs.organizeUi.actionExitBulkSelect else msgs.organizeUi.actionToggleBulkSelect)) ]
+                            [ text (if ws.bulkOrganize.bulkSelectMode then lbls.lblActionExitBulkSelect else lbls.lblActionToggleBulkSelect) ]
                        | ws.bulkOrganize.bulkSelectMode || not (null ws.documentSummaries)
                        ]
                     <> [ H.button_
@@ -208,7 +222,7 @@ viewListPaneWorkspace msgs state authMode ws =
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                             , HE.onClick (BackupZipAct CancelBulkExport)
                             ]
-                            [ text (ms msgs.actionCancel) ]
+                            [ text lbls.lblActionCancel ]
                        | ws.bulkExport.isBulkExporting
                        ]
                 )
@@ -269,33 +283,33 @@ viewListPaneWorkspace msgs state authMode ws =
                                )
                         )
             else emptySlot
-        , viewDocumentListBody msgs state authMode ws
+        , viewDocumentListBody msgs lbls state authMode ws
         ]
 
-    headingText :: Text
+    headingText :: MisoString
     headingText = case ws.filterState.status of
-        StatusTrashed -> msgs.tabTrashDocuments
-        _             -> msgs.documentsHeading
+        StatusTrashed -> lbls.lblTabTrashDocuments
+        _             -> lbls.lblDocumentsHeading
 
-    backupImportBtnLabel :: Text
+    backupImportBtnLabel :: MisoString
     backupImportBtnLabel
-        | not ws.bulkExport.isBulkExporting = msgs.editorToolsUi.actionBackupImportUnified
+        | not ws.bulkExport.isBulkExporting = lbls.lblActionBackupImportUnified
         | Just (done, total) <- ws.bulkExport.bulkExportProgress, total > 0 =
-            msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
-        | otherwise = msgs.actionBulkExporting
+            ms (msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")")
+        | otherwise = ms msgs.actionBulkExporting
 
-viewStatusTabs :: UiMessages -> Text -> DocumentStatusFilter -> Bool -> View () () ClientState ClientAction
-viewStatusTabs msgs containerClass currentStatus isDisabled =
+viewStatusTabs :: StaticUiLabels -> Text -> DocumentStatusFilter -> Bool -> View () () ClientState ClientAction
+viewStatusTabs lbls containerClass currentStatus isDisabled =
     H.div_
         [ HP.class_ (ms containerClass)
         , HP.role_ "tablist"
-        , HP.aria_ "label" (ms msgs.editorToolsUi.tablistStatusAria)
+        , HP.aria_ "label" lbls.lblTablistStatusAria
         ]
-        [ tabButton StatusActive  msgs.tabActiveDocuments
-        , tabButton StatusTrashed msgs.tabTrashDocuments
+        [ tabButton StatusActive  lbls.lblTabActiveDocuments
+        , tabButton StatusTrashed lbls.lblTabTrashDocuments
         ]
   where
-    tabButton :: DocumentStatusFilter -> Text -> View () () ClientState ClientAction
+    tabButton :: DocumentStatusFilter -> MisoString -> View () () ClientState ClientAction
     tabButton target labelText =
         let isActive :: Bool
             isActive = currentStatus == target
@@ -312,24 +326,25 @@ viewStatusTabs msgs containerClass currentStatus isDisabled =
                   , HE.onClick (DocumentsAct (RequestStatusFilter target))
                   ] <> disabledAttr isDisabled
                 )
-                [ text (ms labelText) ]
+                [ text labelText ]
 
 -- | 文書一覧の通常/ゴミ箱タブおよびモバイル片手下部操作バーを単一 DOM で描画する (M70 Phase 1 / M78 RF-UI-04)。
 -- 非下部モード時は CSS でタブバーのみを上部へ表示し、下部モード時は右手／左手設定に応じて主要操作と補助操作を左右配置する。
 viewListBottomDock ::
        UiMessages
+    -> StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
     -> View () () ClientState ClientAction
-viewListBottomDock msgs state authMode ws =
+viewListBottomDock msgs lbls state authMode ws =
     H.div_ [ HP.class_ (ms dockClass) ]
         [ H.nav_
             [ HP.class_ "tt-list-bottom-bar"
-            , HP.aria_ "label" (ms msgs.editorToolsUi.listBottomBarAria)
+            , HP.aria_ "label" lbls.lblListBottomBarAria
             ]
             [ H.div_ [ HP.class_ "tt-list-bottom-group tt-list-bottom-group-nav" ]
-                [ viewStatusTabs msgs "tt-segmented tt-list-bottom-tabs" ws.filterState.status tabsDisabled
+                [ viewStatusTabs lbls "tt-segmented tt-list-bottom-tabs" ws.filterState.status tabsDisabled
                 , filterBottomButton
                 , quickSwitcherBottomButton
                 ]
@@ -379,7 +394,7 @@ viewListBottomDock msgs state authMode ws =
                 , HP.title_ (ms ariaLabel)
                 , HE.onClick (DisplayAct ToggleListFilters)
                 ]
-                ( H.span_ [] [ text (ms msgs.actionToggleListFilters) ]
+                ( H.span_ [] [ text lbls.lblActionToggleListFilters ]
                 : [ H.span_
                         [ HP.class_ "tt-list-bottom-filter-badge"
                         , HP.aria_ "hidden" "true"
@@ -399,11 +414,11 @@ viewListBottomDock msgs state authMode ws =
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
-                , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
+                , HP.aria_ "label" lbls.lblActionUnifiedLauncherAria
                 , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
                 , HE.onClick (PaletteAct OpenQuickSwitcher)
                 ]
-                (viewAdaptiveLabel msgs.editorToolsUi.actionUnifiedLauncher msgs.editorToolsUi.actionQuickSwitcherCompact)
+                (viewStaticAdaptiveLabel lbls.lblActionUnifiedLauncher lbls.lblActionQuickSwitcherCompact)
 
     menuOverflowWrap :: View () () ClientState ClientAction
     menuOverflowWrap =
@@ -416,12 +431,12 @@ viewListBottomDock msgs state authMode ws =
                 ( [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ (ms btnClass)
-                        , HP.aria_ "label" (ms msgs.actionHeaderMenu)
-                        , HP.title_ (ms msgs.actionHeaderMenu)
+                        , HP.aria_ "label" lbls.lblActionHeaderMenu
+                        , HP.title_ lbls.lblActionHeaderMenu
                         , HP.aria_ "expanded" (if isMenuOpen MenuListBottom state then "true" else "false")
                         , HE.onClick (DisplayAct ToggleListBottomMenu)
                         ]
-                        (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
+                        (viewStaticAdaptiveLabel lbls.lblActionHeaderMenu lbls.lblActionHeaderMenuCompact)
                   ]
                     <> [ H.div_
                             [ HP.class_ "tt-overflow-backdrop"
@@ -436,17 +451,17 @@ viewListBottomDock msgs state authMode ws =
                        ]
                 )
 
-    createLabel :: Text
+    createLabel :: MisoString
     createLabel =
         if ws.isCreatingDocument
-            then msgs.actionCreating
-            else msgs.actionNewDocument
+            then lbls.lblActionCreating
+            else lbls.lblActionNewDocument
 
-    createCompactLabel :: Text
+    createCompactLabel :: MisoString
     createCompactLabel =
         if ws.isCreatingDocument
-            then msgs.actionCreatingCompact
-            else msgs.actionNewDocumentCompact
+            then lbls.lblActionCreatingCompact
+            else lbls.lblActionNewDocumentCompact
 
     isCreatingOrImporting :: Bool
     isCreatingOrImporting =
@@ -461,36 +476,37 @@ viewListBottomDock msgs state authMode ws =
         H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn tt-list-bottom-create-btn"
-              , HP.aria_ "label" (ms createLabel)
-              , HP.title_ (ms createLabel)
+              , HP.aria_ "label" createLabel
+              , HP.title_ createLabel
               , HE.onClick (DocumentsAct RequestCreateDocument)
               ] <> disabledAttr isCreatingOrImporting
             )
-            (viewAdaptiveLabel createLabel createCompactLabel)
+            (viewStaticAdaptiveLabel createLabel createCompactLabel)
 
 viewListFilters ::
        UiMessages
+    -> StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
     -> View () () ClientState ClientAction
-viewListFilters msgs state authMode ws =
+viewListFilters msgs lbls state authMode ws =
     H.div_ [ HP.class_ (ms filtersClass) ]
         [ H.form_ [ HP.class_ "tt-search-form", HE.onSubmit (DocumentsAct SubmitListSearch) ]
             [ H.input_
                 [ HP.type_ "search"
                 , HP.class_ "tt-input tt-search-input"
                 , HP.value_ (ms flt.searchInput)
-                , HP.placeholder_ (ms msgs.listSearchPlaceholder)
-                , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
-                , HP.title_ (ms msgs.organizeUi.searchQuerySyntaxHint)
+                , HP.placeholder_ lbls.lblListSearchPlaceholder
+                , HP.aria_ "label" lbls.lblListSearchPlaceholder
+                , HP.title_ lbls.lblSearchQuerySyntaxHint
                 , HE.onInput (DocumentsAct . UpdateListSearchInput . toTextFromMiso)
                 ]
             , H.button_
                 [ HP.type_ "submit"
                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-search-submit-btn"
                 ]
-                [ text (ms msgs.actionSearchRun) ]
+                [ text lbls.lblActionSearchRun ]
             , viewFilterToggleBtn
             ]
         , viewSavedSearchesStrip
@@ -578,7 +594,7 @@ viewListFilters msgs state authMode ws =
                 , HP.title_ (ms ariaLabel)
                 , HE.onClick (DisplayAct ToggleListFilters)
                 ]
-                ( [ H.span_ [ HP.class_ "tt-filter-toggle-label" ] [ text (ms msgs.actionToggleListFilters) ] ]
+                ( [ H.span_ [ HP.class_ "tt-filter-toggle-label" ] [ text lbls.lblActionToggleListFilters ] ]
                     <> [ H.span_ [ HP.class_ "tt-filter-active-badge" ]
                             [ text (ms (Txt.pack (show detailFilterCount))) ]
                        | detailFilterCount > 0
@@ -1087,9 +1103,9 @@ viewListFilters msgs state authMode ws =
                     [ H.option_ [ HP.value_ "", HP.selected_ (isNothing flt.selectedFormat) ]
                         [ text (ms oUi.filterAllFormats) ]
                     , H.option_ [ HP.value_ "markdown", HP.selected_ (flt.selectedFormat == Just FormatMarkdown) ]
-                        [ text (ms msgs.formatMarkdownLabel) ]
+                        [ text lbls.lblFormatMarkdown ]
                     , H.option_ [ HP.value_ "plain_text", HP.selected_ (flt.selectedFormat == Just FormatPlainText) ]
-                        [ text (ms msgs.formatPlainTextLabel) ]
+                        [ text lbls.lblFormatPlainText ]
                     ]
                 , H.button_
                     [ HP.type_ "button"
@@ -1239,9 +1255,9 @@ viewListFilters msgs state authMode ws =
                                ]
                             <> [ H.span_
                                     [ HP.class_ "tt-filter-summary-chip tt-filter-summary-meta"
-                                    , HP.title_ (ms (formatDocumentFormat msgs fmt))
+                                    , HP.title_ (staticDocumentFormat lbls fmt)
                                     ]
-                                    [ text (ms (formatDocumentFormat msgs fmt)) ]
+                                    [ text (staticDocumentFormat lbls fmt) ]
                                | Just fmt <- [flt.selectedFormat]
                                ]
                             <> [ H.span_
@@ -1255,7 +1271,7 @@ viewListFilters msgs state authMode ws =
                     ( [ H.div_
                             [ HP.class_ "tt-filter-summary-chips"
                             , HP.role_ "group"
-                            , HP.aria_ "label" (ms msgs.filterSummaryAriaLabel)
+                            , HP.aria_ "label" lbls.lblFilterSummaryAriaLabel
                             ]
                             collapsedSummaryChips
                       | not (null collapsedSummaryChips)
@@ -1268,7 +1284,7 @@ viewListFilters msgs state authMode ws =
                                             , HP.checked_ flt.includeSubfolders
                                             , HE.onChecked (\ (Checked b) -> DocumentsAct (ToggleIncludeSubfolders b))
                                             ]
-                                        , text (ms msgs.filterIncludeSubfolders)
+                                        , text lbls.lblFilterIncludeSubfolders
                                         ]
                                     else H.span_ [] []
                                 , if hasActiveFilters flt
@@ -1277,7 +1293,7 @@ viewListFilters msgs state authMode ws =
                                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                                         , HE.onClick (DocumentsAct ClearFilters)
                                         ]
-                                        [ text (ms msgs.actionClearFilters) ]
+                                        [ text lbls.lblActionClearFilters ]
                                     else H.span_ [] []
                                 ]
                            ]
@@ -1286,17 +1302,18 @@ viewListFilters msgs state authMode ws =
 
 viewDocumentListBody ::
        UiMessages
+    -> StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
     -> View () () ClientState ClientAction
-viewDocumentListBody msgs state authMode ws
+viewDocumentListBody msgs lbls state authMode ws
     | ws.isLoadingDocuments && null ws.documentSummaries =
         H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
-            [ H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.loadingDocuments) ] ]
+            [ H.p_ [ HP.class_ "tt-empty" ] [ text lbls.lblLoadingDocuments ] ]
     | null ws.documentSummaries =
         H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
-            [ H.p_ [ HP.class_ "tt-empty" ] [ text (ms emptyMessage) ] ]
+            [ H.p_ [ HP.class_ "tt-empty" ] [ text emptyMessage ] ]
     | otherwise =
         let loadedCount :: Int
             loadedCount = length ws.documentSummaries
@@ -1313,14 +1330,14 @@ viewDocumentListBody msgs state authMode ws
                     && loadedCount < ws.totalDocuments
                     && ws.serverListOffset < serverTotal
 
-            loadMoreLabel :: Text
+            loadMoreLabel :: MisoString
             loadMoreLabel =
                 if ws.isLoadingMoreDocuments
-                    then msgs.actionLoadingMoreDocuments
-                    else msgs.actionLoadMoreDocuments
+                    then lbls.lblActionLoadingMoreDocuments
+                    else lbls.lblActionLoadMoreDocuments
         in  H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
                 [ H.ul_ [ HP.class_ "tt-doc-list" ]
-                    (zipWith (\ rowIdx sm -> viewDocumentRow msgs state authMode ws rowIdx loadedCount sm) [0 ..] ws.documentSummaries)
+                    (zipWith (\ rowIdx sm -> viewDocumentRow msgs lbls state authMode ws rowIdx loadedCount sm) [0 ..] ws.documentSummaries)
                 , if hasMore
                     then H.div_ [ HP.class_ "tt-list-pagination" ]
                         [ H.span_ [ HP.class_ "tt-list-page-meta" ]
@@ -1331,16 +1348,16 @@ viewDocumentListBody msgs state authMode ws
                               , HE.onClick (DocumentsAct LoadMoreDocuments)
                               ] <> disabledAttr (ws.isLoadingMoreDocuments || ws.isLoadingDocuments || state.device.networkStatus == NetworkOffline)
                             )
-                            [ text (ms loadMoreLabel) ]
+                            [ text loadMoreLabel ]
                         ]
                     else emptySlot
                 ]
   where
-    emptyMessage :: Text
+    emptyMessage :: MisoString
     emptyMessage
-        | hasActiveFilters ws.filterState         = msgs.emptyFilteredDocuments
-        | ws.filterState.status == StatusTrashed  = msgs.emptyTrashDocuments
-        | otherwise                               = msgs.emptyDocuments
+        | hasActiveFilters ws.filterState        = lbls.lblEmptyFilteredDocuments
+        | ws.filterState.status == StatusTrashed = lbls.lblEmptyTrashDocuments
+        | otherwise                              = lbls.lblEmptyDocuments
 
 viewBulkActionBar ::
        UiMessages
@@ -1538,6 +1555,7 @@ viewBulkActionBar msgs state authMode ws =
 
 viewDocumentRow ::
        UiMessages
+    -> StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
@@ -1545,7 +1563,7 @@ viewDocumentRow ::
     -> Int
     -> DocumentSummary
     -> View () () ClientState ClientAction
-viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
+viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     H.li_
         [ HP.class_ (ms rowClass)
         , MP.key_ ("doc:" <> Txt.unpack (toText summary.id))
@@ -1566,8 +1584,8 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
             <> ( if isBulkMode
                     then []
                     else if isSummaryTrashed summary
-                        then [ viewTrashQuickActions msgs state authMode ws summary.id ]
-                        else [ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary ]
+                        then [ viewTrashQuickActions lbls state authMode ws summary.id ]
+                        else [ viewActiveRowQuickActions lbls state authMode ws openMenuUpward summary ]
                )
         )
   where
@@ -1645,10 +1663,13 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
     rowContent :: [View () () ClientState ClientAction]
     rowContent =
         [ H.div_ [ HP.class_ "tt-doc-title" ]
-            (viewHighlightedText (displayTitle msgs summary.title))
+            ( if not hasPositiveSearch && Txt.null (toText summary.title)
+                then [ text lbls.lblUntitledDocument ]
+                else viewHighlightedText (displayTitle msgs summary.title)
+            )
         , H.div_ [ HP.class_ "tt-doc-meta" ]
             ( [ H.span_ [ HP.class_ "tt-doc-format" ]
-                    [ text (ms (formatDocumentFormat msgs summary.format)) ]
+                    [ text (staticDocumentFormat lbls summary.format) ]
               ]
                 <> draftIndicator
                 <> syncRowBadges
@@ -1718,16 +1739,16 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
     draftIndicator :: [View () () ClientState ClientAction]
     draftIndicator
         | hasStoredDraft =
-            [ H.span_ [ HP.class_ "tt-doc-draft-badge" ] [ text (ms msgs.badgeHasDraft) ] ]
+            [ H.span_ [ HP.class_ "tt-doc-draft-badge" ] [ text lbls.lblBadgeHasDraft ] ]
         | otherwise = []
 
     syncRowBadges :: [View () () ClientState ClientAction]
     syncRowBadges =
         [ H.span_ [ HP.class_ "tt-doc-sync-badge" ]
-            [ text (ms (if isLocalDocumentId summary.id then msgs.badgeLocalUnsynced else msgs.badgePendingSync)) ]
+            [ text (if isLocalDocumentId summary.id then lbls.lblBadgeLocalUnsynced else lbls.lblBadgePendingSync) ]
         | Map.member summary.id ws.pendingSaves
         ] <>
-        [ H.span_ [ HP.class_ "tt-doc-conflict-badge" ] [ text (ms msgs.badgeSyncConflict) ]
+        [ H.span_ [ HP.class_ "tt-doc-conflict-badge" ] [ text lbls.lblBadgeSyncConflict ]
         | Map.member summary.id ws.syncConflicts
         ]
 
@@ -1753,18 +1774,15 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
             (map (\ t -> H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms ("#" <> toText t)) ]) tags)
 
 viewActiveRowQuickActions ::
-       UiMessages
+       StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
     -> Bool
     -> DocumentSummary
     -> View () () ClientState ClientAction
-viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
-    let oUi :: OrganizeUiMessages
-        oUi = msgs.organizeUi
-
-        isRowMenuOpen :: Bool
+viewActiveRowQuickActions lbls state authMode ws openMenuUpward summary =
+    let isRowMenuOpen :: Bool
         isRowMenuOpen = openDocRowMenuMaybe state == Just summary.id
 
         isPinBusy :: Bool
@@ -1790,17 +1808,17 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                 || ws.bulkTrash.isBulkTrashMutating
                 || ws.bulkOrganize.isMutating
 
-        pinMenuLabel :: Text
+        pinMenuLabel :: MisoString
         pinMenuLabel =
             if summary.isPinned
-                then oUi.actionUnpinDocument
-                else oUi.actionPinDocument
+                then lbls.lblActionUnpinDocument
+                else lbls.lblActionPinDocument
 
-        dupLabel :: Text
+        dupLabel :: MisoString
         dupLabel =
             if ws.duplicatingDocId == Just summary.id
-                then oUi.actionDuplicating
-                else oUi.actionDuplicateDocument
+                then lbls.lblActionDuplicating
+                else lbls.lblActionDuplicateDocument
 
         menuBtnClass :: Text
         menuBtnClass =
@@ -1823,8 +1841,8 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-icon-btn tt-doc-pin-btn tt-doc-pin-btn-active"
                       , HP.aria_ "pressed" "true"
-                      , HP.aria_ "label" (ms oUi.actionUnpinDocument)
-                      , HP.title_ (ms oUi.actionUnpinDocument)
+                      , HP.aria_ "label" lbls.lblActionUnpinDocument
+                      , HP.title_ lbls.lblActionUnpinDocument
                       , HE.onClick (DocumentsAct (TogglePinDocument summary.id))
                       ] <> disabledAttr isPinBusy
                     )
@@ -1838,8 +1856,8 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                                 , HP.class_ (ms menuBtnClass)
                                 , HP.aria_ "haspopup" "menu"
                                 , HP.aria_ "expanded" (if isRowMenuOpen then "true" else "false")
-                                , HP.aria_ "label" (ms oUi.actionDocRowMenuAria)
-                                , HP.title_ (ms oUi.actionDocRowMenuAria)
+                                , HP.aria_ "label" lbls.lblActionDocRowMenuAria
+                                , HP.title_ lbls.lblActionDocRowMenuAria
                                 , HE.onClick (DisplayAct (ToggleDocRowMenu summary.id))
                                 ]
                                 [ viewMoreIcon ]
@@ -1854,7 +1872,7 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                             <> [ H.div_
                                     [ HP.class_ (ms menuPanelClass)
                                     , HP.role_ "menu"
-                                    , HP.aria_ "label" (ms oUi.docRowMenuAria)
+                                    , HP.aria_ "label" lbls.lblDocRowMenuAria
                                     ]
                                     [ H.button_
                                         ( [ HP.type_ "button"
@@ -1864,7 +1882,7 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                                           ] <> disabledAttr isPinBusy
                                         )
                                         [ viewPinIcon summary.isPinned
-                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text (ms pinMenuLabel) ]
+                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text pinMenuLabel ]
                                         ]
                                     , H.button_
                                         ( [ HP.type_ "button"
@@ -1874,7 +1892,7 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
                                           ] <> disabledAttr isDupBusy
                                         )
                                         [ viewDuplicateIcon
-                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text (ms dupLabel) ]
+                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text dupLabel ]
                                         ]
                                     ]
                                | isRowMenuOpen
@@ -1884,13 +1902,13 @@ viewActiveRowQuickActions msgs state authMode ws openMenuUpward summary =
             )
 
 viewTrashQuickActions ::
-       UiMessages
+       StaticUiLabels
     -> ClientState
     -> WorkspaceAuthMode
     -> WorkspaceState
     -> DocumentId
     -> View () () ClientState ClientAction
-viewTrashQuickActions msgs state authMode ws docId =
+viewTrashQuickActions lbls state authMode ws docId =
     H.div_ [ HP.class_ "tt-doc-row-actions" ]
         [ H.button_
             ( [ HP.type_ "button"
@@ -1898,14 +1916,14 @@ viewTrashQuickActions msgs state authMode ws docId =
               , HE.onClick (DocumentsAct (RestoreDocument docId))
               ] <> disabledAttr (isBusy || isOfflineAuth)
             )
-            [ text (ms msgs.actionRestore) ]
+            [ text lbls.lblActionRestore ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-danger tt-btn-xs"
               , HE.onClick (DocumentsAct (RequestPermanentDelete docId))
               ] <> disabledAttr (isBusy || isOfflineAuth)
             )
-            [ text (ms msgs.actionPermanentDelete) ]
+            [ text lbls.lblActionPermanentDelete ]
         ]
   where
     isBusy :: Bool

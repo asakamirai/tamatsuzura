@@ -70,11 +70,11 @@ import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.Ids          (ReqSeq(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
-    , DiffUiMessages(..)
     , EditorToolsMessages(..)
-    , TemplateUiMessages(..)
+    , StaticUiLabels(..)
     , UiMessages(..)
     , VersionUiMessages(..)
+    , staticLabelsFor
     )
 import           TamaTsuzura.Client.OfflineSync
     ( ConflictKind(..)
@@ -100,7 +100,6 @@ import           TamaTsuzura.Client.View.Common
     , displayUserLabel
     , emptySlot
     , toTextFromMiso
-    , viewAdaptiveLabel
     , viewErrorBanner
     , viewPasswordField
     , viewSettingsIcon
@@ -273,18 +272,25 @@ viewAuthScreen msgs allowReg form =
                 }
             ]
 
+-- | 事前エンコード済み 'MisoString' を使って通常／コンパクト併置ラベルを描画する。
+viewStaticAdaptiveLabel :: MisoString -> MisoString -> [View () () ClientState ClientAction]
+viewStaticAdaptiveLabel fullLbl compactLbl =
+    [ H.span_ [ HP.class_ "tt-label-full" ] [ text fullLbl ]
+    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text compactLbl ]
+    ]
+
 -- | アプリケーション上部ヘッダ（ブランド・接続/同期バッジ・新規作成・メニュー）を描画する。
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
     H.header_ [ HP.class_ "tt-header" ]
         [ H.div_ [ HP.class_ "tt-brand" ]
-            [ H.h1_ [ HP.class_ "tt-title" ] [ text (ms msgs.appTitle) ]
-            , H.p_ [ HP.class_ "tt-subtitle" ] [ text (ms msgs.appSubtitle) ]
+            [ H.h1_ [ HP.class_ "tt-title" ] [ text lbls.lblAppTitle ]
+            , H.p_ [ HP.class_ "tt-subtitle" ] [ text lbls.lblAppSubtitle ]
             ]
         , H.div_ [ HP.class_ "tt-header-actions" ]
             ( [ H.div_ [ HP.class_ "tt-header-status-strip" ]
-                    ( viewConnectionBadge msgs state.device.networkStatus state.device.connectionStatus
-                    : viewSyncStatusIndicator msgs state
+                    ( viewConnectionBadge lbls state.device.networkStatus state.device.connectionStatus
+                    : viewSyncStatusIndicator msgs lbls state
                     )
               ]
                 <> headerPrimaryActions
@@ -293,12 +299,12 @@ viewHeader msgs state =
                                 [ HP.type_ "button"
                                 , HP.id_ "tt-header-menu-trigger"
                                 , HP.class_ (ms headerMenuBtnClass)
-                                , HP.aria_ "label" (ms msgs.actionHeaderMenu)
-                                , HP.title_ (ms msgs.actionHeaderMenu)
+                                , HP.aria_ "label" lbls.lblActionHeaderMenu
+                                , HP.title_ lbls.lblActionHeaderMenu
                                 , HP.aria_ "expanded" (if isMenuOpen MenuHeader state then "true" else "false")
                                 , HE.onClick (DisplayAct ToggleHeaderMenu)
                                 ]
-                                (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
+                                (viewStaticAdaptiveLabel lbls.lblActionHeaderMenu lbls.lblActionHeaderMenuCompact)
                           ]
                             <> [ H.div_
                                     [ HP.class_ "tt-overflow-backdrop"
@@ -315,6 +321,9 @@ viewHeader msgs state =
             )
         ]
   where
+    lbls :: StaticUiLabels
+    lbls = staticLabelsFor msgs
+
     headerMenuBtnClass :: Text
     headerMenuBtnClass =
         if isMenuOpen MenuHeader state
@@ -335,12 +344,13 @@ viewHeader msgs state =
     themeCycleButton :: View () () ClientState ClientAction
     themeCycleButton =
         let themeLabel :: Text
-            themeLabel = case state.device.displaySettings.synced.theme of
-                ThemeSystem       -> msgs.displayThemeSystem
-                ThemeLight        -> msgs.displayThemeLight
-                ThemeDark         -> msgs.displayThemeDark
-                ThemeSepia        -> msgs.editorToolsUi.displayThemeSepia
-                ThemeHighContrast -> msgs.editorToolsUi.displayThemeHighContrast
+            themeStaticLabel :: MisoString
+            (themeLabel, themeStaticLabel) = case state.device.displaySettings.synced.theme of
+                ThemeSystem       -> (msgs.displayThemeSystem,                   lbls.lblDisplayThemeSystem)
+                ThemeLight        -> (msgs.displayThemeLight,                    lbls.lblDisplayThemeLight)
+                ThemeDark         -> (msgs.displayThemeDark,                     lbls.lblDisplayThemeDark)
+                ThemeSepia        -> (msgs.editorToolsUi.displayThemeSepia,      lbls.lblDisplayThemeSepia)
+                ThemeHighContrast -> (msgs.editorToolsUi.displayThemeHighContrast, lbls.lblDisplayThemeHighContrast)
 
             ariaLabel :: Text
             ariaLabel = msgs.editorToolsUi.headerThemeCycleAria <> ": " <> themeLabel
@@ -353,7 +363,7 @@ viewHeader msgs state =
                 , HE.onClick (DisplayAct CycleThemeMode)
                 ]
                 [ viewThemeIcon
-                , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms themeLabel) ]
+                , H.span_ [ HP.class_ "tt-label-full" ] [ text themeStaticLabel ]
                 ]
 
     settingsButton :: View () () ClientState ClientAction
@@ -369,13 +379,13 @@ viewHeader msgs state =
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
-                , HP.aria_ "label" (ms msgs.editorToolsUi.settingsActionOpen)
-                , HP.title_ (ms msgs.editorToolsUi.settingsActionOpen)
+                , HP.aria_ "label" lbls.lblSettingsActionOpen
+                , HP.title_ lbls.lblSettingsActionOpen
                 , HP.aria_ "expanded" (if isOpen then "true" else "false")
                 , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabDisplay))
                 ]
                 [ viewSettingsIcon
-                , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms msgs.editorToolsUi.settingsActionOpen) ]
+                , H.span_ [ HP.class_ "tt-label-full" ] [ text lbls.lblSettingsActionOpen ]
                 ]
 
     sidebarToggleButton :: View () () ClientState ClientAction
@@ -383,11 +393,11 @@ viewHeader msgs state =
         let isExpanded :: Bool
             isExpanded = not state.device.displaySettings.device.sidebarCollapsed
 
-            ariaLabelText :: Text
+            ariaLabelText :: MisoString
             ariaLabelText =
                 if isExpanded
-                    then msgs.editorToolsUi.actionCollapseSidebar
-                    else msgs.editorToolsUi.actionExpandSidebar
+                    then lbls.lblActionCollapseSidebar
+                    else lbls.lblActionExpandSidebar
 
             btnClass :: Text
             btnClass =
@@ -397,38 +407,38 @@ viewHeader msgs state =
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
-                , HP.aria_ "label" (ms ariaLabelText)
-                , HP.title_ (ms ariaLabelText)
+                , HP.aria_ "label" ariaLabelText
+                , HP.title_ ariaLabelText
                 , HP.aria_ "expanded" (if isExpanded then "true" else "false")
                 , HP.aria_ "controls" "tt-doc-sidebar"
                 , textProp "data-keep-editor-focus" "true"
                 , HE.onClick (DisplayAct ToggleDesktopSidebar)
                 ]
-                [ text (ms msgs.editorToolsUi.actionSidebarShort) ]
+                [ text lbls.lblActionSidebarShort ]
 
     createDocButton :: WorkspaceAuthMode -> WorkspaceState -> View () () ClientState ClientAction
     createDocButton authMode ws =
         H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn"
-              , HP.aria_ "label" (ms createLabel)
-              , HP.title_ (ms createLabel)
+              , HP.aria_ "label" createLabel
+              , HP.title_ createLabel
               , HE.onClick (DocumentsAct RequestCreateDocument)
               ] <> disabledAttr isCreatingOrImporting
             )
-            (viewAdaptiveLabel createLabel createCompactLabel)
+            (viewStaticAdaptiveLabel createLabel createCompactLabel)
       where
-        createLabel :: Text
+        createLabel :: MisoString
         createLabel =
             if ws.isCreatingDocument
-                then msgs.actionCreating
-                else msgs.actionNewDocument
+                then lbls.lblActionCreating
+                else lbls.lblActionNewDocument
 
-        createCompactLabel :: Text
+        createCompactLabel :: MisoString
         createCompactLabel =
             if ws.isCreatingDocument
-                then msgs.actionCreatingCompact
-                else msgs.actionNewDocumentCompact
+                then lbls.lblActionCreatingCompact
+                else lbls.lblActionNewDocumentCompact
 
         isCreatingOrImporting :: Bool
         isCreatingOrImporting =
@@ -453,6 +463,9 @@ viewHeaderMenuItems msgs state =
         SessionPublicShare{} ->
             []
   where
+    lbls :: StaticUiLabels
+    lbls = staticLabelsFor msgs
+
     aboutVersionButton :: View () () ClientState ClientAction
     aboutVersionButton =
         H.button_
@@ -461,7 +474,7 @@ viewHeaderMenuItems msgs state =
             , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAbout state then "true" else "false")
             , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabAbout))
             ]
-            [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
+            [ text lbls.lblActionOpenVersionInfo ]
 
     workspaceHeaderSecondaryButtons :: WorkspaceAuthMode -> WorkspaceState -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons authMode ws =
@@ -472,12 +485,12 @@ viewHeaderMenuItems msgs state =
                     then "tt-btn tt-btn-secondary tt-btn-compact tt-launcher-trigger-btn tt-btn-active"
                     else "tt-btn tt-btn-secondary tt-btn-compact tt-launcher-trigger-btn"
                 )
-            , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
+            , HP.aria_ "label" lbls.lblActionUnifiedLauncherAria
             , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
             , HP.aria_ "expanded" (if isCommandPaletteOpen state then "true" else "false")
             , HE.onClick (PaletteAct OpenQuickSwitcher)
             ]
-            [ text (ms msgs.editorToolsUi.actionUnifiedLauncher) ]
+            [ text lbls.lblActionUnifiedLauncher ]
         , templateModalButton
         , draftCenterButton
         , H.button_
@@ -486,7 +499,7 @@ viewHeaderMenuItems msgs state =
               , HE.onClick (AuthAct RefreshAll)
               ] <> disabledAttr isRefreshing
             )
-            [ text (ms msgs.actionReload) ]
+            [ text lbls.lblActionReload ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ (if isSettingsTabOpen SettingsTabAccount state then "tt-user-pill tt-user-pill-btn tt-btn-active" else "tt-user-pill tt-user-pill-btn")
@@ -501,10 +514,10 @@ viewHeaderMenuItems msgs state =
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
               , HE.onClick (AuthAct RequestLogout)
               ]
-                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineLocal) | isOfflineMode ]
+                <> [ HP.title_ lbls.lblTooltipLogoutOfflineLocal | isOfflineMode ]
                 <> disabledAttr (ws.isLoggingOut || authModeIsSwrUnconfirmed authMode)
             )
-            [ text (ms logoutLabel) ]
+            [ text logoutLabel ]
         ]
       where
         userProf :: UserProfile
@@ -516,11 +529,11 @@ viewHeaderMenuItems msgs state =
         isOfflineMode :: Bool
         isOfflineMode = isOfflineAuth || state.device.networkStatus == NetworkOffline
 
-        logoutLabel :: Text
+        logoutLabel :: MisoString
         logoutLabel =
             if ws.isLoggingOut
-                then msgs.actionLoggingOut
-                else msgs.actionLogout
+                then lbls.lblActionLoggingOut
+                else lbls.lblActionLogout
 
         isRefreshing :: Bool
         isRefreshing = ws.isLoadingDocuments || state.device.connectionStatus == ConnChecking || ws.isLoggingOut
@@ -535,13 +548,13 @@ viewHeaderMenuItems msgs state =
             in  H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ (ms btnClass)
-                      , HP.aria_ "label" (ms msgs.templateUi.actionOpenTemplateModalAria)
-                      , HP.title_ (ms msgs.templateUi.actionOpenTemplateModalAria)
+                      , HP.aria_ "label" lbls.lblActionOpenTemplateModalAria
+                      , HP.title_ lbls.lblActionOpenTemplateModalAria
                       , HP.aria_ "expanded" (if isTemplateModalOpen state then "true" else "false")
                       , HE.onClick (TemplateAct TplActOpenModal)
                       ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode)
                     )
-                    [ text (ms msgs.templateUi.actionOpenTemplateModal) ]
+                    [ text lbls.lblActionOpenTemplateModal ]
 
         draftCenterButton :: View () () ClientState ClientAction
         draftCenterButton =
@@ -556,13 +569,13 @@ viewHeaderMenuItems msgs state =
             in  H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ (ms btnClass)
-                      , HP.aria_ "label" (ms msgs.diffUi.actionOpenDraftCenterAria)
-                      , HP.title_ (ms msgs.diffUi.actionOpenDraftCenterAria)
+                      , HP.aria_ "label" lbls.lblActionOpenDraftCenterAria
+                      , HP.title_ lbls.lblActionOpenDraftCenterAria
                       , HP.aria_ "expanded" (if isDraftCenterOpen state then "true" else "false")
                       , HE.onClick (DraftCenterMergeAct OpenDraftCenter)
                       ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode)
                     )
-                    [ H.span_ [] [ text (ms msgs.diffUi.actionOpenDraftCenter) ]
+                    [ H.span_ [] [ text lbls.lblActionOpenDraftCenter ]
                     , if itemCount > 0
                         then H.span_ [ HP.class_ "tt-draft-center-count-badge" ] [ text (ms (Txt.pack (show itemCount))) ]
                         else H.span_ [ HP.class_ "tt-slot-empty" ] []
@@ -576,30 +589,30 @@ viewHeaderMenuItems msgs state =
               , HE.onClick (AuthAct RefreshAll)
               ] <> disabledAttr isDisabled
             )
-            [ text (ms msgs.actionReload) ]
+            [ text lbls.lblActionReload ]
 
 viewConnectionBadge ::
-       UiMessages
+       StaticUiLabels
     -> NetworkStatus
     -> ConnectionStatus
     -> View () () ClientState ClientAction
-viewConnectionBadge msgs netStatus connStatus =
+viewConnectionBadge lbls netStatus connStatus =
     let (badgeClass, labelText) = case netStatus of
-            NetworkOffline -> ("tt-badge tt-badge-offline", msgs.statusOffline)
+            NetworkOffline -> ("tt-badge tt-badge-offline", lbls.lblStatusOffline)
             NetworkOnline  -> case connStatus of
-                ConnChecking -> ("tt-badge tt-badge-checking", msgs.statusChecking)
-                ConnOnline   -> ("tt-badge tt-badge-online",   msgs.statusOnline)
-                ConnError{}  -> ("tt-badge tt-badge-error",    msgs.statusError)
+                ConnChecking -> ("tt-badge tt-badge-checking", lbls.lblStatusChecking)
+                ConnOnline   -> ("tt-badge tt-badge-online",   lbls.lblStatusOnline)
+                ConnError{}  -> ("tt-badge tt-badge-error",    lbls.lblStatusError)
     in  H.span_
             [ HP.class_ badgeClass
             , HP.role_ "status"
-            , HP.aria_ "label" (ms labelText)
-            , HP.title_ (ms labelText)
+            , HP.aria_ "label" labelText
+            , HP.title_ labelText
             ]
-            [ H.span_ [ HP.class_ "tt-badge-label" ] [ text (ms labelText) ] ]
+            [ H.span_ [ HP.class_ "tt-badge-label" ] [ text labelText ] ]
 
-viewSyncStatusIndicator :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
-viewSyncStatusIndicator msgs state = case state.session of
+viewSyncStatusIndicator :: UiMessages -> StaticUiLabels -> ClientState -> [View () () ClientState ClientAction]
+viewSyncStatusIndicator msgs lbls state = case state.session of
     SessionWorkspace authMode ws -> renderStatus authMode ws
     _                            -> []
   where
@@ -619,7 +632,7 @@ viewSyncStatusIndicator msgs state = case state.session of
                   , HE.onClick (OfflineSyncAct TriggerSyncQueue)
                   ] <> disabledAttr (isJust ws.activeSave || isJust ws.syncingDocId || authModeIsSwrPending authMode)
                 )
-                [ text (ms msgs.actionSyncNow) ]
+                [ text lbls.lblActionSyncNow ]
             ]
         SyncConflictDetected count ->
             [ H.span_ [ HP.class_ "tt-badge tt-badge-conflict", HP.role_ "alert" ]
@@ -636,7 +649,7 @@ viewSyncStatusIndicator msgs state = case state.session of
                               , HE.onClick (OfflineSyncAct TriggerSyncQueue)
                               ] <> disabledAttr (isJust ws.activeSave || isJust ws.syncingDocId || authModeIsSwrPending authMode)
                             )
-                            [ text (ms msgs.actionSyncNow) ]
+                            [ text lbls.lblActionSyncNow ]
                         ]
 
 -- | オフラインキャッシュ・競合・孤立ドラフト・エラー等の通知バナー領域を描画する。
@@ -680,7 +693,7 @@ viewMultiImportProgressBanner msgs state = case state.session of
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-multi-import-cancel-btn"
                             , HE.onClick (BackupZipAct CancelMultiImport)
                             ]
-                            [ text (ms msgs.actionCancel) ]
+                            [ text (staticLabelsFor msgs).lblActionCancel ]
                         ]
                     , H.progress_
                         [ HP.class_ "tt-backup-progress-bar"
@@ -698,7 +711,7 @@ viewOfflineCacheBanner :: UiMessages -> ClientState -> View () () ClientState Cl
 viewOfflineCacheBanner msgs state = case state.session of
     SessionWorkspace _ ws | ws.isServingOfflineCache ->
         H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
-            [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.offlineCacheBanner) ] ]
+            [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (staticLabelsFor msgs).lblOfflineCacheBanner ] ]
     _ ->
         emptySlot
 
@@ -796,7 +809,10 @@ viewNoticeToast msgs mNotice =
         (case mNotice of
             Nothing     -> []
             Just notice ->
-                let isSticky :: Bool
+                let lbls :: StaticUiLabels
+                    lbls = staticLabelsFor msgs
+
+                    isSticky :: Bool
                     isSticky = notice.persistence == NoticeSticky
 
                     toastClass :: Text
@@ -822,8 +838,8 @@ viewNoticeToast msgs mNotice =
                         , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-toast-close"
-                            , HP.aria_ "label" (ms msgs.actionDismissNotice)
-                            , HP.title_ (ms msgs.actionDismissNotice)
+                            , HP.aria_ "label" lbls.lblActionDismissNotice
+                            , HP.title_ lbls.lblActionDismissNotice
                             , textProp "data-toast-close" "true"
                             , textProp "data-keep-editor-focus" "true"
                             ]

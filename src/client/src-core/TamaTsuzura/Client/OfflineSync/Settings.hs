@@ -34,8 +34,6 @@ module TamaTsuzura.Client.OfflineSync.Settings
     , applySyncedDisplaySettings
     , resetSyncedDisplayToBaseline
       -- * JSON シリアライズ / デシリアライズ
-    , encodeSyncedDisplayPrefsValue
-    , parseSyncedDisplayPrefsObject
     , encodeDisplaySettingsJson
     , defaultDisplaySettingsFallbackJson
     , decodeDisplaySettingsJson

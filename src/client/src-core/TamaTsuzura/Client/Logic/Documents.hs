@@ -18,13 +18,11 @@ module TamaTsuzura.Client.Logic.Documents
     , applyDocumentCreated
     , applyDocumentSaved
     , setDocPinned
-    , setSummaryPinned
     , applyPinFlagToState
     , applyDocumentPinned
     , applyDocumentSoftDeleted
     , applyDocumentRestored
     , applyDocumentPermanentlyDeleted
-    , matchesEditorOrigin
     , applyEditorEvent
     ) where
 

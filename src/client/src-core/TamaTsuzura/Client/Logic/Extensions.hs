@@ -8,13 +8,11 @@
 -- | 拡張コマンド適用・保存前自動整形フック・診断 Quick Fix・マクロリプレイ協調実行の純粋ロジック。
 module TamaTsuzura.Client.Logic.Extensions
     ( ExtensionApplyResult(..)
-    , buildExtensionDocumentMeta
     , applyExtensionCommand
     , applyExtensionCommandFull
     , runSaveHooksBeforeSave
     , applyDiagnosticQuickFixToBody
     , applyAllDiagnosticQuickFixesToBody
-    , replaceUtf16Range
     , runExtensionCommandForMacroReplay
     , formatMacroReplayFinishNotice
     ) where

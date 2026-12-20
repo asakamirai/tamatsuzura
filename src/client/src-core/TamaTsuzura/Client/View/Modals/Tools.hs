@@ -54,8 +54,8 @@ import           TamaTsuzura.Client.I18n
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , formatMacroExtStepLabel
+    , formatMacroStep
     , formatRecStepsCount
-    , isEnglishMessages
     , localizeText
     )
 import           TamaTsuzura.Client.Macro
@@ -64,7 +64,6 @@ import           TamaTsuzura.Client.Macro
     , MacroStep(..)
     , MacroStore(..)
     , findMacroSlot
-    , formatMacroStepLocalized
     , getActiveMacroSlot
     , quickSlotId
     , resolveEffectiveRepeatSlotId
@@ -1009,8 +1008,8 @@ viewMacroManagerModalWs msgs state ws =
                             (localizeText msgs cmd.label)
                             (localizeText msgs entry.metadata.name)
                             (fmap Map.size mParams)
-                    Nothing -> formatMacroStepLocalized (isEnglishMessages msgs) step
-        formatStepLabel step = formatMacroStepLocalized (isEnglishMessages msgs) step
+                    Nothing -> formatMacroStep msgs step
+        formatStepLabel step = formatMacroStep msgs step
 
         renderStepList :: MacroSlot -> View () () ClientState ClientAction
         renderStepList slot

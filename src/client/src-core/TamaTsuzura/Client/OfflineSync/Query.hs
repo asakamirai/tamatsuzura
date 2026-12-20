@@ -19,9 +19,6 @@ module TamaTsuzura.Client.OfflineSync.Query
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , filterCachedSummariesByFilter
-    , maybeTagToTagFilter
-    , matchesFormatFilter
-    , matchesFolderFilter
     , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
     , collectCachedTagsAndFolders
