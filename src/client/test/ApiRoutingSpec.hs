@@ -4171,12 +4171,15 @@ spec = do
             (buildUiKeyContext stSync3).isZenModeActive `shouldBe` True
 
         it "enforces review invariants: C-1 PriorSessionAuth, C-2 public-share seq/abort, M-1..M-6, and lruUnionMissing capacity" $ do
-            -- Minor #1: lruUnionMissing enforces capacity and preserves existing entries' recency
+            -- Minor #1: lruUnionMissing enforces capacity and preserves existing entries' recency over cold merged entries
             let cBase = lruInsert (const False) ("keep" :: Text) (1 :: Int) (emptyLruCache 2)
                 cMerged = lruUnionMissing cBase (Map.fromList [("keep", 99), ("a", 2), ("b", 3), ("c", 4)])
+                cEvicted = lruInsert (const False) "new" 10 cMerged
             lruSize cMerged `shouldBe` 2
             length (lruKeys cMerged) `shouldBe` 2
             lruLookup "keep" cMerged `shouldBe` Just 1
+            lruLookup "keep" cEvicted `shouldBe` Just 1
+            lruLookup "new" cEvicted `shouldBe` Just 10
 
             -- C-1: ModeSwrPending maps to PriorBooting (never PriorOffline), and SessionUnauthenticated scrubs secrets
             session <- mkSampleAuthSession "user-m79-rev" "alice" (Just "アリス")

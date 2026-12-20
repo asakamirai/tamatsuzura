@@ -49,6 +49,10 @@ library client-core
     TamaTsuzura.Client.Action.CoreActions
     TamaTsuzura.Client.Action.SubActions
     TamaTsuzura.Client.Logic
+    TamaTsuzura.Client.Logic.Auth
+    TamaTsuzura.Client.Logic.Documents
+    TamaTsuzura.Client.Logic.Extensions
+    TamaTsuzura.Client.Logic.Revisions
     TamaTsuzura.Client.Markdown.Ast
     TamaTsuzura.Client.Markdown.Outline
     TamaTsuzura.Client.Markdown.Parser
@@ -56,14 +60,28 @@ library client-core
     TamaTsuzura.Client.Markdown.Render.Html
     TamaTsuzura.Client.Markdown.Render.Miso
     TamaTsuzura.Client.Markdown.Render.Novel
+    TamaTsuzura.Client.OfflineSync.BrowserEnv
+    TamaTsuzura.Client.OfflineSync.PrefsStorage
+    TamaTsuzura.Client.OfflineSync.Query
+    TamaTsuzura.Client.OfflineSync.Settings
+    TamaTsuzura.Client.OfflineSync.Store
+    TamaTsuzura.Client.OfflineSync.SyncModel
     TamaTsuzura.Client.State
+    TamaTsuzura.Client.State.DocHelpers
     TamaTsuzura.Client.State.Helpers
     TamaTsuzura.Client.State.Primitives
+    TamaTsuzura.Client.State.SessionReset
     TamaTsuzura.Client.State.SubStates
+    TamaTsuzura.Client.State.UiHelpers
     TamaTsuzura.Client.State.ViewCache
+    TamaTsuzura.Client.State.ViewCacheSync
     TamaTsuzura.Client.Update.Auth
     TamaTsuzura.Client.Update.BackupExport
     TamaTsuzura.Client.Update.Core
+    TamaTsuzura.Client.Update.Core.AuthGuard
+    TamaTsuzura.Client.Update.Core.DocumentOps
+    TamaTsuzura.Client.Update.Core.Monad
+    TamaTsuzura.Client.Update.Core.WorkspaceSync
     TamaTsuzura.Client.Update.Display
     TamaTsuzura.Client.Update.Documents
     TamaTsuzura.Client.Update.Editor

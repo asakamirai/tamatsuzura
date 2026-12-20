@@ -314,7 +314,7 @@ lruFilter p cache =
             }
 
 -- | 既存エントリを優先して外部マップの不足エントリを容量上限内でマージする（一括読込復元用）。
--- 新規取り込み分はコールドエントリ (@accessOrder = 0@) として追加し、既存のアクセス順位を保ったまま追い出し優先度を下げる。
+-- 新規取り込み分はコールドエントリ (@accessOrder = 0@) として追加し、既存のアクセス順位を保ったまま優先的に追い出されるようにする。
 lruUnionMissing :: forall k v. Ord k => LruCache k v -> Map k v -> LruCache k v
 lruUnionMissing cache extra =
     let remainingSlots :: Int

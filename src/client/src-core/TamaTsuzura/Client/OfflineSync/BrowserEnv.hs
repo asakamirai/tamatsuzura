@@ -1,0 +1,326 @@
+{-# LANGUAGE CPP                   #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+-- | ブラウザのオンライン状態・ビューポート・入力装置・ロケール・PWA 起動記憶を扱う
+-- 焦点化ポート ('BrowserEnvPort') と Miso Subscription 群。
+module TamaTsuzura.Client.OfflineSync.BrowserEnv
+    ( -- * ブラウザ環境ポート
+      BrowserEnvPort(..)
+    , noopBrowserEnvPort
+    , browserBrowserEnvPort
+      -- * ブラウザイベント購読 Miso Subscription
+    , networkStatusSub
+    , tabSyncEventsSub
+    , tabVisibleSub
+    , tabHiddenSub
+    , viewportNarrowSub
+    , viewportCompactSub
+    , coarsePointerSub
+    ) where
+
+import           Data.Text                                (Text)
+import           Miso.Effect                              (Sub)
+import           TamaTsuzura.Common.Auth                  (UserId)
+#ifdef WASM
+import           Data.Maybe                               (fromMaybe)
+import qualified Data.Text                                as Txt
+import           GHC.Wasm.Prim                            (JSVal)
+import           Miso.DSL                                 (asyncCallback1, fromJSVal, toJSVal)
+import           TamaTsuzura.Client.OfflineSync.SyncModel
+    ( NetworkStatus(..)
+    , TabSyncEvent
+    , decodeTabSyncEventJson
+    )
+import           TamaTsuzura.Common.Document              (DocumentId, mkDocumentId)
+import           TamaTsuzura.Common.Text                  (ToText(..))
+#else
+import           TamaTsuzura.Client.OfflineSync.SyncModel (NetworkStatus, TabSyncEvent)
+import           TamaTsuzura.Common.Document              (DocumentId)
+#endif
+
+-- | ブラウザのネットワーク状態・ビューポート・ロケール・離脱ガード・PWA スタンドアロン記憶など、
+-- IndexedDB 永続化に依存しないブラウザ環境操作を束ねたポート。
+data BrowserEnvPort = BrowserEnvPort
+    { isBrowserOnline          :: !(IO Bool)
+      -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
+    , setBeforeUnloadGuard     :: !(Bool -> IO ())
+      -- ^ 未保存変更・保存通信中のブラウザ離脱確認 (@beforeunload@) を有効化/解除する
+    , getTimezoneOffsetMinutes :: !(IO Int)
+      -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
+    , isViewportNarrow         :: !(IO Bool)
+      -- ^ 現在のビューポートがモバイル狭幅 (@max-width: 899px@) かを判定する
+    , isViewportCompact        :: !(IO Bool)
+      -- ^ 現在のビューポートが小型スマートフォン幅 (@max-width: 600px@) かを判定する
+    , isCoarsePointer          :: !(IO Bool)
+      -- ^ 現在の主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) かを判定する
+    , isMacPlatform            :: !(IO Bool)
+      -- ^ 現在のブラウザ実行環境が macOS / iPadOS 等の Apple 系プラットフォームかを判定する (ショートカット表記出し分け用)
+    , readBrowserLocale        :: !(IO Text)
+      -- ^ 現在のブラウザの優先言語設定 (@"ja"@ / @"en"@ 等) を読み取る (M70 Phase 3)
+    , isPwaStandalone          :: !(IO Bool)
+      -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
+    , loadPwaLastOpenedDoc     :: !(Text -> UserId -> IO (Maybe DocumentId))
+      -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
+    , savePwaLastOpenedDoc     :: !(Text -> UserId -> DocumentId -> IO ())
+      -- ^ PWA スタンドアロンモード限定で最終閲覧文書 ID を記録する (通常ブラウザ時は何もしない)
+    , clearPwaLastOpenedDoc    :: !(Text -> Maybe UserId -> Maybe DocumentId -> IO ())
+      -- ^ PWA スタンドアロン最終閲覧文書記憶を消去する (引数両方 'Nothing' でセッション終了時無条件消去、所有者のみ指定で PWA 内一覧遷移消去、文書 ID 指定で対象一致時のみ消去)
+    , promotePwaLastOpenedDoc  :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン仮 ID (@local-*@) の同期昇格時に PWA 最終閲覧文書記憶の文書 ID を追従更新する
+    }
+
+-- | 何もしない既定の 'BrowserEnvPort' (テストや非 Wasm ビルド用)。
+noopBrowserEnvPort :: BrowserEnvPort
+noopBrowserEnvPort = BrowserEnvPort
+    { isBrowserOnline          = pure True
+    , setBeforeUnloadGuard     = \ _ -> pure ()
+    , getTimezoneOffsetMinutes = pure 0
+    , isViewportNarrow         = pure False
+    , isViewportCompact        = pure False
+    , isCoarsePointer          = pure False
+    , isMacPlatform            = pure False
+    , readBrowserLocale        = pure "ja"
+    , isPwaStandalone          = pure False
+    , loadPwaLastOpenedDoc     = \ _ _ -> pure Nothing
+    , savePwaLastOpenedDoc     = \ _ _ _ -> pure ()
+    , clearPwaLastOpenedDoc    = \ _ _ _ -> pure ()
+    , promotePwaLastOpenedDoc  = \ _ _ _ _ -> pure ()
+    }
+
+#ifdef WASM
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabVisible === 'function') { o.subscribeTabVisible($1); } })()"
+    jsSubscribeTabVisible :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabHidden === 'function') { o.subscribeTabHidden($1); } })()"
+    jsSubscribeTabHidden :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isOnline === 'function') ? o.isOnline() : true; })()"
+    jsIsBrowserOnline :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.setBeforeUnloadGuard === 'function') { o.setBeforeUnloadGuard($1); } })()"
+    jsSetBeforeUnloadGuard :: Bool -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeNetwork === 'function') { o.subscribeNetwork($1); } })()"
+    jsSubscribeNetwork :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.getTimezoneOffsetMinutes === 'function') ? o.getTimezoneOffsetMinutes() : 0; })()"
+    jsGetTimezoneOffsetMinutes :: IO Int
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabEvents === 'function') { o.subscribeTabEvents($1); } })()"
+    jsSubscribeTabEvents :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isViewportNarrow === 'function') ? o.isViewportNarrow() : false; })()"
+    jsIsViewportNarrow :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeViewportNarrow === 'function') { o.subscribeViewportNarrow($1); } })()"
+    jsSubscribeViewportNarrow :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isViewportCompact === 'function') ? o.isViewportCompact() : false; })()"
+    jsIsViewportCompact :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeViewportCompact === 'function') { o.subscribeViewportCompact($1); } })()"
+    jsSubscribeViewportCompact :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isCoarsePointer === 'function') ? o.isCoarsePointer() : false; })()"
+    jsIsCoarsePointer :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isMacPlatform === 'function') ? o.isMacPlatform() : false; })()"
+    jsIsMacPlatform :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.readBrowserLocale === 'function') ? String(o.readBrowserLocale() || 'ja') : 'ja'; })()"
+    jsReadBrowserLocale :: IO JSVal
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeCoarsePointer === 'function') { o.subscribeCoarsePointer($1); } })()"
+    jsSubscribeCoarsePointer :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; return (p && typeof p.isStandalone === 'function') ? Boolean(p.isStandalone()) : false; })()"
+    jsIsPwaStandalone :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; return (p && typeof p.readLastOpenedDoc === 'function') ? String(p.readLastOpenedDoc($1, $2) || '') : ''; })()"
+    jsReadPwaLastOpenedDoc :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.saveLastOpenedDoc === 'function') { p.saveLastOpenedDoc($1, $2, $3); } })()"
+    jsSavePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.clearLastOpenedDoc === 'function') { p.clearLastOpenedDoc($1, $2, $3); } })()"
+    jsClearPwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.promoteLastOpenedDoc === 'function') { p.promoteLastOpenedDoc($1, $2, $3, $4); } })()"
+    jsPromotePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> JSVal -> IO ()
+#endif
+
+-- | ブラウザの JSFFI ブリッジを用いる標準 'BrowserEnvPort'。
+-- ネイティブ (非 Wasm) ビルド時は安全なフォールバック ('noopBrowserEnvPort') を返す。
+browserBrowserEnvPort :: BrowserEnvPort
+#ifdef WASM
+browserBrowserEnvPort = BrowserEnvPort
+    { isBrowserOnline          = jsIsBrowserOnline
+    , setBeforeUnloadGuard     = jsSetBeforeUnloadGuard
+    , getTimezoneOffsetMinutes = jsGetTimezoneOffsetMinutes
+    , isViewportNarrow         = jsIsViewportNarrow
+    , isViewportCompact        = jsIsViewportCompact
+    , isCoarsePointer          = jsIsCoarsePointer
+    , isMacPlatform            = jsIsMacPlatform
+    , readBrowserLocale        = readBrowserLocaleBrowser
+    , isPwaStandalone          = jsIsPwaStandalone
+    , loadPwaLastOpenedDoc     = loadPwaLastOpenedDocBrowser
+    , savePwaLastOpenedDoc     = savePwaLastOpenedDocBrowser
+    , clearPwaLastOpenedDoc    = clearPwaLastOpenedDocBrowser
+    , promotePwaLastOpenedDoc  = promotePwaLastOpenedDocBrowser
+    }
+  where
+    readBrowserLocaleBrowser :: IO Text
+    readBrowserLocaleBrowser = do
+        rawVal <- jsReadBrowserLocale
+        mTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+        pure (fromMaybe "ja" mTxt)
+
+    loadPwaLastOpenedDocBrowser :: Text -> UserId -> IO (Maybe DocumentId)
+    loadPwaLastOpenedDocBrowser appBase uid = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsReadPwaLastOpenedDoc baseVal uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Just txt | not (Txt.null txt) ->
+                either (const Nothing) Just (mkDocumentId txt)
+            _ -> Nothing
+
+    savePwaLastOpenedDocBrowser :: Text -> UserId -> DocumentId -> IO ()
+    savePwaLastOpenedDocBrowser appBase uid docId = do
+        baseVal  <- toJSVal appBase
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        jsSavePwaLastOpenedDoc baseVal uidVal docIdVal
+
+    clearPwaLastOpenedDocBrowser :: Text -> Maybe UserId -> Maybe DocumentId -> IO ()
+    clearPwaLastOpenedDocBrowser appBase mUid mDocId = do
+        baseVal  <- toJSVal appBase
+        uidVal   <- toJSVal (maybe "" toText mUid)
+        docIdVal <- toJSVal (maybe "" toText mDocId)
+        jsClearPwaLastOpenedDoc baseVal uidVal docIdVal
+
+    promotePwaLastOpenedDocBrowser :: Text -> UserId -> DocumentId -> DocumentId -> IO ()
+    promotePwaLastOpenedDocBrowser appBase uid oldId newId = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (toText uid)
+        oldVal  <- toJSVal (toText oldId)
+        newVal  <- toJSVal (toText newId)
+        jsPromotePwaLastOpenedDoc baseVal uidVal oldVal newVal
+#else
+browserBrowserEnvPort = noopBrowserEnvPort
+#endif
+
+-- | ブラウザの @online@ / @offline@ イベントを購読する Miso Subscription。
+networkStatusSub :: (NetworkStatus -> action) -> Sub model action
+#ifdef WASM
+networkStatusSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        case mTxt of
+            Just "online"  -> sink (toAction NetworkOnline)
+            Just "offline" -> sink (toAction NetworkOffline)
+            _              -> pure ()
+    jsSubscribeNetwork cb
+#else
+networkStatusSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 他タブからの @BroadcastChannel@ 同期イベントを購読する Miso Subscription。
+tabSyncEventsSub :: (TabSyncEvent -> action) -> Sub model action
+#ifdef WASM
+tabSyncEventsSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        case mTxt >>= decodeTabSyncEventJson of
+            Just ev -> sink (toAction ev)
+            Nothing -> pure ()
+    jsSubscribeTabEvents cb
+#else
+tabSyncEventsSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | タブがフォアグラウンド復帰 (@visibilitychange: visible@) した際に発火する Miso Subscription。
+tabVisibleSub :: action -> Sub model action
+#ifdef WASM
+tabVisibleSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribeTabVisible cb
+#else
+tabVisibleSub _action _sink _getModel = pure ()
+#endif
+
+-- | タブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった際に発火する Miso Subscription。
+-- カーソル位置バッチ同期を CGI 負荷を抑えて送信するために用いる。
+tabHiddenSub :: action -> Sub model action
+#ifdef WASM
+tabHiddenSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribeTabHidden cb
+#else
+tabHiddenSub _action _sink _getModel = pure ()
+#endif
+
+-- | モバイル狭幅 (@max-width: 899px@) の変化を購読する Miso Subscription。
+viewportNarrowSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+viewportNarrowSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isNarrow -> sink (toAction isNarrow)
+            Nothing       -> pure ()
+    jsSubscribeViewportNarrow cb
+#else
+viewportNarrowSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 小型スマートフォン幅 (@max-width: 600px@) の変化を購読する Miso Subscription。
+viewportCompactSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+viewportCompactSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isCompact -> sink (toAction isCompact)
+            Nothing        -> pure ()
+    jsSubscribeViewportCompact cb
+#else
+viewportCompactSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 主入力装置の粗ポインタ (@pointer: coarse@) の変化を購読する Miso Subscription。
+coarsePointerSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+coarsePointerSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isCoarse -> sink (toAction isCoarse)
+            Nothing       -> pure ()
+    jsSubscribeCoarsePointer cb
+#else
+coarsePointerSub _toAction _sink _getModel = pure ()
+#endif
